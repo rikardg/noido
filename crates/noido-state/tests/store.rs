@@ -369,6 +369,100 @@ fn prune_keeps_the_window_of_a_rekeyed_document() {
 }
 
 #[test]
+fn prune_keeps_the_window_a_kept_entry_names_when_the_stale_one_goes() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    // A document whose file was edited in place: the state moves to the new
+    // hash and names the old one's window, which stays where it is.
+    let stale = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let mut slot = slot(&store, &stale);
+    store.save(&slot, &state(1)).unwrap();
+    let window = store.window_file(&slot);
+    fs::write(&window, "w").unwrap();
+    let frame = docs(&dir).join(format!("{}.frame.toml", stale.hex()));
+    store
+        .save_frame(
+            &slot,
+            Frame {
+                x: 1.0,
+                y: 2.0,
+                width: 3.0,
+                height: 4.0,
+            },
+        )
+        .unwrap();
+    // The rename fails, as it does on Windows when the new name is taken:
+    // the entry under the old hash stays, and the next save writes a second
+    // entry under the new hash. Both name the same window.
+    let kept = DocKey::new(b"pdf a, recompiled", Path::new("/papers/a.pdf"));
+    let stale_state = docs(&dir).join(format!("{}.toml", stale.hex()));
+    let taken = docs(&dir).join(format!("{}.toml", kept.hex()));
+    fs::create_dir_all(&taken).unwrap();
+    store.rekey(&mut slot, kept.clone());
+    assert!(stale_state.exists(), "the rename did not fail");
+    fs::remove_dir_all(&taken).unwrap();
+    store.save(&slot, &state(2)).unwrap();
+    // The stale entry is the one prune drops.
+    set_age(&stale_state, 100);
+    store.prune(1);
+    assert!(!stale_state.exists(), "kept the stale entry");
+    assert_eq!(loaded(&store, &kept), Some(state(2)));
+    assert!(window.exists(), "took a window the kept entry names");
+    assert!(frame.exists(), "took a frame the kept entry names");
+}
+
+#[test]
+fn prune_keeps_the_hash_window_of_a_kept_entry_a_stale_entry_names() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    // A document whose entry is from before entries named their window: the
+    // window it uses is held under its own hash.
+    let kept = DocKey::new(b"pdf b", Path::new("/papers/b.pdf"));
+    let mut slot = slot(&store, &kept);
+    store.save(&slot, &state(1)).unwrap();
+    let window = store.window_file(&slot);
+    fs::write(&window, "w").unwrap();
+    let frame = docs(&dir).join(format!("{}.frame.toml", kept.hex()));
+    store
+        .save_frame(
+            &slot,
+            Frame {
+                x: 1.0,
+                y: 2.0,
+                width: 3.0,
+                height: 4.0,
+            },
+        )
+        .unwrap();
+    // The rename fails, so the entry under the old hash stays while the next
+    // save writes a second one under the new hash, naming the window the
+    // kept entry holds under its hash. Its old timestamp is what makes prune
+    // drop it.
+    let stale = DocKey::new(b"pdf b, recompiled", Path::new("/papers/b.pdf"));
+    let stale_state = docs(&dir).join(format!("{}.toml", stale.hex()));
+    fs::create_dir_all(&stale_state).unwrap();
+    store.rekey(&mut slot, stale.clone());
+    assert!(stale_state.is_dir(), "the rename did not fail");
+    fs::remove_dir_all(&stale_state).unwrap();
+    store.save(&slot, &state(2)).unwrap();
+    // The kept entry is left as one written before entries named a window.
+    let kept_state = docs(&dir).join(format!("{}.toml", kept.hex()));
+    let text = fs::read_to_string(&kept_state).unwrap();
+    let old = text
+        .lines()
+        .filter(|line| !line.starts_with("window = "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&kept_state, old).unwrap();
+    assert_eq!(loaded(&store, &kept), Some(state(1)));
+    set_age(&stale_state, 100);
+    store.prune(1);
+    assert!(!stale_state.exists(), "kept the stale entry");
+    assert!(window.exists(), "took the window of a kept entry");
+    assert!(frame.exists(), "took the frame of a kept entry");
+}
+
+#[test]
 fn a_failed_rename_takes_its_temp_file_with_it() {
     let dir = TempDir::new().unwrap();
     let store = Store::at(dir.path());
