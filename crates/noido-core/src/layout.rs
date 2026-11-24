@@ -12,7 +12,9 @@ pub const MARGIN: f32 = 12.0;
 /// UI points: float noise from fitting, never a real overflow. The layout,
 /// the scroll bars and the view's fit questions all use this one.
 pub(crate) const FIT_NOISE: f32 = 0.5;
-/// Longest side of a rendered page image, in pixels.
+/// Longest side a page may be rendered at, in pixels: the frontend renders
+/// at [`render_side_limit`], the smaller of this and the backend's texture
+/// limit.
 pub const MAX_RENDER_SIDE: u32 = 8192;
 
 /// A page's place in the scroll content, in UI points, origin top-left.
@@ -362,6 +364,13 @@ impl Layout {
         let rect = self.page_rect(p.page)?;
         Some((rect.x + p.x * self.scale, rect.y + p.y * self.scale))
     }
+}
+
+/// The longest side a page may be rendered at, in pixels: [`MAX_RENDER_SIDE`],
+/// or the rendering backend's texture limit when that is smaller.
+pub fn render_side_limit(max_texture_side: usize) -> u32 {
+    let backend = u32::try_from(max_texture_side).unwrap_or(u32::MAX);
+    MAX_RENDER_SIDE.min(backend)
 }
 
 /// The bytes a page's render takes at `display_scale`: its size in pixels,
@@ -729,6 +738,18 @@ mod tests {
             layout.content_height(),
             MARGIN + 3.0 * 792.0 + 2.0 * PAGE_GAP + MARGIN
         );
+    }
+
+    #[test]
+    fn a_backend_limit_below_the_cap_lowers_the_render_side() {
+        assert_eq!(render_side_limit(2048), 2048);
+    }
+
+    #[test]
+    fn the_render_side_stays_at_the_cap_under_a_larger_backend_limit() {
+        assert_eq!(render_side_limit(MAX_RENDER_SIDE as usize), MAX_RENDER_SIDE);
+        assert_eq!(render_side_limit(16_384), MAX_RENDER_SIDE);
+        assert_eq!(render_side_limit(usize::MAX), MAX_RENDER_SIDE);
     }
 
     #[test]

@@ -7,9 +7,9 @@ use eframe::egui::scroll_area::{DragScroll, ScrollSource};
 use eframe::egui::{self, Color32, Rect, ScrollArea, Sense, Stroke, Vec2, pos2, vec2};
 use noido_core::{
     Action, Defaults, Direction, DragKind, Highlight, HighlightColour, Highlights, History, Keep,
-    Key, KeyPress, Keymap, MAX_RENDER_SIDE, PageRect, PageTextState, Pins, RenderTracker,
-    SidebarState, Spot, THUMBNAIL_BUDGET, Target, View, ViewMode, ViewState, drag_kind, fit_page,
-    page_point, render_bytes, render_scale, window_keep, window_order,
+    Key, KeyPress, Keymap, PageRect, PageTextState, Pins, RenderTracker, SidebarState, Spot,
+    THUMBNAIL_BUDGET, Target, View, ViewMode, ViewState, drag_kind, fit_page, page_point,
+    render_bytes, render_scale, render_side_limit, window_keep, window_order,
 };
 use noido_render::{DocumentInfo, RenderRequest, Renderer, TextSearcher, Thumbnailer};
 use noido_settings::{LoadError, Settings, SettingsFile};
@@ -2044,6 +2044,7 @@ impl NoidoApp {
             return;
         }
 
+        let max_side = render_side_limit(ui.ctx().input(|i| i.max_texture_side));
         let visible = layout.visible_pages(viewport.min.y, viewport.max.y);
         let spread_count = layout.spread_count();
         // Pages of the spreads `first..=last`, so a spread is never half rendered.
@@ -2075,7 +2076,7 @@ impl NoidoApp {
             .spread_pages(focus)
             .map(|page| {
                 let size = layout.page_size(page).expect("page in range");
-                render_bytes(size, display_scale, MAX_RENDER_SIDE) as f32 / 4.0 / 1e6
+                render_bytes(size, display_scale, max_side) as f32 / 4.0 / 1e6
             })
             .sum();
         let cheap = self
@@ -2090,6 +2091,7 @@ impl NoidoApp {
                 focus,
                 layout,
                 display_scale,
+                max_side,
             )
         };
         let window = window_keep(spread_count, focus, kept);
@@ -2209,7 +2211,7 @@ impl NoidoApp {
                 };
                 let wanted = self.tracker.wanted(page..page + 1, |page| {
                     let size = layout.page_size(page).expect("page in range");
-                    render_scale(size, scale, MAX_RENDER_SIDE)
+                    render_scale(size, scale, max_side)
                 });
                 for (page, scale) in wanted {
                     self.renderer.request(RenderRequest { page, scale });
@@ -3090,10 +3092,11 @@ fn kept_spreads(
     focus: usize,
     layout: &noido_core::Layout,
     scale: f32,
+    max_side: u32,
 ) -> usize {
     let bytes_of = |page: usize| {
         let size = layout.page_size(page).expect("page in range");
-        render_bytes(size, scale, MAX_RENDER_SIDE)
+        render_bytes(size, scale, max_side)
     };
     let mut spreads = KEEP;
     while spreads > KEEP_MIN_SPREADS {
@@ -3815,6 +3818,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::image::paper_colour;
     use crate::search;
+    use noido_core::MAX_RENDER_SIDE;
 
     /// Ten Letter pages that render as a single white pixel.
     struct BlankEngine;
@@ -4202,6 +4206,10 @@ pub(crate) mod tests {
         modifiers: Modifiers,
         /// The modifiers the app was last told of.
         sent_modifiers: Modifiers,
+        /// The backend's texture limit, in pixels: egui-wgpu asks wgpu
+        /// for 8192 and wgpu reports the limits the device was created
+        /// with, which is what the real window sees today.
+        max_texture_side: usize,
     }
 
     impl Harness {
@@ -4219,16 +4227,33 @@ pub(crate) mod tests {
             engine: Arc<dyn PdfEngine>,
             setup: impl FnOnce(NoidoApp) -> NoidoApp,
         ) -> Self {
-            Self::build_themed(engine, "adwaita", setup)
+            Self::build_with_limit(engine, MAX_RENDER_SIDE as usize, setup)
+        }
+
+        /// A harness whose backend reports `max_texture_side` as its
+        /// texture limit, in pixels.
+        fn build_with_limit(
+            engine: Arc<dyn PdfEngine>,
+            max_texture_side: usize,
+            setup: impl FnOnce(NoidoApp) -> NoidoApp,
+        ) -> Self {
+            Self::build_themed(engine, "adwaita", max_texture_side, setup)
         }
 
         /// A harness with the theme `preset` from its first frame.
         fn build_themed(
             engine: Arc<dyn PdfEngine>,
             preset: &str,
+            max_texture_side: usize,
             setup: impl FnOnce(NoidoApp) -> NoidoApp,
         ) -> Self {
-            Self::build_turned(engine, preset, noido_render::Transforms::default(), setup)
+            Self::build_turned(
+                engine,
+                preset,
+                noido_render::Transforms::default(),
+                max_texture_side,
+                setup,
+            )
         }
 
         /// A harness whose threads start with `transforms` already set, as
@@ -4237,9 +4262,17 @@ pub(crate) mod tests {
             engine: Arc<dyn PdfEngine>,
             preset: &str,
             transforms: noido_render::Transforms,
+            max_texture_side: usize,
             setup: impl FnOnce(NoidoApp) -> NoidoApp,
         ) -> Self {
-            Self::build_over(engine, PdfBytes::default(), preset, transforms, setup)
+            Self::build_over(
+                engine,
+                PdfBytes::default(),
+                preset,
+                transforms,
+                max_texture_side,
+                setup,
+            )
         }
 
         /// A harness whose document is `bytes`, opened with `engine`.
@@ -4248,6 +4281,7 @@ pub(crate) mod tests {
             bytes: PdfBytes,
             preset: &str,
             transforms: noido_render::Transforms,
+            max_texture_side: usize,
             setup: impl FnOnce(NoidoApp) -> NoidoApp,
         ) -> Self {
             let (renderer, info) =
@@ -4278,6 +4312,7 @@ pub(crate) mod tests {
                 repaint_delay: Duration::MAX,
                 modifiers: Modifiers::NONE,
                 sent_modifiers: Modifiers::NONE,
+                max_texture_side,
             };
             harness.frames(3, vec![]);
             harness
@@ -4319,6 +4354,7 @@ pub(crate) mod tests {
                 );
                 let input = RawInput {
                     viewports,
+                    max_texture_side: Some(self.max_texture_side),
                     screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), self.size)),
                     time: Some(self.time),
                     predicted_dt: 1.0 / 60.0,
@@ -5571,9 +5607,10 @@ pub(crate) mod tests {
     fn kept_bytes(h: &Harness, keep: &Keep) -> u64 {
         let layout = h.app.view.layout();
         let scale = h.app.view.scale() * h.ctx.pixels_per_point();
+        let max_side = render_side_limit(h.ctx.input(|i| i.max_texture_side));
         (0..layout.page_count())
             .filter(|page| keep.contains(*page))
-            .map(|page| render_bytes(layout.page_size(page).unwrap(), scale, MAX_RENDER_SIDE))
+            .map(|page| render_bytes(layout.page_size(page).unwrap(), scale, max_side))
             .sum()
     }
 
@@ -5719,6 +5756,27 @@ pub(crate) mod tests {
         );
         h.frames(2, vec![]);
         assert_eq!(h.app.renderer.keep(), Keep::from(0..2));
+    }
+
+    #[test]
+    fn renders_stay_within_the_backend_texture_limit() {
+        // 1024 is the smallest limit egui's own text atlas takes, and well
+        // under a page at this window's fit: without the cap the page would
+        // be asked for at about 1130 pixels tall.
+        let engine = RecordingEngine::default();
+        let mut h = Harness::build_with_limit(Arc::new(engine.clone()), 1024, |app| app);
+        h.until(|_| !engine.recorded().is_empty());
+        assert!(!engine.recorded().is_empty(), "no page was rendered");
+        let layout = h.app.view.layout();
+        for (page, scale) in engine.recorded() {
+            let size = layout.page_size(page).expect("page in range");
+            let side = size.width.max(size.height) * scale;
+            assert!(
+                side <= 1024.5,
+                "page {} rendered {side} pixels on its long side, over the backend's 1024",
+                page + 1
+            );
+        }
     }
 
     #[test]
@@ -6328,7 +6386,12 @@ pub(crate) mod tests {
     /// too once the sidebar opens.
     #[test]
     fn solid_bars_from_the_first_frame() {
-        let mut h = Harness::build_themed(Arc::new(BlankEngine), "windows-11", |app| app);
+        let mut h = Harness::build_themed(
+            Arc::new(BlankEngine),
+            "windows-11",
+            MAX_RENDER_SIDE as usize,
+            |app| app,
+        );
         let inner = h.app.last_scroll.unwrap().inner;
         assert_eq!(h.app.view.viewport_size(), (inner.width(), inner.height()));
         assert!(h.app.view.layout().content_width() <= inner.width() + 0.5);
@@ -16103,6 +16166,7 @@ pub(crate) mod tests {
             bytes.clone(),
             "adwaita",
             noido_render::Transforms::default(),
+            MAX_RENDER_SIDE as usize,
             move |app| {
                 app.with_searcher(TextSearcher::start(
                     searcher,
@@ -18753,9 +18817,13 @@ pub(crate) mod tests {
             y: 500.0,
         };
         let transforms = noido_render::Transforms::new(state.transforms.clone());
-        let h = Harness::build_turned(Arc::new(BlankEngine), "adwaita", transforms, |app| {
-            app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), Some(state))
-        });
+        let h = Harness::build_turned(
+            Arc::new(BlankEngine),
+            "adwaita",
+            transforms,
+            MAX_RENDER_SIDE as usize,
+            |app| app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), Some(state)),
+        );
         assert_eq!(h.app.view.layout().page_size(2), Some(letter_turned()));
         assert_eq!(h.app.transforms.get(2).rotation, Rotation::R90);
         // The saved centre is already on the turned page: not turned again.
@@ -19668,10 +19736,13 @@ pub(crate) mod tests {
         assert_eq!(shown(&restored, 4), page_of(595.0, 842.0));
         // And as `document::open` starts it: the threads already fit.
         let transforms = noido_render::Transforms::new(state.transforms.clone());
-        let opened =
-            Harness::build_turned(Arc::new(mixed_engine()), "adwaita", transforms, |app| {
-                app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), Some(state))
-            });
+        let opened = Harness::build_turned(
+            Arc::new(mixed_engine()),
+            "adwaita",
+            transforms,
+            MAX_RENDER_SIDE as usize,
+            |app| app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), Some(state)),
+        );
         assert!(opened.app.transforms.scale_to_fit());
         assert_eq!(shown(&opened, 4), page_of(595.0, 842.0));
     }
@@ -19691,10 +19762,13 @@ pub(crate) mod tests {
         assert!(loaded.transforms.scale_to_fit());
         assert_eq!(loaded.transforms.get(4).scale, 1.0);
         let transforms = noido_render::Transforms::new(loaded.transforms.clone());
-        let opened =
-            Harness::build_turned(Arc::new(mixed_engine()), "adwaita", transforms, |app| {
-                app.with_persistence(store, slot, Some(loaded))
-            });
+        let opened = Harness::build_turned(
+            Arc::new(mixed_engine()),
+            "adwaita",
+            transforms,
+            MAX_RENDER_SIDE as usize,
+            |app| app.with_persistence(store, slot, Some(loaded)),
+        );
         assert!(opened.app.transforms.scale_to_fit());
         assert_eq!(opened.app.transforms.get(4).scale, 0.5);
         assert_eq!(shown(&opened, 4), page_of(595.0, 842.0));
