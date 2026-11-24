@@ -118,6 +118,57 @@ fn a_tj_array_is_one_run() {
 }
 
 #[test]
+fn filled_and_stroked_text_appears_once() {
+    // Mode 2 fills the glyphs and then strokes the same ones: one line of
+    // text, however many times hayro draws it (issue #114).
+    let glyphs = open("render-modes.pdf").text(0).unwrap();
+    assert_eq!(letters(&glyphs), "EAGLEEYE");
+    assert!(glyphs.iter().all(|g| !g.invisible));
+}
+
+#[test]
+fn filled_stroked_and_clipped_text_appears_once() {
+    let glyphs = open("render-modes.pdf").text(1).unwrap();
+    assert_eq!(letters(&glyphs), "EAGLEEYE");
+}
+
+#[test]
+fn stroke_only_text_appears_once() {
+    // Mode 1 has no fill to repeat, so its stroke is the text.
+    let glyphs = open("render-modes.pdf").text(2).unwrap();
+    assert_eq!(letters(&glyphs), "outline");
+    assert!(glyphs.iter().all(|g| !g.invisible));
+}
+
+#[test]
+fn stroke_only_text_after_a_fill_is_kept() {
+    // Only the stroke that repeats a fill is dropped: a stroke-only run of
+    // its own, even the one right after a fill, is text.
+    let glyphs = open("render-modes.pdf").text(4).unwrap();
+    assert_eq!(letters(&glyphs), "filledstroked");
+}
+
+#[test]
+fn a_stroke_in_a_fill_s_box_is_a_different_glyph() {
+    // "5" filled and "3" stroked in the same place: one width in Helvetica,
+    // so their boxes are equal and only the text tells them apart.
+    let glyphs = open("render-modes.pdf").text(5).unwrap();
+    assert_eq!(letters(&glyphs), "53");
+    let (filled, stroked) = (&glyphs[0], &glyphs[1]);
+    assert_eq!(filled.quad, stroked.quad);
+    assert_eq!(filled.origin, stroked.origin);
+}
+
+#[test]
+fn invisible_text_is_kept() {
+    // Mode 3 is how OCR text layers are drawn: nothing on the page, but all
+    // of the text.
+    let glyphs = open("render-modes.pdf").text(3).unwrap();
+    assert_eq!(letters(&glyphs), "secret");
+    assert!(glyphs.iter().all(|g| g.invisible));
+}
+
+#[test]
 fn text_on_blank_page_is_empty() {
     assert!(open("two-pages.pdf").text(1).unwrap().is_empty());
 }

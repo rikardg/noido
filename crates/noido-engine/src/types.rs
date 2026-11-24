@@ -98,8 +98,8 @@ pub struct Glyph {
     pub invisible: bool,
     /// Which drawing of a text-showing operator (one Tj or TJ) it came
     /// from: glyphs of one run share the number, counted up from 0 on each
-    /// page. A run has one font, size and letter-spacing. Text both filled
-    /// and stroked is drawn twice, as two runs.
+    /// page. A run has one font, size and letter-spacing. Text drawn both
+    /// filled and stroked is one run: the stroke repeats the fill.
     pub run: u32,
 }
 
