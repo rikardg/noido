@@ -7,7 +7,7 @@ use noido_engine::Font;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Family {
     pub name: String,
-    /// Lightest first, upright before slanted.
+    /// Lightest first, upright before slanted, the plain style first.
     pub styles: Vec<Style>,
 }
 
@@ -54,9 +54,14 @@ pub fn families(fonts: &[Font]) -> Vec<Family> {
     families
         .sort_by(|a, b| (a.name.to_lowercase(), &a.name).cmp(&(b.name.to_lowercase(), &b.name)));
     for family in &mut families {
-        family
-            .styles
-            .sort_by_cached_key(|s| (weight(&s.name), slanted(&s.name), s.name.clone()));
+        family.styles.sort_by_cached_key(|s| {
+            (
+                weight(&s.name),
+                slanted(&s.name),
+                !plain(&s.name),
+                s.name.clone(),
+            )
+        });
     }
     families
 }
@@ -97,7 +102,8 @@ pub fn family_and_style(name: &str) -> (String, String) {
 }
 
 /// Classic TeX fonts, by the abbreviation their names start with; a
-/// design size follows ("CMR9"), dropped here.
+/// design size follows ("CMR9"), dropped here. Old bitmap output names them
+/// in lowercase ("cmr10"), which reads the same.
 const TEX_FONTS: &[(&str, &str, &str)] = &[
     ("CMR", "Computer Modern", "Roman"),
     ("CMB", "Computer Modern", "Bold"),
@@ -113,6 +119,7 @@ const TEX_FONTS: &[(&str, &str, &str)] = &[
     ("CMSY", "Computer Modern", "Symbol"),
     ("CMBSY", "Computer Modern", "Bold Symbol"),
     ("CMEX", "Computer Modern", "Math Extension"),
+    ("CMEXB", "Computer Modern", "Math Bold Extension"),
     ("CMTT", "Computer Modern", "Typewriter"),
     ("CMSLTT", "Computer Modern", "Slanted Typewriter"),
     ("CMITT", "Computer Modern", "Italic Typewriter"),
@@ -133,7 +140,6 @@ const TEX_FONTS: &[(&str, &str, &str)] = &[
     ("CMFF", "Computer Modern", "Funny"),
     ("CMFI", "Computer Modern", "Funny Italic"),
     ("CMFIB", "Computer Modern", "Fibonacci"),
-    ("CMINCH", "Computer Modern", "Inch"),
     // CM-Super, Computer Modern in T1 encoding: "SFRM1000".
     ("SFRM", "Computer Modern", "Roman"),
     ("SFBX", "Computer Modern", "Bold Extended"),
@@ -155,6 +161,23 @@ const TEX_FONTS: &[(&str, &str, &str)] = &[
     ("SFIT", "Computer Modern", "Italic Typewriter"),
     ("SFST", "Computer Modern", "Slanted Typewriter"),
     ("SFUI", "Computer Modern", "Unslanted Italic"),
+    (
+        "SFSO",
+        "Computer Modern",
+        "Sans Serif Bold Extended Slanted",
+    ),
+    // LaTeX's own symbol, circle and line fonts: "LASY10", "LCIRCLE10".
+    ("LASY", "LaTeX Symbols", "Regular"),
+    ("LASYB", "LaTeX Symbols", "Bold"),
+    ("LCIRCLE", "LaTeX Circles", "Regular"),
+    ("LCIRCLEW", "LaTeX Circles", "Bold"),
+    ("LINE", "LaTeX Lines", "Regular"),
+    ("LINEW", "LaTeX Lines", "Bold"),
+    ("RSFS", "Ralph Smith's Formal Script", "Regular"),
+    ("STMARY", "St Mary's Road", "Regular"),
+    ("WASY", "Waldi Symbols", "Regular"),
+    ("WASYB", "Waldi Symbols", "Bold"),
+    ("WASYSL", "Waldi Symbols", "Slanted"),
     ("MSAM", "AMS Symbols", "A"),
     ("MSBM", "AMS Symbols", "B"),
     ("EUFM", "Euler Fraktur", "Regular"),
@@ -163,21 +186,26 @@ const TEX_FONTS: &[(&str, &str, &str)] = &[
     ("EURB", "Euler Roman", "Bold"),
     ("EUSM", "Euler Script", "Regular"),
     ("EUSB", "Euler Script", "Bold"),
-    ("EUEX", "Euler", "Extension"),
+    ("EUEX", "Euler Extension", "Regular"),
 ];
+
+/// TeX fonts whose names carry no design size at all: loaded as "CMINCH",
+/// never as "CMINCH10".
+const TEX_FONTS_WITHOUT_SIZE: &[(&str, &str, &str)] = &[("CMINCH", "Computer Modern", "Inch")];
 
 /// A classic TeX font's family and style: "CMMI9" is Computer Modern, Math
 /// Italic. Only a known abbreviation followed by a size of one to four
-/// digits.
+/// digits, or by nothing for the fonts that have no size: "CMINCH".
 fn tex_name(name: &str) -> Option<(&'static str, &'static str)> {
     let letters = name.trim_end_matches(|c: char| c.is_ascii_digit());
-    let size = name.len() - letters.len();
-    if !(1..=4).contains(&size) {
-        return None;
-    }
-    TEX_FONTS
+    let table = match name.len() - letters.len() {
+        0 => TEX_FONTS_WITHOUT_SIZE,
+        1..=4 => TEX_FONTS,
+        _ => return None,
+    };
+    table
         .iter()
-        .find(|(abbreviation, _, _)| *abbreviation == letters)
+        .find(|(abbreviation, _, _)| abbreviation.eq_ignore_ascii_case(letters))
         .map(|&(_, family, style)| (family, style))
 }
 
@@ -291,10 +319,16 @@ fn weight(style: &str) -> u16 {
     }
 }
 
+/// Whether a style is the plain one its family is named for. It leads the
+/// styles of its own weight, ahead of "Caps and Small Caps" or "Symbol".
+fn plain(style: &str) -> bool {
+    matches!(style, "Roman" | "Regular")
+}
+
 fn slanted(style: &str) -> bool {
     style
         .split(' ')
-        .any(|w| matches!(w, "Italic" | "Oblique" | "Slant"))
+        .any(|w| matches!(w, "Italic" | "Oblique" | "Slant" | "Slanted"))
 }
 
 #[cfg(test)]
@@ -359,6 +393,49 @@ mod tests {
         assert_eq!(split("MSBM10"), pair("AMS Symbols", "B"));
         assert_eq!(split("EUFM10"), pair("Euler Fraktur", "Regular"));
         assert_eq!(split("EUSB10"), pair("Euler Script", "Bold"));
+    }
+
+    #[test]
+    fn tex_names_are_read_without_case() {
+        assert_eq!(split("cmr10"), pair("Computer Modern", "Roman"));
+        assert_eq!(split("cmbx12"), pair("Computer Modern", "Bold Extended"));
+        assert_eq!(split("Cminch"), pair("Computer Modern", "Inch"));
+    }
+
+    #[test]
+    fn more_tex_fonts_are_named() {
+        assert_eq!(split("LASY10"), pair("LaTeX Symbols", "Regular"));
+        assert_eq!(split("LASYB10"), pair("LaTeX Symbols", "Bold"));
+        assert_eq!(split("LCIRCLE10"), pair("LaTeX Circles", "Regular"));
+        assert_eq!(split("LCIRCLEW10"), pair("LaTeX Circles", "Bold"));
+        assert_eq!(split("LINE10"), pair("LaTeX Lines", "Regular"));
+        assert_eq!(split("LINEW10"), pair("LaTeX Lines", "Bold"));
+        assert_eq!(split("WASY10"), pair("Waldi Symbols", "Regular"));
+        assert_eq!(split("WASYB10"), pair("Waldi Symbols", "Bold"));
+        assert_eq!(split("WASYSL10"), pair("Waldi Symbols", "Slanted"));
+        assert_eq!(split("STMARY10"), pair("St Mary's Road", "Regular"));
+        assert_eq!(
+            split("RSFS10"),
+            pair("Ralph Smith's Formal Script", "Regular")
+        );
+        assert_eq!(
+            split("CMEXB10"),
+            pair("Computer Modern", "Math Bold Extension")
+        );
+        assert_eq!(
+            split("SFSO1000"),
+            pair("Computer Modern", "Sans Serif Bold Extended Slanted")
+        );
+    }
+
+    #[test]
+    fn the_inch_font_carries_no_design_size() {
+        assert_eq!(split("CMINCH"), pair("Computer Modern", "Inch"));
+    }
+
+    #[test]
+    fn euler_extension_is_regular_euler() {
+        assert_eq!(split("EUEX10"), pair("Euler Extension", "Regular"));
     }
 
     #[test]
@@ -492,6 +569,58 @@ mod tests {
                 },
             ]
         );
+    }
+
+    fn style_names(fonts: &[Font]) -> Vec<String> {
+        families(fonts)[0]
+            .styles
+            .iter()
+            .map(|s| s.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn slanted_tex_styles_come_after_the_upright_ones() {
+        let fonts = [
+            font("CMSL10", true),
+            font("CMR10", true),
+            font("CMSLTT10", true),
+            font("CMTT10", true),
+            font("CMBX10", true),
+            font("CMBXSL10", true),
+            font("CMSSBX10", true),
+        ];
+        assert_eq!(
+            style_names(&fonts),
+            [
+                "Roman",
+                "Typewriter",
+                "Slanted",
+                "Slanted Typewriter",
+                "Bold Extended",
+                "Sans Serif Bold Extended",
+                "Bold Extended Slanted",
+            ]
+        );
+    }
+
+    #[test]
+    fn roman_and_regular_lead_their_own_weight() {
+        let fonts = [
+            font("CMCSC10", true),
+            font("CMMI10", true),
+            font("CMSY10", true),
+            font("CMR10", true),
+        ];
+        assert_eq!(
+            style_names(&fonts),
+            ["Roman", "Caps and Small Caps", "Symbol", "Math Italic"]
+        );
+        let fonts = [
+            font("SourceSerif4Caption", true),
+            font("SourceSerif4", true),
+        ];
+        assert_eq!(style_names(&fonts), ["Regular", "Caption"]);
     }
 
     #[test]
