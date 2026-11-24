@@ -11,6 +11,15 @@ text.pdf:
           20 pt lower
   page 1: the same page with /Rotate 90
 
+render-modes.pdf: one 612x792 pt page for each of the modes it uses,
+  Helvetica 12 pt at (72, 700): page 0 mode 2 (fill and stroke) and page 1
+  mode 6 (fill, stroke and clip) say "EAGLE EYE", page 2 mode 1 (stroke
+  only) says "outline", page 3 mode 3 (invisible) says "secret", page 4
+  fills "filled" and then strokes "stroked" 20 pt lower, page 5 fills "5"
+  and strokes "3" in the same place as each other, the two digits being
+  one width. Modes 2 and 6 draw the same glyphs twice, filled and then
+  stroked, which is still one line of text.
+
 links.pdf (no text):
   page 0: 612x792 pt with link annotations, in order:
     A  /Dest [page 1 /XYZ 72 600 null]              Rect 72 690 172 710
@@ -336,6 +345,43 @@ def text() -> bytes:
             page % b" /Rotate 90",
         ]
     )
+
+
+def render_modes() -> bytes:
+    # Modes 2 and 6 stroke the glyphs they just filled; mode 1 only strokes;
+    # mode 3 draws nothing, as an OCR text layer's glyphs are drawn. The
+    # fourth page fills a line and then strokes another: a stroke of its own,
+    # right after a fill, is text too. The fifth fills and strokes one glyph
+    # box in the same place: its text is what tells them apart.
+    lines = [
+        b"2 Tr 72 700 Td (EAGLE EYE) Tj",
+        b"6 Tr 72 700 Td (EAGLE EYE) Tj",
+        b"1 Tr 72 700 Td (outline) Tj",
+        b"3 Tr 72 700 Td (secret) Tj",
+        b"0 Tr 72 700 Td (filled) Tj 0 -20 Td 1 Tr (stroked) Tj",
+        b"0 Tr 1 0 0 1 72 700 Tm (5) Tj 1 0 0 1 72 700 Tm 1 Tr (3) Tj",
+    ]
+    font = 2 * len(lines) + 3
+    kids = b" ".join(b"%d 0 R" % (3 + 2 * i) for i in range(len(lines)))
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [%s] /Count %d >>" % (kids, len(lines)),
+    ]
+    for i, line in enumerate(lines):
+        page = 3 + 2 * i
+        content = b"BT /F1 12 Tf " + line + b" ET"
+        objects.append(
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents %d 0 R"
+            b" /Resources << /Font << /F1 %d 0 R >> >> >>" % (page + 1, font)
+        )
+        objects.append(
+            b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream"
+        )
+    objects.append(
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica"
+        b" /Encoding /WinAnsiEncoding >>"
+    )
+    return build_pdf(objects)
 
 
 def tj() -> bytes:
@@ -1084,6 +1130,7 @@ if __name__ == "__main__":
     (here / "page-labels.pdf").write_bytes(page_labels())
     (here / "two-pages.pdf").write_bytes(two_pages())
     (here / "text.pdf").write_bytes(text())
+    (here / "render-modes.pdf").write_bytes(render_modes())
     (here / "tj.pdf").write_bytes(tj())
     (here / "links.pdf").write_bytes(links())
     (here / "properties.pdf").write_bytes(properties())

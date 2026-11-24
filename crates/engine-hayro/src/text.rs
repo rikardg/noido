@@ -11,6 +11,7 @@ use hayro::hayro_interpret::{
 use hayro::hayro_syntax::page::Page;
 use hayro::kurbo::{Affine, BezPath, Point as KurboPoint, Rect};
 use noido_engine::{Glyph, Point, Quad};
+use std::ops::Range;
 
 /// Glyph space units per em.
 const EM: f64 = 1000.0;
@@ -42,6 +43,11 @@ struct TextDevice {
     glyphs: Vec<Glyph>,
     /// The glyph runs drawn so far.
     runs: u32,
+    /// Where in `glyphs` the glyphs of the last call to this method are,
+    /// when that call filled. Text that is both filled and stroked comes as
+    /// a fill and then the same glyphs stroked; the stroke adds nothing to
+    /// the text, so it is dropped (issue #114).
+    last_fill: Option<Range<usize>>,
 }
 
 impl<'a> Device<'a> for TextDevice {
@@ -53,6 +59,9 @@ impl<'a> Device<'a> for TextDevice {
     fn pop_transparency_group(&mut self) {}
 
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
+        let just_filled = self.last_fill.take();
+        let start = self.glyphs.len();
+        let invisible = matches!(mode, DrawMode::Invisible);
         for glyph in run.glyphs() {
             let t: Affine = props.transform * glyph.transform();
             let at = |x: f64, y: f64| {
@@ -89,10 +98,34 @@ impl<'a> Device<'a> for TextDevice {
                         at(0.0, ASCENT),
                     ],
                 },
-                invisible: matches!(mode, DrawMode::Invisible),
+                invisible,
                 run: self.runs,
             });
         }
+        let drawn = start..self.glyphs.len();
+        if matches!(mode, DrawMode::Stroke(_))
+            && just_filled.is_some_and(|fill| {
+                let before = &self.glyphs[fill];
+                let now = &self.glyphs[drawn.clone()];
+                before.len() == now.len() && before.iter().zip(now).all(|(a, b)| same_drawing(a, b))
+            })
+        {
+            self.glyphs.truncate(start);
+            return;
+        }
+        if matches!(mode, DrawMode::Fill(_)) {
+            self.last_fill = Some(drawn);
+        }
         self.runs += 1;
     }
+}
+
+/// Whether two records are one glyph drawn in one place, whatever run each
+/// is counted in.
+fn same_drawing(a: &Glyph, b: &Glyph) -> bool {
+    a.text == b.text
+        && a.origin == b.origin
+        && a.size == b.size
+        && a.quad == b.quad
+        && a.invisible == b.invisible
 }
