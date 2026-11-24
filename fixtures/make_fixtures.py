@@ -718,19 +718,37 @@ def comic_info() -> str:
     )
 
 
+def write_zip_entry(
+    z: zipfile.ZipFile,
+    name: str,
+    data: bytes | str,
+    compress_type: int | None = None,
+) -> None:
+    """Write one ZIP entry stamped 1980-01-01, so regenerating is a no-op.
+
+    ZipFile.writestr stamps the current time into an entry, which rewrote
+    every ZIP fixture on every run. The rest matches what writestr gives an
+    entry; only the timestamp differs.
+    """
+    info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+    info.compress_type = z.compression if compress_type is None else compress_type
+    info.external_attr = 0o600 << 16
+    z.writestr(info, data)
+
+
 def comic(compression: int = zipfile.ZIP_STORED) -> bytes:
     """A CBZ whose page names sort naturally, with metadata and junk."""
     import io
 
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", compression) as z:
-        z.writestr("ComicInfo.xml", comic_info())
-        z.writestr("pages/1.png", comic_png(10, 15, (255, 0, 0)))
-        z.writestr("pages/2.png", comic_png(10, 15, (0, 255, 0)))
-        z.writestr("pages/10.png", comic_png(20, 30, (0, 0, 255)))
-        z.writestr("pages/11.png", comic_png(10, 15, (255, 255, 255)))
-        z.writestr("notes.txt", "not a page")
-        z.writestr("__MACOSX/._1.png", b"\x00\x05\x16\x07AppleDouble junk")
+        write_zip_entry(z, "ComicInfo.xml", comic_info())
+        write_zip_entry(z, "pages/1.png", comic_png(10, 15, (255, 0, 0)))
+        write_zip_entry(z, "pages/2.png", comic_png(10, 15, (0, 255, 0)))
+        write_zip_entry(z, "pages/10.png", comic_png(20, 30, (0, 0, 255)))
+        write_zip_entry(z, "pages/11.png", comic_png(10, 15, (255, 255, 255)))
+        write_zip_entry(z, "notes.txt", "not a page")
+        write_zip_entry(z, "__MACOSX/._1.png", b"\x00\x05\x16\x07AppleDouble junk")
     return out.getvalue()
 
 
@@ -740,7 +758,7 @@ def comic_alpha() -> bytes:
 
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
-        z.writestr("1.png", comic_png_rgba(2, 2, (200, 100, 50, 128)))
+        write_zip_entry(z, "1.png", comic_png_rgba(2, 2, (200, 100, 50, 128)))
     return out.getvalue()
 
 
@@ -753,9 +771,9 @@ def comic_broken() -> bytes:
     broken[45] ^= 0xFF
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
-        z.writestr("ComicInfo.xml", comic_info())
-        z.writestr("1.png", comic_png(10, 15, (255, 0, 0)))
-        z.writestr("2.png", bytes(broken))
+        write_zip_entry(z, "ComicInfo.xml", comic_info())
+        write_zip_entry(z, "1.png", comic_png(10, 15, (255, 0, 0)))
+        write_zip_entry(z, "2.png", bytes(broken))
     return out.getvalue()
 
 
@@ -768,8 +786,8 @@ def comic_duplicate() -> bytes:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
-            z.writestr("1.png", comic_png(10, 15, (255, 0, 0)))
-            z.writestr("1.png", comic_png(10, 15, (0, 255, 0)))
+            write_zip_entry(z, "1.png", comic_png(10, 15, (255, 0, 0)))
+            write_zip_entry(z, "1.png", comic_png(10, 15, (0, 255, 0)))
     return out.getvalue()
 
 
@@ -779,8 +797,8 @@ def comic_damaged() -> bytes:
 
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
-        z.writestr("1.png", comic_png(10, 15, (255, 0, 0)))
-        z.writestr("2.png", b"\x89PNG\r\n\x1a\n\x00\x00")
+        write_zip_entry(z, "1.png", comic_png(10, 15, (255, 0, 0)))
+        write_zip_entry(z, "2.png", b"\x89PNG\r\n\x1a\n\x00\x00")
     return out.getvalue()
 
 
@@ -790,8 +808,8 @@ def comic_empty() -> bytes:
 
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
-        z.writestr("ComicInfo.xml", comic_info())
-        z.writestr("notes.txt", "not a page")
+        write_zip_entry(z, "ComicInfo.xml", comic_info())
+        write_zip_entry(z, "notes.txt", "not a page")
     return out.getvalue()
 
 
@@ -808,7 +826,7 @@ def comic_huge() -> bytes:
     )
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
-        z.writestr("1.png", png)
+        write_zip_entry(z, "1.png", png)
     return out.getvalue()
 
 
@@ -818,8 +836,8 @@ def comic_bad_info() -> bytes:
 
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
-        z.writestr("ComicInfo.xml", "<ComicInfo><Title>unclosed")
-        z.writestr("1.png", comic_png(10, 15, (255, 0, 0)))
+        write_zip_entry(z, "ComicInfo.xml", "<ComicInfo><Title>unclosed")
+        write_zip_entry(z, "1.png", comic_png(10, 15, (255, 0, 0)))
     return out.getvalue()
 
 
@@ -846,8 +864,9 @@ def epub_zip(files: list[tuple[str, bytes | str]], package_path: str) -> bytes:
 
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("mimetype", "application/epub+zip", zipfile.ZIP_STORED)
-        z.writestr(
+        write_zip_entry(z, "mimetype", "application/epub+zip", zipfile.ZIP_STORED)
+        write_zip_entry(
+            z,
             "META-INF/container.xml",
             '<?xml version="1.0"?>'
             '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
@@ -855,7 +874,7 @@ def epub_zip(files: list[tuple[str, bytes | str]], package_path: str) -> bytes:
             'media-type="application/oebps-package+xml"/></rootfiles></container>',
         )
         for name, data in files:
-            z.writestr(name, data)
+            write_zip_entry(z, name, data)
     return out.getvalue()
 
 
