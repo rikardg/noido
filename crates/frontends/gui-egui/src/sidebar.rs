@@ -10,9 +10,9 @@ use eframe::egui::scroll_area::{DragScroll, ScrollSource};
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{self, Color32, Rect, ScrollArea, Sense, Stroke, vec2};
 use noido_core::{
-    Action, Column, Eased, Highlight, Hits, Keep, Keymap, Layout, MAX_RENDER_SIDE, OutlineRow,
-    OutlineTree, Pace, PageNumber, PageNumbers, PageTextState, Pins, RenderTracker,
-    SIDEBAR_MIN_WIDTH, SidebarState, SidebarTab, ViewMode, max_width, render_scale, reveal_row,
+    Action, Column, Eased, Highlight, Hits, Keep, Keymap, Layout, OutlineRow, OutlineTree, Pace,
+    PageNumber, PageNumbers, PageTextState, Pins, RenderTracker, SIDEBAR_MIN_WIDTH, SidebarState,
+    SidebarTab, ViewMode, max_width, render_scale, render_side_limit, reveal_row,
 };
 use noido_engine::LinkTarget;
 use noido_render::{RenderRequest, Renderer};
@@ -922,6 +922,7 @@ impl SidebarView {
             &visible,
             column,
             ui.ctx().pixels_per_point(),
+            render_side_limit(ui.ctx().input(|i| i.max_texture_side)),
             input.layout,
         );
         if pages.is_none() {
@@ -1143,6 +1144,7 @@ impl SidebarView {
                 &(0..0),
                 &column,
                 ui.ctx().pixels_per_point(),
+                render_side_limit(ui.ctx().input(|i| i.max_texture_side)),
                 input.layout,
             );
             muted_note(ui, "No pins yet. Pin pages from the Pages tab.");
@@ -1424,6 +1426,7 @@ impl SidebarView {
         visible: &Range<usize>,
         column: &Column,
         pixels_per_point: f32,
+        max_side: u32,
         layout: &Layout,
     ) {
         let Some(renderer) = &self.renderer else {
@@ -1461,7 +1464,7 @@ impl SidebarView {
         for page in pages_to_render {
             let wanted = self.tracker.wanted(page..page + 1, |page| {
                 let size = layout.page_size(page).expect("page in range");
-                render_scale(size, width / size.width, MAX_RENDER_SIDE)
+                render_scale(size, width / size.width, max_side)
             });
             for (page, scale) in wanted {
                 renderer.request(RenderRequest { page, scale });
