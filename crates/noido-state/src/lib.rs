@@ -29,7 +29,7 @@ const RECENT_FILE: &str = "recent.toml";
 pub const RECENT_LIMIT: usize = 10;
 const WINDOW_SUFFIX: &str = ".window.ron";
 const FRAME_SUFFIX: &str = ".frame.toml";
-/// How long a temp file, or a window or frame file no entry names, must
+/// How long a temp file, or a window or frame file no entry uses, must
 /// have sat untouched before [`Store::prune`] sweeps it: long enough that
 /// no save, and no window, of another instance can still be writing it.
 const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
@@ -340,9 +340,9 @@ impl Store {
     }
 
     /// Deletes all but the `keep` most recently written documents' files,
-    /// along with the temp files a failed or interrupted save left behind
-    /// and the window and frame files no entry names, once they are an hour
-    /// old.
+    /// leaving a window or frame file that a kept entry uses, along with the
+    /// temp files a failed or interrupted save left behind and the window
+    /// and frame files no entry uses, once they are an hour old.
     pub fn prune(&self, keep: usize) {
         let mut entries = self.files_with(STATE_SUFFIX);
         entries.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
@@ -351,13 +351,37 @@ impl Store {
             .take(keep)
             .map(|(hex, _)| hex.clone())
             .collect();
+        // A window or frame file that a kept entry uses is left alone. An
+        // entry uses the window its line names or, naming none, the file
+        // held under its own hash. A failed rekey leaves two entries for one
+        // document, the stale one and the kept one, and both use the same
+        // window, so a dropped entry's files may be a kept document's. The
+        // window names are read on first need: a dropped entry with a window
+        // or frame file to judge, under a name that is not a kept hash. That
+        // first need reads every kept entry; a prune with no such file reads
+        // none.
+        let mut named: Option<HashSet<String>> = None;
         for (hex, _) in entries.iter().skip(keep) {
             let state = self.docs.join(format!("{hex}{STATE_SUFFIX}"));
             let window = read_entry(&state).and_then(|entry| entry.window);
             let _ = fs::remove_file(&state);
             let window = window.as_deref().unwrap_or(hex);
-            let _ = fs::remove_file(self.window_path(window));
-            let _ = fs::remove_file(self.frame_path(window));
+            if kept.contains(window) {
+                continue;
+            }
+            let window_file = self.window_path(window);
+            let frame_file = self.frame_path(window);
+            if !window_file.exists() && !frame_file.exists() {
+                continue;
+            }
+            let named = named.get_or_insert_with(|| {
+                self.window_names(entries.iter().take(keep).map(|(hex, _)| hex))
+            });
+            if named.contains(window) {
+                continue;
+            }
+            let _ = fs::remove_file(&window_file);
+            let _ = fs::remove_file(&frame_file);
         }
         self.remove_stale(&self.docs, is_temp);
         self.remove_stale(&self.dir, is_temp);
@@ -384,22 +408,25 @@ impl Store {
             else {
                 continue;
             };
-            for line in text.lines() {
-                let Some(window) = line.strip_prefix("window = \"") else {
-                    continue;
-                };
-                let Some(window) = window.strip_suffix('"') else {
-                    continue;
-                };
+            if let Some(window) = window_name(&text) {
                 unnamed.remove(&format!("{window}{WINDOW_SUFFIX}"));
                 unnamed.remove(&format!("{window}{FRAME_SUFFIX}"));
-                break;
             }
         }
         for name in unnamed {
             // No kept entry names it: a document killed before its first save.
             let _ = fs::remove_file(self.docs.join(name));
         }
+    }
+
+    /// The window names the entries `kept` name; an entry that names none
+    /// is left out.
+    fn window_names<'a>(&self, kept: impl Iterator<Item = &'a String>) -> HashSet<String> {
+        kept.filter_map(|hex| {
+            let text = fs::read_to_string(self.docs.join(format!("{hex}{STATE_SUFFIX}"))).ok()?;
+            Some(window_name(&text)?.to_owned())
+        })
+        .collect()
     }
 
     /// The names of the files in `dir` that `stale` accepts and that nothing
@@ -548,6 +575,15 @@ fn write_atomically(target: &Path, temp: &Path, text: &str) -> io::Result<()> {
         .inspect_err(|_| {
             let _ = fs::remove_file(temp);
         })
+}
+
+/// The window name an entry's text records, read from the line it is written
+/// on: parsing the whole entry costs more than the name is worth.
+fn window_name(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| {
+        let window = line.strip_prefix("window = \"")?;
+        window.strip_suffix('"')
+    })
 }
 
 /// The hash a window or frame file is held under.
