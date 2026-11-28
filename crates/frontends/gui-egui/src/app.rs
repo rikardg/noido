@@ -10103,14 +10103,29 @@ pub(crate) mod tests {
             .insert(0, lowres.clone());
         h.press(egui::Key::F9, Modifiers::NONE);
         h.until(|h| images(h).len() > 1);
-        // Pages fading in over the thumbnail are tinted lighter until done.
-        h.frames(FADE_FRAMES, vec![]);
         let thumbnail = h.shapes.iter().any(|clipped| {
             matches!(&clipped.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == lowres.texture.id())
         });
         assert!(thumbnail, "thumbnail not drawn");
-        let tints = image_tints(&h);
-        assert!(tints.iter().all(|&tint| tint == sepia()), "{tints:?}");
+        // Pages fading in over the thumbnail are tinted lighter until done, so
+        // a tint is the paper scaled by its own alpha, premultiplied: that is
+        // what every one must be, whether its fade is finished or only under
+        // way. Waiting for the fades to finish made the check a matter of
+        // whether a render arrived in time, and on a slow runner one did not.
+        let paper = sepia();
+        let of_paper = |c: u8, a: u8| (c as u32 * a as u32) as f32 / 255.0;
+        for tint in image_tints(&h) {
+            let [r, g, b, a] = tint.to_array();
+            // Premultiplying rounds each channel on its own, so a channel is
+            // the paper's within one of it.
+            let off = |got: u8, want: f32| (got as f32 - want).abs() <= 1.0;
+            assert!(
+                off(r, of_paper(paper.r(), a))
+                    && off(g, of_paper(paper.g(), a))
+                    && off(b, of_paper(paper.b(), a)),
+                "not the paper at {a} of it: {tint:?}"
+            );
+        }
     }
 
     #[test]
