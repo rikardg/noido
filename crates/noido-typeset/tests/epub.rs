@@ -768,3 +768,177 @@ fn the_first_image_wins_over_the_packages() {
     let book = cover_book(r#"<img src="../img/x.png"/>"#, true, &["img/x.png"]);
     assert!(is_cover_image(&book));
 }
+
+/// `n` one-line paragraphs, "Line 1." to "Line n.".
+fn lines(n: usize) -> String {
+    (1..=n).map(|i| format!("<p>Line {i}.</p>")).collect()
+}
+
+/// The page of the figure whose alt is `alt`.
+fn figure_page(book: &Book, alt: &str) -> usize {
+    all_glyphs(book)
+        .iter()
+        .find(|(_, g)| g.text == alt)
+        .map(|(page, _)| *page)
+        .unwrap_or_else(|| panic!("no figure {alt}"))
+}
+
+/// Words enough for `n` lines or more of the measure.
+fn long(n: usize) -> String {
+    (0..n * 12).map(|i| format!("w{i} ")).collect()
+}
+
+#[test]
+fn a_figure_moves_on_with_the_caption_after_it() {
+    // 20 lines are 280 pt; the 135 pt figure fits below them with its
+    // space, its caption does not.
+    let body = format!(
+        r#"{}<p class="image"><img src="i.png" alt="Art"/></p><p class="caption">Under.</p>"#,
+        lines(20)
+    );
+    let book = book_of_image(&[&body], (160, 180));
+    assert_eq!(line_of(&book, "Line 20.").0, 0);
+    assert_eq!(figure_page(&book, "Art"), 1);
+    assert_eq!(line_of(&book, "Under.").0, 1);
+}
+
+#[test]
+fn a_caption_moves_on_with_the_figure_after_it() {
+    let body = format!(
+        r#"{}<figure><figcaption>Over.</figcaption><img src="i.png" alt="Art"/></figure>"#,
+        lines(20)
+    );
+    let book = book_of_image(&[&body], (160, 180));
+    assert_eq!(line_of(&book, "Over.").0, 1);
+    assert_eq!(figure_page(&book, "Art"), 1);
+}
+
+#[test]
+fn a_caption_with_no_figure_is_a_paragraph() {
+    // Two lines are left on the page: a caption kept whole would move on,
+    // a paragraph splits.
+    let body = format!(r#"{}<p class="caption">{}</p>"#, lines(29), long(6));
+    let book = book_of_image(&[&body], (160, 180));
+    assert_eq!(line_of(&book, "w0 ").0, 0);
+}
+
+#[test]
+fn a_caption_longer_than_half_a_page_is_a_paragraph() {
+    // The 30 pt figure fits below 20 lines with room for 7 more: the
+    // caption, too long to be one, starts there and runs on.
+    let body = format!(
+        r#"{}<p><img src="i.png" alt="Art"/></p><p class="caption">{}</p>"#,
+        lines(20),
+        long(20)
+    );
+    let book = book_of_image(&[&body], (160, 40));
+    assert_eq!(figure_page(&book, "Art"), 0);
+    assert_eq!(line_of(&book, "w0 ").0, 0);
+}
+
+#[test]
+fn a_figure_is_shrunk_to_fit_its_caption() {
+    // 150 × 600 pt, fitted to the text block (434 pt), then shrunk to
+    // leave room for its space (14 pt) and its one-line caption.
+    let book = book_of_image(
+        &[r#"<p><img src="i.png" alt="Map"/></p><p class="caption">The map.</p>"#],
+        (200, 800),
+    );
+    let found = figures(&book, "Map", 406.0);
+    assert_eq!(found.len(), 1);
+    near(rect(&found[0].1).2, 406.0 / 4.0);
+    assert_eq!(line_of(&book, "The map.").0, found[0].0);
+}
+
+/// `n` one-line caption paragraphs, "`tag` 1." to "`tag` n.".
+fn caption_lines(tag: &str, n: usize) -> String {
+    (1..=n)
+        .map(|i| format!(r#"<p class="caption">{tag} {i}.</p>"#))
+        .collect()
+}
+
+#[test]
+fn a_figure_keeps_half_a_page_with_captions_on_both_sides() {
+    // 15 caption lines before it are its caption; the 15 after would
+    // leave it no room, so they are paragraphs: (31 − 15 − 1) lines.
+    let body = format!(
+        r#"{}<p><img src="i.png" alt="Map"/></p>{}"#,
+        caption_lines("Over", 15),
+        caption_lines("Under", 15)
+    );
+    let book = book_of_image(&[&body], (200, 800));
+    let found = figures(&book, "Map", 210.0);
+    assert_eq!(found.len(), 1);
+}
+
+#[test]
+fn a_heading_stays_with_a_tall_figure_and_its_caption() {
+    let body = format!(
+        r#"<p>x</p><h2>Head</h2><p><img src="i.png" alt="Map"/></p>{}"#,
+        caption_lines("Under", 2)
+    );
+    let book = book_of_image(&[&body], (200, 800));
+    let page = line_of(&book, "Head").0;
+    assert_eq!(figure_page(&book, "Map"), page);
+    assert_eq!(line_of(&book, "Under 2.").0, page);
+}
+
+#[test]
+fn a_caption_of_half_a_page_is_one_and_a_line_more_is_not() {
+    // Tied, 15 lines leave the figure (31 − 15 − 1) lines; untied, it
+    // fills the text block.
+    let tied = format!(
+        r#"<p><img src="i.png" alt="Map"/></p>{}"#,
+        caption_lines("Under", 15)
+    );
+    let book = book_of_image(&[&tied], (200, 800));
+    assert_eq!(figures(&book, "Map", 210.0).len(), 1);
+    let untied = format!(
+        r#"<p><img src="i.png" alt="Map"/></p>{}"#,
+        caption_lines("Under", 16)
+    );
+    let book = book_of_image(&[&untied], (200, 800));
+    assert_eq!(figures(&book, "Map", 434.0).len(), 1);
+}
+
+#[test]
+fn a_caption_between_two_figures_belongs_to_the_one_before() {
+    let body = r#"<p><img src="i.png" alt="A"/></p><p class="caption">Between.</p><p><img src="i.png" alt="B"/></p>"#;
+    let book = book_of_image(&[body], (200, 800));
+    let a = figures(&book, "A", 406.0);
+    assert_eq!(a.len(), 1);
+    assert_eq!(figures(&book, "B", 434.0).len(), 1);
+    assert_eq!(line_of(&book, "Between.").0, a[0].0);
+}
+
+#[test]
+fn captions_on_both_sides_of_a_figure_add_up() {
+    let body = r#"<p class="caption">Over.</p><p><img src="i.png" alt="Map"/></p><p class="caption">Under.</p>"#;
+    let book = book_of_image(&[body], (200, 800));
+    let found = figures(&book, "Map", 392.0);
+    assert_eq!(found.len(), 1);
+    assert_eq!(line_of(&book, "Over.").0, found[0].0);
+    assert_eq!(line_of(&book, "Under.").0, found[0].0);
+}
+
+#[test]
+fn a_caption_split_around_its_image_captions_it() {
+    let body = r#"<p class="caption">Over. <img src="i.png" alt="Map"/> Under.</p>"#;
+    let book = book_of_image(&[body], (200, 800));
+    let found = figures(&book, "Map", 392.0);
+    assert_eq!(found.len(), 1);
+    assert_eq!(line_of(&book, "Over.").0, found[0].0);
+    assert_eq!(line_of(&book, "Under.").0, found[0].0);
+}
+
+#[test]
+fn a_caption_before_a_figure_that_starts_a_page_is_a_paragraph() {
+    // The level-1 heading's figure starts a new page; the caption cannot
+    // go with it, so it is a paragraph and the figure is not shrunk.
+    let body = r#"<p>x</p><p class="caption">Over.</p><h1><img src="i.png" alt="Art"/></h1>"#;
+    let book = book_of_image(&[body], (200, 800));
+    let found = figures(&book, "Art", 434.0);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, 1);
+    assert_eq!(line_of(&book, "Over.").0, 0);
+}

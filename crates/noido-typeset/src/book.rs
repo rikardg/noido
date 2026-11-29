@@ -274,7 +274,7 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
             });
             continue;
         }
-        let (paras, notes, drawn) = match content {
+        let (mut paras, notes, drawn) = match content {
             Content::Blocks(tree, Some(path)) => {
                 let (paras, notes) = paragraphs(
                     tree,
@@ -294,7 +294,7 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
             Content::Drawn(paras) => (paras.clone(), Notes(HashMap::new()), true),
             Content::Cover(..) => unreachable!("a cover is set above"),
         };
-        let set: Vec<Vec<SetLine>> = paras
+        let mut set: Vec<Vec<SetLine>> = paras
             .iter()
             .map(|para| {
                 let mut lines = shaper.set(para, &notes, lang);
@@ -308,7 +308,24 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
                 lines
             })
             .collect();
-        let flows: Vec<Flow> = paras.iter().zip(&set).map(|(p, l)| flow(p, l)).collect();
+        let ties = ties(&paras, &set);
+        for (i, tie) in ties.iter().enumerate() {
+            let Some(lines) = tie.captioned else { continue };
+            let headings = headings_before(&paras, &set, &ties, i);
+            if let Role::Figure { width, height, .. } = &mut paras[i].role {
+                // Room for the figure, its space, its caption and the
+                // headings that keep them.
+                let room = (LINES - lines - 1) as f32 * LEADING - headings;
+                if *height > room {
+                    *width *= room / *height;
+                    *height = room;
+                    set[i] = shaper.set(&paras[i], &notes, lang);
+                }
+            }
+        }
+        let flows: Vec<Flow> = (0..paras.len())
+            .map(|i| flow(&paras[i], &set[i], ties[i]))
+            .collect();
         let (mut placed, count) = paginate(&flows, TOP, LINES as f32 * LEADING);
 
         let mut pages: Vec<Page> = (0..count).map(|_| Page::default()).collect();
@@ -474,16 +491,97 @@ fn language(lang: Option<&str>) -> Lang {
     }
 }
 
+/// How a paragraph holds on to its neighbours across a page break.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Tie {
+    /// Not split: a caption.
+    whole: bool,
+    /// Keeps the next paragraph on its page: a figure its caption, a
+    /// caption its figure or the rest of the caption.
+    keep: bool,
+    /// A figure's caption lines, before and after it.
+    captioned: Option<usize>,
+}
+
+/// Ties each figure to its caption: a run of captions directly after it,
+/// or directly before it when not after another figure and the figure
+/// does not start a page, of at most half the text block. Any other caption is set and broken as a paragraph.
+fn ties(paras: &[Para], set: &[Vec<SetLine>]) -> Vec<Tie> {
+    let n = paras.len();
+    let mut ties = vec![Tie::default(); n];
+    let is = |i: usize, f: fn(&Role) -> bool| i < n && f(&paras[i].role);
+    let figure = |r: &Role| matches!(r, Role::Figure { .. });
+    let caption = |r: &Role| matches!(r, Role::Caption);
+    let mut i = 0;
+    while i < n {
+        if !is(i, caption) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while is(i, caption) {
+            i += 1;
+        }
+        let after = start > 0 && is(start - 1, figure);
+        let owner = if after {
+            start - 1
+        } else if is(i, figure) && !paras[i].new_page {
+            // A figure that starts a page leaves what is before it behind.
+            i
+        } else {
+            continue;
+        };
+        // At most half the text block, both sides of the figure together.
+        let lines: usize = set[start..i].iter().map(Vec::len).sum();
+        if ties[owner].captioned.unwrap_or(0) + lines > LINES / 2 {
+            continue;
+        }
+        for tie in &mut ties[start..i] {
+            tie.whole = true;
+            tie.keep = true;
+        }
+        if after {
+            ties[owner].keep = true;
+            ties[i - 1].keep = false;
+        }
+        *ties[owner].captioned.get_or_insert(0) += lines;
+    }
+    ties
+}
+
+/// The height of the headings that keep figure `i` and its caption with
+/// them: their lines and the space after each, and before each but the
+/// first (dropped at the page's top).
+fn headings_before(paras: &[Para], set: &[Vec<SetLine>], ties: &[Tie], i: usize) -> f32 {
+    let mut j = i;
+    while j > 0 && matches!(paras[j - 1].role, Role::Caption) && ties[j - 1].keep {
+        j -= 1;
+    }
+    let first = (0..j)
+        .rev()
+        .take_while(|&k| matches!(paras[k].role, Role::Heading(_)))
+        .last()
+        .unwrap_or(j);
+    (first..j)
+        .map(|k| {
+            let f = flow(&paras[k], &set[k], ties[k]);
+            let before = if k == first { 0.0 } else { f.before };
+            before + f.lines.iter().sum::<f32>() + f.after
+        })
+        .sum()
+}
+
 /// How a paragraph's lines flow: body and code lines are one leading
-/// each; a heading's are its own, with room around it.
-fn flow(para: &Para, lines: &[SetLine]) -> Flow {
+/// each; a heading's are its own, with room around it. `tie` keeps a
+/// figure and its caption together.
+fn flow(para: &Para, lines: &[SetLine], tie: Tie) -> Flow {
     match para.role {
-        Role::Body { .. } | Role::Code => Flow {
+        Role::Body { .. } | Role::Code | Role::Caption => Flow {
             lines: vec![LEADING; lines.len()],
             before: 0.0,
             after: 0.0,
-            split: true,
-            keep: false,
+            split: !tie.whole,
+            keep: tie.keep,
             new_page: para.new_page,
         },
         Role::Figure {
@@ -493,7 +591,7 @@ fn flow(para: &Para, lines: &[SetLine]) -> Flow {
             before: LEADING / 2.0,
             after: LEADING / 2.0,
             split: false,
-            keep: heading.is_some(),
+            keep: heading.is_some() || tie.keep,
             new_page: para.new_page,
         },
         Role::Heading(level) => Flow {

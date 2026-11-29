@@ -34,6 +34,7 @@ fn texts<'a>(blocks: &'a [Block], out: &mut Vec<&'a Text>) {
         match &block.kind {
             BlockKind::Heading { text, .. }
             | BlockKind::Paragraph(text)
+            | BlockKind::Caption(text)
             | BlockKind::Code { text, .. } => out.push(text),
             BlockKind::Quote(inner) | BlockKind::Footnote { blocks: inner, .. } => {
                 texts(inner, out);
