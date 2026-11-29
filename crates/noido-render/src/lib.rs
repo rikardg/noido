@@ -94,7 +94,8 @@ pub struct RenderedPage {
 pub struct DocumentInfo {
     /// Each page as shown: turned and scaled by `transforms`.
     pub page_sizes: Vec<Size>,
-    /// Each page as the engine has it: unturned and unscaled.
+    /// Each page as the engine has it: unturned and unscaled, or US Letter
+    /// where the engine could not size it.
     pub engine_sizes: Vec<Size>,
     /// The transforms the document was opened with, fitted to its pages
     /// when scale to fit is on. The shared transforms are the app's to
@@ -269,7 +270,7 @@ fn open(
     transforms: &Transforms,
 ) -> Result<(Transformed, DocumentInfo), EngineError> {
     let document = open_transformed(engine, bytes, transforms)?;
-    let engine_sizes = document.engine_sizes()?;
+    let engine_sizes = document.engine_sizes();
     let locations = document.locations();
     let layout_key = document.layout_key();
     let mut fitted = transforms.snapshot();
@@ -346,9 +347,10 @@ fn run(
         if !keep.lock().unwrap().contains(page) {
             continue;
         }
-        // Read before the render, so a turn under way stamps it old.
+        // Read before the render, so a turn under way stamps it old. A panic
+        // here is this page's failure, as a panic in its render is.
         let transform = document.transform(page);
-        let size = document.page_size(page);
+        let size = caught(|| document.page_size(page));
         // The pixels the app asked for: an engine that answers with fewer of
         // them still did the work it was asked to do.
         let requested = size.as_ref().ok().map(|size| render_pixels(*size, scale));

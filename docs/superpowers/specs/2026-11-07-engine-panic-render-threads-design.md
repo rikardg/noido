@@ -40,7 +40,11 @@ A panic is the engine's business, but losing the thread is noido's.
   any render error does today; there is no error page or badge.
 - Retrying. A failed page is not asked for again at that scale, as today.
 - Opening the document: a thread that cannot open has nothing left to do, so
-  it ends as it does now.
+  it ends as it does now. The eager page-size scan is per-page work, not a
+  failure to open: each `page_size` call is caught, and a page whose size
+  panics or returns an error opens at a default size (US Letter). A later
+  render reports any failure for that page through the normal path, like any
+  other failed page.
 - The properties thread: one shot, and the thread alive or dead changes
   nothing else.
 - The engine bug behind the panic itself; that is the hayro 0.9 upgrade,

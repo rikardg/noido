@@ -191,6 +191,188 @@ fn a_panicking_page_does_not_end_the_render_thread() {
     assert!(rendered.result.is_ok(), "page 2 failed");
 }
 
+/// Engine whose page 1 cannot be sized: `page_size` panics, as hayro does
+/// on a page it cannot read.
+struct PanicSizeEngine;
+
+struct PanicSizeDocument;
+
+impl PdfEngine for PanicSizeEngine {
+    fn open(&self, _bytes: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
+        Ok(Box::new(PanicSizeDocument))
+    }
+}
+
+impl Document for PanicSizeDocument {
+    fn page_count(&self) -> usize {
+        3
+    }
+
+    fn page_size(&self, page: usize) -> Result<Size, EngineError> {
+        assert_ne!(page, 1, "the page that cannot be sized");
+        Ok(Size {
+            width: 100.0,
+            height: 100.0,
+        })
+    }
+
+    fn render_tile(
+        &self,
+        _page: usize,
+        _scale: f32,
+        _rect: PixelRect,
+    ) -> Result<Rgba8Image, EngineError> {
+        Ok(Rgba8Image::from_premultiplied(1, 1, vec![0; 4]).unwrap())
+    }
+}
+
+#[test]
+fn a_page_that_cannot_be_sized_does_not_end_the_render_thread() {
+    let (renderer, info) = Renderer::start(
+        Arc::new(PanicSizeEngine),
+        fixture(),
+        noido_render::Transforms::default(),
+        no_waker(),
+    )
+    .expect("opening failed");
+    // The page whose size panicked opens at the default, so the layout has
+    // a page to show until its render reports the failure; the scan went on.
+    assert_eq!(
+        info.engine_sizes,
+        vec![
+            Size {
+                width: 100.0,
+                height: 100.0
+            },
+            Size {
+                width: 612.0,
+                height: 792.0
+            },
+            Size {
+                width: 100.0,
+                height: 100.0
+            },
+        ]
+    );
+    assert_eq!(info.page_sizes[1], info.engine_sizes[1]);
+
+    renderer.request(RenderRequest {
+        page: 1,
+        scale: 1.0,
+    });
+    let rendered = recv(&renderer);
+    assert_eq!(rendered.page, 1);
+    match rendered.result {
+        Err(EngineError::Render(message)) => {
+            assert!(message.contains("the engine panicked"), "{message}");
+            assert!(
+                message.contains("the page that cannot be sized"),
+                "{message}"
+            );
+        }
+        Ok(_) => panic!("the unsized page was drawn"),
+        Err(other) => panic!("{other}, not a panic"),
+    }
+
+    // The thread lived: the page after the one that failed still renders.
+    renderer.request(RenderRequest {
+        page: 2,
+        scale: 1.0,
+    });
+    let rendered = recv(&renderer);
+    assert_eq!(rendered.page, 2);
+    assert!(rendered.result.is_ok(), "page 2 failed");
+}
+
+/// Engine whose page 1 cannot be sized: `page_size` answers with an error.
+struct ErrorSizeEngine;
+
+struct ErrorSizeDocument;
+
+impl PdfEngine for ErrorSizeEngine {
+    fn open(&self, _bytes: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
+        Ok(Box::new(ErrorSizeDocument))
+    }
+}
+
+impl Document for ErrorSizeDocument {
+    fn page_count(&self) -> usize {
+        3
+    }
+
+    fn page_size(&self, page: usize) -> Result<Size, EngineError> {
+        if page == 1 {
+            return Err(EngineError::Render("size unavailable".into()));
+        }
+        Ok(Size {
+            width: 100.0,
+            height: 100.0,
+        })
+    }
+
+    fn render_tile(
+        &self,
+        _page: usize,
+        _scale: f32,
+        _rect: PixelRect,
+    ) -> Result<Rgba8Image, EngineError> {
+        Ok(Rgba8Image::from_premultiplied(1, 1, vec![0; 4]).unwrap())
+    }
+}
+
+#[test]
+fn a_page_whose_size_errors_does_not_fail_opening() {
+    let (renderer, info) = Renderer::start(
+        Arc::new(ErrorSizeEngine),
+        fixture(),
+        noido_render::Transforms::default(),
+        no_waker(),
+    )
+    .expect("opening failed");
+    assert_eq!(
+        info.engine_sizes,
+        vec![
+            Size {
+                width: 100.0,
+                height: 100.0
+            },
+            Size {
+                width: 612.0,
+                height: 792.0
+            },
+            Size {
+                width: 100.0,
+                height: 100.0
+            },
+        ]
+    );
+
+    // The page's own error is reported, not a panic it never had.
+    renderer.request(RenderRequest {
+        page: 1,
+        scale: 1.0,
+    });
+    let rendered = recv(&renderer);
+    assert_eq!(rendered.page, 1);
+    match rendered.result {
+        Err(EngineError::Render(message)) => {
+            assert!(message.contains("size unavailable"), "{message}");
+            assert!(!message.contains("the engine panicked"), "{message}");
+        }
+        Ok(_) => panic!("the unsized page was drawn"),
+        Err(other) => panic!("{other}, not a size error"),
+    }
+
+    // The thread lived: the page after the one that failed still renders.
+    renderer.request(RenderRequest {
+        page: 2,
+        scale: 1.0,
+    });
+    let rendered = recv(&renderer);
+    assert_eq!(rendered.page, 2);
+    assert!(rendered.result.is_ok(), "page 2 failed");
+}
+
 /// Engine whose first render blocks until the test releases it, and which
 /// records the order of renders.
 #[derive(Clone)]
