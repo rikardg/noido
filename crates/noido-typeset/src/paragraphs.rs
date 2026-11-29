@@ -318,7 +318,7 @@ impl Out<'_> {
             BlockKind::Heading { level, text } => {
                 self.text_blocks(Role::Heading(*level), text, *level == 1);
             }
-            BlockKind::Paragraph(text) => self.body(text),
+            BlockKind::Paragraph(text) | BlockKind::Caption(text) => self.body(text),
             BlockKind::Code { text, .. } => {
                 self.paras.push(Para {
                     role: Role::Code,
@@ -432,7 +432,9 @@ fn refs_in(text: &Text, refs: &mut Vec<String>) {
 fn collect(blocks: &[Block], refs: &mut Vec<String>, defined: &mut Vec<String>) {
     for block in blocks {
         match &block.kind {
-            BlockKind::Heading { text, .. } | BlockKind::Paragraph(text) => refs_in(text, refs),
+            BlockKind::Heading { text, .. }
+            | BlockKind::Paragraph(text)
+            | BlockKind::Caption(text) => refs_in(text, refs),
             BlockKind::Table { head, rows, .. } => {
                 for cell in head.iter().chain(rows.iter().flatten()) {
                     refs_in(&cell.text, refs);

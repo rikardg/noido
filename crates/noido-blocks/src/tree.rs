@@ -26,6 +26,9 @@ pub enum BlockKind {
         text: Text,
     },
     Paragraph(Text),
+    /// A paragraph marked as a caption (`<figcaption>`, a class naming
+    /// one); whether it captions a figure is the typesetter's call.
+    Caption(Text),
     /// Its text as written: no styles, whitespace kept.
     Code {
         info: Option<String>,
