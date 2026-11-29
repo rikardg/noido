@@ -20,6 +20,9 @@ pub(crate) enum Role {
     },
     Heading(u8),
     Code,
+    /// Marked as a caption by the reader; set as a body paragraph, never
+    /// indented. Kept with the figure next to it, if there is one.
+    Caption,
     /// An image on a line of its own, `width` by `height` points; the
     /// text is its object character. `heading`: it is a heading's only
     /// content, and keeps the heading's rules.
@@ -318,7 +321,8 @@ impl Out<'_> {
             BlockKind::Heading { level, text } => {
                 self.text_blocks(Role::Heading(*level), text, *level == 1);
             }
-            BlockKind::Paragraph(text) | BlockKind::Caption(text) => self.body(text),
+            BlockKind::Paragraph(text) => self.body(text),
+            BlockKind::Caption(text) => self.text_blocks(Role::Caption, text, false),
             BlockKind::Code { text, .. } => {
                 self.paras.push(Para {
                     role: Role::Code,

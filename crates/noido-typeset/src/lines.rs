@@ -181,7 +181,7 @@ impl Shaper {
             return vec![figure_line(para, image, fig_width, fig_height, width)];
         }
         let (family, size, bold) = match para.role {
-            Role::Body { .. } | Role::Figure { .. } => (Family::Body, BODY, false),
+            Role::Body { .. } | Role::Caption | Role::Figure { .. } => (Family::Body, BODY, false),
             Role::Heading(level) => {
                 let level = usize::from(level.clamp(1, 6)) - 1;
                 (Family::Heading, HEADING[level], true)
@@ -240,6 +240,7 @@ impl Shaper {
                 Role::Code => ctx.set_code(atoms, &mut lines),
                 Role::Heading(_) => ctx.set_text(atoms, false, true, &mut lines),
                 Role::Body { indent } => ctx.set_text(atoms, indent && n == 0, false, &mut lines),
+                Role::Caption => ctx.set_text(atoms, false, false, &mut lines),
                 Role::Figure { .. } => {} // set above
             }
         }
