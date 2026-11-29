@@ -48,6 +48,7 @@ pub fn parse(bytes: &[u8]) -> Result<Xhtml, ()> {
         ids: Vec::new(),
         seen: HashSet::new(),
         has_text: false,
+        caption: false,
     };
     let mut blocks = Vec::new();
     let mut cover = false;
@@ -188,6 +189,16 @@ fn is_inline(name: &str) -> bool {
     )
 }
 
+/// The element's class names a caption: one of its classes starts with
+/// `caption`, in any case (`caption`, `Caption1`, `captiona`; not
+/// `nocaption`).
+fn names_caption(node: Node) -> bool {
+    node.attribute("class").is_some_and(|c| {
+        c.split_ascii_whitespace()
+            .any(|class| class.to_ascii_lowercase().starts_with("caption"))
+    })
+}
+
 /// Elements whose children are read as blocks, with a break around them.
 fn flattens(name: &str) -> bool {
     matches!(
@@ -300,6 +311,8 @@ struct Reader {
     /// The ids in `ids`, for the repeat check.
     seen: HashSet<String>,
     has_text: bool,
+    /// Inside a `<figcaption>`: its paragraphs are captions.
+    caption: bool,
 }
 
 impl Reader {
@@ -337,8 +350,11 @@ impl Reader {
             self.note_id(child);
             if flattens(name) {
                 self.flush(run, out);
+                let outer = self.caption;
+                self.caption |= name == "figcaption";
                 self.flow(child, run, out);
                 self.flush(run, out);
+                self.caption = outer;
             } else if let Some(kind) = self.block_name(name) {
                 self.flush(run, out);
                 let start = self.pos;
@@ -382,7 +398,14 @@ impl Reader {
                 let level = name.as_bytes()[1] - b'0';
                 Some(BlockKind::Heading { level, text })
             }
-            "p" => self.leaf(node, Run::default()).map(BlockKind::Paragraph),
+            "p" => {
+                let caption = self.caption || names_caption(node);
+                self.leaf(node, Run::default()).map(if caption {
+                    BlockKind::Caption
+                } else {
+                    BlockKind::Paragraph
+                })
+            }
             "pre" => self
                 .leaf(node, Run::raw())
                 .map(|text| BlockKind::Code { info: None, text }),
@@ -497,7 +520,11 @@ impl Reader {
             return;
         }
         out.push(Block {
-            kind: BlockKind::Paragraph(run.text),
+            kind: if self.caption {
+                BlockKind::Caption(run.text)
+            } else {
+                BlockKind::Paragraph(run.text)
+            },
             span: run.span.unwrap_or(self.pos..self.pos),
         });
     }
@@ -683,6 +710,7 @@ mod tests {
         match &block.kind {
             BlockKind::Heading { text, .. }
             | BlockKind::Paragraph(text)
+            | BlockKind::Caption(text)
             | BlockKind::Code { text, .. } => text,
             other => panic!("no text in {other:?}"),
         }
@@ -740,6 +768,50 @@ mod tests {
         assert_eq!(strings, ["loose x", "inner", "tail"]);
         assert_eq!(x.tree.blocks[0].span, 0..7);
         assert_eq!(x.tree.blocks[2].span, 12..16);
+    }
+
+    #[test]
+    fn figcaptions_and_caption_classes_become_captions() {
+        let x = read(
+            "<figure><figcaption>Before</figcaption><img src=\"a.png\"/></figure>\
+             <figure><img src=\"b.png\"/><figcaption><p>In a p</p><p>Credit</p></figcaption></figure>\
+             <p class=\"image\"><img src=\"c.png\"/></p>\
+             <p class=\"wide Caption1\">By class</p>\
+             <p class=\"captiona\">Suffixed</p>\
+             <p class=\"nocaption\">Not one</p>\
+             <p class=\"uncaptioned\">Nor this</p>\
+             <p>Plain</p>",
+        );
+        let kinds: Vec<_> = x
+            .tree
+            .blocks
+            .iter()
+            .filter_map(|b| match &b.kind {
+                BlockKind::Caption(t) => Some(("caption", t.string.as_str())),
+                BlockKind::Paragraph(t) if !t.string.starts_with('\u{FFFC}') => {
+                    Some(("para", t.string.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("caption", "Before"),
+                ("caption", "In a p"),
+                ("caption", "Credit"),
+                ("caption", "By class"),
+                ("caption", "Suffixed"),
+                ("para", "Not one"),
+                ("para", "Nor this"),
+                ("para", "Plain"),
+            ]
+        );
+        // The caption keeps its source map: "Before" starts the part.
+        let BlockKind::Caption(t) = &x.tree.blocks[0].kind else {
+            panic!("{:?}", x.tree.blocks[0])
+        };
+        assert_eq!(t.source_of(0), 0);
     }
 
     #[test]
