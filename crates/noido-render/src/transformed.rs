@@ -64,6 +64,13 @@ pub struct Transformed {
     transforms: Transforms,
 }
 
+/// The size a page is laid out with when the engine cannot say: US Letter,
+/// the size a PDF page has without its own.
+const UNKNOWN_PAGE_SIZE: Size = Size {
+    width: 612.0,
+    height: 792.0,
+};
+
 /// Opens `bytes` with `engine`, shown with `transforms`.
 pub fn open_transformed(
     engine: &dyn PdfEngine,
@@ -83,10 +90,18 @@ impl Transformed {
         self.transforms.get(page)
     }
 
-    /// The inner document's page sizes: unturned and unscaled.
-    pub fn engine_sizes(&self) -> Result<Vec<Size>, EngineError> {
+    /// The inner document's page sizes: unturned and unscaled. A page the
+    /// engine cannot size, by a panic or an error, gets US Letter, since one
+    /// page must not cost the reader the document: it fails when it is
+    /// rendered, and is reported like any other failed page.
+    pub fn engine_sizes(&self) -> Vec<Size> {
         (0..self.inner.page_count())
-            .map(|page| self.inner.page_size(page))
+            .map(|page| {
+                crate::caught(|| self.inner.page_size(page)).unwrap_or_else(|e| {
+                    eprintln!("noido: page {}: {e}", page + 1);
+                    UNKNOWN_PAGE_SIZE
+                })
+            })
             .collect()
     }
 

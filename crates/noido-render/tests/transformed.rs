@@ -542,7 +542,7 @@ fn scaled_render_page_has_the_size_asked_for() {
 fn engine_sizes_are_the_inner_sizes() {
     let doc = scaled("two-pages.pdf", &[(0, Rotation::R90, 0.5)]);
     assert_eq!(
-        doc.engine_sizes().unwrap(),
+        doc.engine_sizes(),
         vec![size(612.0, 792.0), size(842.0, 595.0)]
     );
 }
