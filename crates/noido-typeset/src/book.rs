@@ -482,7 +482,8 @@ fn flow(para: &Para, lines: &[SetLine]) -> Flow {
             lines: vec![LEADING; lines.len()],
             before: 0.0,
             after: 0.0,
-            heading: false,
+            split: true,
+            keep: false,
             new_page: para.new_page,
         },
         Role::Figure {
@@ -491,7 +492,8 @@ fn flow(para: &Para, lines: &[SetLine]) -> Flow {
             lines: vec![height],
             before: LEADING / 2.0,
             after: LEADING / 2.0,
-            heading: heading.is_some(),
+            split: false,
+            keep: heading.is_some(),
             new_page: para.new_page,
         },
         Role::Heading(level) => Flow {
@@ -502,7 +504,8 @@ fn flow(para: &Para, lines: &[SetLine]) -> Flow {
                 _ => LEADING / 2.0,
             },
             after: LEADING / 2.0,
-            heading: true,
+            split: false,
+            keep: true,
             new_page: para.new_page,
         },
     }

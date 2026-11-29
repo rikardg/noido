@@ -9,6 +9,9 @@
 //! - a heading is never split, and keeps (chaining through any headings
 //!   that follow it) at least the first two lines of
 //!   what follows (all of it if shorter) on its page, else it moves on;
+//!   any flow may be marked so (`split`, `keep`): a figure keeps its
+//!   caption, a caption its figure, and a flow that is not split is kept
+//!   whole;
 //! - a `new_page` flow starts a page unless it is already first on one;
 //! - space before is dropped at a page's top; space after is not carried
 //!   over a page break;
@@ -24,7 +27,11 @@ pub(crate) struct Flow {
     pub lines: Vec<f32>,
     pub before: f32,
     pub after: f32,
-    pub heading: bool,
+    /// May break across pages (a paragraph); else all or nothing.
+    pub split: bool,
+    /// Keeps what follows on its page: a heading, a figure with its
+    /// caption after it, a caption with its figure or more caption after.
+    pub keep: bool,
     pub new_page: bool,
 }
 
@@ -93,23 +100,27 @@ pub(crate) fn paginate(flows: &[Flow], top: f32, height: f32) -> (Vec<Placed>, u
             let before = if done == 0 && !fresh { f.before } else { 0.0 };
             let start = y + before;
             let rest = &f.lines[done..];
-            let mut k = take(rest, start, limit, !f.heading, fresh);
-            if k > 0 && f.heading && !fresh {
-                // Keep with what follows, through further headings, up to
-                // a paragraph's first two lines.
+            let mut k = take(rest, start, limit, f.split, fresh);
+            if k > 0 && f.keep && !fresh {
+                // Keep with what follows: through further flows that are
+                // not split and keep, all of one that is not split, or a
+                // paragraph's first two lines.
                 let mut end = start + rest.iter().sum::<f32>() + f.after;
                 for next in flows[i + 1..].iter().filter(|n| !n.lines.is_empty()) {
                     if next.new_page {
                         break;
                     }
                     let at = end + next.before;
-                    if next.heading {
+                    if !next.split {
                         let got = take(&next.lines, at, limit, false, false);
                         if got == 0 {
                             k = 0;
                             break;
                         }
                         end = at + next.lines.iter().sum::<f32>() + next.after;
+                        if !next.keep {
+                            break;
+                        }
                     } else {
                         let need = next.lines.len().min(2);
                         if take(&next.lines, at, limit, true, false) < need {
@@ -160,7 +171,8 @@ mod tests {
             lines: vec![L; n],
             before: 0.0,
             after: 0.0,
-            heading: false,
+            split: true,
+            keep: false,
             new_page: false,
         }
     }
@@ -170,9 +182,75 @@ mod tests {
             lines: vec![L],
             before: 0.0,
             after: 0.0,
-            heading: true,
+            split: false,
+            keep: true,
             new_page,
         }
+    }
+
+    /// A figure `lines` leadings tall; `keep`: its caption follows.
+    fn figure(lines: f32, keep: bool) -> Flow {
+        Flow {
+            lines: vec![lines * L],
+            split: false,
+            keep,
+            ..para(0)
+        }
+    }
+
+    /// A caption of `n` lines; `keep`: its figure (or more of the
+    /// caption) follows.
+    fn caption(n: usize, keep: bool) -> Flow {
+        Flow {
+            split: false,
+            keep,
+            ..para(n)
+        }
+    }
+
+    #[test]
+    fn a_figure_moves_on_with_the_caption_after_it() {
+        // The figure fits at lines 5–9, its caption would not.
+        let (placed, pages) = run(&[para(4), figure(5.0, true), caption(2, false)]);
+        assert_eq!(per_page(&placed, pages), [4, 3]);
+    }
+
+    #[test]
+    fn a_caption_moves_on_with_the_figure_after_it() {
+        let (placed, pages) = run(&[para(4), caption(2, true), figure(5.0, false)]);
+        assert_eq!(per_page(&placed, pages), [4, 3]);
+    }
+
+    #[test]
+    fn a_caption_is_not_split() {
+        let (placed, pages) = run(&[para(4), figure(3.0, true), caption(4, false)]);
+        assert_eq!(per_page(&placed, pages), [4, 5]);
+    }
+
+    #[test]
+    fn a_heading_keeps_a_figure_and_its_caption() {
+        let (placed, pages) = run(&[
+            para(2),
+            heading(false),
+            figure(5.0, true),
+            caption(1, true),
+            caption(2, false),
+        ]);
+        assert_eq!(per_page(&placed, pages), [2, 5]);
+    }
+
+    #[test]
+    fn the_keeping_ends_with_the_caption() {
+        // Figure and caption fill lines 5–9; the paragraph after them
+        // owes them nothing and moves on alone.
+        let (placed, pages) = run(&[para(4), figure(4.0, true), caption(1, false), para(5)]);
+        assert_eq!(per_page(&placed, pages), [6, 5]);
+    }
+
+    #[test]
+    fn a_figure_without_a_caption_still_lets_text_follow_on() {
+        let (placed, pages) = run(&[para(4), figure(5.0, false), para(3)]);
+        assert_eq!(per_page(&placed, pages), [5, 3]);
     }
 
     fn run(flows: &[Flow]) -> (Vec<Placed>, usize) {
@@ -330,7 +408,8 @@ mod tests {
             para(1),
             Flow {
                 lines: vec![100.0, 100.0],
-                heading: true,
+                split: false,
+                keep: true,
                 ..para(0)
             },
             para(2),
@@ -377,14 +456,16 @@ mod tests {
             let flows: Vec<Flow> = (0..count)
                 .map(|_| {
                     let heading = rng.next(3) == 0;
+                    let whole = heading || rng.next(4) == 0;
                     let n = rng.next(13);
                     Flow {
-                        lines: (0..if heading { n.min(2) } else { n })
+                        lines: (0..if whole { n.min(2) } else { n })
                             .map(|_| heights[rng.next(heights.len())])
                             .collect(),
                         before: [0.0, 7.0, 14.0][rng.next(3)],
                         after: [0.0, 7.0][rng.next(2)],
-                        heading,
+                        split: !whole,
+                        keep: heading || (whole && rng.next(2) == 0),
                         new_page: rng.next(5) == 0,
                     }
                 })
@@ -411,15 +492,14 @@ mod tests {
                         .iter()
                         .position(|q| q.page == p.page)
                         .expect("page has a line");
-                    let ok =
-                        first == idx || (flows[p.flow].heading && placed[first].flow == p.flow);
+                    let ok = first == idx || (!flows[p.flow].split && placed[first].flow == p.flow);
                     assert!(ok, "case {case}: overflow of line {idx}");
                 }
             }
-            // A heading is never last on its page when its next flow
+            // A kept flow is never last on its page when its next flow
             // starts on the following page.
             for (i, f) in flows.iter().enumerate() {
-                if !f.heading || f.lines.is_empty() {
+                if !f.keep || f.lines.is_empty() {
                     continue;
                 }
                 let last = placed.iter().rev().find(|p| p.flow == i).unwrap();
