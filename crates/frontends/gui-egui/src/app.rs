@@ -1348,6 +1348,7 @@ impl NoidoApp {
     /// What is remembered about the document now; `None` without pages.
     fn doc_state(&self) -> Option<DocState> {
         Some(DocState {
+            frame: None,
             view: self.view.state()?,
             sidebar: self.sidebar,
             history: self.history.clone(),
@@ -3908,6 +3909,7 @@ pub(crate) mod tests {
     /// longer has, with an anchor at character 500.
     fn flow_state_past_the_end() -> DocState {
         DocState {
+            frame: None,
             view: ViewState {
                 zoom: noido_core::ZoomMode::FitWidth,
                 scale: 1.0,
@@ -6095,6 +6097,7 @@ pub(crate) mod tests {
             },
         };
         let restored = DocState {
+            frame: None,
             view: state,
             sidebar: SidebarState::default(),
             history: History::default(),
@@ -6148,6 +6151,7 @@ pub(crate) mod tests {
             ..Default::default()
         });
         let restored = DocState {
+            frame: None,
             view: ViewState {
                 zoom: noido_core::ZoomMode::FitWidth,
                 scale: 1.0,
@@ -6204,6 +6208,7 @@ pub(crate) mod tests {
             sidebar: true,
         });
         let restored = DocState {
+            frame: None,
             view: ViewState {
                 zoom: noido_core::ZoomMode::FitWidth,
                 scale: 1.0,
@@ -6625,6 +6630,7 @@ pub(crate) mod tests {
     fn restored_sidebar_width_is_clamped() {
         let dir = tempfile::TempDir::new().unwrap();
         let state = DocState {
+            frame: None,
             view: ViewState {
                 zoom: noido_core::ZoomMode::FitWidth,
                 scale: 1.0,
@@ -10844,6 +10850,7 @@ pub(crate) mod tests {
     fn pins_survive_a_saved_state() {
         let dir = tempfile::TempDir::new().unwrap();
         let restored = DocState {
+            frame: None,
             view: ViewState {
                 zoom: noido_core::ZoomMode::FitWidth,
                 scale: 1.0,
@@ -11517,6 +11524,7 @@ pub(crate) mod tests {
     fn an_open_pagelet_is_restored_with_the_document() {
         let dir = tempfile::TempDir::new().unwrap();
         let restored = DocState {
+            frame: None,
             view: ViewState {
                 zoom: noido_core::ZoomMode::FitWidth,
                 scale: 1.0,
@@ -11561,6 +11569,7 @@ pub(crate) mod tests {
     fn a_pagelet_saved_over_the_title_bar_is_restored_below_it() {
         let dir = tempfile::TempDir::new().unwrap();
         let restored = DocState {
+            frame: None,
             view: ViewState {
                 zoom: noido_core::ZoomMode::FitWidth,
                 scale: 1.0,
@@ -11606,6 +11615,7 @@ pub(crate) mod tests {
     fn a_restored_pagelet_reopens_on_its_page_even_unpinned() {
         let dir = tempfile::TempDir::new().unwrap();
         let restored = DocState {
+            frame: None,
             view: ViewState {
                 zoom: noido_core::ZoomMode::FitWidth,
                 scale: 1.0,
@@ -11649,6 +11659,7 @@ pub(crate) mod tests {
     fn the_pagelets_place_is_restored_with_the_document() {
         let dir = tempfile::TempDir::new().unwrap();
         let restored = DocState {
+            frame: None,
             view: ViewState {
                 zoom: noido_core::ZoomMode::FitWidth,
                 scale: 1.0,
@@ -14818,6 +14829,7 @@ pub(crate) mod tests {
 
     fn remembered(page: usize) -> DocState {
         DocState {
+            frame: None,
             view: ViewState {
                 zoom: noido_core::ZoomMode::Custom,
                 scale: 0.8,
@@ -16107,6 +16119,7 @@ pub(crate) mod tests {
             test_key()
         };
         let state = DocState {
+            frame: None,
             view: ViewState {
                 zoom: noido_core::ZoomMode::FitWidth,
                 scale: 1.0,
@@ -18840,6 +18853,7 @@ pub(crate) mod tests {
             ..PageTransform::default()
         };
         let state = DocState {
+            frame: None,
             transforms: PageTransforms::from_records([
                 (1, turn(Rotation::R180)),
                 (40, turn(Rotation::R90)),

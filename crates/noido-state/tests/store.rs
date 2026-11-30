@@ -31,6 +31,7 @@ fn state(page: usize) -> DocState {
         pagelet: None,
         anchor: None,
         transforms: PageTransforms::default(),
+        frame: None,
     }
 }
 
@@ -102,6 +103,146 @@ fn a_sized_frame_equals_itself() {
     assert_eq!(frame, Frame::sized(700.0, 800.0));
     assert!(!frame.has_position());
     assert!(frame.has_size());
+}
+
+#[test]
+fn a_frame_round_trips_with_the_state() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let saved = DocState {
+        frame: Some(Frame {
+            x: Some(40.0),
+            y: Some(60.0),
+            width: 700.0,
+            height: 800.0,
+        }),
+        ..state(3)
+    };
+    store.save(&slot(&store, &key), &saved).unwrap();
+    assert_eq!(loaded(&store, &key), Some(saved));
+}
+
+#[test]
+fn a_frame_without_a_place_round_trips() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let saved = DocState {
+        frame: Some(Frame::sized(700.0, 800.0)),
+        ..state(3)
+    };
+    store.save(&slot(&store, &key), &saved).unwrap();
+    assert_eq!(loaded(&store, &key), Some(saved));
+    let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
+    assert!(text.contains("[frame]"), "{text}");
+    // The top level also has the view's x/y; only the frame table must
+    // have neither.
+    let frame_table = text.split("[frame]").nth(1).unwrap();
+    assert!(!frame_table.contains("x = "), "{text}");
+    assert!(!frame_table.contains("y = "), "{text}");
+    assert!(frame_table.contains("width = 700.0"), "{text}");
+}
+
+#[test]
+fn entries_without_a_frame_load_none() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    store.save(&slot(&store, &key), &state(3)).unwrap();
+    assert_eq!(loaded(&store, &key).unwrap().frame, None);
+    let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
+    assert!(!text.contains("[frame]"), "{text}");
+}
+
+#[test]
+fn a_frame_without_a_size_is_dropped_on_load() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let saved = DocState {
+        frame: Some(Frame::sized(700.0, 800.0)),
+        ..state(3)
+    };
+    store.save(&slot(&store, &key), &saved).unwrap();
+    let file = docs(&dir).join(format!("{}.toml", key.hex()));
+    let text = fs::read_to_string(&file)
+        .unwrap()
+        .replace("width = 700.0", "width = 0.0");
+    fs::write(&file, text).unwrap();
+    assert_eq!(loaded(&store, &key).unwrap().frame, None);
+}
+
+#[test]
+fn an_entry_from_before_frames_still_loads() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    store.save(&slot(&store, &key), &state(3)).unwrap();
+    let file = docs(&dir).join(format!("{}.toml", key.hex()));
+    let text = fs::read_to_string(&file).unwrap();
+    // The writer names the window today; once it no longer does, add the
+    // line an old entry carries. Either way there is exactly one.
+    let legacy = format!("window = \"{}\"", "a".repeat(64));
+    let text = match text.lines().find(|line| line.starts_with("window = ")) {
+        Some(line) => text.replace(line, &legacy),
+        None => format!("{text}\n{legacy}\n"),
+    };
+    fs::write(&file, text).unwrap();
+    assert_eq!(loaded(&store, &key), Some(state(3)));
+}
+
+#[test]
+fn rekey_moves_state_and_keeps_the_frame() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let before = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let mut slot = slot(&store, &before);
+    let frame = Some(Frame::sized(700.0, 800.0));
+    store.save(&slot, &DocState { frame, ..state(1) }).unwrap();
+    let after = DocKey::new(b"pdf a, recompiled", Path::new("/papers/a.pdf"));
+    store.rekey(&mut slot, after.clone());
+    assert_eq!(loaded(&store, &after).unwrap().frame, frame);
+}
+
+#[test]
+fn last_frame_is_the_newest_usable_size() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let old = DocKey::new(b"pdf old", Path::new("/papers/old.pdf"));
+    let new = DocKey::new(b"pdf new", Path::new("/papers/new.pdf"));
+    let framed = |width: f32, height: f32| DocState {
+        frame: Some(Frame::sized(width, height)),
+        ..state(1)
+    };
+    store
+        .save(&slot(&store, &old), &framed(700.0, 800.0))
+        .unwrap();
+    store
+        .save(&slot(&store, &new), &framed(500.0, 600.0))
+        .unwrap();
+    set_age(&docs(&dir).join(format!("{}.toml", old.hex())), 100);
+    assert_eq!(store.last_frame(), Some(Frame::sized(500.0, 600.0)));
+}
+
+#[test]
+fn last_frame_skips_entries_without_one() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let framed = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let bare = DocKey::new(b"pdf b", Path::new("/papers/b.pdf"));
+    store
+        .save(
+            &slot(&store, &framed),
+            &DocState {
+                frame: Some(Frame::sized(700.0, 800.0)),
+                ..state(1)
+            },
+        )
+        .unwrap();
+    store.save(&slot(&store, &bare), &state(2)).unwrap();
+    set_age(&docs(&dir).join(format!("{}.toml", framed.hex())), 100);
+    assert_eq!(store.last_frame(), Some(Frame::sized(700.0, 800.0)));
 }
 
 #[test]
