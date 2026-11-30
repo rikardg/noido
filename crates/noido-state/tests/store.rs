@@ -312,27 +312,20 @@ fn moved_file_found_by_hash() {
 }
 
 #[test]
-fn path_fallback_refiles_state_and_keeps_window() {
+fn path_fallback_refiles_state_and_keeps_frame() {
     let dir = TempDir::new().unwrap();
     let store = Store::at(dir.path());
     let before = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     let slot_before = slot(&store, &before);
-    store.save(&slot_before, &state(4)).unwrap();
-    fs::write(store.window_file(&slot_before), "window").unwrap();
+    let frame = Some(Frame::sized(700.0, 800.0));
+    store
+        .save(&slot_before, &DocState { frame, ..state(4) })
+        .unwrap();
 
     let edited = DocKey::new(b"pdf a, edited", Path::new("/papers/a.pdf"));
-    let (slot, restored) = store.load(edited.clone());
-    assert_eq!(restored, Some(state(4)));
-    let mut expected = vec![
-        format!("{}.toml", edited.hex()),
-        format!("{}.window.ron", before.hex()),
-    ];
-    expected.sort();
-    assert_eq!(names(&docs(&dir)), expected);
-    assert_eq!(
-        fs::read_to_string(store.window_file(&slot)).unwrap(),
-        "window"
-    );
+    let (_, restored) = store.load(edited.clone());
+    assert_eq!(restored.unwrap().frame, frame);
+    assert_eq!(names(&docs(&dir)), vec![format!("{}.toml", edited.hex())]);
 }
 
 #[test]
@@ -413,229 +406,33 @@ fn prune_keeps_a_temp_a_save_is_using() {
 }
 
 #[test]
-fn prune_removes_orphan_window_files() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let kept = slot(&store, &DocKey::new(b"pdf a", Path::new("/papers/a.pdf")));
-    store.save(&kept, &state(1)).unwrap();
-    let window = store.window_file(&kept);
-    fs::write(&window, "w").unwrap();
-    // A window and a frame of a document killed before its first save, so
-    // no entry names them.
-    let orphan = "b".repeat(64);
-    let orphan_window = docs(&dir).join(format!("{orphan}.window.ron"));
-    let orphan_frame = docs(&dir).join(format!("{orphan}.frame.toml"));
-    for path in [&orphan_window, &orphan_frame] {
-        fs::write(path, "x").unwrap();
-        set_age(path, 2 * 60 * 60);
-    }
-    store.prune(10);
-    assert!(!orphan_window.exists());
-    assert!(!orphan_frame.exists());
-    assert!(window.exists(), "took a window the entry names");
-}
-
-#[test]
-fn prune_keeps_a_fresh_orphan_window() {
+fn prune_removes_the_old_window_and_frame_files() {
     let dir = TempDir::new().unwrap();
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(1)).unwrap();
-    // A document open for less than a save's delay: its window is in use.
-    let orphan = "c".repeat(64);
-    let orphan_window = docs(&dir).join(format!("{orphan}.window.ron"));
-    fs::write(&orphan_window, "w").unwrap();
-    store.prune(10);
-    assert!(orphan_window.exists());
-}
-
-#[test]
-fn prune_keeps_the_window_of_a_kept_entry_that_names_none() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
-    store.save(&slot(&store, &key), &state(1)).unwrap();
-    // An entry written before entries named their window: its hash is the
-    // name.
-    let state_file = docs(&dir).join(format!("{}.toml", key.hex()));
-    let text = fs::read_to_string(&state_file).unwrap();
-    let old = text
-        .lines()
-        .filter(|line| !line.starts_with("window = "))
-        .collect::<Vec<_>>()
-        .join("\n");
-    fs::write(&state_file, old).unwrap();
-    assert_eq!(loaded(&store, &key), Some(state(1)));
-    let window = docs(&dir).join(format!("{}.window.ron", key.hex()));
-    fs::write(&window, "w").unwrap();
-    set_age(&window, 2 * 60 * 60);
-    store.prune(10);
-    assert!(window.exists(), "took the window of a kept entry");
-}
-
-#[test]
-fn prune_keeps_the_old_window_and_frame_of_a_kept_document() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
-    let slot = slot(&store, &key);
-    store.save(&slot, &state(1)).unwrap();
-    store
-        .save_frame(
-            &slot,
-            Frame {
-                x: Some(1.0),
-                y: Some(2.0),
-                width: 3.0,
-                height: 4.0,
-                maximized: false,
-            },
-        )
-        .unwrap();
-    // A document not opened for hours still keeps where its window was.
     let window = docs(&dir).join(format!("{}.window.ron", key.hex()));
     let frame = docs(&dir).join(format!("{}.frame.toml", key.hex()));
-    fs::write(&window, "w").unwrap();
     for path in [&window, &frame] {
+        fs::write(path, "old").unwrap();
         set_age(path, 2 * 60 * 60);
     }
     store.prune(10);
-    assert!(window.exists(), "took the window of a kept document");
-    assert!(frame.exists(), "took the frame of a kept document");
+    assert!(!window.exists(), "left the old window file");
+    assert!(!frame.exists(), "left the old frame file");
+    assert!(docs(&dir).join(format!("{}.toml", key.hex())).exists());
 }
 
 #[test]
-fn prune_keeps_the_window_of_a_rekeyed_document() {
+fn prune_keeps_a_fresh_old_window_file() {
     let dir = TempDir::new().unwrap();
     let store = Store::at(dir.path());
-    let before = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
-    let mut slot = slot(&store, &before);
-    store.save(&slot, &state(1)).unwrap();
-    store.window_file(&slot);
-    let frame = Frame {
-        x: Some(1.0),
-        y: Some(2.0),
-        width: 3.0,
-        height: 4.0,
-        maximized: false,
-    };
-    store.save_frame(&slot, frame).unwrap();
-    // The file was edited in place: the state moves to the new hash and
-    // names the old one's window, which stays where it is.
-    let after = DocKey::new(b"pdf a, recompiled", Path::new("/papers/a.pdf"));
-    store.rekey(&mut slot, after.clone());
-    store.save(&slot, &state(1)).unwrap();
-    // A newer document, so the entry that names the window is not the first
-    // one read.
-    let newer = DocKey::new(b"pdf b", Path::new("/papers/b.pdf"));
-    let newer_slot = store.load(newer).0;
-    store.save(&newer_slot, &state(2)).unwrap();
-    set_age(&docs(&dir).join(format!("{}.toml", after.hex())), 60);
-    let window = docs(&dir).join(format!("{}.window.ron", before.hex()));
-    let frame = docs(&dir).join(format!("{}.frame.toml", before.hex()));
-    for path in [&window, &frame] {
-        fs::write(path, "x").unwrap();
-        set_age(path, 2 * 60 * 60);
-    }
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    store.save(&slot(&store, &key), &state(1)).unwrap();
+    let window = docs(&dir).join(format!("{}.window.ron", key.hex()));
+    fs::write(&window, "being written by an old noido").unwrap();
     store.prune(10);
-    assert!(window.exists(), "took the window the entry names");
-    assert!(frame.exists(), "took the frame the entry names");
-}
-
-#[test]
-fn prune_keeps_the_window_a_kept_entry_names_when_the_stale_one_goes() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    // A document whose file was edited in place: the state moves to the new
-    // hash and names the old one's window, which stays where it is.
-    let stale = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
-    let mut slot = slot(&store, &stale);
-    store.save(&slot, &state(1)).unwrap();
-    let window = store.window_file(&slot);
-    fs::write(&window, "w").unwrap();
-    let frame = docs(&dir).join(format!("{}.frame.toml", stale.hex()));
-    store
-        .save_frame(
-            &slot,
-            Frame {
-                x: Some(1.0),
-                y: Some(2.0),
-                width: 3.0,
-                height: 4.0,
-                maximized: false,
-            },
-        )
-        .unwrap();
-    // The rename fails, as it does on Windows when the new name is taken:
-    // the entry under the old hash stays, and the next save writes a second
-    // entry under the new hash. Both name the same window.
-    let kept = DocKey::new(b"pdf a, recompiled", Path::new("/papers/a.pdf"));
-    let stale_state = docs(&dir).join(format!("{}.toml", stale.hex()));
-    let taken = docs(&dir).join(format!("{}.toml", kept.hex()));
-    fs::create_dir_all(&taken).unwrap();
-    store.rekey(&mut slot, kept.clone());
-    assert!(stale_state.exists(), "the rename did not fail");
-    fs::remove_dir_all(&taken).unwrap();
-    store.save(&slot, &state(2)).unwrap();
-    // The stale entry is the one prune drops.
-    set_age(&stale_state, 100);
-    store.prune(1);
-    assert!(!stale_state.exists(), "kept the stale entry");
-    assert_eq!(loaded(&store, &kept), Some(state(2)));
-    assert!(window.exists(), "took a window the kept entry names");
-    assert!(frame.exists(), "took a frame the kept entry names");
-}
-
-#[test]
-fn prune_keeps_the_hash_window_of_a_kept_entry_a_stale_entry_names() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    // A document whose entry is from before entries named their window: the
-    // window it uses is held under its own hash.
-    let kept = DocKey::new(b"pdf b", Path::new("/papers/b.pdf"));
-    let mut slot = slot(&store, &kept);
-    store.save(&slot, &state(1)).unwrap();
-    let window = store.window_file(&slot);
-    fs::write(&window, "w").unwrap();
-    let frame = docs(&dir).join(format!("{}.frame.toml", kept.hex()));
-    store
-        .save_frame(
-            &slot,
-            Frame {
-                x: Some(1.0),
-                y: Some(2.0),
-                width: 3.0,
-                height: 4.0,
-                maximized: false,
-            },
-        )
-        .unwrap();
-    // The rename fails, so the entry under the old hash stays while the next
-    // save writes a second one under the new hash, naming the window the
-    // kept entry holds under its hash. Its old timestamp is what makes prune
-    // drop it.
-    let stale = DocKey::new(b"pdf b, recompiled", Path::new("/papers/b.pdf"));
-    let stale_state = docs(&dir).join(format!("{}.toml", stale.hex()));
-    fs::create_dir_all(&stale_state).unwrap();
-    store.rekey(&mut slot, stale.clone());
-    assert!(stale_state.is_dir(), "the rename did not fail");
-    fs::remove_dir_all(&stale_state).unwrap();
-    store.save(&slot, &state(2)).unwrap();
-    // The kept entry is left as one written before entries named a window.
-    let kept_state = docs(&dir).join(format!("{}.toml", kept.hex()));
-    let text = fs::read_to_string(&kept_state).unwrap();
-    let old = text
-        .lines()
-        .filter(|line| !line.starts_with("window = "))
-        .collect::<Vec<_>>()
-        .join("\n");
-    fs::write(&kept_state, old).unwrap();
-    assert_eq!(loaded(&store, &kept), Some(state(1)));
-    set_age(&stale_state, 100);
-    store.prune(1);
-    assert!(!stale_state.exists(), "kept the stale entry");
-    assert!(window.exists(), "took the window of a kept entry");
-    assert!(frame.exists(), "took the frame of a kept entry");
+    assert!(window.exists(), "swept a file an old noido may be writing");
 }
 
 #[test]
@@ -660,7 +457,6 @@ fn prune_keeps_newest() {
     for (i, key) in keys.iter().enumerate() {
         let slot = slot(&store, key);
         store.save(&slot, &state(i)).unwrap();
-        fs::write(store.window_file(&slot), "w").unwrap();
         set_age(
             &docs(&dir).join(format!("{}.toml", key.hex())),
             100 - i as u64 * 10,
@@ -670,33 +466,9 @@ fn prune_keeps_newest() {
     let mut expected = vec![];
     for key in &keys[3..] {
         expected.push(format!("{}.toml", key.hex()));
-        expected.push(format!("{}.window.ron", key.hex()));
     }
     expected.sort();
     assert_eq!(names(&docs(&dir)), expected);
-}
-
-#[test]
-fn new_document_window_copies_newest() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let x = DocKey::new(b"x", Path::new("/x.pdf"));
-    let y = DocKey::new(b"y", Path::new("/y.pdf"));
-    let z = DocKey::new(b"z", Path::new("/z.pdf"));
-    fs::create_dir_all(docs(&dir)).unwrap();
-    let x_window = docs(&dir).join(format!("{}.window.ron", x.hex()));
-    let y_window = docs(&dir).join(format!("{}.window.ron", y.hex()));
-    fs::write(&x_window, "x window").unwrap();
-    fs::write(&y_window, "y window").unwrap();
-    set_age(&x_window, 100);
-    set_age(&y_window, 10);
-
-    assert_eq!(
-        fs::read_to_string(store.window_file(&slot(&store, &z))).unwrap(),
-        "y window"
-    );
-    assert_eq!(store.window_file(&slot(&store, &y)), y_window);
-    assert_eq!(fs::read_to_string(&y_window).unwrap(), "y window");
 }
 
 #[test]
@@ -1255,53 +1027,6 @@ fn write_old_entry(dir: &TempDir, key: &DocKey) {
 }
 
 #[test]
-fn entry_without_window_uses_its_own_hash() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
-    write_old_entry(&dir, &key);
-    let window = docs(&dir).join(format!("{}.window.ron", key.hex()));
-    fs::write(&window, "window").unwrap();
-    assert_eq!(store.window_file(&slot(&store, &key)), window);
-}
-
-#[test]
-fn rekey_moves_state_keeps_window() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let a = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
-    let b = DocKey::new(b"pdf a, recompiled", Path::new("/papers/a.pdf"));
-    let mut slot = slot(&store, &a);
-    store.save(&slot, &state(2)).unwrap();
-    let window = store.window_file(&slot);
-    fs::write(&window, "window").unwrap();
-
-    store.rekey(&mut slot, b.clone());
-    assert_eq!(slot.key().hex(), b.hex());
-    assert_eq!(store.window_file(&slot), window);
-    let (by_b, restored) = store.load(b);
-    assert_eq!(restored, Some(state(2)));
-    assert_eq!(store.window_file(&by_b), window);
-    assert_eq!(fs::read_to_string(&window).unwrap(), "window");
-    assert!(!docs(&dir).join(format!("{}.toml", a.hex())).exists());
-}
-
-#[test]
-fn save_after_rekey_records_window() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let a = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
-    let b = DocKey::new(b"pdf a, recompiled", Path::new("/papers/a.pdf"));
-    let mut slot = slot(&store, &a);
-    let window = store.window_file(&slot);
-    store.rekey(&mut slot, b.clone());
-    store.save(&slot, &state(5)).unwrap();
-    let (by_b, restored) = store.load(b);
-    assert_eq!(restored, Some(state(5)));
-    assert_eq!(store.window_file(&by_b), window);
-}
-
-#[test]
 fn rekey_without_state_file_is_fine() {
     let dir = TempDir::new().unwrap();
     let store = Store::at(dir.path());
@@ -1311,20 +1036,6 @@ fn rekey_without_state_file_is_fine() {
     store.rekey(&mut slot, b.clone());
     store.save(&slot, &state(1)).unwrap();
     assert_eq!(loaded(&store, &b), Some(state(1)));
-}
-
-#[test]
-fn prune_removes_named_window_file() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let a = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
-    let b = DocKey::new(b"pdf a, recompiled", Path::new("/papers/a.pdf"));
-    let mut slot = slot(&store, &a);
-    fs::write(store.window_file(&slot), "window").unwrap();
-    store.rekey(&mut slot, b);
-    store.save(&slot, &state(1)).unwrap();
-    store.prune(0);
-    assert_eq!(names(&docs(&dir)), Vec::<String>::new());
 }
 
 #[test]
@@ -1555,86 +1266,6 @@ fn no_open_list_is_empty() {
     assert!(store.load_open().is_empty());
 }
 
-#[test]
-fn frame_round_trips() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
-    let slot = slot(&store, &key);
-    assert_eq!(store.load_frame(&slot), None);
-    let frame = Frame {
-        x: Some(120.5),
-        y: Some(-30.0),
-        width: 900.0,
-        height: 1100.5,
-        maximized: false,
-    };
-    store.save_frame(&slot, frame).unwrap();
-    assert_eq!(store.load_frame(&slot), Some(frame));
-    // Only the frame file is left behind: no temporary.
-    assert_eq!(
-        names(&docs(&dir)),
-        vec![format!("{}.frame.toml", key.hex())]
-    );
-}
-
-#[test]
-fn a_new_document_takes_the_newest_size_only() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let a = slot(&store, &DocKey::new(b"a", Path::new("/a.pdf")));
-    let b = slot(&store, &DocKey::new(b"b", Path::new("/b.pdf")));
-    let c = slot(&store, &DocKey::new(b"c", Path::new("/c.pdf")));
-    let frame = |x: f32, width: f32| Frame {
-        x: Some(x),
-        y: Some(x),
-        width,
-        height: width + 1.0,
-        maximized: false,
-    };
-    store.save_frame(&a, frame(10.0, 500.0)).unwrap();
-    store.save_frame(&b, frame(20.0, 600.0)).unwrap();
-    for (slot, age) in [(&a, 100), (&b, 10)] {
-        set_age(
-            &docs(&dir).join(format!("{}.frame.toml", slot.key().hex())),
-            age,
-        );
-    }
-    let loaded = store.load_frame(&c).unwrap();
-    assert_eq!((loaded.width, loaded.height), (600.0, 601.0));
-    assert!(!loaded.has_position());
-    // Looking does not give the document a frame of its own.
-    assert!(
-        !docs(&dir)
-            .join(format!("{}.frame.toml", c.key().hex()))
-            .exists()
-    );
-    assert!(store.load_frame(&b).unwrap().has_position());
-}
-
-#[test]
-fn prune_removes_frames() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let a = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
-    let b = DocKey::new(b"pdf a, recompiled", Path::new("/papers/a.pdf"));
-    let mut slot = slot(&store, &a);
-    let frame = Frame {
-        x: Some(1.0),
-        y: Some(2.0),
-        width: 3.0,
-        height: 4.0,
-        maximized: false,
-    };
-    store.save_frame(&slot, frame).unwrap();
-    // The frame stays with the document through a rekey.
-    store.rekey(&mut slot, b);
-    store.save(&slot, &state(1)).unwrap();
-    assert_eq!(store.load_frame(&slot), Some(frame));
-    store.prune(0);
-    assert_eq!(names(&docs(&dir)), Vec::<String>::new());
-}
-
 /// A file on disk named `name`, by its canonical path, which is how the
 /// recent list knows it.
 fn file(dir: &TempDir, name: &str) -> PathBuf {
@@ -1797,9 +1428,7 @@ fn a_pdf_state_file_is_written_as_before() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &pdf_state()).unwrap();
-    let window = slot(&store, &key).key().hex();
-    let expected = format!(
-        "version = 1
+    let expected = "version = 1
 path = \"/papers/a.pdf\"
 zoom = \"custom\"
 scale = 1.5
@@ -1813,7 +1442,6 @@ y = 20.5
 sidebar_open = false
 sidebar_width = 260.0
 sidebar_tab = \"thumbnails\"
-window = \"{window}\"
 pins = [2, 7]
 [[back]]
 page = 1
@@ -1831,8 +1459,7 @@ y = 20.5
 x = 300.0
 y = 120.0
 width = 360.0
-page = 2"
-    );
+page = 2";
     assert_eq!(saved_text(&store, &key), expected);
     assert_eq!(loaded(&store, &key), Some(pdf_state()));
 }

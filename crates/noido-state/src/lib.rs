@@ -1,13 +1,7 @@
 //! Per-document view state, kept in the platform's directory for application
-//! state. Each document has up to three files in `docs/`: `<hash>.toml` with
-//! its [`DocState`], eframe's saved window geometry in `<name>.window.ron`,
-//! and (on macOS, where noido keeps the windows itself) its [`Frame`] in
-//! `<name>.frame.toml`.
-//! The entry names its window file: eframe keeps writing to the file it was
-//! given at launch, so the window file stays put when the document's hash
-//! changes (a file edited in place, or reloaded while open).
+//! state: `<hash>.toml` in `docs/` holds the document's [`DocState`],
+//! including its window's [`Frame`].
 
-use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -27,11 +21,12 @@ const OPEN_FILE: &str = "open.toml";
 const RECENT_FILE: &str = "recent.toml";
 /// How many recently opened files the list keeps.
 pub const RECENT_LIMIT: usize = 10;
-const WINDOW_SUFFIX: &str = ".window.ron";
-const FRAME_SUFFIX: &str = ".frame.toml";
-/// How long a temp file, or a window or frame file no entry uses, must
-/// have sat untouched before [`Store::prune`] sweeps it: long enough that
-/// no save, and no window, of another instance can still be writing it.
+/// Window files written by noido before the frame moved into the entry.
+const LEGACY_WINDOW_SUFFIX: &str = ".window.ron";
+const LEGACY_FRAME_SUFFIX: &str = ".frame.toml";
+/// How long a temp file, or a legacy window file, must have sat untouched
+/// before [`Store::prune`] sweeps it: long enough that no save, and no
+/// older noido's window, can still be writing it.
 const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// Identifies a document: the hash of its content, and its canonical path for
@@ -74,12 +69,11 @@ impl DocKey {
     }
 }
 
-/// Where a document's state lives: its key, and the window file its entry
-/// names (the hash the document had when the window file was made).
+/// Where a document's state lives: its key, and whether it was found by
+/// path.
 #[derive(Clone, Debug)]
 pub struct Slot {
     key: DocKey,
-    window: String,
     edited: bool,
 }
 
@@ -223,28 +217,14 @@ impl Store {
             }),
         };
         match found {
-            Some((hex, entry)) => {
-                let window = entry.window.clone().unwrap_or(hex);
-                (
-                    Slot {
-                        key,
-                        window,
-                        edited: by_path,
-                    },
-                    Some(entry.state()),
-                )
-            }
-            None => {
-                let window = key.hex();
-                (
-                    Slot {
-                        key,
-                        window,
-                        edited: false,
-                    },
-                    None,
-                )
-            }
+            Some((_, entry)) => (
+                Slot {
+                    key,
+                    edited: by_path,
+                },
+                Some(entry.state()),
+            ),
+            None => (Slot { key, edited: false }, None),
         }
     }
 
@@ -267,7 +247,7 @@ impl Store {
     pub fn save(&self, slot: &Slot, state: &DocState) -> io::Result<()> {
         fs::create_dir_all(&self.docs)?;
         let key = &slot.key;
-        let entry = Entry::new(&key.path, &slot.window, state);
+        let entry = Entry::new(&key.path, state);
         let text = toml::to_string(&entry).map_err(io::Error::other)?;
         let target = self.state_file(key);
         let temp = self
@@ -353,102 +333,28 @@ impl Store {
         }
     }
 
-    /// Moves the slot's state to `key`, the document's new hash; the window
-    /// file stays where it is. Best effort: a state file that can't be moved
-    /// is written anew under `key` at the next save.
+    /// Moves the slot's state to `key`, the document's new hash. Best
+    /// effort: a state file that can't be moved is written anew under `key`
+    /// at the next save.
     pub fn rekey(&self, slot: &mut Slot, key: DocKey) {
         let _ = fs::rename(self.state_file(&slot.key), self.state_file(&key));
         slot.key = key;
     }
 
     /// Deletes all but the `keep` most recently written documents' files,
-    /// leaving a window or frame file that a kept entry uses, along with the
-    /// temp files a failed or interrupted save left behind and the window
-    /// and frame files no entry uses, once they are an hour old.
+    /// along with the temp files a failed or interrupted save left behind
+    /// and the window and frame files an older noido wrote, once they are
+    /// an hour old.
     pub fn prune(&self, keep: usize) {
         let mut entries = self.files_with(STATE_SUFFIX);
         entries.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
-        let kept: HashSet<String> = entries
-            .iter()
-            .take(keep)
-            .map(|(hex, _)| hex.clone())
-            .collect();
-        // A window or frame file that a kept entry uses is left alone. An
-        // entry uses the window its line names or, naming none, the file
-        // held under its own hash. A failed rekey leaves two entries for one
-        // document, the stale one and the kept one, and both use the same
-        // window, so a dropped entry's files may be a kept document's. The
-        // window names are read on first need: a dropped entry with a window
-        // or frame file to judge, under a name that is not a kept hash. That
-        // first need reads every kept entry; a prune with no such file reads
-        // none.
-        let mut named: Option<HashSet<String>> = None;
         for (hex, _) in entries.iter().skip(keep) {
-            let state = self.docs.join(format!("{hex}{STATE_SUFFIX}"));
-            let window = read_entry(&state).and_then(|entry| entry.window);
-            let _ = fs::remove_file(&state);
-            let window = window.as_deref().unwrap_or(hex);
-            if kept.contains(window) {
-                continue;
-            }
-            let window_file = self.window_path(window);
-            let frame_file = self.frame_path(window);
-            if !window_file.exists() && !frame_file.exists() {
-                continue;
-            }
-            let named = named.get_or_insert_with(|| {
-                self.window_names(entries.iter().take(keep).map(|(hex, _)| hex))
-            });
-            if named.contains(window) {
-                continue;
-            }
-            let _ = fs::remove_file(&window_file);
-            let _ = fs::remove_file(&frame_file);
+            let _ = fs::remove_file(self.docs.join(format!("{hex}{STATE_SUFFIX}")));
         }
+        // Written by noido before the frame moved into the entry.
+        self.remove_stale(&self.docs, is_legacy_window);
         self.remove_stale(&self.docs, is_temp);
         self.remove_stale(&self.dir, is_temp);
-        // A window or frame file is kept with the entry of the same hash. One
-        // may also outlive its doc: a file edited in place keeps its window
-        // where it is, under the old hash, which the entry names. Reading a
-        // kept entry is not cheap, so they are read only until every old file
-        // is accounted for, and not at all when there is none.
-        let mut unnamed: HashSet<String> = self
-            .stale_files(&self.docs, |name| {
-                window_stem(name).is_some_and(|hex| !kept.contains(hex))
-            })
-            .into_iter()
-            .collect();
-        for hex in entries.iter().take(keep).map(|(hex, _)| hex) {
-            if unnamed.is_empty() {
-                break;
-            }
-            // The name is read from the line the entry's TOML form writes for
-            // it, not by parsing the entry: parsing a full entry costs more
-            // than the whole sweep is worth, and the sweep wants nothing else
-            // from the file.
-            let Ok(text) = fs::read_to_string(self.docs.join(format!("{hex}{STATE_SUFFIX}")))
-            else {
-                continue;
-            };
-            if let Some(window) = window_name(&text) {
-                unnamed.remove(&format!("{window}{WINDOW_SUFFIX}"));
-                unnamed.remove(&format!("{window}{FRAME_SUFFIX}"));
-            }
-        }
-        for name in unnamed {
-            // No kept entry names it: a document killed before its first save.
-            let _ = fs::remove_file(self.docs.join(name));
-        }
-    }
-
-    /// The window names the entries `kept` name; an entry that names none
-    /// is left out.
-    fn window_names<'a>(&self, kept: impl Iterator<Item = &'a String>) -> HashSet<String> {
-        kept.filter_map(|hex| {
-            let text = fs::read_to_string(self.docs.join(format!("{hex}{STATE_SUFFIX}"))).ok()?;
-            Some(window_name(&text)?.to_owned())
-        })
-        .collect()
     }
 
     /// The names of the files in `dir` that `stale` accepts and that nothing
@@ -482,56 +388,6 @@ impl Store {
         }
     }
 
-    /// Writes the document's window frame; the file is replaced atomically,
-    /// once the new copy is on disk.
-    pub fn save_frame(&self, slot: &Slot, frame: Frame) -> io::Result<()> {
-        fs::create_dir_all(&self.docs)?;
-        let text = toml::to_string(&frame).map_err(io::Error::other)?;
-        let target = self.frame_path(&slot.window);
-        let temp = self
-            .docs
-            .join(format!("{}.frame-tmp-{}", slot.window, std::process::id()));
-        write_atomically(&target, &temp, &text)
-    }
-
-    /// The document's window frame. A document without one takes the size
-    /// of the most recently written frame, with no position, so a new
-    /// document opens as big as the last but not on top of it. None when
-    /// there is no frame at all or it is unreadable.
-    pub fn load_frame(&self, slot: &Slot) -> Option<Frame> {
-        let read = |path: PathBuf| -> Option<Frame> {
-            let frame: Frame = toml::from_str(&fs::read_to_string(path).ok()?).ok()?;
-            frame.has_size().then_some(frame)
-        };
-        if let Some(frame) = read(self.frame_path(&slot.window)) {
-            return Some(frame);
-        }
-        let mut frames = self.files_with(FRAME_SUFFIX);
-        frames.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
-        frames
-            .into_iter()
-            .find_map(|(window, _)| read(self.frame_path(&window)))
-            .map(|f| Frame::sized(f.width, f.height))
-    }
-
-    /// The window file for eframe that the slot names. A document without
-    /// one starts from a copy of the most recently written one, so a new
-    /// document opens where noido was last.
-    pub fn window_file(&self, slot: &Slot) -> PathBuf {
-        let path = self.window_path(&slot.window);
-        if !path.exists() {
-            let _ = fs::create_dir_all(&self.docs);
-            let newest = self
-                .files_with(WINDOW_SUFFIX)
-                .into_iter()
-                .max_by_key(|(_, modified)| *modified);
-            if let Some((newest, _)) = newest {
-                let _ = fs::copy(self.window_path(&newest), &path);
-            }
-        }
-        path
-    }
-
     /// The file `slot`'s settings are saved in, whether or not it has been
     /// written yet.
     pub fn state_path(&self, slot: &Slot) -> PathBuf {
@@ -540,14 +396,6 @@ impl Store {
 
     fn state_file(&self, key: &DocKey) -> PathBuf {
         self.docs.join(format!("{}{STATE_SUFFIX}", key.hex()))
-    }
-
-    fn frame_path(&self, window: &str) -> PathBuf {
-        self.docs.join(format!("{window}{FRAME_SUFFIX}"))
-    }
-
-    fn window_path(&self, hex: &str) -> PathBuf {
-        self.docs.join(format!("{hex}{WINDOW_SUFFIX}"))
     }
 
     /// The newest readable entry for `path`, with its hash.
@@ -599,19 +447,9 @@ fn write_atomically(target: &Path, temp: &Path, text: &str) -> io::Result<()> {
         })
 }
 
-/// The window name an entry's text records, read from the line it is written
-/// on: parsing the whole entry costs more than the name is worth.
-fn window_name(text: &str) -> Option<&str> {
-    text.lines().find_map(|line| {
-        let window = line.strip_prefix("window = \"")?;
-        window.strip_suffix('"')
-    })
-}
-
-/// The hash a window or frame file is held under.
-fn window_stem(name: &str) -> Option<&str> {
-    name.strip_suffix(WINDOW_SUFFIX)
-        .or_else(|| name.strip_suffix(FRAME_SUFFIX))
+/// Whether a file name is a window or frame file an older noido wrote.
+fn is_legacy_window(name: &str) -> bool {
+    name.ends_with(LEGACY_WINDOW_SUFFIX) || name.ends_with(LEGACY_FRAME_SUFFIX)
 }
 
 /// Whether a file name is a save's temp file: `<name>.tmp-<pid>` for an
@@ -679,10 +517,6 @@ struct Entry {
     // when it is off. Before the tables, which end the file's scalars.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     scale_to_fit: bool,
-    /// The name of the document's window file; absent from files written
-    /// before entries named it, which use their own hash.
-    #[serde(default)]
-    window: Option<String>,
     // Absent from files written before history existed. Old entries carry
     // the view fields too; serde ignores them.
     #[serde(default)]
@@ -1010,7 +844,7 @@ impl Point {
 }
 
 impl Entry {
-    fn new(path: &Path, window: &str, doc: &DocState) -> Self {
+    fn new(path: &Path, doc: &DocState) -> Self {
         let places = |places: &[Place]| places.iter().map(StoredPlace::new).collect();
         Self {
             version: VERSION,
@@ -1028,7 +862,6 @@ impl Entry {
             }
             .to_owned(),
             scale_to_fit: doc.transforms.scale_to_fit(),
-            window: Some(window.to_owned()),
             back: places(doc.history.back_entries()),
             forward: places(doc.history.forward_entries()),
             highlights: doc.highlights.iter().map(StoredHighlight::new).collect(),
