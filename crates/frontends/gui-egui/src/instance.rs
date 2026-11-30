@@ -988,8 +988,11 @@ mod tests {
         let requests = first_app(&address).serve(no_waker());
         let name = address.as_path().to_fs_name::<GenericFilePath>().unwrap();
         let mut reader = BufReader::new(Stream::connect(name).unwrap());
-        let long = "a".repeat(MAX_APP_REQUEST);
-        writeln!(reader.get_mut(), "open - /{long}").unwrap();
+        // Far past the limit, so the app hangs up while it is still being
+        // written to.
+        let long = "a".repeat(64 * MAX_APP_REQUEST);
+        // The write may fail when the app hangs up: that is the point.
+        let _ = writeln!(reader.get_mut(), "open - /{long}");
         let mut answer = String::new();
         let _ = reader.read_line(&mut answer);
         assert_eq!(answer, "", "answered");
