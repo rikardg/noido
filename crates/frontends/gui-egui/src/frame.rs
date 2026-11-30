@@ -190,6 +190,12 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_sized_content_gives_no_frame() {
+        let info = egui::ViewportInfo::default();
+        assert_eq!(frame_of(&info, Rect::ZERO), None);
+    }
+
+    #[test]
     fn a_minimized_or_fullscreen_window_has_no_frame() {
         let content = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(700.0, 800.0));
         let minimized = egui::ViewportInfo {

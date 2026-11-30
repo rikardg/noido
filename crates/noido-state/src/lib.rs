@@ -98,7 +98,9 @@ pub struct Frame {
     pub x: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<f32>,
+    #[serde(default)]
     pub width: f32,
+    #[serde(default)]
     pub height: f32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub maximized: bool,
