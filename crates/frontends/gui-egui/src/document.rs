@@ -10,7 +10,7 @@ use noido_core::Target;
 use noido_engine::{Document, EngineError, PdfBytes, PdfEngine};
 use noido_render::{Linker, Renderer, TextSearcher, Thumbnailer};
 use noido_settings::{Settings, SettingsFile};
-use noido_state::{Slot, Store};
+use noido_state::Store;
 use noido_typeset::TypesetEngine;
 
 use crate::app::NoidoApp;
@@ -110,10 +110,6 @@ pub struct Opened {
     /// from the app.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub name: String,
-    /// Where eframe keeps the window's place, elsewhere than on macOS;
-    /// there the shell keeps it in the document's state.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
-    pub slot: Option<Slot>,
 }
 
 /// Wakes `viewport` and no other, for a worker thread to call.
@@ -210,7 +206,6 @@ pub fn open(
         |n| n.to_string_lossy().into_owned(),
     );
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-    let slot = session.as_ref().map(|(_, slot, _)| slot.clone());
     let app = NoidoApp::new(renderer, info)
         .with_transforms(transforms)
         .with_name(name.clone())
@@ -232,7 +227,6 @@ pub fn open(
     Ok(Opened {
         app: app.opening_at(target),
         name,
-        slot,
     })
 }
 

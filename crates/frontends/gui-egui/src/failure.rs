@@ -28,7 +28,6 @@ pub fn report(message: &str) {
             .with_icon(crate::icon::window_icon())
             .with_inner_size(WINDOW_SIZE)
             .with_resizable(false),
-        persist_window: false,
         ..Default::default()
     };
     let failure = Failure {
