@@ -473,7 +473,6 @@ fn run_app(
     };
     let options = eframe::NativeOptions {
         viewport: root_viewport(),
-        persist_window: false,
         ..Default::default()
     };
     let mut app = eframe::create_native(
@@ -579,12 +578,6 @@ fn run(opening: Opening) -> Result<(), String> {
                 .with_inner_size(DEFAULT_WINDOW_SIZE)
                 .with_min_inner_size(MIN_WINDOW_SIZE),
         ),
-        persist_window: true,
-        persistence_path: shared
-            .store
-            .as_ref()
-            .zip(opened.slot.as_ref())
-            .map(|(store, slot)| store.window_file(slot)),
         ..Default::default()
     };
     // Where the desktop keeps its own recent list, on Linux; elsewhere noido
