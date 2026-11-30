@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, ViewportBuilder, ViewportCommand, ViewportId};
 use noido_core::Target;
 use noido_settings::Settings;
-use noido_state::{Frame, Slot, Store};
+use noido_state::Frame;
 
 use crate::app::{Incoming, NoidoApp};
 use crate::instance::{Activation, Answer, AppRequests, Reply};
@@ -221,11 +221,6 @@ struct Window {
     app: Arc<Mutex<NoidoApp>>,
     title: String,
     activation: Activation,
-    /// Where the document's state, and so its frame, is kept.
-    kept: Option<(Store, Slot)>,
-    /// The window's latest frame, written by its own callback every frame:
-    /// when it closes its viewport info may already be gone.
-    frame: Arc<Mutex<Option<Frame>>>,
     /// The frame the window opens with.
     opens_at: Option<Frame>,
     /// Whether the window takes the focus when it opens: a restored one
@@ -234,20 +229,6 @@ struct Window {
     /// The window to give the focus back to once this one is up, which
     /// AppKit puts in front even when it opens without the focus.
     hand_focus: Arc<Mutex<Option<ViewportId>>>,
-}
-
-impl Window {
-    /// Keeps the window's latest frame in its store.
-    fn save_frame(&self) {
-        let Some(frame) = *lock(&self.frame) else {
-            return;
-        };
-        if let Some((store, slot)) = &self.kept
-            && let Err(e) = store.save_frame(slot, frame)
-        {
-            eprintln!("noido: cannot save the window's place: {e}");
-        }
-    }
 }
 
 /// How a new window opens.
@@ -259,22 +240,6 @@ enum Opens {
     /// once this one is up, or one still loading, which comes in front
     /// by itself.
     Behind(Option<ViewportId>),
-}
-
-/// `builder` with the place and size a window opens with: `frame` if
-/// there is one (its size at least the minimum), else the default size
-/// wherever the system puts it.
-fn window_builder(builder: ViewportBuilder, frame: Option<Frame>) -> ViewportBuilder {
-    let builder = builder.with_min_inner_size(crate::MIN_WINDOW_SIZE);
-    let Some(frame) = frame else {
-        return builder.with_inner_size(crate::DEFAULT_WINDOW_SIZE);
-    };
-    let min = egui::Vec2::from(crate::MIN_WINDOW_SIZE);
-    let builder = builder.with_inner_size(egui::vec2(frame.width, frame.height).max(min));
-    match (frame.x, frame.y) {
-        (Some(x), Some(y)) => builder.with_position(egui::pos2(x, y)),
-        _ => builder,
-    }
 }
 
 /// The app on macOS: every document window, and what feeds them.
@@ -457,7 +422,6 @@ impl Shell {
             Request::Closed(id) => {
                 if let Some(window) = self.windows.remove(id) {
                     lock(&window.app).save_now();
-                    window.save_frame();
                     paint_root(ctx);
                 }
             }
@@ -668,10 +632,7 @@ impl Shell {
         app: NoidoApp,
         opens: Opens,
     ) -> ViewportId {
-        let kept = app.persistence();
-        let opens_at = kept
-            .as_ref()
-            .and_then(|(store, slot)| store.load_frame(slot));
+        let opens_at = app.window_frame();
         let activation = Activation::default();
         let title = format!("{} — noido", app.name());
         let mut app = app
@@ -684,8 +645,6 @@ impl Shell {
                 app: Arc::new(Mutex::new(app)),
                 title,
                 activation,
-                kept,
-                frame: Arc::default(),
                 opens_at,
                 active: opens == Opens::InFront,
                 hand_focus: Arc::new(Mutex::new(match opens {
@@ -703,7 +662,6 @@ impl Shell {
     fn shut_down(&mut self) {
         for (_, window) in self.windows.iter() {
             lock(&window.app).save_now();
-            window.save_frame();
         }
         let mut open = self.open_paths();
         open.extend(self.loading.iter().map(|(p, _)| p.clone()));
@@ -822,9 +780,8 @@ impl Shell {
         for (id, window) in self.windows.iter() {
             let app = window.app.clone();
             let requests = self.requests.clone();
-            let frame = window.frame.clone();
             let hand_focus = window.hand_focus.clone();
-            let mut builder = crate::own_title_bar(window_builder(
+            let mut builder = crate::own_title_bar(crate::frame::window_builder(
                 ViewportBuilder::default().with_title(window.title.clone()),
                 window.opens_at,
             ));
@@ -846,13 +803,6 @@ impl Shell {
                 }
                 if ui.ctx().input(|i| i.viewport().close_requested()) {
                     requests.send(Request::Closed(id));
-                }
-                let content = ui.ctx().content_rect();
-                if let Some(now) = ui
-                    .ctx()
-                    .input(|i| crate::frame::frame_of(i.viewport(), content))
-                {
-                    *lock(&frame) = Some(now);
                 }
                 let mut app = lock(&app);
                 app.logic_pass(ui.ctx());
@@ -923,7 +873,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use eframe::egui::RawInput;
-    use noido_state::{DocKey, Frame, Store};
+    use noido_state::{DocKey, DocState, Frame, Store};
 
     use super::*;
     use crate::app::tests::{blank_app, settings_of};
@@ -945,8 +895,8 @@ mod tests {
             let app = blank_app().with_name(path.file_name().unwrap().to_string_lossy().into());
             Ok(match &store {
                 Some(dir) => {
-                    let slot = Store::at(dir).load(DocKey::new(b"x", path)).0;
-                    app.with_persistence(Store::at(dir), slot, None)
+                    let (slot, restored) = Store::at(dir).load(DocKey::new(b"x", path));
+                    app.with_persistence(Store::at(dir), slot, restored)
                 }
                 None => app,
             })
@@ -1931,7 +1881,7 @@ mod tests {
     /// Sets the frame the window `id` was last seen with.
     fn seen_at(shell: &Shell, id: ViewportId, frame: Frame) {
         let (_, window) = shell.windows.iter().find(|(i, _)| *i == id).unwrap();
-        *lock(&window.frame) = Some(frame);
+        lock(&window.app).capture_frame(frame);
     }
 
     fn some_frame() -> Frame {
@@ -1955,8 +1905,8 @@ mod tests {
         seen_at(&shell, id, some_frame());
         shell.handle(&ctx, Request::Closed(id));
         let store = Store::at(dir.path());
-        let slot = store.load(DocKey::new(b"x", &path)).0;
-        assert_eq!(store.load_frame(&slot), Some(some_frame()));
+        let saved = store.load(DocKey::new(b"x", &path)).1.unwrap();
+        assert_eq!(saved.frame, Some(some_frame()));
     }
 
     #[test]
@@ -1969,8 +1919,8 @@ mod tests {
         seen_at(&shell, id_of(&path), some_frame());
         shell.handle(&ctx, Request::Quit);
         let store = Store::at(dir.path());
-        let slot = store.load(DocKey::new(b"x", &path)).0;
-        assert_eq!(store.load_frame(&slot), Some(some_frame()));
+        let saved = store.load(DocKey::new(b"x", &path)).1.unwrap();
+        assert_eq!(saved.frame, Some(some_frame()));
     }
 
     #[test]
@@ -1982,40 +1932,50 @@ mod tests {
         handle_now(&mut shell, &ctx, open(path.clone(), None));
         shell.handle(&ctx, Request::Closed(id_of(&path)));
         let store = Store::at(dir.path());
-        let slot = store.load(DocKey::new(b"x", &path)).0;
-        assert_eq!(store.load_frame(&slot), None);
+        let saved = store.load(DocKey::new(b"x", &path)).1.unwrap();
+        assert_eq!(saved.frame, None);
     }
 
     #[test]
-    fn a_window_opens_where_it_was() {
-        let builder = window_builder(ViewportBuilder::default(), Some(some_frame()));
-        assert_eq!(builder.position, Some(egui::pos2(40.0, 60.0)));
-        assert_eq!(builder.inner_size, Some(egui::vec2(700.0, 800.0)));
-    }
-
-    #[test]
-    fn a_window_with_only_a_size_is_placed_by_the_system() {
-        let builder = window_builder(ViewportBuilder::default(), Some(Frame::sized(700.0, 800.0)));
-        assert_eq!(builder.position, None);
-        assert_eq!(builder.inner_size, Some(egui::vec2(700.0, 800.0)));
-        let builder = window_builder(ViewportBuilder::default(), None);
-        assert_eq!(builder.position, None);
-        assert_eq!(
-            builder.inner_size,
-            Some(egui::Vec2::from(crate::DEFAULT_WINDOW_SIZE))
-        );
-    }
-
-    #[test]
-    fn a_window_is_never_opened_smaller_than_the_minimum() {
-        let frame = Frame {
-            width: 10.0,
-            height: 10.0,
-            maximized: false,
-            ..some_frame()
+    fn a_new_document_opens_at_the_last_windows_size() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let other = DocKey::new(b"some other pdf", Path::new("/papers/other.pdf"));
+        let saved = DocState {
+            frame: Some(Frame::sized(700.0, 800.0)),
+            ..crate::app::tests::remembered(0)
         };
-        let builder = window_builder(ViewportBuilder::default(), Some(frame));
-        let min = egui::Vec2::from(crate::MIN_WINDOW_SIZE);
-        assert_eq!(builder.inner_size, Some(min));
+        store.save(&store.load(other).0, &saved).unwrap();
+        let ctx = egui::Context::default();
+        let mut shell = shell_with(&ctx, Some(dir.path().to_path_buf()));
+        handle_now(&mut shell, &ctx, open(fixture("text.pdf"), None));
+        let (_, window) = shell.windows.iter().next().unwrap();
+        assert_eq!(window.opens_at, Some(Frame::sized(700.0, 800.0)));
+    }
+
+    #[test]
+    fn a_document_opens_at_its_saved_frame() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let path = fixture("text.pdf");
+        let frame = Frame {
+            x: Some(40.0),
+            y: Some(60.0),
+            width: 700.0,
+            height: 800.0,
+            maximized: false,
+        };
+        let saved = DocState {
+            frame: Some(frame),
+            ..crate::app::tests::remembered(0)
+        };
+        store
+            .save(&store.load(DocKey::new(b"x", &path)).0, &saved)
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut shell = shell_with(&ctx, Some(dir.path().to_path_buf()));
+        handle_now(&mut shell, &ctx, open(path.clone(), None));
+        let (_, window) = shell.windows.iter().next().unwrap();
+        assert_eq!(window.opens_at, Some(frame));
     }
 }

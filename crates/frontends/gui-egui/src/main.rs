@@ -567,16 +567,16 @@ fn run(opening: Opening) -> Result<(), String> {
     let activation = listener.map(|listener| listener.serve(document::shared_waker(&ctx, root)));
     let name = &opened.name;
     let options = eframe::NativeOptions {
-        viewport: own_title_bar(
-            egui::ViewportBuilder::default()
-                .with_title(format!("{name} — noido"))
-                // Ties the window to noido.desktop (`noido --install`).
-                .with_app_id("noido")
-                // GNOME on Wayland takes the desktop file's icon instead.
-                .with_icon(icon::window_icon())
-                // Used when no window was saved yet.
-                .with_inner_size(DEFAULT_WINDOW_SIZE)
-                .with_min_inner_size(MIN_WINDOW_SIZE),
+        viewport: crate::frame::window_builder(
+            own_title_bar(
+                egui::ViewportBuilder::default()
+                    .with_title(format!("{name} — noido"))
+                    // Ties the window to noido.desktop (`noido --install`).
+                    .with_app_id("noido")
+                    // GNOME on Wayland takes the desktop file's icon instead.
+                    .with_icon(icon::window_icon()),
+            ),
+            opened.app.window_frame(),
         ),
         ..Default::default()
     };
