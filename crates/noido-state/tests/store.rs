@@ -97,6 +97,14 @@ fn save_then_load() {
 }
 
 #[test]
+fn a_sized_frame_equals_itself() {
+    let frame = Frame::sized(700.0, 800.0);
+    assert_eq!(frame, Frame::sized(700.0, 800.0));
+    assert!(!frame.has_position());
+    assert!(frame.has_size());
+}
+
+#[test]
 fn gapless_round_trips() {
     let dir = TempDir::new().unwrap();
     let store = Store::at(dir.path());
@@ -312,8 +320,8 @@ fn prune_keeps_the_old_window_and_frame_of_a_kept_document() {
         .save_frame(
             &slot,
             Frame {
-                x: 1.0,
-                y: 2.0,
+                x: Some(1.0),
+                y: Some(2.0),
                 width: 3.0,
                 height: 4.0,
             },
@@ -340,8 +348,8 @@ fn prune_keeps_the_window_of_a_rekeyed_document() {
     store.save(&slot, &state(1)).unwrap();
     store.window_file(&slot);
     let frame = Frame {
-        x: 1.0,
-        y: 2.0,
+        x: Some(1.0),
+        y: Some(2.0),
         width: 3.0,
         height: 4.0,
     };
@@ -384,8 +392,8 @@ fn prune_keeps_the_window_a_kept_entry_names_when_the_stale_one_goes() {
         .save_frame(
             &slot,
             Frame {
-                x: 1.0,
-                y: 2.0,
+                x: Some(1.0),
+                y: Some(2.0),
                 width: 3.0,
                 height: 4.0,
             },
@@ -427,8 +435,8 @@ fn prune_keeps_the_hash_window_of_a_kept_entry_a_stale_entry_names() {
         .save_frame(
             &slot,
             Frame {
-                x: 1.0,
-                y: 2.0,
+                x: Some(1.0),
+                y: Some(2.0),
                 width: 3.0,
                 height: 4.0,
             },
@@ -1387,8 +1395,8 @@ fn frame_round_trips() {
     let slot = slot(&store, &key);
     assert_eq!(store.load_frame(&slot), None);
     let frame = Frame {
-        x: 120.5,
-        y: -30.0,
+        x: Some(120.5),
+        y: Some(-30.0),
         width: 900.0,
         height: 1100.5,
     };
@@ -1409,8 +1417,8 @@ fn a_new_document_takes_the_newest_size_only() {
     let b = slot(&store, &DocKey::new(b"b", Path::new("/b.pdf")));
     let c = slot(&store, &DocKey::new(b"c", Path::new("/c.pdf")));
     let frame = |x: f32, width: f32| Frame {
-        x,
-        y: x,
+        x: Some(x),
+        y: Some(x),
         width,
         height: width + 1.0,
     };
@@ -1442,8 +1450,8 @@ fn prune_removes_frames() {
     let b = DocKey::new(b"pdf a, recompiled", Path::new("/papers/a.pdf"));
     let mut slot = slot(&store, &a);
     let frame = Frame {
-        x: 1.0,
-        y: 2.0,
+        x: Some(1.0),
+        y: Some(2.0),
         width: 3.0,
         height: 4.0,
     };

@@ -271,10 +271,9 @@ fn window_builder(builder: ViewportBuilder, frame: Option<Frame>) -> ViewportBui
     };
     let min = egui::Vec2::from(crate::MIN_WINDOW_SIZE);
     let builder = builder.with_inner_size(egui::vec2(frame.width, frame.height).max(min));
-    if frame.has_position() {
-        builder.with_position(egui::pos2(frame.x, frame.y))
-    } else {
-        builder
+    match (frame.x, frame.y) {
+        (Some(x), Some(y)) => builder.with_position(egui::pos2(x, y)),
+        _ => builder,
     }
 }
 
@@ -287,8 +286,8 @@ fn frame_of(info: &egui::ViewportInfo) -> Option<Frame> {
     }
     let (outer, inner) = (info.outer_rect?, info.inner_rect?);
     Some(Frame {
-        x: outer.min.x,
-        y: outer.min.y,
+        x: Some(outer.min.x),
+        y: Some(outer.min.y),
         width: inner.width(),
         height: inner.height(),
     })
@@ -1949,8 +1948,8 @@ mod tests {
 
     fn some_frame() -> Frame {
         Frame {
-            x: 40.0,
-            y: 60.0,
+            x: Some(40.0),
+            y: Some(60.0),
             width: 700.0,
             height: 800.0,
         }

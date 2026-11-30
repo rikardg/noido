@@ -100,8 +100,10 @@ impl Slot {
 /// only carries a size.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 pub struct Frame {
-    pub x: f32,
-    pub y: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
     pub width: f32,
     pub height: f32,
 }
@@ -110,8 +112,8 @@ impl Frame {
     /// A size and no place: where a window opens is left to the system.
     pub fn sized(width: f32, height: f32) -> Self {
         Self {
-            x: f32::NAN,
-            y: f32::NAN,
+            x: None,
+            y: None,
             width,
             height,
         }
@@ -119,7 +121,7 @@ impl Frame {
 
     /// Whether the frame says where the window was, not only how big.
     pub fn has_position(&self) -> bool {
-        self.x.is_finite() && self.y.is_finite()
+        matches!((self.x, self.y), (Some(x), Some(y)) if x.is_finite() && y.is_finite())
     }
 
     /// Whether the numbers can be used: a size that is positive and finite.
