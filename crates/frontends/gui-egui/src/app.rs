@@ -983,14 +983,8 @@ impl NoidoApp {
     }
 
     /// The store and slot the document's state is kept in, if it is kept.
-    pub fn persistence(&self) -> Option<(Store, Slot)> {
-        let p = self.persistence.as_ref()?;
-        Some((p.store.clone(), p.slot.clone()))
-    }
-
     /// The frame the window opens at: the saved one, or the last window's
     /// size.
-    #[cfg(test)]
     pub(crate) fn window_frame(&self) -> Option<Frame> {
         self.frame
     }
@@ -9188,6 +9182,7 @@ pub(crate) mod tests {
         });
         h.frames(150, vec![]);
         assert!(store.load(test_key()).1.is_some(), "not saved before");
+        let frame = h.app.window_frame();
 
         h.reload(Arc::new(SizedEngine::letter(12)), recompiled_key());
         h.press(egui::Key::PageDown, Modifiers::NONE);
@@ -9198,14 +9193,9 @@ pub(crate) mod tests {
             "not saved under the new key"
         );
         assert!(!state_file(test_key()).exists(), "old state left behind");
-        let (slot, saved) = store.load(recompiled_key());
+        let (_, saved) = store.load(recompiled_key());
         assert_eq!(saved.map(|state| state.view), h.app.view.state());
-        assert!(
-            store
-                .window_file(&slot)
-                .ends_with(format!("{}.window.ron", test_key().hex())),
-            "window file moved"
-        );
+        assert_eq!(store.load(recompiled_key()).1.unwrap().frame, frame);
     }
 
     #[test]
@@ -14977,7 +14967,7 @@ pub(crate) mod tests {
 
     // ---- Arriving from a link ----
 
-    fn remembered(page: usize) -> DocState {
+    pub(crate) fn remembered(page: usize) -> DocState {
         DocState {
             frame: None,
             view: ViewState {

@@ -3,7 +3,7 @@
 
 use eframe::egui::{
     self, CursorIcon, Id, LayerId, Order, Pos2, Rect, ResizeDirection, Stroke, StrokeKind,
-    ViewportCommand,
+    ViewportBuilder, ViewportCommand,
 };
 use noido_state::Frame;
 
@@ -46,6 +46,24 @@ pub(crate) fn frame_of(info: &egui::ViewportInfo, content: egui::Rect) -> Option
             ..Frame::sized(size.x, size.y)
         },
     })
+}
+
+/// `builder` with the place and size a window opens with: `frame` if
+/// there is one (its size at least the minimum), else the default size
+/// wherever the system puts it.
+pub(crate) fn window_builder(builder: ViewportBuilder, frame: Option<Frame>) -> ViewportBuilder {
+    let builder = builder.with_min_inner_size(crate::MIN_WINDOW_SIZE);
+    let Some(frame) = frame else {
+        return builder.with_inner_size(crate::DEFAULT_WINDOW_SIZE);
+    };
+    let min = egui::Vec2::from(crate::MIN_WINDOW_SIZE);
+    let builder = builder.with_inner_size(egui::vec2(frame.width, frame.height).max(min));
+    if frame.has_position() {
+        let (x, y) = (frame.x.unwrap_or_default(), frame.y.unwrap_or_default());
+        builder.with_position(egui::pos2(x, y))
+    } else {
+        builder
+    }
 }
 
 /// The resize the window edge at `pointer` starts: corners where two bands
@@ -184,6 +202,50 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(frame_of(&fullscreen, content), None);
+    }
+
+    #[test]
+    fn a_non_finite_place_is_not_used() {
+        let frame = Frame {
+            x: Some(f32::NAN),
+            y: Some(60.0),
+            ..some_frame()
+        };
+        let builder = window_builder(ViewportBuilder::default(), Some(frame));
+        assert_eq!(builder.position, None);
+        assert_eq!(builder.inner_size, Some(egui::vec2(700.0, 800.0)));
+    }
+
+    #[test]
+    fn a_window_opens_where_it_was() {
+        let builder = window_builder(ViewportBuilder::default(), Some(some_frame()));
+        assert_eq!(builder.position, Some(egui::pos2(40.0, 60.0)));
+        assert_eq!(builder.inner_size, Some(egui::vec2(700.0, 800.0)));
+    }
+
+    #[test]
+    fn a_window_with_only_a_size_is_placed_by_the_system() {
+        let builder = window_builder(ViewportBuilder::default(), Some(Frame::sized(700.0, 800.0)));
+        assert_eq!(builder.position, None);
+        assert_eq!(builder.inner_size, Some(egui::vec2(700.0, 800.0)));
+        let builder = window_builder(ViewportBuilder::default(), None);
+        assert_eq!(builder.position, None);
+        assert_eq!(
+            builder.inner_size,
+            Some(egui::Vec2::from(crate::DEFAULT_WINDOW_SIZE))
+        );
+    }
+
+    #[test]
+    fn a_window_is_never_opened_smaller_than_the_minimum() {
+        let frame = Frame {
+            width: 10.0,
+            height: 10.0,
+            ..some_frame()
+        };
+        let builder = window_builder(ViewportBuilder::default(), Some(frame));
+        let min = egui::Vec2::from(crate::MIN_WINDOW_SIZE);
+        assert_eq!(builder.inner_size, Some(min));
     }
 
     #[test]
