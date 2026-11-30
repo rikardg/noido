@@ -106,6 +106,8 @@ pub struct Frame {
     pub y: Option<f32>,
     pub width: f32,
     pub height: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub maximized: bool,
 }
 
 impl Frame {
@@ -116,6 +118,7 @@ impl Frame {
             y: None,
             width,
             height,
+            maximized: false,
         }
     }
 

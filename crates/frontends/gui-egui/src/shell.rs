@@ -277,22 +277,6 @@ fn window_builder(builder: ViewportBuilder, frame: Option<Frame>) -> ViewportBui
     }
 }
 
-/// A viewport's frame as it is kept: the outer position and the inner
-/// size, which is what [`window_builder`] gives back. None while the
-/// window is minimized or full screen, or not yet placed.
-fn frame_of(info: &egui::ViewportInfo) -> Option<Frame> {
-    if info.minimized == Some(true) || info.fullscreen == Some(true) {
-        return None;
-    }
-    let (outer, inner) = (info.outer_rect?, info.inner_rect?);
-    Some(Frame {
-        x: Some(outer.min.x),
-        y: Some(outer.min.y),
-        width: inner.width(),
-        height: inner.height(),
-    })
-}
-
 /// The app on macOS: every document window, and what feeds them.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct Shell {
@@ -863,7 +847,11 @@ impl Shell {
                 if ui.ctx().input(|i| i.viewport().close_requested()) {
                     requests.send(Request::Closed(id));
                 }
-                if let Some(now) = ui.ctx().input(|i| frame_of(i.viewport())) {
+                let content = ui.ctx().content_rect();
+                if let Some(now) = ui
+                    .ctx()
+                    .input(|i| crate::frame::frame_of(i.viewport(), content))
+                {
                     *lock(&frame) = Some(now);
                 }
                 let mut app = lock(&app);
@@ -1952,6 +1940,7 @@ mod tests {
             y: Some(60.0),
             width: 700.0,
             height: 800.0,
+            maximized: false,
         }
     }
 
@@ -2022,30 +2011,11 @@ mod tests {
         let frame = Frame {
             width: 10.0,
             height: 10.0,
+            maximized: false,
             ..some_frame()
         };
         let builder = window_builder(ViewportBuilder::default(), Some(frame));
         let min = egui::Vec2::from(crate::MIN_WINDOW_SIZE);
         assert_eq!(builder.inner_size, Some(min));
-    }
-
-    #[test]
-    fn the_frame_is_the_outer_position_and_the_inner_size() {
-        let mut info = egui::ViewportInfo::default();
-        assert_eq!(frame_of(&info), None);
-        info.outer_rect = Some(egui::Rect::from_min_size(
-            egui::pos2(40.0, 60.0),
-            egui::vec2(700.0, 828.0),
-        ));
-        info.inner_rect = Some(egui::Rect::from_min_size(
-            egui::pos2(40.0, 88.0),
-            egui::vec2(700.0, 800.0),
-        ));
-        assert_eq!(frame_of(&info), Some(some_frame()));
-        info.minimized = Some(true);
-        assert_eq!(frame_of(&info), None);
-        info.minimized = Some(false);
-        info.fullscreen = Some(true);
-        assert_eq!(frame_of(&info), None);
     }
 }

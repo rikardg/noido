@@ -13,7 +13,7 @@ use noido_core::{
 };
 use noido_render::{DocumentInfo, RenderRequest, Renderer, TextSearcher, Thumbnailer};
 use noido_settings::{LoadError, Settings, SettingsFile};
-use noido_state::{DocState, Pagelet, Slot, Store};
+use noido_state::{DocState, Frame, Pagelet, Slot, Store};
 
 use crate::frame;
 use crate::image::{Fades, PageImage, paint_page};
@@ -164,6 +164,11 @@ pub struct NoidoApp {
     /// Trackpad distance scrolled towards the next flip, positive downwards.
     flip_distance: f32,
     persistence: Option<Persistence>,
+    /// Where the window was, as last seen; `None` until it has one.
+    frame: Option<Frame>,
+    /// Whether a restored maximized window still has to be maximized on
+    /// the first pass it shows.
+    maximized_pending: bool,
     /// Where Back and Forward go.
     history: History,
     /// Where each page's characters sit in the document's parts.
@@ -397,6 +402,8 @@ impl NoidoApp {
             pages_scrolled_at: None,
             flip_distance: 0.0,
             persistence: None,
+            frame: None,
+            maximized_pending: false,
             history: History::default(),
             locations: info.locations,
             layout_key: info.layout_key,
@@ -981,6 +988,29 @@ impl NoidoApp {
         Some((p.store.clone(), p.slot.clone()))
     }
 
+    /// The frame the window opens at: the saved one, or the last window's
+    /// size.
+    #[cfg(test)]
+    pub(crate) fn window_frame(&self) -> Option<Frame> {
+        self.frame
+    }
+
+    /// Remembers the window's frame; a maximized one keeps the size and
+    /// place it had before, so un-maximizing returns to them, and a frame
+    /// with no place never replaces one that has a place.
+    pub(crate) fn capture_frame(&mut self, frame: Frame) {
+        if frame.maximized
+            && let Some(last) = &mut self.frame
+        {
+            last.maximized = true;
+            return;
+        }
+        if !frame.has_position() && self.frame.is_some_and(|last| last.has_position()) {
+            return;
+        }
+        self.frame = Some(frame);
+    }
+
     /// Saves the document's state now, unsettled or not.
     pub fn save_now(&mut self) {
         if let (Some(state), Some(persistence)) = (self.doc_state(), &mut self.persistence)
@@ -1334,6 +1364,13 @@ impl NoidoApp {
                 .and_then(|pagelet| pagelet.page)
                 .and_then(|place| place.page(&self.locations));
         }
+        let frame = restored
+            .as_ref()
+            .and_then(|state| state.frame)
+            .or_else(|| store.last_frame());
+        self.frame = frame;
+        self.maximized_pending =
+            crate::frame::LIVE_MAXIMIZED && frame.is_some_and(|frame| frame.maximized);
         self.persistence = Some(Persistence {
             store,
             slot,
@@ -1348,7 +1385,7 @@ impl NoidoApp {
     /// What is remembered about the document now; `None` without pages.
     fn doc_state(&self) -> Option<DocState> {
         Some(DocState {
-            frame: None,
+            frame: self.frame,
             view: self.view.state()?,
             sidebar: self.sidebar,
             history: self.history.clone(),
@@ -3322,6 +3359,15 @@ impl NoidoApp {
     /// One frame of the viewer.
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, parent: Option<&eframe::Frame>) {
         let ctx = ui.ctx().clone();
+        let restoring = std::mem::take(&mut self.maximized_pending);
+        if restoring {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        } else {
+            let content = ctx.content_rect();
+            if let Some(frame) = ctx.input(|i| frame::frame_of(i.viewport(), content)) {
+                self.capture_frame(frame);
+            }
+        }
         if let Some(live) = &mut self.theme_live
             && live.poll(&ctx)
         {
@@ -3814,7 +3860,7 @@ pub(crate) mod tests {
     use noido_core::{Caret, Highlight, HighlightColour, SidebarState, ViewState};
     use noido_render::{TextSearcher, Thumbnailer};
     use noido_settings::{Settings, SettingsFile};
-    use noido_state::{DocKey, DocState, Store};
+    use noido_state::{DocKey, DocState, Frame, Store};
 
     use super::*;
     use crate::image::paper_colour;
@@ -4344,6 +4390,7 @@ pub(crate) mod tests {
                     self.sent_modifiers = self.modifiers;
                     events.insert(0, Event::ModifiersChanged(self.modifiers));
                 }
+                let rect = Rect::from_min_size(pos2(0.0, 0.0), self.size);
                 let mut viewports = egui::ViewportIdMap::default();
                 viewports.insert(
                     egui::ViewportId::ROOT,
@@ -4351,6 +4398,8 @@ pub(crate) mod tests {
                         maximized: Some(self.maximized),
                         fullscreen: Some(self.fullscreen),
                         monitor_size: self.monitor,
+                        inner_rect: Some(rect),
+                        outer_rect: Some(rect),
                         ..Default::default()
                     },
                 );
@@ -7107,6 +7156,107 @@ pub(crate) mod tests {
         assert_eq!(
             store.load(test_key()).1.map(|state| state.view),
             h.app.view.state()
+        );
+    }
+
+    #[test]
+    fn a_window_frame_is_saved_with_the_state() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let mut h =
+            Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
+        h.frames(150, vec![]);
+        let frame = store.load(test_key()).1.unwrap().frame.unwrap();
+        assert_eq!(
+            frame,
+            Frame {
+                x: Some(0.0),
+                y: Some(0.0),
+                width: 900.0,
+                height: 1000.0,
+                maximized: false,
+            }
+        );
+    }
+
+    #[test]
+    fn save_now_saves_the_frame() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let mut h =
+            Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
+        h.frames(1, vec![]);
+        h.app.save_now();
+        assert!(store.load(test_key()).1.unwrap().frame.is_some());
+    }
+
+    // The two maximized tests are off macOS: `LIVE_MAXIMIZED` is false
+    // there, so the app neither reads nor restores the flag.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn a_maximized_window_keeps_its_normal_frame() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let mut h =
+            Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
+        let normal = h.app.window_frame().unwrap();
+        h.maximized = true;
+        h.frames(1, vec![]);
+        assert_eq!(
+            h.app.window_frame(),
+            Some(Frame {
+                maximized: true,
+                ..normal
+            })
+        );
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn a_restored_maximized_window_is_maximized() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let saved = Frame {
+            x: Some(40.0),
+            y: Some(60.0),
+            width: 700.0,
+            height: 800.0,
+            maximized: true,
+        };
+        let restored = DocState {
+            frame: Some(saved),
+            ..remembered(0)
+        };
+        let h = Harness::build(|app| {
+            app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), Some(restored))
+        });
+        assert!(h.maximized, "the window was not asked to maximize");
+        assert_eq!(h.app.window_frame(), Some(saved));
+    }
+
+    #[test]
+    fn a_frame_less_pass_keeps_the_last_frame() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = Harness::build(|app| {
+            app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), None)
+        });
+        let before = h.app.window_frame();
+        h.fullscreen = true;
+        h.frames(1, vec![]);
+        assert_eq!(h.app.window_frame(), before);
+    }
+
+    #[test]
+    fn a_sized_pass_does_not_erase_a_known_position() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = Harness::build(|app| {
+            app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), None)
+        });
+        let placed = h.app.window_frame().unwrap();
+        h.app.capture_frame(Frame::sized(700.0, 800.0));
+        assert_eq!(
+            h.app.window_frame(),
+            Some(placed),
+            "a placeless pass erased the window's place"
         );
     }
 
