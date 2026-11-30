@@ -399,3 +399,14 @@ pages, time the open, search, highlight, follow links and the outline.
 - **Alegreya Sans** stays a candidate sans. It can sit in `noido-fonts`
   from the start; noido turns its feature on when E2 or E3 gives the
   reader a choice of sans, not in Y3, which wouldn't draw it.
+- **Monaspace Neon is the code face "for now"** (chosen 2026-11-17 from
+  a specimen of the candidates). Set aside: Monaspace Krypton (too
+  mechanical, like a technical pencil), Argon (its `t`), Xenon and
+  Radon, Commit Mono, Go Mono, DejaVu Sans Mono and IBM Plex Mono.
+  Neon differs enough from Libron to read as code; about 0.35–0.38 MB
+  per style raw. Revisit it when E3 offers a choice of fonts.
+- **The reader's choice of fonts (E3)**, as the user put it: Libron,
+  Libertinus and Computer Modern for the text, plus a sans and a mono.
+  New Computer Modern is in the binary already as the last fallback,
+  so offering it as a text face costs no size. Maths faces wait until
+  something draws maths.
