@@ -116,11 +116,34 @@ fn a_frame_round_trips_with_the_state() {
             y: Some(60.0),
             width: 700.0,
             height: 800.0,
+            maximized: false,
         }),
         ..state(3)
     };
     store.save(&slot(&store, &key), &saved).unwrap();
     assert_eq!(loaded(&store, &key), Some(saved));
+}
+
+#[test]
+fn a_maximized_frame_round_trips_with_the_state() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let saved = DocState {
+        frame: Some(Frame {
+            x: Some(40.0),
+            y: Some(60.0),
+            width: 700.0,
+            height: 800.0,
+            maximized: true,
+        }),
+        ..state(3)
+    };
+    store.save(&slot(&store, &key), &saved).unwrap();
+    assert_eq!(loaded(&store, &key), Some(saved));
+    let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
+    let frame_table = text.split("[frame]").nth(1).unwrap();
+    assert!(frame_table.contains("maximized = true"), "{text}");
 }
 
 #[test]
@@ -465,6 +488,7 @@ fn prune_keeps_the_old_window_and_frame_of_a_kept_document() {
                 y: Some(2.0),
                 width: 3.0,
                 height: 4.0,
+                maximized: false,
             },
         )
         .unwrap();
@@ -493,6 +517,7 @@ fn prune_keeps_the_window_of_a_rekeyed_document() {
         y: Some(2.0),
         width: 3.0,
         height: 4.0,
+        maximized: false,
     };
     store.save_frame(&slot, frame).unwrap();
     // The file was edited in place: the state moves to the new hash and
@@ -537,6 +562,7 @@ fn prune_keeps_the_window_a_kept_entry_names_when_the_stale_one_goes() {
                 y: Some(2.0),
                 width: 3.0,
                 height: 4.0,
+                maximized: false,
             },
         )
         .unwrap();
@@ -580,6 +606,7 @@ fn prune_keeps_the_hash_window_of_a_kept_entry_a_stale_entry_names() {
                 y: Some(2.0),
                 width: 3.0,
                 height: 4.0,
+                maximized: false,
             },
         )
         .unwrap();
@@ -1540,6 +1567,7 @@ fn frame_round_trips() {
         y: Some(-30.0),
         width: 900.0,
         height: 1100.5,
+        maximized: false,
     };
     store.save_frame(&slot, frame).unwrap();
     assert_eq!(store.load_frame(&slot), Some(frame));
@@ -1562,6 +1590,7 @@ fn a_new_document_takes_the_newest_size_only() {
         y: Some(x),
         width,
         height: width + 1.0,
+        maximized: false,
     };
     store.save_frame(&a, frame(10.0, 500.0)).unwrap();
     store.save_frame(&b, frame(20.0, 600.0)).unwrap();
@@ -1595,6 +1624,7 @@ fn prune_removes_frames() {
         y: Some(2.0),
         width: 3.0,
         height: 4.0,
+        maximized: false,
     };
     store.save_frame(&slot, frame).unwrap();
     // The frame stays with the document through a rekey.

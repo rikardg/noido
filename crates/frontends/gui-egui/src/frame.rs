@@ -5,9 +5,48 @@ use eframe::egui::{
     self, CursorIcon, Id, LayerId, Order, Pos2, Rect, ResizeDirection, Stroke, StrokeKind,
     ViewportCommand,
 };
+use noido_state::Frame;
 
 /// Width of the band along the window's edges that resizes it, in UI points.
 const RESIZE_BAND: f32 = 5.0;
+
+/// Whether the platform reports a live maximized state. macOS's
+/// `ViewportInfo` caches the creation-time value (querying it later
+/// deadlocks AppKit), so a user's later zoom or unzoom is invisible.
+pub(crate) const LIVE_MAXIMIZED: bool = !cfg!(target_os = "macos");
+
+/// The window's frame: its outer position and inner size. `content` is
+/// the window's content rectangle, which supplies the size where the
+/// platform reports no rects (Wayland); a frame with no position carries
+/// only a size. None while the window is minimized or full screen, or
+/// when even the size is unusable.
+pub(crate) fn frame_of(info: &egui::ViewportInfo, content: egui::Rect) -> Option<Frame> {
+    if info.minimized == Some(true) || info.fullscreen == Some(true) {
+        return None;
+    }
+    let size = info
+        .inner_rect
+        .map(|rect| rect.size())
+        .unwrap_or_else(|| content.size());
+    if !size.x.is_finite() || !size.y.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+        return None;
+    }
+    let maximized = LIVE_MAXIMIZED && info.maximized.unwrap_or(false);
+    let position = info.outer_rect.map(|rect| rect.min);
+    Some(match position {
+        Some(pos) if pos.x.is_finite() && pos.y.is_finite() => Frame {
+            x: Some(pos.x),
+            y: Some(pos.y),
+            width: size.x,
+            height: size.y,
+            maximized,
+        },
+        _ => Frame {
+            maximized,
+            ..Frame::sized(size.x, size.y)
+        },
+    })
+}
 
 /// The resize the window edge at `pointer` starts: corners where two bands
 /// meet, `None` away from the edges.
@@ -92,6 +131,59 @@ mod tests {
 
     fn window() -> Rect {
         Rect::from_min_max(pos2(0.0, 0.0), pos2(900.0, 1000.0))
+    }
+
+    fn some_frame() -> Frame {
+        Frame {
+            x: Some(40.0),
+            y: Some(60.0),
+            width: 700.0,
+            height: 800.0,
+            maximized: false,
+        }
+    }
+
+    #[test]
+    fn the_frame_is_the_outer_position_and_the_inner_size() {
+        let mut info = egui::ViewportInfo::default();
+        let content = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(700.0, 800.0));
+        assert_eq!(frame_of(&info, content), Some(Frame::sized(700.0, 800.0)));
+        info.outer_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(40.0, 60.0),
+            egui::vec2(700.0, 828.0),
+        ));
+        info.inner_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(40.0, 88.0),
+            egui::vec2(700.0, 800.0),
+        ));
+        assert_eq!(frame_of(&info, content), Some(some_frame()));
+        info.minimized = Some(true);
+        assert_eq!(frame_of(&info, content), None);
+        info.minimized = Some(false);
+        info.fullscreen = Some(true);
+        assert_eq!(frame_of(&info, content), None);
+    }
+
+    #[test]
+    fn a_window_without_rects_is_as_big_as_its_content() {
+        let info = egui::ViewportInfo::default();
+        let content = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(700.0, 800.0));
+        assert_eq!(frame_of(&info, content), Some(Frame::sized(700.0, 800.0)));
+    }
+
+    #[test]
+    fn a_minimized_or_fullscreen_window_has_no_frame() {
+        let content = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(700.0, 800.0));
+        let minimized = egui::ViewportInfo {
+            minimized: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(frame_of(&minimized, content), None);
+        let fullscreen = egui::ViewportInfo {
+            fullscreen: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(frame_of(&fullscreen, content), None);
     }
 
     #[test]
