@@ -155,6 +155,9 @@ pub struct DocState {
     pub anchor: Option<ViewAnchor>,
     /// How the reader turns pages.
     pub transforms: PageTransforms,
+    /// Where the document's window was; absent from entries written before
+    /// frames moved into the state.
+    pub frame: Option<Frame>,
 }
 
 /// `noido` under the `XDG_STATE_HOME` value if it is an absolute path;
@@ -240,6 +243,20 @@ impl Store {
                 )
             }
         }
+    }
+
+    /// The size of the most recently written frame that has one, with no
+    /// place: a document with no frame of its own opens as big as the last.
+    pub fn last_frame(&self) -> Option<Frame> {
+        let mut entries = self.files_with(STATE_SUFFIX);
+        entries.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
+        entries.into_iter().find_map(|(hex, _)| {
+            let entry = read_entry(&self.docs.join(format!("{hex}{STATE_SUFFIX}")))?;
+            let frame = entry.frame?;
+            frame
+                .has_size()
+                .then_some(Frame::sized(frame.width, frame.height))
+        })
     }
 
     /// Writes the document's state; the file is replaced atomically, once
@@ -678,6 +695,9 @@ struct Entry {
     // Absent from files written before the pagelet was remembered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pagelet: Option<StoredPagelet>,
+    // Absent from entries written before the frame moved here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frame: Option<Frame>,
     // Absent from files written before pages could be turned. Written
     // last: an array of tables ends the file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1016,6 +1036,7 @@ impl Entry {
                 width: pagelet.width,
                 page: pagelet.page.as_ref().map(StoredPin::new),
             }),
+            frame: doc.frame,
             pages: doc
                 .transforms
                 .iter()
@@ -1079,6 +1100,7 @@ impl Entry {
                 transforms.set_scale_to_fit(self.scale_to_fit);
                 transforms
             },
+            frame: self.frame.filter(Frame::has_size),
         }
     }
 }
