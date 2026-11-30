@@ -197,6 +197,51 @@ fn a_frame_without_a_size_is_dropped_on_load() {
 }
 
 #[test]
+fn an_entry_with_a_damaged_frame_still_loads() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let saved = DocState {
+        frame: Some(Frame::sized(700.0, 800.0)),
+        ..state(3)
+    };
+    store.save(&slot(&store, &key), &saved).unwrap();
+    let file = docs(&dir).join(format!("{}.toml", key.hex()));
+    let text = fs::read_to_string(&file).unwrap();
+    let text = text
+        .lines()
+        .filter(|line| !line.starts_with("width = "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&file, text).unwrap();
+    assert_eq!(loaded(&store, &key), Some(state(3)));
+}
+
+#[test]
+fn a_frame_precedes_the_pages_table() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let saved = DocState {
+        frame: Some(Frame::sized(700.0, 800.0)),
+        transforms: PageTransforms::from_records([(
+            0,
+            PageTransform {
+                rotation: Rotation::R90,
+                ..PageTransform::default()
+            },
+        )]),
+        ..state(3)
+    };
+    store.save(&slot(&store, &key), &saved).unwrap();
+    let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
+    let frame = text.find("[frame]").unwrap();
+    let pages = text.find("[[pages]]").unwrap();
+    assert!(frame < pages, "{text}");
+    assert_eq!(loaded(&store, &key), Some(saved));
+}
+
+#[test]
 fn an_entry_from_before_frames_still_loads() {
     let dir = TempDir::new().unwrap();
     let store = Store::at(dir.path());
@@ -413,14 +458,16 @@ fn prune_removes_the_old_window_and_frame_files() {
     store.save(&slot(&store, &key), &state(1)).unwrap();
     let window = docs(&dir).join(format!("{}.window.ron", key.hex()));
     let frame = docs(&dir).join(format!("{}.frame.toml", key.hex()));
+    let entry = docs(&dir).join(format!("{}.toml", key.hex()));
     for path in [&window, &frame] {
         fs::write(path, "old").unwrap();
         set_age(path, 2 * 60 * 60);
     }
+    set_age(&entry, 2 * 60 * 60);
     store.prune(10);
     assert!(!window.exists(), "left the old window file");
     assert!(!frame.exists(), "left the old frame file");
-    assert!(docs(&dir).join(format!("{}.toml", key.hex())).exists());
+    assert!(entry.exists(), "took the entry");
 }
 
 #[test]

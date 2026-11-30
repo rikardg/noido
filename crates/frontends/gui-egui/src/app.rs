@@ -990,8 +990,10 @@ impl NoidoApp {
     }
 
     /// Remembers the window's frame; a maximized one keeps the size and
-    /// place it had before, so un-maximizing returns to them, and a frame
-    /// with no place never replaces one that has a place.
+    /// place it had before, so un-maximizing returns to them. A frame with
+    /// no place keeps the place the window had, but takes the new size and
+    /// maximized state, so a platform that never reports a position still
+    /// records a resize or an un-maximize.
     pub(crate) fn capture_frame(&mut self, frame: Frame) {
         if frame.maximized
             && let Some(last) = &mut self.frame
@@ -999,7 +1001,15 @@ impl NoidoApp {
             last.maximized = true;
             return;
         }
-        if !frame.has_position() && self.frame.is_some_and(|last| last.has_position()) {
+        if !frame.has_position()
+            && let Some(last) = &mut self.frame
+            && last.has_position()
+        {
+            *last = Frame {
+                x: last.x,
+                y: last.y,
+                ..frame
+            };
             return;
         }
         self.frame = Some(frame);
@@ -4223,6 +4233,8 @@ pub(crate) mod tests {
         ctx: egui::Context,
         app: NoidoApp,
         size: Vec2,
+        /// Where the window is, in points.
+        position: egui::Pos2,
         time: f64,
         /// What the last frame painted.
         shapes: Vec<egui::epaint::ClippedShape>,
@@ -4341,6 +4353,7 @@ pub(crate) mod tests {
                 app: setup(NoidoApp::new(renderer, info).with_transforms(transforms))
                     .with_watcher(watcher),
                 size: vec2(900.0, 1000.0),
+                position: pos2(0.0, 0.0),
                 time: 0.0,
                 shapes: vec![],
                 commands: vec![],
@@ -4384,7 +4397,12 @@ pub(crate) mod tests {
                     self.sent_modifiers = self.modifiers;
                     events.insert(0, Event::ModifiersChanged(self.modifiers));
                 }
-                let rect = Rect::from_min_size(pos2(0.0, 0.0), self.size);
+                let size = if self.maximized {
+                    self.monitor.unwrap_or(self.size)
+                } else {
+                    self.size
+                };
+                let rect = Rect::from_min_size(self.position, size);
                 let mut viewports = egui::ViewportIdMap::default();
                 viewports.insert(
                     egui::ViewportId::ROOT,
@@ -7184,6 +7202,20 @@ pub(crate) mod tests {
         assert!(store.load(test_key()).1.unwrap().frame.is_some());
     }
 
+    #[test]
+    fn a_move_after_a_save_is_the_frame_that_is_written() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let mut h =
+            Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
+        h.frames(150, vec![]);
+        h.position = pos2(50.0, 60.0);
+        h.frames(1, vec![]);
+        h.app.save_now();
+        let frame = store.load(test_key()).1.unwrap().frame.unwrap();
+        assert_eq!((frame.x, frame.y), (Some(50.0), Some(60.0)));
+    }
+
     // The two maximized tests are off macOS: `LIVE_MAXIMIZED` is false
     // there, so the app neither reads nor restores the flag.
     #[test]
@@ -7194,6 +7226,7 @@ pub(crate) mod tests {
         let mut h =
             Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
         let normal = h.app.window_frame().unwrap();
+        h.monitor = Some(vec2(1600.0, 1200.0));
         h.maximized = true;
         h.frames(1, vec![]);
         assert_eq!(
@@ -7249,8 +7282,43 @@ pub(crate) mod tests {
         h.app.capture_frame(Frame::sized(700.0, 800.0));
         assert_eq!(
             h.app.window_frame(),
-            Some(placed),
-            "a placeless pass erased the window's place"
+            Some(Frame {
+                width: 700.0,
+                height: 800.0,
+                ..placed
+            }),
+            "the place was lost or the size not taken"
+        );
+    }
+
+    #[test]
+    fn a_placeless_pass_can_unmaximize() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = Harness::build(|app| {
+            app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), None)
+        });
+        let placed = Frame {
+            x: Some(40.0),
+            y: Some(60.0),
+            width: 700.0,
+            height: 800.0,
+            maximized: false,
+        };
+        h.app.capture_frame(placed);
+        h.app.capture_frame(Frame {
+            maximized: true,
+            ..placed
+        });
+        h.app.capture_frame(Frame::sized(710.0, 810.0));
+        assert_eq!(
+            h.app.window_frame(),
+            Some(Frame {
+                x: Some(40.0),
+                y: Some(60.0),
+                width: 710.0,
+                height: 810.0,
+                maximized: false,
+            })
         );
     }
 
