@@ -446,6 +446,63 @@ fn prune_keeps_a_temp_a_save_is_using() {
 }
 
 #[test]
+fn prune_drops_an_entry_it_cannot_read() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let newer = DocKey::new(b"newer", Path::new("/papers/newer.pdf"));
+    store.save(&slot(&store, &newer), &state(1)).unwrap();
+    let broken = docs(&dir).join(format!("{}.toml", "a".repeat(64)));
+    fs::write(&broken, "not toml {{").unwrap();
+    set_age(&broken, 100);
+    store.prune(1);
+    assert!(!broken.exists(), "kept an entry it could not read");
+    assert!(
+        loaded(&store, &newer).is_some(),
+        "dropped the readable entry"
+    );
+}
+
+#[test]
+fn prune_keeps_an_old_entry_with_highlights() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let annotated = DocKey::new(b"annotated", Path::new("/papers/annotated.pdf"));
+    let plain = DocKey::new(b"plain", Path::new("/papers/plain.pdf"));
+    let newer = DocKey::new(b"newer", Path::new("/papers/newer.pdf"));
+    let saved = DocState {
+        highlights: vec![highlight((1, 3), (1, 9), HighlightColour::Yellow)],
+        ..state(4)
+    };
+    store.save(&slot(&store, &annotated), &saved).unwrap();
+    store.save(&slot(&store, &plain), &state(2)).unwrap();
+    store.save(&slot(&store, &newer), &state(3)).unwrap();
+    set_age(&docs(&dir).join(format!("{}.toml", annotated.hex())), 300);
+    set_age(&docs(&dir).join(format!("{}.toml", plain.hex())), 200);
+    store.prune(1);
+    assert_eq!(loaded(&store, &annotated), Some(saved));
+    assert_eq!(loaded(&store, &plain), None, "kept an unannotated entry");
+    assert!(loaded(&store, &newer).is_some(), "dropped the newest entry");
+}
+
+#[test]
+fn prune_keeps_an_old_entry_with_pins() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let annotated = DocKey::new(b"annotated", Path::new("/papers/annotated.pdf"));
+    let newer = DocKey::new(b"newer", Path::new("/papers/newer.pdf"));
+    let saved = DocState {
+        pins: Pins::from_sorted([2, 7]),
+        ..state(4)
+    };
+    store.save(&slot(&store, &annotated), &saved).unwrap();
+    store.save(&slot(&store, &newer), &state(3)).unwrap();
+    set_age(&docs(&dir).join(format!("{}.toml", annotated.hex())), 300);
+    store.prune(1);
+    assert_eq!(loaded(&store, &annotated), Some(saved));
+    assert!(loaded(&store, &newer).is_some(), "dropped the newest entry");
+}
+
+#[test]
 fn prune_removes_the_old_window_and_frame_files() {
     let dir = TempDir::new().unwrap();
     let store = Store::at(dir.path());

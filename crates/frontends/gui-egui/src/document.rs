@@ -18,7 +18,8 @@ use crate::info;
 use crate::load::load_document;
 use crate::watch::{self, Watcher};
 
-/// Documents whose state is kept; older ones are forgotten.
+/// Documents whose state is kept; older ones are forgotten unless they
+/// hold highlights or pins.
 const REMEMBERED_DOCUMENTS: usize = 1000;
 
 /// The engine for a file: hayro for a PDF, the typesetter for an EPUB, the
