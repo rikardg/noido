@@ -134,7 +134,7 @@ pub fn open(
 ) -> Result<Opened, String> {
     let bytes = load_document(path)?;
     let key = crate::load::doc_key(&bytes, path);
-    // Read before the window file is asked for: the entry names it.
+    // Read before the app is built: `with_persistence` takes the state.
     let session = shared.store.as_ref().map(|store| {
         let (slot, restored) = store.load(key.clone());
         (store.clone(), slot, restored)
