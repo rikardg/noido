@@ -982,7 +982,6 @@ impl NoidoApp {
         self.recent = persistence.store.load_recent();
     }
 
-    /// The store and slot the document's state is kept in, if it is kept.
     /// The frame the window opens at: the saved one, or the last window's
     /// size.
     pub(crate) fn window_frame(&self) -> Option<Frame> {
@@ -3334,7 +3333,7 @@ impl eframe::App for NoidoApp {
         self.save_now();
     }
 
-    /// The window file holds only the window; egui's own memory isn't wanted.
+    /// egui's own memory isn't wanted.
     fn persist_egui_memory(&self) -> bool {
         false
     }

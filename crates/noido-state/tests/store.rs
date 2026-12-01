@@ -249,13 +249,8 @@ fn an_entry_from_before_frames_still_loads() {
     store.save(&slot(&store, &key), &state(3)).unwrap();
     let file = docs(&dir).join(format!("{}.toml", key.hex()));
     let text = fs::read_to_string(&file).unwrap();
-    // The writer names the window today; once it no longer does, add the
-    // line an old entry carries. Either way there is exactly one.
-    let legacy = format!("window = \"{}\"", "a".repeat(64));
-    let text = match text.lines().find(|line| line.starts_with("window = ")) {
-        Some(line) => text.replace(line, &legacy),
-        None => format!("{text}\n{legacy}\n"),
-    };
+    // An old entry carried the name of its window file; serde ignores it.
+    let text = format!("{text}\nwindow = \"{}\"\n", "a".repeat(64));
     fs::write(&file, text).unwrap();
     assert_eq!(loaded(&store, &key), Some(state(3)));
 }

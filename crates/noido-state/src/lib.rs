@@ -455,7 +455,8 @@ fn is_legacy_window(name: &str) -> bool {
 }
 
 /// Whether a file name is a save's temp file: `<name>.tmp-<pid>` for an
-/// entry or a list, `<name>.frame-tmp-<pid>` for a frame.
+/// entry or a list, and `<name>.frame-tmp-<pid>` for a frame file an older
+/// noido wrote.
 fn is_temp(name: &str) -> bool {
     let Some((stem, pid)) = name.rsplit_once('-') else {
         return false;
