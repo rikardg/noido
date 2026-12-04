@@ -372,7 +372,7 @@ impl SidebarView {
                 Ok(image) => {
                     self.tracker.mark_ready(rendered.page, rendered.scale);
                     let name = format!("sidebar-{}", rendered.page);
-                    let image = PageImage::load(ctx, name, &image);
+                    let image = PageImage::load(ctx, name, image);
                     // A margin page's render is there before it shows.
                     let drawn = self.visible.contains(&rendered.page)
                         || self.visible_pins.contains(&rendered.page);

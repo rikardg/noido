@@ -588,7 +588,7 @@ impl NoidoApp {
                 Ok(image) if keep.contains(&thumbnail.page) => {
                     let name = format!("thumbnail-{}", thumbnail.page);
                     let image = crate::image::soften(&image);
-                    let texture = PageImage::load(ctx, name, &image);
+                    let texture = PageImage::load(ctx, name, noido_render::color_image(image));
                     thumbnails.textures.insert(thumbnail.page, texture);
                 }
                 Ok(_) => {}
@@ -1998,7 +1998,7 @@ impl NoidoApp {
             match rendered.result {
                 Ok(image) => {
                     let name = format!("page-{}", rendered.page);
-                    let texture = PageImage::load(ctx, name, &image);
+                    let texture = PageImage::load(ctx, name, image);
                     // The first render over the thumbnail fades in; one
                     // over an older render (a zoom), or with no thumbnail
                     // to fade from, shows at once.
@@ -8795,7 +8795,7 @@ pub(crate) mod tests {
 
     fn blank_texture(ctx: &egui::Context, name: &str) -> PageImage {
         let image = Rgba8Image::from_premultiplied(1, 1, vec![255; 4]).unwrap();
-        PageImage::load(ctx, name.into(), &image)
+        PageImage::load(ctx, name.into(), noido_render::color_image(image))
     }
 
     #[test]

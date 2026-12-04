@@ -12,6 +12,7 @@ publish.workspace = true
 noido-engine.workspace = true
 noido-core.workspace = true
 noido-text.workspace = true
+epaint.workspace = true
 
 [dev-dependencies]
 engine-hayro.workspace = true

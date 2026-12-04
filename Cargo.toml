@@ -56,6 +56,9 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
 fast_image_resize = "6.1"
 eframe = "0.37"
+# The paint crate eframe's egui is built on: the render threads hand the
+# window its textures in the form it uploads.
+epaint = { version = "0.37", default-features = false }
 # The one eframe 0.37 uses: on macOS noido builds the event loop itself.
 winit = { version = "0.30", default-features = false }
 native-theme = { version = "0.7", default-features = false, features = ["native", "watch", "system-fonts"] }
