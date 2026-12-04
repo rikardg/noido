@@ -98,6 +98,76 @@ fn renders_requested_page_and_wakes() {
     }
 }
 
+/// An engine whose renders are a known pattern, to check what arrives.
+struct PatternEngine;
+
+struct PatternDocument;
+
+impl PdfEngine for PatternEngine {
+    fn open(&self, _bytes: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
+        Ok(Box::new(PatternDocument))
+    }
+}
+
+impl Document for PatternDocument {
+    fn page_count(&self) -> usize {
+        1
+    }
+
+    fn page_size(&self, _page: usize) -> Result<Size, EngineError> {
+        Ok(Size {
+            width: 2.0,
+            height: 2.0,
+        })
+    }
+
+    fn render_tile(
+        &self,
+        _page: usize,
+        _scale: f32,
+        tile: PixelRect,
+    ) -> Result<Rgba8Image, EngineError> {
+        let pixels = vec![
+            255, 0, 0, 255, // opaque red
+            128, 0, 0, 128, // half red
+            0, 0, 0, 0, // nothing
+            10, 20, 30, 40, // every channel different
+        ];
+        Ok(Rgba8Image::from_premultiplied(tile.width, tile.height, pixels).unwrap())
+    }
+}
+
+/// The window uploads a page's render as it arrives: the pixels are turned
+/// into what a texture takes on the render thread, not on the thread that
+/// draws (#43). The type is the proof: the conversion has to have happened
+/// before the page crossed the channel.
+#[test]
+fn a_page_arrives_as_the_texture_the_window_uploads() {
+    let (renderer, _) = Renderer::start(
+        Arc::new(PatternEngine),
+        PdfBytes::default(),
+        noido_render::Transforms::default(),
+        no_waker(),
+    )
+    .unwrap();
+    renderer.request(RenderRequest {
+        page: 0,
+        scale: 1.0,
+    });
+    let image: epaint::ColorImage = recv(&renderer).result.expect("the page rendered");
+    assert_eq!(image.size, [2, 2]);
+    let pixels: Vec<[u8; 4]> = image.pixels.iter().map(|p| p.to_array()).collect();
+    assert_eq!(
+        pixels,
+        vec![
+            [255, 0, 0, 255],
+            [128, 0, 0, 128],
+            [0, 0, 0, 0],
+            [10, 20, 30, 40],
+        ]
+    );
+}
+
 #[test]
 fn out_of_range_page_reports_error() {
     let (renderer, _) = Renderer::start(
@@ -774,16 +844,9 @@ fn renders_to_whole_pixels_without_a_light_edge() {
     let image = recv(&renderer).result.unwrap();
     assert_eq!((image.width(), image.height()), (838, 1085));
     let (right, bottom) = (image.width() - 1, image.height() - 1);
-    assert!(
-        image.pixel(right, 500)[0] < 8,
-        "{:?}",
-        image.pixel(right, 500)
-    );
-    assert!(
-        image.pixel(400, bottom)[0] < 8,
-        "{:?}",
-        image.pixel(400, bottom)
-    );
+    let at = |x, y| image[(x, y)].to_array();
+    assert!(at(right, 500)[0] < 8, "{:?}", at(right, 500));
+    assert!(at(400, bottom)[0] < 8, "{:?}", at(400, bottom));
 }
 
 #[test]

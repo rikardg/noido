@@ -14,12 +14,11 @@ pub(crate) struct PageImage {
 }
 
 impl PageImage {
-    /// Uploads `image`, a render of a whole page.
-    pub(crate) fn load(ctx: &egui::Context, name: String, image: &Rgba8Image) -> Self {
-        let pixels = [image.width() as usize, image.height() as usize];
-        let color_image = ColorImage::from_rgba_premultiplied(pixels, image.pixels());
+    /// Uploads `image`, a render of a page or a thumbnail, in the form a
+    /// texture takes: the pixels are moved into the texture, not converted.
+    pub(crate) fn load(ctx: &egui::Context, name: String, image: ColorImage) -> Self {
         Self {
-            texture: ctx.load_texture(name, color_image, TextureOptions::LINEAR),
+            texture: ctx.load_texture(name, image, TextureOptions::LINEAR),
         }
     }
 }

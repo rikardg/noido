@@ -2,7 +2,8 @@
 //! the document, owns it, and renders pages on request. A second thread
 //! renders thumbnails on its own copy, a third extracts and searches text,
 //! a fourth reads links, and a short-lived one reads the document's
-//! properties.
+//! properties. A page comes back in the form a texture takes it
+//! ([`color_image`]), so the thread that draws only uploads it.
 
 mod links;
 mod properties;
@@ -21,6 +22,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use epaint::ColorImage;
 use noido_core::{Keep, PageTransform};
 use noido_engine::{Document, EngineError, PdfBytes, PdfEngine, Rgba8Image, Size};
 
@@ -87,7 +89,9 @@ pub struct RenderedPage {
     pub scale: f32,
     /// The page's transform when it was rendered.
     pub transform: PageTransform,
-    pub result: Result<Rgba8Image, EngineError>,
+    /// The page as the texture the window uploads, made on the render
+    /// thread by [`color_image`].
+    pub result: Result<ColorImage, EngineError>,
 }
 
 #[derive(Clone, Debug)]
@@ -310,6 +314,18 @@ pub(crate) fn render_pixels(size: Size, scale: f32) -> (u32, u32) {
     (pixels(size.width), pixels(size.height))
 }
 
+/// `image` in the form a texture takes: premultiplied RGBA, one pixel a
+/// colour. The render thread makes full pages with it, so the window only
+/// uploads them: the pass costs a few frames on a large page at high zoom,
+/// and on macOS every window shares the thread it would otherwise stall
+/// (#43). A thumbnail is small enough for the window to convert itself.
+pub fn color_image(image: Rgba8Image) -> ColorImage {
+    ColorImage::from_rgba_premultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.pixels(),
+    )
+}
+
 fn run(
     document: &Transformed,
     jobs: &Receiver<RenderRequest>,
@@ -355,9 +371,13 @@ fn run(
         // them still did the work it was asked to do.
         let requested = size.as_ref().ok().map(|size| render_pixels(*size, scale));
         let timed = std::time::Instant::now();
-        let result = caught(|| render_whole(document, page, size?, scale));
+        let rendered = caught(|| render_whole(document, page, size?, scale));
+        // Read before the pixels become a texture: making the texture is not
+        // what the page costs to render, and the budget of kept pages is
+        // decided by that cost.
+        let elapsed = timed.elapsed();
         // A failure says nothing about what a page costs to make.
-        if result.is_ok()
+        if rendered.is_ok()
             && let Some((width, height)) = requested
         {
             let megapixels = width as f32 * height as f32 / 1e6;
@@ -366,9 +386,10 @@ fn run(
                 if costs.len() == COST_SAMPLES {
                     costs.remove(0);
                 }
-                costs.push(timed.elapsed().as_secs_f32() * 1000.0 / megapixels);
+                costs.push(elapsed.as_secs_f32() * 1000.0 / megapixels);
             }
         }
+        let result = rendered.map(color_image);
         if results
             .send(RenderedPage {
                 page,
