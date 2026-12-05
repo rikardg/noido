@@ -12,7 +12,7 @@ use tiny_skia::{
     FillRule, Paint, Path, PathBuilder, Pixmap, PixmapPaint, PixmapRef, Rect, Transform,
 };
 
-use crate::book::Book;
+use crate::book::{ASCENT, Book, DESCENT};
 use crate::fonts::{FaceId, fonts};
 use crate::house::LEFT;
 use crate::images::ImageId;
@@ -111,6 +111,26 @@ impl PageInk {
                 em,
             });
         }
+    }
+
+    /// Whether nothing painted on the page reaches between `top` and
+    /// `bottom`.
+    pub(crate) fn free_between(&self, top: f32, bottom: f32) -> bool {
+        let overlaps = |a: f32, b: f32| a < bottom && b > top;
+        !self.images.iter().any(|i| overlaps(i.y, i.y + i.height))
+            && !self
+                .glyphs
+                .iter()
+                .any(|g| overlaps(g.y - ASCENT * g.size, g.y + DESCENT * g.size))
+            && !self.bars.iter().any(|b| {
+                let y = match b.kind {
+                    Decoration::Underline => b.y + UNDERLINE * b.em,
+                    Decoration::Strike => b.y - STRIKE * b.em,
+                };
+                // The painted stroke is a hairline thick at least, half
+                // of it either side of its centre.
+                y - HAIRLINE < bottom && y + HAIRLINE > top
+            })
     }
 }
 
@@ -316,8 +336,13 @@ impl Book {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::house::{LEFT, MEASURE, PAPER, TOP};
+    use crate::folio;
+    use crate::house::{FOLIO_BOTTOM, LEADING, LEFT, LINES, MEASURE, PAPER, TOP};
+    use crate::lines::Shaper;
     use crate::typeset;
+    use crate::typeset_epub;
+    use noido_engine::PdfBytes;
+    use noido_text::PageText;
 
     const TEXT: &str = "Some words to set on a page, long enough to run over \
         several lines of the measure, so that there is ink to find. Some \
@@ -325,13 +350,7 @@ mod tests {
         the measure, so that there is ink to find.\n";
 
     fn whole(book: &Book, scale: f32) -> Rgba8Image {
-        let rect = PixelRect {
-            x: 0,
-            y: 0,
-            width: (PAPER.width * scale).ceil() as u32,
-            height: (PAPER.height * scale).ceil() as u32,
-        };
-        book.render_tile(0, scale, rect).unwrap()
+        page_image(book, 0, scale)
     }
 
     fn is_white(px: &[u8]) -> bool {
@@ -339,9 +358,9 @@ mod tests {
     }
 
     #[test]
-    fn a_page_has_ink_inside_the_text_block_only() {
+    fn a_page_has_ink_in_the_text_block_and_its_number_below_it() {
         let image = whole(&typeset(TEXT), 1.0);
-        let (mut inside, mut outside) = (0, 0);
+        let (mut inside, mut number, mut outside) = (0, 0, 0);
         for (i, px) in image.pixels().chunks(4).enumerate() {
             let (x, y) = (
                 (i as u32 % image.width()) as f32,
@@ -354,11 +373,14 @@ mod tests {
                 && (TOP..TOP + 434.0).contains(&y);
             if in_block {
                 inside += 1;
+            } else if (505.0..=535.0).contains(&y) {
+                number += 1;
             } else {
                 outside += 1;
             }
         }
         assert!(inside > 100, "ink inside: {inside}");
+        assert!(number > 10, "the number's ink: {number}");
         assert_eq!(outside, 0);
     }
 
@@ -742,5 +764,230 @@ mod tests {
     fn a_book_is_shareable_between_threads() {
         fn needs<T: Send + Sync>() {}
         needs::<Book>();
+    }
+
+    /// The bottom of the text block: below it is the page's margin.
+    fn text_block_bottom() -> f32 {
+        TOP + LINES as f32 * LEADING
+    }
+
+    /// Page `page` of `book`, whole, at `scale`.
+    fn page_image(book: &Book, page: usize, scale: f32) -> Rgba8Image {
+        let rect = PixelRect {
+            x: 0,
+            y: 0,
+            width: (PAPER.width * scale).ceil() as u32,
+            height: (PAPER.height * scale).ceil() as u32,
+        };
+        book.render_tile(page, scale, rect).unwrap()
+    }
+
+    /// A book of 40 one-line paragraphs: two pages.
+    fn two_pages() -> Book {
+        typeset(&"A paragraph.\n\n".repeat(40))
+    }
+
+    /// A book of 310 one-line paragraphs: ten pages, 31 lines each.
+    fn ten_pages() -> Book {
+        typeset(&"A paragraph.\n\n".repeat(10 * LINES))
+    }
+
+    /// The glyphs in a page's margin, as (id, x, baseline).
+    fn margin_glyphs(book: &Book, page: usize) -> Vec<(u16, f32, f32)> {
+        book.ink[page]
+            .glyphs
+            .iter()
+            .filter(|g| g.y > text_block_bottom())
+            .map(|g| (g.id, g.x, g.y))
+            .collect()
+    }
+
+    /// What the number `number` should look like in the margin.
+    fn set_number(number: usize, shaper: &mut Shaper) -> Vec<(u16, f32, f32)> {
+        let (set, top) = folio::line(number, shaper);
+        set.glyphs
+            .iter()
+            .map(|g| (g.id, LEFT + g.x, top + set.ascent))
+            .collect()
+    }
+
+    #[test]
+    fn each_page_carries_its_number_in_the_margin() {
+        let book = two_pages();
+        assert_eq!(book.page_count(), 2);
+        let mut shaper = Shaper::new();
+        for page in 0..book.page_count() {
+            assert_eq!(
+                margin_glyphs(&book, page),
+                set_number(page + 1, &mut shaper),
+                "page {page}"
+            );
+            let text = PageText::new(book.glyphs(page)).text().to_string();
+            assert!(
+                !text.chars().any(|c| c.is_ascii_digit()),
+                "page {page} shows its number in its text layer: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_number_is_centered_at_the_foot() {
+        let book = ten_pages();
+        assert_eq!(book.page_count(), 10);
+        // Page 0's "1" and page 9's "10": one digit and two.
+        for page in [0, 9] {
+            let image = page_image(&book, page, 1.0);
+            let (mut left, mut right) = (u32::MAX, 0);
+            for (i, px) in image.pixels().chunks(4).enumerate() {
+                let (x, y) = (i as u32 % image.width(), i as u32 / image.width());
+                if (y as f32) < text_block_bottom() || is_white(px) {
+                    continue;
+                }
+                left = left.min(x);
+                right = right.max(x);
+            }
+            assert!(right > left, "page {page}'s number has ink");
+            let centre = (left + right) as f32 / 2.0;
+            assert!(
+                (centre - PAPER.width / 2.0).abs() < 1.0,
+                "page {page}: the number's centre {centre} is not the paper's"
+            );
+        }
+    }
+
+    #[test]
+    fn a_band_is_free_of_ink_only_when_nothing_painted_reaches_it() {
+        let mut ink = PageInk::default();
+        assert!(ink.free_between(510.0, 530.0));
+        ink.images.push(ImageInk {
+            id: ImageId::test(0),
+            x: 0.0,
+            y: 500.0,
+            width: 300.0,
+            height: 30.0,
+        });
+        assert!(!ink.free_between(510.0, 530.0), "an image in the band");
+        assert!(ink.free_between(532.0, 550.0), "below the image");
+
+        let mut ink = PageInk::default();
+        ink.glyphs.push(Ink {
+            face: FaceId(0),
+            id: 1,
+            size: 9.0,
+            x: 0.0,
+            y: 530.0,
+        });
+        assert!(!ink.free_between(510.0, 530.0), "a glyph's box reaches it");
+        assert!(ink.free_between(400.0, 450.0));
+
+        // A decoration: its stroke reaches the band though its centre
+        // does not.
+        let mut ink = PageInk::default();
+        ink.glyphs.push(Ink {
+            face: FaceId(0),
+            id: 1,
+            size: 9.0,
+            x: 0.0,
+            y: 500.0,
+        });
+        ink.bars.push(Bar {
+            kind: Decoration::Underline,
+            x0: 0.0,
+            x1: 10.0,
+            // 0.1 em under this baseline, at 11 pt: 528.2.
+            y: 527.1,
+            em: 11.0,
+        });
+        assert!(
+            !ink.free_between(517.0, 528.0),
+            "the stroke reaches the band"
+        );
+        assert!(ink.free_between(529.0, 540.0), "below the stroke");
+    }
+
+    #[test]
+    fn a_page_with_ink_in_the_folio_band_gets_no_number() {
+        let mut taken = PageInk::default();
+        taken.images.push(ImageInk {
+            id: ImageId::test(0),
+            x: 0.0,
+            y: 500.0,
+            width: 300.0,
+            height: 40.0,
+        });
+        folio::add(&mut taken, 1, &mut Shaper::new());
+        assert!(taken.glyphs.is_empty(), "the image keeps the number out");
+
+        let mut free = PageInk::default();
+        free.images.push(ImageInk {
+            id: ImageId::test(0),
+            x: 0.0,
+            y: 100.0,
+            width: 300.0,
+            height: 40.0,
+        });
+        folio::add(&mut free, 1, &mut Shaper::new());
+        assert_eq!(free.glyphs.len(), 1, "a clear margin gets its number");
+    }
+
+    /// An EPUB whose one spine item is a cover image of `size` pixels.
+    fn cover_book(size: (u32, u32)) -> Book {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+        let container = r#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="p.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+        let opf = r#"<package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>t</dc:title></metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/><item id="i" href="c.png" media-type="image/png" properties="cover-image"/></manifest><spine><itemref idref="c"/></spine><guide><reference type="cover" href="c.xhtml"/></guide></package>"#;
+        let page = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><div><img src="c.png" alt="Cover"/></div></body></html>"#;
+        let mut png = Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(size.0, size.1, image::Rgb([200, 0, 0]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in [
+            ("META-INF/container.xml", container.as_bytes()),
+            ("p.opf", opf.as_bytes()),
+            ("c.xhtml", page.as_bytes()),
+            ("c.png", png.get_ref().as_slice()),
+        ] {
+            w.start_file(name, SimpleFileOptions::default()).unwrap();
+            w.write_all(data).unwrap();
+        }
+        let bytes = w.finish().unwrap().into_inner();
+        let epub = noido_epub::open(&bytes, 8 << 20).unwrap();
+        typeset_epub(&epub, PdfBytes::from(bytes))
+    }
+
+    #[test]
+    fn a_cover_that_stops_above_the_margin_gets_its_number() {
+        // 30 x 10 px: wide, so it keeps the paper's width and leaves the
+        // margin under it empty.
+        let book = cover_book((30, 10));
+        let baselines: Vec<f32> = book.ink[0].glyphs.iter().map(|g| g.y).collect();
+        assert_eq!(
+            baselines,
+            [PAPER.height - FOLIO_BOTTOM],
+            "the empty margin gets the number"
+        );
+    }
+
+    #[test]
+    fn a_cover_that_reaches_the_margin_gets_no_number() {
+        let path = format!("{}/../../fixtures/book.epub", env!("CARGO_MANIFEST_DIR"));
+        let bytes = std::fs::read(path).unwrap();
+        let epub = noido_epub::open(&bytes, 8 << 20).unwrap();
+        let book = typeset_epub(&epub, PdfBytes::from(bytes));
+        assert!(
+            book.ink[0].glyphs.is_empty(),
+            "the cover's image leaves no room for a number"
+        );
+        // The cover counts as page 1 though it prints nothing: the first
+        // text page reads 2, the next 3.
+        let mut shaper = Shaper::new();
+        for (page, number) in [(1, 2), (2, 3)] {
+            assert_eq!(
+                margin_glyphs(&book, page),
+                set_number(number, &mut shaper),
+                "page {page}"
+            );
+        }
     }
 }

@@ -12,6 +12,7 @@ use noido_text::{PageText, on_page};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::draw::{Outlines, PageInk};
+use crate::folio;
 use crate::fonts::FaceId;
 use crate::house::{LEADING, LEFT, LINES, MEASURE, PAPER, TOP};
 use crate::images::{ImageId, Images, fit, natural};
@@ -23,8 +24,8 @@ use crate::runs::runs;
 
 /// Where a glyph's box reaches above and below its baseline, in ems: the
 /// PDF engine's.
-const ASCENT: f32 = 0.8;
-const DESCENT: f32 = 0.2;
+pub(crate) const ASCENT: f32 = 0.8;
+pub(crate) const DESCENT: f32 = 0.2;
 
 /// A typeset file: the glyphs of each page, and the map from their
 /// characters to the source.
@@ -170,7 +171,7 @@ fn sized(images: &mut Images, path: &str) -> Option<(ImageId, (f32, f32))> {
 }
 
 /// A paragraph drawn without source.
-fn drawn(role: Role, string: &str) -> Para {
+pub(crate) fn drawn(role: Role, string: &str) -> Para {
     Para {
         role,
         text: Text {
@@ -390,6 +391,10 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
         }
         out.push(SetPart { paras, set, placed });
     }
+    for (page, ink) in ink.iter_mut().enumerate() {
+        // Counted from the book's first page, as the window counts them.
+        folio::add(ink, page + 1, &mut shaper);
+    }
     SetBook {
         pages: glyph_pages,
         map: LocationMap::from_placed(map_pages),
@@ -606,6 +611,8 @@ fn flow(para: &Para, lines: &[SetLine], tie: Tie) -> Flow {
             keep: true,
             new_page: para.new_page,
         },
+        // A page's number is painted into the margin, never paginated.
+        Role::Folio => unreachable!("a folio is not part of a part"),
     }
 }
 
