@@ -3721,12 +3721,18 @@ impl NoidoApp {
             .persistence
             .as_ref()
             .map(|persistence| persistence.store.state_path(&persistence.slot));
+        // The layout's own pages, rather than a copy of them per frame: a
+        // long document's sizes are tens of kilobytes a frame.
         let layout = self.view.layout();
-        let sizes: Vec<noido_engine::Size> = (0..layout.page_count())
-            .filter_map(|page| layout.page_size(page))
-            .collect();
         let counts = self.search_state.counts();
-        match info::show(page, ctx, source, &sizes, settings.as_deref(), counts) {
+        match info::show(
+            page,
+            ctx,
+            source,
+            layout.page_sizes(),
+            settings.as_deref(),
+            counts,
+        ) {
             None => {}
             Some(info::Asked::Close) => self.info_page = None,
             Some(info::Asked::CopyPath) => {
@@ -8622,6 +8628,41 @@ pub(crate) mod tests {
         assert!(
             h.text_rect(&settings_file(dir.path())).is_none(),
             "the old name is still drawn"
+        );
+    }
+
+    /// The info page shows the pages the layout has now, not a copy taken
+    /// when it opened: a version with other pages reaches its rows, and so
+    /// does a page turned under the open dialog.
+    #[test]
+    fn the_info_page_shows_the_pages_the_layout_has_now() {
+        let mut h = with_info_source(b"Info Title");
+        show_info(&mut h);
+        assert!(
+            h.text_rect("216 × 279 mm (612 × 792 pt)").is_some(),
+            "the page size is not the document's"
+        );
+        let a4 = Size {
+            width: 595.0,
+            height: 842.0,
+        };
+        h.reload(Arc::new(SizedEngine(1000, a4)), test_key());
+        assert!(h.app.info_page.is_some(), "the info page closed on reload");
+        h.until(|h| h.text_rect("1 000").is_some());
+        assert!(h.text_rect("1 000").is_some(), "the page count is stale");
+        assert!(
+            h.text_rect("210 × 297 mm (595 × 842 pt)").is_some(),
+            "the page size is stale"
+        );
+        // A view action reaches the document under the open dialog — the
+        // menu and the title bar still work — and turning one page makes
+        // the sizes differ. The row follows the layout, not a copy of it
+        // taken when the page opened.
+        h.app.pending_rotations.push((1, noido_core::Rotation::R90));
+        h.frames(2, vec![]);
+        assert!(
+            h.text_rect("mixed").is_some(),
+            "the page size is a snapshot"
         );
     }
 
