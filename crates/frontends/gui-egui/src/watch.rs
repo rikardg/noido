@@ -90,7 +90,8 @@ impl Debounce {
 
 /// Opens the file at `path` if its content differs from `current`. A missing,
 /// empty or unreadable file is no reload: the shown version stays. Nor is a
-/// document without pages, which a file cut short mid-write can open as.
+/// document without pages, which a file cut short mid-write can open as;
+/// `Renderer::start` refuses that one.
 fn open_new(
     engine: &Arc<dyn PdfEngine>,
     transforms: &Transforms,
@@ -114,9 +115,6 @@ fn open_new(
         boxed(waker),
     )
     .ok()?;
-    if info.page_sizes.is_empty() {
-        return None;
-    }
     let thumbnailer = Thumbnailer::start(
         engine.clone(),
         bytes.clone(),

@@ -96,7 +96,8 @@ pub struct RenderedPage {
 
 #[derive(Clone, Debug)]
 pub struct DocumentInfo {
-    /// Each page as shown: turned and scaled by `transforms`.
+    /// Each page as shown: turned and scaled by `transforms`. Never empty:
+    /// a document with no pages does not open.
     pub page_sizes: Vec<Size>,
     /// Each page as the engine has it: unturned and unscaled, or US Letter
     /// where the engine could not size it.
@@ -137,7 +138,8 @@ pub fn median_of(costs: &[f32]) -> Option<f32> {
 
 impl Renderer {
     /// Starts the render thread and opens the document on it. Blocks until the
-    /// document is open; `waker` is called after each finished render.
+    /// document is open; `waker` is called after each finished render. A
+    /// document with no pages is an open failure.
     pub fn start(
         engine: Arc<dyn PdfEngine>,
         bytes: PdfBytes,
@@ -275,6 +277,11 @@ fn open(
 ) -> Result<(Transformed, DocumentInfo), EngineError> {
     let document = open_transformed(engine, bytes, transforms)?;
     let engine_sizes = document.engine_sizes();
+    // A page tree can be valid and hold no pages, as a damaged one reads.
+    // There is nothing to show in a window, so it is no document to open.
+    if engine_sizes.is_empty() {
+        return Err(EngineError::Open("no pages".into()));
+    }
     let locations = document.locations();
     let layout_key = document.layout_key();
     let mut fitted = transforms.snapshot();

@@ -12,6 +12,8 @@ const HANG: Duration = Duration::from_secs(30);
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/two-pages.pdf");
 
+const ZERO_PAGES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/zero-pages.pdf");
+
 fn fixture() -> PdfBytes {
     PdfBytes::from(std::fs::read(FIXTURE).unwrap())
 }
@@ -67,6 +69,20 @@ fn start_fails_on_garbage() {
         no_waker(),
     );
     assert!(matches!(result, Err(EngineError::Open(_))));
+}
+
+#[test]
+fn start_fails_on_a_document_with_no_pages() {
+    let result = Renderer::start(
+        Arc::new(HayroEngine),
+        PdfBytes::from(std::fs::read(ZERO_PAGES).unwrap()),
+        noido_render::Transforms::default(),
+        no_waker(),
+    );
+    match result {
+        Err(error) => assert_eq!(error.to_string(), "no pages"),
+        Ok(_) => panic!("opened a document with no pages"),
+    }
 }
 
 #[test]
