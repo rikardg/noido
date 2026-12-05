@@ -23,6 +23,9 @@ pub(crate) enum Role {
     /// Marked as a caption by the reader; set as a body paragraph, never
     /// indented. Kept with the figure next to it, if there is one.
     Caption,
+    /// The page's number at the foot of the page; set in the bottom
+    /// margin, never paginated.
+    Folio,
     /// An image on a line of its own, `width` by `height` points; the
     /// text is its object character. `heading`: it is a heading's only
     /// content, and keeps the heading's rules.

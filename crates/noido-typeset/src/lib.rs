@@ -4,6 +4,7 @@
 mod book;
 mod draw;
 mod engine;
+mod folio;
 mod fonts;
 mod house;
 mod images;

@@ -9,7 +9,7 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider};
 
 use crate::fonts::{FaceId, Family, fonts};
-use crate::house::{BODY, CODE_SCALE, HEADING, INDENT_EM, LEADING, MARKER_GAP, MEASURE};
+use crate::house::{BODY, CODE_SCALE, FOLIO, HEADING, INDENT_EM, LEADING, MARKER_GAP, MEASURE};
 use crate::images::{ImageId, fit};
 use crate::kp::{self, INFINITY, Item};
 use crate::paragraphs::{Notes, Para, Role};
@@ -187,6 +187,7 @@ impl Shaper {
                 (Family::Heading, HEADING[level], true)
             }
             Role::Code => (Family::Code, BODY * CODE_SCALE, false),
+            Role::Folio => (Family::Body, FOLIO, false),
         };
         let shape = Shape::new(para, notes);
         let layout = self.shape(&shape, para, family, size, bold);
@@ -241,6 +242,7 @@ impl Shaper {
                 Role::Heading(_) => ctx.set_text(atoms, false, true, &mut lines),
                 Role::Body { indent } => ctx.set_text(atoms, indent && n == 0, false, &mut lines),
                 Role::Caption => ctx.set_text(atoms, false, false, &mut lines),
+                Role::Folio => ctx.set_text(atoms, false, false, &mut lines),
                 Role::Figure { .. } => {} // set above
             }
         }
