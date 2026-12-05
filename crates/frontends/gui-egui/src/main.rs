@@ -471,13 +471,9 @@ fn run_app(
         }
         Ok(shell)
     };
-    let options = eframe::NativeOptions {
-        viewport: root_viewport(),
-        ..Default::default()
-    };
     let mut app = eframe::create_native(
         "noido",
-        options,
+        native_options(),
         Box::new(move |cc| match create(&cc.egui_ctx) {
             Ok(shell) => Ok(Box::new(shell)),
             Err(message) => {
@@ -665,6 +661,24 @@ fn own_title_bar(builder: egui::ViewportBuilder) -> egui::ViewportBuilder {
     }
 }
 
+/// The window's options, the hidden root's included.
+#[cfg(target_os = "macos")]
+fn native_options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: root_viewport(),
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            // Three drawables, not eframe's low-latency two. In fullscreen
+            // macOS hands a layer's frames straight to the display, and with
+            // two drawables `nextDrawable` waits three refreshes at a time:
+            // a page scrolled in fullscreen at 20 fps where it scrolls at 60.
+            // The frame of latency more is not felt in a reader.
+            surface: eframe::egui_wgpu::SurfaceConfig::HIGH_THROUGHPUT,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 /// The root viewport, which holds the app and is never shown; see
 /// `Shell`.
 #[cfg(target_os = "macos")]
@@ -682,6 +696,20 @@ mod tests {
     use clap::CommandFactory;
 
     use super::*;
+
+    /// macOS in fullscreen hands a layer's frames to the display directly,
+    /// and eframe's low-latency two drawables starve there: a page scrolled
+    /// at 20 fps rather than 60. A Metal layer takes its frame latency plus
+    /// one drawables, and the display wants three.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_window_asks_for_three_drawables() {
+        let latency = native_options()
+            .wgpu_options
+            .surface
+            .desired_maximum_frame_latency;
+        assert_eq!(latency, Some(2), "latency + 1 drawables");
+    }
 
     #[test]
     fn a_launch_offers_its_document_and_the_files_before_it() {
