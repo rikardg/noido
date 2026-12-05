@@ -4137,31 +4137,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Like [`BlankEngine`], with no pages at all.
-    struct EmptyEngine;
-    struct EmptyDocument;
-
-    impl PdfEngine for EmptyEngine {
-        fn open(&self, _bytes: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
-            Ok(Box::new(EmptyDocument))
-        }
-    }
-
-    impl Document for EmptyDocument {
-        fn page_count(&self) -> usize {
-            0
-        }
-        fn page_size(&self, _page: usize) -> Result<Size, EngineError> {
-            Ok(Size {
-                width: 0.0,
-                height: 0.0,
-            })
-        }
-        fn render_tile(&self, _: usize, _: f32, _: PixelRect) -> Result<Rgba8Image, EngineError> {
-            Ok(Rgba8Image::from_premultiplied(1, 1, vec![255; 4]).unwrap())
-        }
-    }
-
     /// Like [`BlankEngine`], but every render waits until the gate's sender
     /// is dropped.
     struct GatedEngine(Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>);
@@ -4339,6 +4314,21 @@ pub(crate) mod tests {
         ) -> Self {
             let (renderer, info) =
                 Renderer::start(engine, bytes, transforms.clone(), Box::new(|| {})).unwrap();
+            Self::build_opened(renderer, info, preset, transforms, max_texture_side, setup)
+        }
+
+        /// A harness on `info`'s pages, with `renderer`'s threads. Not always
+        /// from an open: a document with no pages does not open, and
+        /// [`harness_with_no_pages`] hands the app such a page list all the
+        /// same.
+        fn build_opened(
+            renderer: Renderer,
+            info: noido_render::DocumentInfo,
+            preset: &str,
+            transforms: noido_render::Transforms,
+            max_texture_side: usize,
+            setup: impl FnOnce(NoidoApp) -> NoidoApp,
+        ) -> Self {
             let ctx = egui::Context::default();
             crate::theme::install_preset(&ctx, preset);
             ctx.set_theme(egui::ThemePreference::Dark);
@@ -5484,9 +5474,34 @@ pub(crate) mod tests {
         assert_eq!(h.commands.len(), asked, "the window settled");
     }
 
+    /// A harness on a document with no pages, which the open path refuses.
+    fn harness_with_no_pages(setup: impl FnOnce(NoidoApp) -> NoidoApp) -> Harness {
+        let (renderer, _) = Renderer::start(
+            Arc::new(BlankEngine),
+            PdfBytes::default(),
+            noido_render::Transforms::default(),
+            Box::new(|| {}),
+        )
+        .unwrap();
+        Harness::build_opened(
+            renderer,
+            noido_render::DocumentInfo {
+                page_sizes: Vec::new(),
+                engine_sizes: Vec::new(),
+                transforms: Default::default(),
+                locations: Default::default(),
+                layout_key: None,
+            },
+            "adwaita",
+            noido_render::Transforms::default(),
+            MAX_RENDER_SIDE as usize,
+            setup,
+        )
+    }
+
     #[test]
     fn fitting_the_window_with_no_pages_does_nothing() {
-        let mut h = Harness::build_with(Arc::new(EmptyEngine), |app| app);
+        let mut h = harness_with_no_pages(|app| app);
         let size = h.size;
         let mode = h.app.view.mode();
         let scale = h.app.view.scale();
@@ -15070,9 +15085,7 @@ pub(crate) mod tests {
 
     #[test]
     fn opening_at_a_page_of_no_pages_does_nothing() {
-        let h = Harness::build_with(Arc::new(SizedEngine::letter(0)), |app| {
-            app.opening_at(Some(Target::Page(2)))
-        });
+        let h = harness_with_no_pages(|app| app.opening_at(Some(Target::Page(2))));
         assert_eq!(h.app.current_page(), None);
     }
 

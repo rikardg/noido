@@ -5,6 +5,9 @@ two-pages.pdf:
   page 0: 612x792 pt (Letter) with a black filled square at x 100-200, y 100-200
   page 1: 595x842 pt (A4) with /Rotate 90, blank
 
+zero-pages.pdf: a catalog whose page tree is empty (/Kids [] /Count 0), as a
+  damaged page tree reads: a valid PDF with no pages at all
+
 text.pdf:
   page 0: 612x792 pt (Letter), Helvetica 12 pt (not embedded): "Hello World"
           with its baseline starting at (72, 700) in PDF space, then "noido"
@@ -324,6 +327,16 @@ def two_pages() -> bytes:
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>",
             b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream",
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Rotate 90 >>",
+        ]
+    )
+
+
+def zero_pages() -> bytes:
+    """A PDF whose page tree holds no pages, as a damaged one may."""
+    return build_pdf(
+        [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [] /Count 0 >>",
         ]
     )
 
@@ -1148,6 +1161,7 @@ if __name__ == "__main__":
     (here / "outline-deep.pdf").write_bytes(outline_deep())
     (here / "page-labels.pdf").write_bytes(page_labels())
     (here / "two-pages.pdf").write_bytes(two_pages())
+    (here / "zero-pages.pdf").write_bytes(zero_pages())
     (here / "text.pdf").write_bytes(text())
     (here / "render-modes.pdf").write_bytes(render_modes())
     (here / "tj.pdf").write_bytes(tj())

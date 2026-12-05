@@ -347,6 +347,24 @@ mod tests {
     }
 
     #[test]
+    fn a_document_without_pages_is_an_open_failure() {
+        // The reader-visible case: a page tree with no pages must not open
+        // a window, and the reason names the path as the others do.
+        let ctx = egui::Context::default();
+        let shared = Shared {
+            settings_file: None,
+            settings: Settings::default(),
+            store: None,
+        };
+        let path = fixture("zero-pages.pdf");
+        let error = match open(&path, None, &ctx, ViewportId::ROOT, &shared) {
+            Err(error) => error,
+            Ok(_) => panic!("opened a document with no pages"),
+        };
+        assert_eq!(error, format!("{}: no pages", path.display()));
+    }
+
+    #[test]
     fn a_window_gives_every_thread_the_same_engine() {
         let ctx = egui::Context::default();
         let shared = Shared {
