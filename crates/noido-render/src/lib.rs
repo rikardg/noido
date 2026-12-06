@@ -22,7 +22,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use epaint::ColorImage;
+use epaint::{Color32, ColorImage};
 use noido_core::{Keep, PageTransform};
 use noido_engine::{Document, EngineError, PdfBytes, PdfEngine, Rgba8Image, Size};
 
@@ -326,11 +326,16 @@ pub(crate) fn render_pixels(size: Size, scale: f32) -> (u32, u32) {
 /// uploads them: the pass costs a few frames on a large page at high zoom,
 /// and on macOS every window shares the thread it would otherwise stall
 /// (#43). A thumbnail is small enough for the window to convert itself.
+///
+/// `Color32` is premultiplied RGBA, the image's own layout, so the bytes
+/// are copied as one block rather than pixel by pixel. Not in place: a
+/// `Color32` is aligned to four bytes, the image's buffer to one.
 pub fn color_image(image: Rgba8Image) -> ColorImage {
-    ColorImage::from_rgba_premultiplied(
-        [image.width() as usize, image.height() as usize],
-        image.pixels(),
-    )
+    let size = [image.width() as usize, image.height() as usize];
+    // Zeroed by the allocator, not filled: the copy is the one write.
+    let mut pixels = bytemuck::zeroed_vec::<Color32>(size[0] * size[1]);
+    bytemuck::cast_slice_mut::<Color32, u8>(&mut pixels).copy_from_slice(image.pixels());
+    ColorImage::new(size, pixels)
 }
 
 fn run(
