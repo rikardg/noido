@@ -333,13 +333,18 @@ struct Persistence {
 
 impl Persistence {
     /// Saves `state` once it has been unchanged for [`SAVE_DELAY`] at `now`;
-    /// otherwise returns how long until then. A save that fails reports the
-    /// delay too, so the app wakes for another try once the state has settled
-    /// again: nothing else would wake it.
+    /// otherwise returns how long until then. The store writes on a thread
+    /// of its own: while a write is under way the delay is reported too, so
+    /// the app wakes to hear whether it failed. A failed one is saved again
+    /// once the state has settled again: nothing else would wake the app.
     fn update(&mut self, state: DocState, now: f64) -> Option<f64> {
+        if self.store.take_failure(&self.slot) {
+            // Not on disk after all.
+            self.saved = None;
+        }
         if self.saved.as_ref() == Some(&state) {
             self.changed = None;
-            return None;
+            return self.store.pending(&self.slot).then_some(SAVE_DELAY);
         }
         let since = match &self.changed {
             Some((changed, since)) if *changed == state => *since,
@@ -352,14 +357,13 @@ impl Persistence {
         if left > 0.0 {
             return Some(left);
         }
-        if self.save(state) {
-            None
-        } else {
-            Some(SAVE_DELAY)
-        }
+        // Either way the app wakes again: to hear how the write went, or
+        // to try again.
+        let _ = self.save(state);
+        Some(SAVE_DELAY)
     }
 
-    /// Writes `state`, and says whether it was written.
+    /// Queues `state` for writing, and says whether it was queued.
     fn save(&mut self, state: DocState) -> bool {
         match self.store.save(&self.slot, &state) {
             Ok(()) => {
@@ -1016,10 +1020,23 @@ impl NoidoApp {
 
     /// Saves the document's state now, unsettled or not.
     pub fn save_now(&mut self) {
+        if let Some(persistence) = &mut self.persistence
+            && persistence.store.take_failure(&persistence.slot)
+        {
+            // A write that failed since the last frame: not saved after all.
+            persistence.saved = None;
+        }
         if let (Some(state), Some(persistence)) = (self.doc_state(), &mut self.persistence)
             && persistence.saved.as_ref() != Some(&state)
         {
             let _ = persistence.save(state);
+        }
+    }
+
+    /// Waits until the saves made so far have landed: for a quit.
+    pub fn flush_saves(&self) {
+        if let Some(persistence) = &self.persistence {
+            persistence.store.flush();
         }
     }
 
@@ -3341,6 +3358,7 @@ impl eframe::App for NoidoApp {
 
     fn on_exit(&mut self) {
         self.save_now();
+        self.flush_saves();
     }
 
     /// egui's own memory isn't wanted.
@@ -6338,9 +6356,8 @@ pub(crate) mod tests {
     fn saves_after_idle_delay() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = Store::at(dir.path());
-        let mut h = Harness::build(|app| {
-            app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), None)
-        });
+        let mut h =
+            Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
         h.press(egui::Key::PageDown, Modifiers::NONE);
         h.frames(60, vec![]);
         assert_eq!(store.load(test_key()).1, None, "saved before the delay");
@@ -6357,6 +6374,7 @@ pub(crate) mod tests {
             .join(format!("{}.toml", test_key().hex()));
         std::fs::remove_file(&file).unwrap();
         h.frames(180, vec![]);
+        store.flush();
         assert!(!file.exists(), "unchanged state was saved again");
     }
 
@@ -6368,11 +6386,12 @@ pub(crate) mod tests {
         let blocked = dir.path().join("docs");
         fs::write(&blocked, "not a directory").unwrap();
         let store = Store::at(dir.path());
-        let mut h = Harness::build(|app| {
-            app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), None)
-        });
+        let mut h =
+            Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
         h.press(egui::Key::PageDown, Modifiers::NONE);
         h.frames(180, vec![]);
+        // The write is tried on the store's thread.
+        store.flush();
         let file = dir
             .path()
             .join("docs")
@@ -6399,18 +6418,20 @@ pub(crate) mod tests {
         h.frames(2, vec![]);
         let state = h.app.doc_state().expect("no state to save");
         let mut persistence = h.app.persistence.take().expect("no persistence");
+        let store = persistence.store.clone();
         // The clock starts, and the save is tried when the delay is up.
         assert!(
             persistence
                 .update(state.clone(), 0.0)
                 .is_some_and(|left| left > 0.0)
         );
-        // It fails: a wait is reported, so the app wakes for another try
-        // rather than sleeping on it until the reader touches something.
+        // The write is queued, and a wait is reported, so the app wakes to
+        // hear how it went rather than sleeping until the reader touches
+        // something.
         assert_eq!(persistence.update(state.clone(), 100.0), Some(SAVE_DELAY));
-        assert!(persistence.warned);
-        // The clock starts again from this frame, so the next one waits the
-        // whole delay rather than trying the save at once.
+        store.flush();
+        // It failed: the clock starts again from this frame, so the next one
+        // waits the whole delay rather than trying the save at once.
         assert_eq!(
             persistence.update(state.clone(), 100.0 + 1.0 / 60.0),
             Some(SAVE_DELAY)
@@ -6424,12 +6445,53 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn sidebar_change_is_saved() {
+    fn save_now_tries_again_a_save_that_failed() {
         let dir = tempfile::TempDir::new().unwrap();
+        let blocked = dir.path().join("docs");
+        fs::write(&blocked, "not a directory").unwrap();
         let store = Store::at(dir.path());
+        let mut h =
+            Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
+        h.frames(2, vec![]);
+        let state = h.app.doc_state().expect("no state to save");
+        let persistence = h.app.persistence.as_mut().expect("no persistence");
+        let _ = persistence.update(state.clone(), 0.0);
+        let _ = persistence.update(state, 100.0);
+        // The write fails before any frame hears of it; the window then
+        // closes or the app quits.
+        store.flush();
+        fs::remove_file(&blocked).unwrap();
+        h.app.save_now();
+        store.flush();
+        assert_eq!(
+            store.load(test_key()).1.map(|state| state.view),
+            h.app.view.state()
+        );
+    }
+
+    #[test]
+    fn a_landed_save_stops_the_waits() {
+        let dir = tempfile::TempDir::new().unwrap();
         let mut h = Harness::build(|app| {
             app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), None)
         });
+        h.frames(2, vec![]);
+        let state = h.app.doc_state().expect("no state to save");
+        let mut persistence = h.app.persistence.take().expect("no persistence");
+        let store = persistence.store.clone();
+        let _ = persistence.update(state.clone(), 0.0);
+        assert_eq!(persistence.update(state.clone(), 100.0), Some(SAVE_DELAY));
+        store.flush();
+        // Written: nothing is left to wake for.
+        assert_eq!(persistence.update(state, 100.0 + 1.0 / 60.0), None);
+    }
+
+    #[test]
+    fn sidebar_change_is_saved() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let mut h =
+            Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
         h.frames(150, vec![]);
         h.app.sidebar.open = true;
         h.frames(150, vec![]);
@@ -7189,9 +7251,8 @@ pub(crate) mod tests {
     fn save_now_saves_a_fresh_change() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = Store::at(dir.path());
-        let mut h = Harness::build(|app| {
-            app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), None)
-        });
+        let mut h =
+            Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
         h.press(egui::Key::PageDown, Modifiers::NONE);
         assert_eq!(store.load(test_key()).1, None, "saved before the delay");
         h.app.save_now();
@@ -9310,9 +9371,8 @@ pub(crate) mod tests {
     fn reload_saves_under_new_key() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = Store::at(dir.path());
-        let mut h = Harness::build(|app| {
-            app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), None)
-        });
+        let mut h =
+            Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
         h.frames(150, vec![]);
         assert!(store.load(test_key()).1.is_some(), "not saved before");
         let frame = h.app.window_frame();
@@ -9320,6 +9380,8 @@ pub(crate) mod tests {
         h.reload(Arc::new(SizedEngine::letter(12)), recompiled_key());
         h.press(egui::Key::PageDown, Modifiers::NONE);
         h.frames(150, vec![]);
+        // The move and the save are made on the store's thread.
+        store.flush();
         let state_file = |key: DocKey| dir.path().join("docs").join(format!("{}.toml", key.hex()));
         assert!(
             state_file(recompiled_key()).exists(),
@@ -16672,6 +16734,7 @@ pub(crate) mod tests {
         let state = h.app.doc_state().unwrap();
         let store = Store::at(dir.path());
         store.save(&test_slot(dir.path()), &state).unwrap();
+        store.flush();
         drop(h);
         let again = markdown_harness(&bytes, dir.path());
         let restored = again.app.highlights.items();
@@ -18165,9 +18228,8 @@ pub(crate) mod tests {
     fn highlights_persist_in_doc_state() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = Store::at(dir.path());
-        let mut h = Harness::build(|app| {
-            app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), None)
-        });
+        let mut h =
+            Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
         h.app.highlights.add(Highlight::new(
             Caret { page: 0, char: 0 },
             Caret { page: 0, char: 7 },

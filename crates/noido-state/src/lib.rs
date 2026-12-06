@@ -3,8 +3,9 @@
 //! including its window's [`Frame`].
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use directories::ProjectDirs;
@@ -14,6 +15,9 @@ use noido_core::{
     ViewAnchor, ViewState, ZoomMode,
 };
 use serde::{Deserialize, Serialize};
+use writer::{Job, Writer};
+
+mod writer;
 
 const VERSION: u32 = 1;
 const STATE_SUFFIX: &str = ".toml";
@@ -183,10 +187,21 @@ fn state_dir(
 }
 
 /// The state directory and the documents' files in it.
+///
+/// Its files are written on a thread of its own, which the clones of a
+/// store share: a write returns before it reaches the disk, and writes
+/// land in the order they were made. Reads see them: a list reads as its
+/// queued write, and a document's entry is read once the queue is empty.
+/// [`flush`](Self::flush) waits for the queue, and so does dropping the
+/// last clone.
+///
+/// Make one store for a directory and clone it: two stores there would
+/// write at the same time, through the same temp file names.
 #[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
     docs: PathBuf,
+    writer: Arc<Writer>,
 }
 
 impl Store {
@@ -194,7 +209,41 @@ impl Store {
         Self {
             dir: dir.to_path_buf(),
             docs: dir.join("docs"),
+            writer: Arc::default(),
         }
+    }
+
+    /// Waits until every write made so far has landed, or failed.
+    pub fn flush(&self) {
+        self.writer.flush();
+    }
+
+    /// Whether the last write of `slot`'s state failed; told once, so a
+    /// caller can save it again.
+    pub fn take_failure(&self, slot: &Slot) -> bool {
+        self.writer.take_failure(&self.state_file(&slot.key))
+    }
+
+    /// Whether a write or move of `slot`'s state is queued or under way.
+    pub fn pending(&self, slot: &Slot) -> bool {
+        self.writer.pending(&self.state_file(&slot.key))
+    }
+
+    /// Keeps the writer from taking jobs until [`release`](Self::release).
+    #[cfg(test)]
+    fn hold(&self) {
+        self.writer.hold(true);
+    }
+
+    #[cfg(test)]
+    fn release(&self) {
+        self.writer.hold(false);
+    }
+
+    /// How many jobs the writer has done.
+    #[cfg(test)]
+    fn finished(&self) -> usize {
+        self.writer.finished()
     }
 
     /// noido's state directory: `$XDG_STATE_HOME/noido` when that is set to
@@ -216,16 +265,17 @@ impl Store {
     /// edited in place), in which case its state file is re-filed under the
     /// new hash. Missing, unreadable or unknown entries give no state.
     pub fn load(&self, key: DocKey) -> (Slot, Option<DocState>) {
+        self.flush();
         let mut by_path = false;
         let found = match read_entry(&self.state_file(&key)) {
             Some(entry) => Some((key.hex(), entry)),
             None => self.find_by_path(&key.path).inspect(|(old_hex, _)| {
                 by_path = true;
                 // Best effort: the state is returned even if re-filing fails.
-                let _ = fs::rename(
-                    self.docs.join(format!("{old_hex}{STATE_SUFFIX}")),
-                    self.state_file(&key),
-                );
+                self.writer.push(Job::Rename {
+                    from: self.docs.join(format!("{old_hex}{STATE_SUFFIX}")),
+                    to: self.state_file(&key),
+                });
             }),
         };
         match found {
@@ -243,6 +293,7 @@ impl Store {
     /// The size of the most recently written frame that has one, with no
     /// place: a document with no frame of its own opens as big as the last.
     pub fn last_frame(&self) -> Option<Frame> {
+        self.flush();
         let mut entries = self.files_with(STATE_SUFFIX);
         entries.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
         entries.into_iter().find_map(|(hex, _)| {
@@ -254,10 +305,11 @@ impl Store {
         })
     }
 
-    /// Writes the document's state; the file is replaced atomically, once
-    /// the new copy is on disk.
+    /// Queues the document's state for writing; the file is replaced
+    /// atomically, once the new copy is on disk. The error is only for a
+    /// state that can't be written out; a write that fails is told by
+    /// [`take_failure`](Self::take_failure).
     pub fn save(&self, slot: &Slot, state: &DocState) -> io::Result<()> {
-        fs::create_dir_all(&self.docs)?;
         let key = &slot.key;
         let entry = Entry::new(&key.path, state);
         let text = toml::to_string(&entry).map_err(io::Error::other)?;
@@ -265,7 +317,8 @@ impl Store {
         let temp = self
             .docs
             .join(format!("{}.tmp-{}", key.hex(), std::process::id()));
-        write_atomically(&target, &temp, &text)
+        self.writer.push(Job::Write { target, temp, text });
+        Ok(())
     }
 
     /// Writes the documents that are open, in order, for the next start to
@@ -317,7 +370,6 @@ impl Store {
     /// of TOML; the file is replaced atomically, once the new copy is on
     /// disk. An empty list clears it.
     fn save_list(&self, name: &str, paths: &[PathBuf]) -> io::Result<()> {
-        fs::create_dir_all(&self.dir)?;
         let list = PathList {
             version: VERSION,
             paths: paths
@@ -328,13 +380,20 @@ impl Store {
         let text = toml::to_string(&list).map_err(io::Error::other)?;
         let target = self.dir.join(name);
         let temp = self.dir.join(format!("{name}.tmp-{}", std::process::id()));
-        write_atomically(&target, &temp, &text)
+        self.writer.push(Job::Write { target, temp, text });
+        Ok(())
     }
 
-    /// The paths [`save_list`](Self::save_list) wrote to `name`; none when
-    /// the file is missing, unreadable or another version's.
+    /// The paths [`save_list`](Self::save_list) wrote to `name`, or is
+    /// still to write; none when the file is missing, unreadable or another
+    /// version's.
     fn read_list(&self, name: &str) -> Vec<PathBuf> {
-        let Ok(text) = fs::read_to_string(self.dir.join(name)) else {
+        let file = self.dir.join(name);
+        let Some(text) = self
+            .writer
+            .queued_text(&file)
+            .or_else(|| fs::read_to_string(&file).ok())
+        else {
             return vec![];
         };
         match toml::from_str::<PathList>(&text) {
@@ -349,7 +408,10 @@ impl Store {
     /// effort: a state file that can't be moved is written anew under `key`
     /// at the next save.
     pub fn rekey(&self, slot: &mut Slot, key: DocKey) {
-        let _ = fs::rename(self.state_file(&slot.key), self.state_file(&key));
+        self.writer.push(Job::Rename {
+            from: self.state_file(&slot.key),
+            to: self.state_file(&key),
+        });
         slot.key = key;
     }
 
@@ -360,6 +422,7 @@ impl Store {
     /// the annotations cannot be recovered from the document, so age never
     /// drops them.
     pub fn prune(&self, keep: usize) {
+        self.flush();
         let mut entries = self.files_with(STATE_SUFFIX);
         entries.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
         for (hex, _) in entries.iter().skip(keep) {
@@ -449,23 +512,6 @@ impl Store {
         })
         .collect()
     }
-}
-
-/// Writes `text` to `target` by way of `temp`, so a reader sees the old
-/// file or the new one and never a half-written one. The new copy is
-/// flushed before the rename: without that, a crash can record the rename
-/// before the data, leaving an empty file where the entry was. A failure
-/// on any step takes the temp file with it.
-fn write_atomically(target: &Path, temp: &Path, text: &str) -> io::Result<()> {
-    fs::File::create(temp)
-        .and_then(|mut file| {
-            file.write_all(text.as_bytes())?;
-            file.sync_data()
-        })
-        .and_then(|()| fs::rename(temp, target))
-        .inspect_err(|_| {
-            let _ = fs::remove_file(temp);
-        })
 }
 
 /// Whether a file name is a window or frame file an older noido wrote.
@@ -1054,6 +1100,144 @@ impl StoredColour {
             Self::Pink => HighlightColour::Pink,
             Self::Purple => HighlightColour::Purple,
         }
+    }
+}
+
+#[cfg(test)]
+mod writer_tests {
+    use std::fs;
+    use std::path::Path;
+
+    use noido_core::{DocPoint, History, PageTransforms, Pins, SidebarState, ViewState, ZoomMode};
+    use tempfile::TempDir;
+
+    use super::{DocKey, DocState, Store};
+
+    fn state(page: usize) -> DocState {
+        DocState {
+            view: ViewState {
+                zoom: ZoomMode::Custom,
+                scale: 1.5,
+                continuous: false,
+                dual: true,
+                odd_left: true,
+                gapless: false,
+                centre: DocPoint {
+                    page,
+                    x: 10.0,
+                    y: 20.5,
+                },
+            },
+            sidebar: SidebarState::default(),
+            history: History::default(),
+            highlights: Vec::new(),
+            pins: Pins::default(),
+            pagelet: None,
+            anchor: None,
+            transforms: PageTransforms::default(),
+            frame: None,
+        }
+    }
+
+    fn key(name: &str) -> DocKey {
+        DocKey::new(name.as_bytes(), Path::new("/papers/a.pdf"))
+    }
+
+    #[test]
+    fn a_save_returns_before_its_write_lands() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (slot, _) = store.load(key("a"));
+        store.hold();
+        store.save(&slot, &state(3)).unwrap();
+        assert_eq!(store.finished(), 0);
+        assert!(
+            !store.state_path(&slot).exists(),
+            "written on the caller's thread"
+        );
+        store.release();
+        store.flush();
+        assert_eq!(store.finished(), 1);
+        assert_eq!(store.load(key("a")).1, Some(state(3)));
+    }
+
+    #[test]
+    fn writes_and_renames_land_in_the_order_they_were_made() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (first, _) = store.load(key("a"));
+        let (mut moved, _) = store.load(key("a"));
+        let (again, _) = store.load(key("a"));
+        store.hold();
+        store.save(&first, &state(1)).unwrap();
+        store.rekey(&mut moved, key("b"));
+        store.save(&again, &state(2)).unwrap();
+        store.save(&again, &state(3)).unwrap();
+        store.release();
+        assert_eq!(store.load(key("b")).1, Some(state(1)));
+        assert_eq!(store.load(key("a")).1, Some(state(3)));
+    }
+
+    #[test]
+    fn the_recent_list_reads_a_write_still_queued() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (a, b) = (dir.path().join("a.pdf"), dir.path().join("b.pdf"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        store.hold();
+        store.note_recent(&a).unwrap();
+        store.note_recent(&b).unwrap();
+        assert_eq!(store.finished(), 0);
+        let recent = store.load_recent();
+        store.release();
+        assert_eq!(
+            recent,
+            vec![fs::canonicalize(&b).unwrap(), fs::canonicalize(&a).unwrap()]
+        );
+    }
+
+    #[test]
+    fn dropping_the_store_writes_what_was_queued() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (slot, _) = store.load(key("a"));
+        let file = store.state_path(&slot);
+        store.hold();
+        store.save(&slot, &state(4)).unwrap();
+        store.save_open(&[dir.path().join("a.pdf")]).unwrap();
+        drop(store);
+        assert!(file.exists(), "the entry was lost");
+        assert_eq!(
+            Store::at(dir.path()).load_open(),
+            vec![dir.path().join("a.pdf")]
+        );
+    }
+
+    #[test]
+    fn a_failed_write_is_told_to_its_document_once() {
+        let dir = TempDir::new().unwrap();
+        // A file where the `docs` directory belongs.
+        fs::write(dir.path().join("docs"), "not a directory").unwrap();
+        let store = Store::at(dir.path());
+        let (slot, _) = store.load(key("a"));
+        let _ = store.save(&slot, &state(1));
+        store.flush();
+        assert!(store.take_failure(&slot));
+        assert!(!store.take_failure(&slot));
+    }
+
+    #[test]
+    fn a_write_still_queued_is_pending() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (slot, _) = store.load(key("a"));
+        store.hold();
+        store.save(&slot, &state(1)).unwrap();
+        assert!(store.pending(&slot));
+        store.release();
+        store.flush();
+        assert!(!store.pending(&slot));
     }
 }
 
