@@ -658,7 +658,8 @@ impl Shell {
     }
 
     /// Saves every window and notes which are open, for a quit; a
-    /// document still loading counts as open.
+    /// document still loading counts as open. Then waits for the writes
+    /// to land: the process may end as soon as this returns.
     fn shut_down(&mut self) {
         for (_, window) in self.windows.iter() {
             lock(&window.app).save_now();
@@ -666,6 +667,13 @@ impl Shell {
         let mut open = self.open_paths();
         open.extend(self.loading.iter().map(|(p, _)| p.clone()));
         self.record_open(open);
+        // The windows share one store and one writer; a test's may not.
+        for (_, window) in self.windows.iter() {
+            lock(&window.app).flush_saves();
+        }
+        if let Some(store) = &self.open_list {
+            store.flush();
+        }
     }
 
     /// Puts `path` at the front of the recently opened files, and tells
@@ -886,7 +894,8 @@ mod tests {
 
     /// Documents that are blank apps, each saving its state in `store` if
     /// given; a file that doesn't exist fails to open. `loads` counts them.
-    fn fake_open_doc(store: Option<PathBuf>, loads: Arc<AtomicUsize>) -> OpenDoc {
+    /// The windows share the one store, and its writer, as the app's do.
+    fn fake_open_doc(store: Option<Store>, loads: Arc<AtomicUsize>) -> OpenDoc {
         Arc::new(move |path, _target, _id| {
             loads.fetch_add(1, Ordering::SeqCst);
             if !path.exists() {
@@ -894,9 +903,9 @@ mod tests {
             }
             let app = blank_app().with_name(path.file_name().unwrap().to_string_lossy().into());
             Ok(match &store {
-                Some(dir) => {
-                    let (slot, restored) = Store::at(dir).load(DocKey::new(b"x", path));
-                    app.with_persistence(Store::at(dir), slot, restored)
+                Some(store) => {
+                    let (slot, restored) = store.load(DocKey::new(b"x", path));
+                    app.with_persistence(store.clone(), slot, restored)
                 }
                 None => app,
             })
@@ -904,7 +913,7 @@ mod tests {
     }
 
     /// A shell of fake documents whose loads finish at once.
-    fn shell_with(ctx: &egui::Context, store: Option<PathBuf>) -> Shell {
+    fn shell_with(ctx: &egui::Context, store: Option<Store>) -> Shell {
         Shell::new(ctx, fake_open_doc(store, Arc::default()), mpsc::channel())
             .with_spawn(Box::new(|job| job()))
     }
@@ -1372,17 +1381,13 @@ mod tests {
     fn closing_a_window_saves_it() {
         let dir = tempfile::TempDir::new().unwrap();
         let ctx = egui::Context::default();
-        let mut shell = shell_with(&ctx, Some(dir.path().to_path_buf()));
+        let store = Store::at(dir.path());
+        let mut shell = shell_with(&ctx, Some(store.clone()));
         let path = fixture("text.pdf");
         handle_now(&mut shell, &ctx, open(path.clone(), None));
         let id = Windows::<Window>::id_for(&Windows::<Window>::canonical(&path));
         shell.handle(&ctx, Request::Closed(id));
-        assert!(
-            Store::at(dir.path())
-                .load(DocKey::new(b"x", &path))
-                .1
-                .is_some()
-        );
+        assert!(store.load(DocKey::new(b"x", &path)).1.is_some());
     }
 
     #[test]
@@ -1401,7 +1406,7 @@ mod tests {
     fn quit_saves_every_window_and_closes_the_root() {
         let dir = tempfile::TempDir::new().unwrap();
         let ctx = egui::Context::default();
-        let mut shell = shell_with(&ctx, Some(dir.path().to_path_buf()));
+        let mut shell = shell_with(&ctx, Some(Store::at(dir.path())));
         let (a, b) = (fixture("text.pdf"), fixture("two-pages.pdf"));
         handle_now(&mut shell, &ctx, open(a.clone(), None));
         handle_now(&mut shell, &ctx, open(b.clone(), None));
@@ -1898,13 +1903,13 @@ mod tests {
     fn closing_a_window_keeps_its_frame() {
         let dir = tempfile::TempDir::new().unwrap();
         let ctx = egui::Context::default();
-        let mut shell = shell_with(&ctx, Some(dir.path().to_path_buf()));
+        let store = Store::at(dir.path());
+        let mut shell = shell_with(&ctx, Some(store.clone()));
         let path = fixture("text.pdf");
         handle_now(&mut shell, &ctx, open(path.clone(), None));
         let id = id_of(&path);
         seen_at(&shell, id, some_frame());
         shell.handle(&ctx, Request::Closed(id));
-        let store = Store::at(dir.path());
         let saved = store.load(DocKey::new(b"x", &path)).1.unwrap();
         assert_eq!(saved.frame, Some(some_frame()));
     }
@@ -1913,7 +1918,7 @@ mod tests {
     fn quitting_keeps_the_frames() {
         let dir = tempfile::TempDir::new().unwrap();
         let ctx = egui::Context::default();
-        let mut shell = shell_with(&ctx, Some(dir.path().to_path_buf()));
+        let mut shell = shell_with(&ctx, Some(Store::at(dir.path())));
         let path = fixture("text.pdf");
         handle_now(&mut shell, &ctx, open(path.clone(), None));
         seen_at(&shell, id_of(&path), some_frame());
@@ -1927,11 +1932,11 @@ mod tests {
     fn a_window_never_seen_leaves_no_frame() {
         let dir = tempfile::TempDir::new().unwrap();
         let ctx = egui::Context::default();
-        let mut shell = shell_with(&ctx, Some(dir.path().to_path_buf()));
+        let store = Store::at(dir.path());
+        let mut shell = shell_with(&ctx, Some(store.clone()));
         let path = fixture("text.pdf");
         handle_now(&mut shell, &ctx, open(path.clone(), None));
         shell.handle(&ctx, Request::Closed(id_of(&path)));
-        let store = Store::at(dir.path());
         let saved = store.load(DocKey::new(b"x", &path)).1.unwrap();
         assert_eq!(saved.frame, None);
     }
@@ -1946,8 +1951,9 @@ mod tests {
             ..crate::app::tests::remembered(0)
         };
         store.save(&store.load(other).0, &saved).unwrap();
+        store.flush();
         let ctx = egui::Context::default();
-        let mut shell = shell_with(&ctx, Some(dir.path().to_path_buf()));
+        let mut shell = shell_with(&ctx, Some(Store::at(dir.path())));
         handle_now(&mut shell, &ctx, open(fixture("text.pdf"), None));
         let (_, window) = shell.windows.iter().next().unwrap();
         assert_eq!(window.opens_at, Some(Frame::sized(700.0, 800.0)));
@@ -1972,8 +1978,9 @@ mod tests {
         store
             .save(&store.load(DocKey::new(b"x", &path)).0, &saved)
             .unwrap();
+        store.flush();
         let ctx = egui::Context::default();
-        let mut shell = shell_with(&ctx, Some(dir.path().to_path_buf()));
+        let mut shell = shell_with(&ctx, Some(Store::at(dir.path())));
         handle_now(&mut shell, &ctx, open(path.clone(), None));
         let (_, window) = shell.windows.iter().next().unwrap();
         assert_eq!(window.opens_at, Some(frame));

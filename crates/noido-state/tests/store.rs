@@ -188,6 +188,7 @@ fn a_frame_without_a_size_is_dropped_on_load() {
         ..state(3)
     };
     store.save(&slot(&store, &key), &saved).unwrap();
+    store.flush();
     let file = docs(&dir).join(format!("{}.toml", key.hex()));
     let text = fs::read_to_string(&file)
         .unwrap()
@@ -206,6 +207,7 @@ fn an_entry_with_a_damaged_frame_still_loads() {
         ..state(3)
     };
     store.save(&slot(&store, &key), &saved).unwrap();
+    store.flush();
     let file = docs(&dir).join(format!("{}.toml", key.hex()));
     let text = fs::read_to_string(&file).unwrap();
     let text = text
@@ -234,6 +236,7 @@ fn a_frame_precedes_the_pages_table() {
         ..state(3)
     };
     store.save(&slot(&store, &key), &saved).unwrap();
+    store.flush();
     let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
     let frame = text.find("[frame]").unwrap();
     let pages = text.find("[[pages]]").unwrap();
@@ -247,6 +250,7 @@ fn an_entry_from_before_frames_still_loads() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(3)).unwrap();
+    store.flush();
     let file = docs(&dir).join(format!("{}.toml", key.hex()));
     let text = fs::read_to_string(&file).unwrap();
     // An old entry carried the name of its window file; serde ignores it.
@@ -263,6 +267,7 @@ fn rekey_moves_state_and_keeps_the_frame() {
     let mut slot = slot(&store, &before);
     let frame = Some(Frame::sized(700.0, 800.0));
     store.save(&slot, &DocState { frame, ..state(1) }).unwrap();
+    store.flush();
     let after = DocKey::new(b"pdf a, recompiled", Path::new("/papers/a.pdf"));
     store.rekey(&mut slot, after.clone());
     assert_eq!(loaded(&store, &after).unwrap().frame, frame);
@@ -284,6 +289,7 @@ fn last_frame_is_the_newest_usable_size() {
     store
         .save(&slot(&store, &new), &framed(500.0, 600.0))
         .unwrap();
+    store.flush();
     set_age(&docs(&dir).join(format!("{}.toml", old.hex())), 100);
     assert_eq!(store.last_frame(), Some(Frame::sized(500.0, 600.0)));
 }
@@ -304,6 +310,7 @@ fn last_frame_skips_entries_without_one() {
         )
         .unwrap();
     store.save(&slot(&store, &bare), &state(2)).unwrap();
+    store.flush();
     set_age(&docs(&dir).join(format!("{}.toml", framed.hex())), 100);
     assert_eq!(store.last_frame(), Some(Frame::sized(700.0, 800.0)));
 }
@@ -325,6 +332,7 @@ fn entries_without_gapless_open_with_gaps() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(2)).unwrap();
+    store.flush();
     let path = docs(&dir).join(format!("{}.toml", key.hex()));
     let text = fs::read_to_string(&path).unwrap();
     assert!(text.contains("gapless = false"), "{text}");
@@ -365,6 +373,7 @@ fn path_fallback_refiles_state_and_keeps_frame() {
     let edited = DocKey::new(b"pdf a, edited", Path::new("/papers/a.pdf"));
     let (_, restored) = store.load(edited.clone());
     assert_eq!(restored.unwrap().frame, frame);
+    store.flush();
     assert_eq!(names(&docs(&dir)), vec![format!("{}.toml", edited.hex())]);
 }
 
@@ -388,6 +397,7 @@ fn garbage_and_unknown_version_ignored() {
     fs::create_dir_all(docs(&dir)).unwrap();
     fs::write(docs(&dir).join(format!("{}.toml", a.hex())), "not toml {{").unwrap();
     store.save(&slot(&store, &b), &state(1)).unwrap();
+    store.flush();
     let path = docs(&dir).join(format!("{}.toml", b.hex()));
     let text = fs::read_to_string(&path)
         .unwrap()
@@ -404,6 +414,7 @@ fn save_leaves_no_temp_file() {
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(0)).unwrap();
     store.save(&slot(&store, &key), &state(1)).unwrap();
+    store.flush();
     assert_eq!(names(&docs(&dir)), vec![format!("{}.toml", key.hex())]);
 }
 
@@ -413,6 +424,7 @@ fn prune_removes_stale_temps() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(1)).unwrap();
+    store.flush();
     // What a save that failed mid-write, or was killed, leaves behind: the
     // entry's temp, the frame's, and the two lists'.
     let temps = [
@@ -438,6 +450,7 @@ fn prune_keeps_a_temp_a_save_is_using() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(1)).unwrap();
+    store.flush();
     // Another instance may be writing this one now, so it is not swept.
     let temp = docs(&dir).join(format!("{}.tmp-999", key.hex()));
     fs::write(&temp, "half a state").unwrap();
@@ -451,6 +464,7 @@ fn prune_drops_an_entry_it_cannot_read() {
     let store = Store::at(dir.path());
     let newer = DocKey::new(b"newer", Path::new("/papers/newer.pdf"));
     store.save(&slot(&store, &newer), &state(1)).unwrap();
+    store.flush();
     let broken = docs(&dir).join(format!("{}.toml", "a".repeat(64)));
     fs::write(&broken, "not toml {{").unwrap();
     set_age(&broken, 100);
@@ -476,6 +490,7 @@ fn prune_keeps_an_old_entry_with_highlights() {
     store.save(&slot(&store, &annotated), &saved).unwrap();
     store.save(&slot(&store, &plain), &state(2)).unwrap();
     store.save(&slot(&store, &newer), &state(3)).unwrap();
+    store.flush();
     set_age(&docs(&dir).join(format!("{}.toml", annotated.hex())), 300);
     set_age(&docs(&dir).join(format!("{}.toml", plain.hex())), 200);
     store.prune(1);
@@ -496,6 +511,7 @@ fn prune_keeps_an_old_entry_with_pins() {
     };
     store.save(&slot(&store, &annotated), &saved).unwrap();
     store.save(&slot(&store, &newer), &state(3)).unwrap();
+    store.flush();
     set_age(&docs(&dir).join(format!("{}.toml", annotated.hex())), 300);
     store.prune(1);
     assert_eq!(loaded(&store, &annotated), Some(saved));
@@ -508,6 +524,7 @@ fn prune_removes_the_old_window_and_frame_files() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(1)).unwrap();
+    store.flush();
     let window = docs(&dir).join(format!("{}.window.ron", key.hex()));
     let frame = docs(&dir).join(format!("{}.frame.toml", key.hex()));
     let entry = docs(&dir).join(format!("{}.toml", key.hex()));
@@ -528,6 +545,7 @@ fn prune_keeps_a_fresh_old_window_file() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(1)).unwrap();
+    store.flush();
     let window = docs(&dir).join(format!("{}.window.ron", key.hex()));
     fs::write(&window, "being written by an old noido").unwrap();
     store.prune(10);
@@ -542,7 +560,9 @@ fn a_failed_rename_takes_its_temp_file_with_it() {
     let slot = slot(&store, &key);
     // A directory where the entry belongs: the rename cannot land.
     fs::create_dir_all(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
-    assert!(store.save(&slot, &state(1)).is_err());
+    store.save(&slot, &state(1)).unwrap();
+    store.flush();
+    assert!(store.take_failure(&slot), "the failed save was not told");
     assert_eq!(names(&docs(&dir)), vec![format!("{}.toml", key.hex())]);
 }
 
@@ -556,6 +576,7 @@ fn prune_keeps_newest() {
     for (i, key) in keys.iter().enumerate() {
         let slot = slot(&store, key);
         store.save(&slot, &state(i)).unwrap();
+        store.flush();
         set_age(
             &docs(&dir).join(format!("{}.toml", key.hex())),
             100 - i as u64 * 10,
@@ -650,6 +671,7 @@ fn no_pins_write_no_key() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(3)).unwrap();
+    store.flush();
     let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
     assert!(!text.contains("pins"), "{text}");
 }
@@ -661,6 +683,7 @@ fn duplicate_pins_are_dropped_on_load() {
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     let state = state(3);
     store.save(&slot(&store, &key), &state).unwrap();
+    store.flush();
     let file = docs(&dir).join(format!("{}.toml", key.hex()));
     fs::write(
         &file,
@@ -707,6 +730,7 @@ fn rotations_are_written_as_a_pages_table() {
         ..state(3)
     };
     store.save(&slot(&store, &key), &saved).unwrap();
+    store.flush();
     let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
     assert!(text.contains("[[pages]]"), "{text}");
     assert!(text.contains("page = 3"), "{text}");
@@ -719,6 +743,7 @@ fn no_rotations_write_no_pages_table() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(3)).unwrap();
+    store.flush();
     let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
     assert!(!text.contains("[[pages]]"), "{text}");
 }
@@ -743,6 +768,7 @@ fn scale_to_fit_round_trips() {
         ..state(3)
     };
     store.save(&slot(&store, &key), &saved).unwrap();
+    store.flush();
     assert!(written(&dir, &key).contains("scale_to_fit = true"));
     let transforms = loaded(&store, &key).unwrap().transforms;
     assert!(transforms.scale_to_fit());
@@ -761,6 +787,7 @@ fn scale_to_fit_without_rotations_round_trips() {
         ..state(3)
     };
     store.save(&slot(&store, &key), &saved).unwrap();
+    store.flush();
     let text = written(&dir, &key);
     assert!(text.contains("scale_to_fit = true"), "{text}");
     assert!(!text.contains("[[pages]]"), "{text}");
@@ -784,6 +811,7 @@ fn scale_to_fit_off_writes_no_key() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(3)).unwrap();
+    store.flush();
     assert!(!written(&dir, &key).contains("scale_to_fit"));
 }
 
@@ -804,6 +832,7 @@ fn scales_are_not_written() {
         ..state(3)
     };
     store.save(&slot(&store, &key), &saved).unwrap();
+    store.flush();
     let text = written(&dir, &key);
     assert_eq!(text.matches("[[pages]]").count(), 1, "{text}");
     assert!(text.contains("page = 4"), "{text}");
@@ -820,6 +849,7 @@ fn odd_angles_are_dropped_on_load() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(3)).unwrap();
+    store.flush();
     let file = docs(&dir).join(format!("{}.toml", key.hex()));
     fs::write(
         &file,
@@ -851,6 +881,7 @@ fn an_angle_in_another_type_is_read() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(3)).unwrap();
+    store.flush();
     append(
         &dir,
         &key,
@@ -885,6 +916,7 @@ fn an_unreadable_angle_keeps_the_rest_of_the_entry() {
         ..state(5)
     };
     store.save(&slot(&store, &key), &saved).unwrap();
+    store.flush();
     append(
         &dir,
         &key,
@@ -899,6 +931,7 @@ fn an_entry_broken_outside_the_pages_table_is_still_refused() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(3)).unwrap();
+    store.flush();
     // A page row is bad, and so is a top-level field: only page rows are
     // repairable, and a field that is still wrong ends the entry.
     let file = docs(&dir).join(format!("{}.toml", key.hex()));
@@ -925,6 +958,7 @@ fn a_row_whose_page_is_unreadable_drops_only_itself() {
         ..state(4)
     };
     store.save(&slot(&store, &key), &saved).unwrap();
+    store.flush();
     append(
         &dir,
         &key,
@@ -944,6 +978,7 @@ fn an_entry_whose_page_rows_all_fail_still_loads() {
         ..state(3)
     };
     store.save(&slot(&store, &key), &saved).unwrap();
+    store.flush();
     append(
         &dir,
         &key,
@@ -963,6 +998,7 @@ fn a_negative_or_full_angle_is_dropped() {
         ..state(3)
     };
     store.save(&slot(&store, &key), &saved).unwrap();
+    store.flush();
     append(
         &dir,
         &key,
@@ -987,6 +1023,7 @@ fn an_angle_of_another_type_drops_only_its_row() {
         ..state(3)
     };
     store.save(&slot(&store, &key), &saved).unwrap();
+    store.flush();
     append(
         &dir,
         &key,
@@ -1056,6 +1093,7 @@ fn a_closed_pagelets_place_has_no_page() {
         ..state(3)
     };
     store.save(&slot(&store, &key), &saved).unwrap();
+    store.flush();
     let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
     let pagelet = text.split("[pagelet]").nth(1).expect("a [pagelet] table");
     assert!(!pagelet.contains("page ="), "{pagelet}");
@@ -1068,6 +1106,7 @@ fn no_pagelet_writes_no_key() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(3)).unwrap();
+    store.flush();
     let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
     assert!(!text.contains("pagelet"), "{text}");
 }
@@ -1242,6 +1281,7 @@ fn entries_without_highlights_load_empty() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(3)).unwrap();
+    store.flush();
 
     let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
     assert!(!text.contains("[[highlights]]"), "{text}");
@@ -1259,6 +1299,7 @@ fn malformed_highlight_ranges_are_dropped_on_load() {
         ..state(3)
     };
     store.save(&slot(&store, &key), &saved).unwrap();
+    store.flush();
 
     let file = docs(&dir).join(format!("{}.toml", key.hex()));
     let mut text = fs::read_to_string(&file).unwrap();
@@ -1277,6 +1318,7 @@ fn highlights_from_before_parts_still_load() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(3)).unwrap();
+    store.flush();
 
     let file = docs(&dir).join(format!("{}.toml", key.hex()));
     let mut text = fs::read_to_string(&file).unwrap();
@@ -1305,6 +1347,7 @@ fn highlights_save_with_part_names() {
         ..state(3)
     };
     store.save(&slot(&store, &key), &saved).unwrap();
+    store.flush();
 
     let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
     assert!(text.contains("start_part = 3"), "{text}");
@@ -1338,6 +1381,7 @@ fn quote_and_orphan_round_trip() {
         ..state(3)
     };
     store.save(&slot(&store, &key), &saved).unwrap();
+    store.flush();
 
     let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
     assert!(text.contains("quote = \"the nature\""), "{text}");
@@ -1403,6 +1447,7 @@ fn a_recent_file_is_known_by_its_canonical_path() {
     let store = Store::at(dir.path());
     let a = file(&dir, "a.pdf");
     store.note_recent(&a).unwrap();
+    store.flush();
     store
         .note_recent(&dir.path().join(".").join("a.pdf"))
         .unwrap();
@@ -1431,6 +1476,7 @@ fn a_recent_file_that_is_gone_is_dropped() {
     let b = file(&dir, "b.pdf");
     store.note_recent(&a).unwrap();
     store.note_recent(&b).unwrap();
+    store.flush();
     fs::remove_file(&a).unwrap();
     assert_eq!(store.load_recent(), vec![b]);
 }
@@ -1462,6 +1508,7 @@ fn a_recent_list_is_written_atomically_and_names_its_version() {
     let dir = TempDir::new().unwrap();
     let store = Store::at(dir.path());
     store.note_recent(&file(&dir, "a.pdf")).unwrap();
+    store.flush();
     let text = fs::read_to_string(dir.path().join("recent.toml")).unwrap();
     assert!(text.contains("version = 1"), "{text}");
     assert_eq!(names(dir.path()), vec!["a.pdf", "recent.toml"]);
@@ -1527,6 +1574,7 @@ fn a_pdf_state_file_is_written_as_before() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &pdf_state()).unwrap();
+    store.flush();
     let expected = "version = 1
 path = \"/papers/a.pdf\"
 zoom = \"custom\"
