@@ -116,7 +116,7 @@ snapshot target="x86_64-unknown-linux-gnu":
     name="noido-{{target}}-$version"
     staging="dist/$name"
     mkdir -p "$staging"
-    cp "$release/noido" LICENSE "$staging/"
+    cp "$release/noido" LICENSE THIRD-PARTY.md "$staging/"
     # Stripping a macOS binary would drop the signature the linker gave it.
     case "{{target}}" in
         *apple*) ;;

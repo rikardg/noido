@@ -1,5 +1,5 @@
 //! noido comic-archive engine: CBZ (a ZIP of images), read with `zip` and
-//! decoded with `image`.
+//! decoded by `noido-image`: libjpeg-turbo for JPEGs, `image` otherwise.
 //!
 //! Pages are the archive's images, in natural order of their names, and a
 //! page is as many points as the image is pixels. Renders above that size
@@ -130,7 +130,14 @@ impl ComicDocument {
         archive(&self.bytes)
     }
 
-    fn decode(&self, page: &Page) -> Result<image::RgbaImage, EngineError> {
+    /// `page`'s image, decoded at no less than `width` x `height` where its
+    /// format allows less than the whole image.
+    fn decode(
+        &self,
+        page: &Page,
+        width: u32,
+        height: u32,
+    ) -> Result<image::RgbaImage, EngineError> {
         let mut zip = self.archive()?;
         let mut entry = zip.by_index(page.index).map_err(zip_error)?;
         if entry.size() > MAX_ENTRY_BYTES {
@@ -144,7 +151,7 @@ impl ComicDocument {
         entry
             .read_to_end(&mut data)
             .map_err(|e| EngineError::Render(format!("page {}: {e}", page.number + 1)))?;
-        noido_image::decode(&data).map_err(|e| match e {
+        let image = noido_image::decode_at_least(&data, width, height).map_err(|e| match e {
             noido_image::DecodeError::TooManyPixels(pixels) => EngineError::Render(format!(
                 "page {} is {} megapixels, too large",
                 page.number + 1,
@@ -153,8 +160,17 @@ impl ComicDocument {
             noido_image::DecodeError::Image(e) => {
                 EngineError::Render(format!("page {}: {e}", page.number + 1))
             }
-        })
+        })?;
+        #[cfg(test)]
+        DECODED.set(Some(image.dimensions()));
+        Ok(image)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The size the last page this thread decoded came out at.
+    static DECODED: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Refuses a page whose declared image is over the pixel cap before any
@@ -185,7 +201,8 @@ impl Document for ComicDocument {
     ) -> Result<Rgba8Image, EngineError> {
         let page = self.page(page)?;
         check_size(page)?;
-        let image = self.decode(page)?;
+        // A tile is asked for at zoom: the whole image.
+        let image = self.decode(page, u32::MAX, u32::MAX)?;
         let scale = scale.max(0.0);
         let width = ((image.width() as f32 * scale).round() as u32).max(1);
         let height = ((image.height() as f32 * scale).round() as u32).max(1);
@@ -213,15 +230,18 @@ impl Document for ComicDocument {
     fn render_page(&self, page: usize, width: u32, height: u32) -> Result<Rgba8Image, EngineError> {
         let page = self.page(page)?;
         check_size(page)?;
-        let image = self.decode(page)?;
-        let (source_width, source_height) = image.dimensions();
+        // The size comes from the image's header, read at open, so the image
+        // is decoded no larger than it will be returned.
+        let source_width = page.size.width.max(1.0);
+        let source_height = page.size.height.max(1.0);
         // Never upscale: the extra pixels carry no detail, and the reader
         // pays for them in texture budget.
-        let scale = (width.max(1) as f32 / source_width as f32)
-            .min(height.max(1) as f32 / source_height as f32)
+        let scale = (width.max(1) as f32 / source_width)
+            .min(height.max(1) as f32 / source_height)
             .min(1.0);
-        let width = ((source_width as f32 * scale).round() as u32).max(1);
-        let height = ((source_height as f32 * scale).round() as u32).max(1);
+        let width = ((source_width * scale).round() as u32).max(1);
+        let height = ((source_height * scale).round() as u32).max(1);
+        let image = self.decode(page, width, height)?;
         let image = noido_image::resized(image, width, height);
         Rgba8Image::from_premultiplied(width, height, image.into_raw())
             .ok_or_else(|| EngineError::Render("page size".into()))
@@ -429,6 +449,29 @@ mod tests {
         assert_eq!(read_capped(&mut over, 8), None);
         let mut under = Cursor::new(b"abcd".to_vec());
         assert_eq!(read_capped(&mut under, 8).as_deref(), Some("abcd"));
+    }
+
+    #[test]
+    fn a_jpeg_page_rendered_small_is_decoded_small() {
+        use std::io::{Cursor, Write};
+
+        let page = image::RgbImage::from_pixel(64, 48, image::Rgb([200, 100, 50]));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+            .encode_image(&page)
+            .unwrap();
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file("1.jpg", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(&jpeg).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let doc = ComicEngine.open(PdfBytes::from(bytes)).unwrap();
+
+        doc.render_page(0, 12, 9).unwrap();
+        assert_eq!(DECODED.get(), Some((16, 12)));
+        doc.render_page(0, 64, 48).unwrap();
+        assert_eq!(DECODED.get(), Some((64, 48)));
     }
 
     #[test]

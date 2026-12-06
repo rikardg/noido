@@ -60,7 +60,8 @@ instead of `...-2130-...`. The tag is the version the cask carries
 ordered by the hash. One line in `snapshot.yml`.
 
 **The snapshot job packs the bundle.** `noido --app-bundle` already
-writes `noido.app/Contents/{Info.plist, MacOS/noido, Resources/noido.icns}`;
+writes `noido.app/Contents/{Info.plist, MacOS/noido, Resources/noido.icns}`
+(and, since 2026-12-06, `Resources/LICENSE` and `Resources/THIRD-PARTY.md`);
 `just app` runs it for the host. A new recipe, shaped like `snapshot`,
 builds for a named target, makes the bundle, and packs it:
 

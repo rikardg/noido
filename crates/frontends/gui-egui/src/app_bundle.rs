@@ -19,6 +19,13 @@ pub const APP_NAME: &str = "noido.app";
 /// from `assets/noido.svg`.
 const ICON_FILE: &str = "noido.icns";
 const ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/noido.icns"));
+/// noido's licence and the notices its libraries' licences ask a binary
+/// to carry, as `Contents/Resources/LICENSE` and `THIRD-PARTY.md`.
+const LICENCE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../LICENSE"));
+const NOTICES: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../THIRD-PARTY.md"
+));
 
 /// The `Info.plist` of a bundle holding noido `version`: a viewer for PDFs and comics
 /// (ranked below the default) and the owner of the `noido` URL scheme.
@@ -135,7 +142,8 @@ pub fn stale_hint(installed: Option<&Identity>, this_version: &str) -> Option<St
 }
 
 /// Writes the bundle at `app`, replacing whatever is there: the plist, the
-/// icon, and a copy of `exe` (never a link) as `Contents/MacOS/noido`.
+/// icon, the licence and third-party notices, and a copy of `exe` (never a
+/// link) as `Contents/MacOS/noido`.
 pub fn write_bundle(exe: &Path, app: &Path, version: &str) -> Result<(), String> {
     let fail =
         |what: &str, path: &Path, e: std::io::Error| format!("{what} {}: {e}", path.display());
@@ -150,6 +158,10 @@ pub fn write_bundle(exe: &Path, app: &Path, version: &str) -> Result<(), String>
     std::fs::create_dir_all(&resources).map_err(|e| fail("cannot create", &resources, e))?;
     let icon = resources.join(ICON_FILE);
     std::fs::write(&icon, ICON).map_err(|e| fail("cannot write", &icon, e))?;
+    for (name, text) in [("LICENSE", LICENCE), ("THIRD-PARTY.md", NOTICES)] {
+        let path = resources.join(name);
+        std::fs::write(&path, text).map_err(|e| fail("cannot write", &path, e))?;
+    }
     let target = macos.join("noido");
     std::fs::copy(exe, &target)
         .map_err(|e| format!("cannot copy {} to {}: {e}", exe.display(), target.display()))?;
@@ -749,6 +761,27 @@ mod tests {
             std::fs::read(app.join("Contents/Resources/noido.icns")).unwrap(),
             ICON
         );
+    }
+
+    #[test]
+    fn a_bundle_carries_the_licence_and_the_third_party_notices() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("noido");
+        std::fs::write(&exe, b"binary bytes").unwrap();
+        let app = dir.path().join("noido.app");
+        write_bundle(&exe, &app, "1.2.3").unwrap();
+        let resources = app.join("Contents/Resources");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        for name in ["LICENSE", "THIRD-PARTY.md"] {
+            assert_eq!(
+                std::fs::read_to_string(resources.join(name)).unwrap(),
+                std::fs::read_to_string(root.join(name)).unwrap(),
+                "{name}"
+            );
+        }
+        let notices = std::fs::read_to_string(resources.join("THIRD-PARTY.md")).unwrap();
+        assert!(notices.contains("libjpeg-turbo"), "{notices}");
+        assert!(notices.contains("Independent JPEG Group"), "{notices}");
     }
 
     #[test]

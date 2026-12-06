@@ -63,6 +63,18 @@ jobs:
             - uses: taiki-e/install-action@v2
               with:
                   tool: just
+            # libjpeg-turbo's SIMD needs nasm on x86; without it the build
+            # only warns and what ships decodes JPEGs more slowly. `nasm -v`
+            # fails the job if it did not install.
+            - name: install nasm
+              if: runner.arch == 'X64'
+              run: |
+                  if [ "$RUNNER_OS" = Linux ]; then
+                      sudo apt-get update && sudo apt-get install -y nasm
+                  else
+                      brew install nasm
+                  fi
+                  nasm -v
             - run: just snapshot ${{ matrix.target }}
             # The macOS legs also pack the bundle the cask installs. The
             # Linux leg has no use for one.

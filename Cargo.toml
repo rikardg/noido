@@ -55,6 +55,10 @@ hayro = "0.9"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
 fast_image_resize = "6.1"
+# libjpeg-turbo, for decoding a JPEG at a fraction of its size. Its errors
+# unwind, so the workspace must not set panic = "abort". On x86 its SIMD
+# needs nasm; without it the build only warns and decodes more slowly.
+mozjpeg = "0.10"
 eframe = "0.37"
 # The paint crate eframe's egui is built on: the render threads hand the
 # window its textures in the form it uploads. With bytemuck, a page's bytes
