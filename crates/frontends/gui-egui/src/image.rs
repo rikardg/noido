@@ -30,6 +30,9 @@ pub(crate) fn paper_colour(paper: Paper) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+/// The label on a page whose render failed.
+pub(crate) const FAILED_PAGE: &str = "This page could not be drawn";
+
 /// How long a page's render takes to fade in over its stand-in.
 pub(crate) const FADE_SECONDS: f64 = 0.15;
 
@@ -91,6 +94,55 @@ pub(crate) fn paint_page(
     }
     false
 }
+
+/// Marks a page whose render failed, painted over what [`paint_page`] drew.
+/// With no `stand_in` the page is greyed and labelled in its middle; over a
+/// thumbnail, which still shows the page, the label sits at its foot.
+/// A page too small for the label is only greyed.
+pub(crate) fn paint_failure(
+    painter: &egui::Painter,
+    rect: Rect,
+    stand_in: bool,
+    visuals: &egui::Visuals,
+) {
+    // Not over the pages around it on a small page.
+    let painter = painter.with_clip_rect(painter.clip_rect().intersect(rect));
+    if !stand_in {
+        painter.rect_filled(rect, 0.0, FAILED_PAGE_SHADE);
+    }
+    let galley = painter.layout_no_wrap(
+        FAILED_PAGE.to_owned(),
+        egui::FontId::proportional(FAILED_LABEL_SIZE),
+        visuals.weak_text_color(),
+    );
+    let plate = galley.size() + egui::Vec2::splat(2.0 * FAILED_LABEL_PADDING);
+    // Cut off, it would not read: a page this small shows only the shade.
+    if plate.x > rect.width() || plate.y > rect.height() {
+        return;
+    }
+    let centre = if stand_in {
+        pos2(
+            rect.center().x,
+            rect.bottom() - FAILED_LABEL_MARGIN - plate.y / 2.0,
+        )
+    } else {
+        rect.center()
+    };
+    let plate = Rect::from_center_size(centre, plate);
+    painter.rect_filled(plate, FAILED_LABEL_PADDING, visuals.window_fill);
+    painter.galley(
+        plate.min + egui::Vec2::splat(FAILED_LABEL_PADDING),
+        galley,
+        visuals.weak_text_color(),
+    );
+}
+
+/// Over a failed page's paper, so it is not mistaken for blank paper.
+pub(crate) const FAILED_PAGE_SHADE: Color32 = Color32::from_black_alpha(32);
+const FAILED_LABEL_SIZE: f32 = 13.0;
+const FAILED_LABEL_PADDING: f32 = 6.0;
+/// Between the label over a thumbnail and the page's foot.
+const FAILED_LABEL_MARGIN: f32 = 12.0;
 
 /// The blur of [`soften`] in each direction: away from the edges, two box
 /// passes of radius 1.
