@@ -74,6 +74,27 @@ pub(super) fn install(ctx: &egui::Context, fonts: &Fonts) {
     }
 }
 
+/// Starts native-theme's scan of the system fonts on its own thread, so
+/// that `Fonts::load`, on the main thread before the first frame, finds
+/// it done or nearly: the scan is native-theme's, once per process and
+/// shared. Asking for a family no system has loads it and finds nothing.
+pub fn warm_up() {
+    warm_up_with(|| {
+        let _ = native_theme::fonts::system_face(
+            "noido-no-such-family",
+            400,
+            native_theme::theme::FontStyle::Normal,
+        );
+    });
+}
+
+fn warm_up_with(work: impl FnOnce() + Send + 'static) {
+    // Without a thread the scan is left to `Fonts::load`, as before.
+    let _ = std::thread::Builder::new()
+        .name("noido-font-scan".into())
+        .spawn(work);
+}
+
 fn face(family: &str, weight: u16, style: native_theme::theme::FontStyle) -> Option<SystemFace> {
     native_theme::fonts::system_face(family, weight, style).or_else(|| {
         native_theme::fonts::substitute_family_cached(family)
@@ -101,6 +122,30 @@ fn data(face: &SystemFace) -> FontData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_warm_up_runs_on_another_thread_without_holding_up_the_caller() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (release, released) = mpsc::channel::<()>();
+        let (report, reported) = mpsc::channel();
+        warm_up_with(move || {
+            let _ = report.send(std::thread::current().id());
+            // Waits for the caller to have returned; the deadline only
+            // guards against a hang when the caller waits for the work.
+            let _ = released.recv_timeout(Duration::from_secs(30));
+        });
+        let thread = reported
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the work ran");
+        assert_ne!(
+            thread,
+            std::thread::current().id(),
+            "the work ran on the caller's thread"
+        );
+        release.send(()).expect("the caller waited for the work");
+    }
 
     #[test]
     fn without_faces_egui_keeps_its_fonts() {
