@@ -13,6 +13,7 @@ noido-engine.workspace = true
 noido-core.workspace = true
 noido-text.workspace = true
 epaint.workspace = true
+bytemuck.workspace = true
 
 [dev-dependencies]
 engine-hayro.workspace = true
