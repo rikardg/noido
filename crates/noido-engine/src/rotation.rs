@@ -111,11 +111,12 @@ impl Rotation {
 }
 
 impl Rgba8Image {
-    /// The image turned clockwise by `r`.
-    pub fn turned(&self, r: Rotation) -> Rgba8Image {
+    /// The image turned clockwise by `r`; with no turn, the image itself,
+    /// buffer and all.
+    pub fn turned(self, r: Rotation) -> Rgba8Image {
         let (w, h) = (self.width() as usize, self.height() as usize);
         if r == Rotation::R0 {
-            return self.clone();
+            return self;
         }
         let (tw, th) = match r {
             Rotation::R90 | Rotation::R270 => (h, w),
@@ -246,15 +247,24 @@ mod tests {
         let mut pixels = vec![0u8; 3 * 2 * 4];
         pixels[..4].copy_from_slice(&RED);
         let image = Rgba8Image::from_premultiplied(3, 2, pixels).unwrap();
-        let r90 = image.turned(Rotation::R90);
+        let r90 = image.clone().turned(Rotation::R90);
         assert_eq!((r90.width(), r90.height()), (2, 3));
         assert_eq!(r90.pixel(1, 0), RED);
-        let r180 = image.turned(Rotation::R180);
+        let r180 = image.clone().turned(Rotation::R180);
         assert_eq!((r180.width(), r180.height()), (3, 2));
         assert_eq!(r180.pixel(2, 1), RED);
-        let r270 = image.turned(Rotation::R270);
+        let r270 = image.clone().turned(Rotation::R270);
         assert_eq!((r270.width(), r270.height()), (2, 3));
         assert_eq!(r270.pixel(0, 2), RED);
         assert_eq!(image.turned(Rotation::R0).pixel(0, 0), RED);
+    }
+
+    #[test]
+    fn no_turn_keeps_the_image_buffer() {
+        let image = Rgba8Image::from_premultiplied(3, 2, vec![7u8; 3 * 2 * 4]).unwrap();
+        let buffer = image.pixels().as_ptr();
+        let same = image.turned(Rotation::R0);
+        assert_eq!(same.pixels().as_ptr(), buffer);
+        assert_eq!(same.pixel(2, 1), [7; 4]);
     }
 }
