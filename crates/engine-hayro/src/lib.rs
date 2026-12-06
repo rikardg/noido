@@ -13,6 +13,7 @@ use hayro::hayro_syntax::page::Page;
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use hayro::kurbo::Affine;
 use hayro::vello_cpu::color::palette::css::WHITE;
+use hayro::vello_cpu::peniko::ImageAlphaType;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{RenderCache, RenderSettings};
 use self_cell::self_cell;
@@ -208,11 +209,8 @@ impl HayroDocument {
             },
         );
 
-        let pixels = pixmap
-            .data()
-            .iter()
-            .flat_map(|p| [p.r, p.g, p.b, p.a])
-            .collect();
+        // Premultiplied, as the pixmap holds it: its buffer, uncopied.
+        let pixels = pixmap.take_rgba8(ImageAlphaType::AlphaPremultiplied);
         Rgba8Image::from_premultiplied(rect.width, rect.height, pixels)
             .ok_or_else(|| EngineError::Render("pixmap size mismatch".into()))
     }
