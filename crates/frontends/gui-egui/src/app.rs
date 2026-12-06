@@ -16,7 +16,7 @@ use noido_settings::{LoadError, Settings, SettingsFile};
 use noido_state::{DocState, Frame, Pagelet, Slot, Store};
 
 use crate::frame;
-use crate::image::{Fades, PageImage, paint_page};
+use crate::image::{Fades, PageImage, paint_failure, paint_page};
 use crate::info;
 use crate::instance::Activation;
 use crate::links::{FLASH_SECONDS, Links, Named};
@@ -2364,6 +2364,10 @@ impl NoidoApp {
                 self.fades.alpha(page, now),
                 paper,
             );
+            if self.tracker.failed(page) {
+                let stand_in = self.thumbnail(page).is_some();
+                paint_failure(painter, rect, stand_in, ui.visuals());
+            }
             // The document's highlights, under the selection and the
             // matches. The one being edited follows the selection, so a
             // handle resizes it on screen; while an end of the selection
@@ -2943,6 +2947,7 @@ impl NoidoApp {
         let sharp = self.textures.get(&page);
         let stand_in = self.thumbnail(page);
         let fade = self.fades.alpha(page, now);
+        let failed = self.tracker.failed(page);
         let theme = crate::theme::Theme::current(ctx);
         let mut frame = theme
             .frame(
@@ -2998,6 +3003,11 @@ impl NoidoApp {
                     fade,
                     paper.gamma_multiply(opacity),
                 );
+                if failed {
+                    let mut painter = ui.painter().clone();
+                    painter.multiply_opacity(opacity);
+                    paint_failure(&painter, page_rect, stand_in.is_some(), ui.visuals());
+                }
                 if fading {
                     // The fade finishes only if something asks for the
                     // frames: the pointer may not move at all.
@@ -9420,6 +9430,125 @@ pub(crate) mod tests {
         h.reload(Arc::new(FailingEngine(10)), recompiled_key());
         h.until(|h| !h.app.textures.contains_key(&0));
         assert!(!h.app.textures.contains_key(&0), "old image of page 1 kept");
+    }
+
+    /// Where the last frame painted `text`, if it did.
+    fn text_rect(h: &Harness, text: &str) -> Option<Rect> {
+        fn find(shape: &egui::Shape, text: &str) -> Option<Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    Some(shape.visual_bounding_rect())
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, text)),
+                _ => None,
+            }
+        }
+        h.shapes.iter().find_map(|c| find(&c.shape, text))
+    }
+
+    /// The first page's rectangle on screen.
+    fn first_page_rect(h: &Harness) -> Rect {
+        let r = h.app.view.layout().page_rect(0).unwrap();
+        let scroll = h.app.last_scroll.expect("no pages drawn");
+        let min = scroll.inner.min - scroll.offset + vec2(r.x, r.y);
+        Rect::from_min_size(min, vec2(r.width, r.height))
+    }
+
+    #[test]
+    fn a_failed_page_says_so_in_its_middle() {
+        let mut h = Harness::build_with(Arc::new(FailingEngine(10)), |app| app);
+        h.until(|h| h.app.tracker.failed(0));
+        h.frames(2, vec![]);
+        let label = text_rect(&h, crate::image::FAILED_PAGE)
+            .expect("no failure label on a page whose render failed");
+        let page = first_page_rect(&h);
+        assert!(
+            (label.center() - page.center()).length() < 2.0,
+            "label {label:?} not in the middle of page {page:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_page_keeps_its_thumbnail_with_the_label_at_its_foot() {
+        let mut h = Harness::build_with(Arc::new(FailingEngine(10)), |app| {
+            let thumbnailer = Thumbnailer::start(
+                Arc::new(BlankEngine),
+                PdfBytes::default(),
+                noido_render::Transforms::default(),
+                Box::new(|| {}),
+            );
+            app.with_thumbnails(thumbnailer)
+        });
+        h.until(|h| h.app.tracker.failed(0) && h.app.thumbnail(0).is_some());
+        h.frames(2, vec![]);
+        let page = first_page_rect(&h);
+        let thumbnail = h.app.thumbnail(0).unwrap().texture.id();
+        assert!(drawn_textures(&h, Some(page)).contains(&thumbnail));
+        let label = text_rect(&h, crate::image::FAILED_PAGE).expect("no failure label");
+        assert!(
+            page.contains_rect(label),
+            "label {label:?} outside {page:?}"
+        );
+        assert!(
+            label.center().y > page.center().y + page.height() / 4.0,
+            "label {label:?} not at the foot of {page:?}"
+        );
+    }
+
+    /// A page narrower than the label would only show a cut-off label: it
+    /// is greyed alone.
+    #[test]
+    fn a_narrow_failed_page_is_greyed_without_a_label() {
+        let mut h = Harness::build_with(Arc::new(FailingEngine(10)), |app| app);
+        h.size = vec2(160.0, 200.0);
+        h.frames(10, vec![]);
+        h.until(|h| h.app.tracker.failed(0));
+        h.frames(2, vec![]);
+        let page = first_page_rect(&h);
+        assert!(page.width() < 150.0, "page {page:?} not narrow");
+        let greyed = h.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Rect(r)
+                if r.fill == crate::image::FAILED_PAGE_SHADE
+                    && (r.rect.min - page.min).length() < 1.0
+                    && (r.rect.max - page.max).length() < 1.0)
+        });
+        assert!(greyed, "page {page:?} not greyed");
+        assert!(text_rect(&h, crate::image::FAILED_PAGE).is_none());
+    }
+
+    #[test]
+    fn a_loading_page_has_no_failure_label() {
+        let (gate, gate_rx) = std::sync::mpsc::channel::<()>();
+        let engine = Arc::new(GatedEngine(Arc::new(std::sync::Mutex::new(gate_rx))));
+        let mut h = Harness::build_with(engine, |app| app);
+        h.frames(3, vec![]);
+        assert!(!h.app.textures.contains_key(&0), "page 1 rendered already");
+        assert!(painted(&h, first_page_rect(&h)), "page 1 not drawn");
+        assert!(text_rect(&h, crate::image::FAILED_PAGE).is_none());
+        drop(gate);
+    }
+
+    #[test]
+    fn the_pagelet_labels_a_failed_page() {
+        let mut h = sidebar_on(Arc::new(FailingEngine(10)));
+        open_pagelet(&mut h, 2);
+        h.until(|h| h.app.tracker.failed(2));
+        // Past the pagelet's fade in.
+        h.frames(FADE_FRAMES * 4, vec![]);
+        let pagelet = h.app.pagelet_page_rect().expect("no pagelet");
+        let labelled = h.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Text(t) if t.galley.text() == crate::image::FAILED_PAGE)
+                && (clipped.shape.visual_bounding_rect().center() - pagelet.center()).length() < 2.0
+        });
+        assert!(labelled, "no failure label in the pagelet at {pagelet:?}");
+    }
+
+    #[test]
+    fn a_rendered_page_has_no_failure_label() {
+        let mut h = Harness::new();
+        h.until(|h| h.app.textures.contains_key(&0));
+        h.frames(2, vec![]);
+        assert!(text_rect(&h, crate::image::FAILED_PAGE).is_none());
     }
 
     #[test]

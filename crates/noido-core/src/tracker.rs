@@ -63,13 +63,24 @@ impl RenderTracker {
         }
     }
 
+    /// `page`'s render at `scale` failed. The caller drops the page's image,
+    /// so an older render is forgotten too: its scale is asked for again.
     pub fn mark_failed(&mut self, page: usize, scale: f32) {
         if let Some(state) = self.pages.get_mut(page) {
             state.failed = Some(scale);
+            state.ready = None;
             if state.pending.is_some_and(|p| same_scale(p, scale)) {
                 state.pending = None;
             }
         }
+    }
+
+    /// Whether `page`'s last render failed and no newer one is on its way:
+    /// a page asked for again is loading until that render answers.
+    pub fn failed(&self, page: usize) -> bool {
+        self.pages
+            .get(page)
+            .is_some_and(|state| state.failed.is_some() && state.pending.is_none())
     }
 
     /// Forgets every page outside `keep` and returns those that had an image,
@@ -140,6 +151,38 @@ mod tests {
         tracker.mark_failed(0, 1.0);
         assert!(tracker.wanted(0..1, |_| 1.0).is_empty());
         assert_eq!(tracker.wanted(0..1, |_| 2.0), vec![(0, 2.0)]);
+    }
+
+    #[test]
+    fn failed_until_asked_again_or_ready() {
+        let mut tracker = RenderTracker::new(1);
+        assert!(!tracker.failed(0));
+        tracker.wanted(0..1, |_| 1.0);
+        assert!(!tracker.failed(0), "loading is not failed");
+        tracker.mark_failed(0, 1.0);
+        assert!(tracker.failed(0));
+        // A zoom asks again: loading until that render answers.
+        tracker.wanted(0..1, |_| 2.0);
+        assert!(!tracker.failed(0));
+        tracker.mark_failed(0, 2.0);
+        assert!(tracker.failed(0));
+        tracker.wanted(0..1, |_| 3.0);
+        tracker.mark_ready(0, 3.0);
+        assert!(!tracker.failed(0));
+        assert!(!tracker.failed(5), "out of range");
+    }
+
+    /// A failed zoom drops the page's image, so going back to the old
+    /// scale asks for it again instead of leaving it failed.
+    #[test]
+    fn a_failure_forgets_the_older_render() {
+        let mut tracker = RenderTracker::new(1);
+        tracker.wanted(0..1, |_| 1.0);
+        tracker.mark_ready(0, 1.0);
+        tracker.wanted(0..1, |_| 2.0);
+        tracker.mark_failed(0, 2.0);
+        assert_eq!(tracker.wanted(0..1, |_| 1.0), vec![(0, 1.0)]);
+        assert!(!tracker.failed(0));
     }
 
     #[test]
