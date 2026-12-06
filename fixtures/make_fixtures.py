@@ -123,6 +123,8 @@ comic.cbz: four pages in "pages/", named 1, 2, 10 and 11, so natural order
 
 comic-deflated.cbz: the same pages and metadata, deflated rather than stored.
 comic-alpha.cbz: one 2x2 RGBA page, 200/100/50 at alpha 128.
+comic-oriented.cbz: one 2x1 page, red left and blue right, whose eXIf chunk
+  says Orientation 6 (turn 90° clockwise): shown 1x2, red on top.
 comic-broken.cbz: a good page, then a page whose IDAT is corrupt.
 comic-damaged.cbz: a good page, then a PNG signature with no IHDR.
 comic-duplicate.cbz: two entries named 1.png; the ZIP reader keeps one.
@@ -775,6 +777,26 @@ def comic_alpha() -> bytes:
     return out.getvalue()
 
 
+def comic_oriented() -> bytes:
+    """One 2x1 page, red then blue, tagged EXIF Orientation 6."""
+    import io
+
+    # Big-endian TIFF: one IFD entry, Orientation (0x0112), SHORT, value 6.
+    exif = b"MM\x00\x2a" + struct.pack(">IHHHIHHI", 8, 1, 0x0112, 3, 1, 6, 0, 0)
+    raw = b"\x00" + bytes((255, 0, 0)) + bytes((0, 0, 255))
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + comic_png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 1, 8, 2, 0, 0, 0))
+        + comic_png_chunk(b"eXIf", exif)
+        + comic_png_chunk(b"IDAT", zlib.compress(raw))
+        + comic_png_chunk(b"IEND", b"")
+    )
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
+        write_zip_entry(z, "1.png", png)
+    return out.getvalue()
+
+
 def comic_broken() -> bytes:
     """ComicInfo, a good first page, then a page whose IDAT is corrupt."""
     import io
@@ -1175,6 +1197,7 @@ if __name__ == "__main__":
     (here / "comic.cbz").write_bytes(comic())
     (here / "comic-deflated.cbz").write_bytes(comic(zipfile.ZIP_DEFLATED))
     (here / "comic-alpha.cbz").write_bytes(comic_alpha())
+    (here / "comic-oriented.cbz").write_bytes(comic_oriented())
     (here / "comic-broken.cbz").write_bytes(comic_broken())
     (here / "comic-damaged.cbz").write_bytes(comic_damaged())
     (here / "comic-duplicate.cbz").write_bytes(comic_duplicate())

@@ -126,6 +126,23 @@ fn alpha_is_premultiplied() {
 }
 
 #[test]
+fn a_page_is_shown_as_its_exif_orientation_says() {
+    // A 2x1 page, red then blue, tagged "turn 90° clockwise".
+    let doc = open_named("comic-oriented.cbz");
+    assert_eq!(
+        doc.page_size(0).unwrap(),
+        Size {
+            width: 1.0,
+            height: 2.0
+        }
+    );
+    let image = doc.render_page(0, 1, 2).unwrap();
+    assert_eq!((image.width(), image.height()), (1, 2));
+    assert_eq!(image.pixel(0, 0), [255, 0, 0, 255]);
+    assert_eq!(image.pixel(0, 1), [0, 0, 255, 255]);
+}
+
+#[test]
 fn a_broken_page_names_the_comic_page() {
     let doc = open_named("comic-broken.cbz");
     assert_eq!(doc.page_count(), 2);
