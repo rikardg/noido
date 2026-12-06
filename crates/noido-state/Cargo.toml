@@ -10,7 +10,8 @@ publish.workspace = true
 
 [dependencies]
 noido-core.workspace = true
-blake3.workspace = true
+# On every core: a document's key is hashed before its window can open.
+blake3 = { workspace = true, features = ["rayon"] }
 directories.workspace = true
 serde.workspace = true
 toml.workspace = true
