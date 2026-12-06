@@ -38,8 +38,18 @@ pub struct DocKey {
 }
 
 impl DocKey {
+    /// A key from all of the bytes. From a mebibyte up they are hashed on
+    /// every core, to the same hash: opening waits on this, and one core
+    /// takes 300 ms and more to read and hash 140 MB. The mebibyte is a
+    /// safe line, not a measured one: blake3 gains from about 128 KiB.
     pub fn new(bytes: &[u8], path: &Path) -> Self {
-        Self::from_hash(blake3::hash(bytes), path)
+        const PARALLEL_FROM: usize = 1024 * 1024;
+        let hash = if bytes.len() < PARALLEL_FROM {
+            blake3::hash(bytes)
+        } else {
+            blake3::Hasher::new().update_rayon(bytes).finalize()
+        };
+        Self::from_hash(hash, path)
     }
 
     /// A key from the bytes' length, their first four kilobytes and their last
@@ -1071,6 +1081,41 @@ mod key_tests {
     use std::path::Path;
 
     use super::DocKey;
+
+    #[test]
+    fn a_large_document_keeps_its_plain_hash() {
+        // Hashed on every core above a mebibyte, to the very hash one core
+        // gives: saved state keeps its key. An uneven length and uneven
+        // bytes, so no chunk is like another.
+        let path = Path::new("/papers/a.pdf");
+        let bytes: Vec<u8> = (0..3 * 1024 * 1024 + 7)
+            .map(|i: u32| (i % 251) as u8)
+            .collect();
+        assert_eq!(
+            DocKey::new(&bytes, path).hex(),
+            blake3::hash(&bytes).to_hex().to_string()
+        );
+    }
+
+    #[test]
+    fn a_documents_key_never_changes() {
+        // Saved state is found by these keys: a change of hash, a key or a
+        // blake3 that hashed otherwise, would lose it all. The empty input
+        // is blake3's published test vector; the large one, hashed on every
+        // core, is pinned as this version hashes it.
+        let path = Path::new("/papers/a.pdf");
+        assert_eq!(
+            DocKey::new(b"", path).hex(),
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+        );
+        let bytes: Vec<u8> = (0..3 * 1024 * 1024 + 7)
+            .map(|i: u32| (i % 251) as u8)
+            .collect();
+        assert_eq!(
+            DocKey::new(&bytes, path).hex(),
+            "8f3f67e881a256c8a2cc45cce1a0b500a1dd0500623fe5363fe7f77518267c5a"
+        );
+    }
 
     #[test]
     fn a_sampled_key_sees_the_ends_and_the_length() {
