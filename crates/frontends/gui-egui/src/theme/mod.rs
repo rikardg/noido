@@ -14,6 +14,7 @@ use std::sync::Arc;
 use eframe::egui::{self, Color32};
 use native_theme::ResolvedTheme;
 
+pub use fonts::warm_up as warm_up_fonts;
 pub use live::Live;
 
 const THEME_ID: &str = "noido-theme";

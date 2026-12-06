@@ -386,6 +386,8 @@ fn run_app(
 
     use winit::platform::macos::EventLoopBuilderExtMacOS;
 
+    // The scan runs while the event loop, the window and wgpu come up.
+    theme::warm_up_fonts();
     let root = egui::ViewportId::ROOT;
     let event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event()
         // noido's own menu bar takes its place.
@@ -549,6 +551,8 @@ fn run(opening: Opening) -> Result<(), String> {
         Claim::First(listener) => Some(listener),
         Claim::Unavailable => None,
     };
+    // This process shows a window: the scan can start.
+    theme::warm_up_fonts();
     let shared = document::Shared::load();
 
     // Created up front so the render thread can wake the UI when a page is ready.
