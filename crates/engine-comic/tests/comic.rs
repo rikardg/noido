@@ -62,6 +62,28 @@ fn renders_a_page_at_the_requested_size() {
 }
 
 #[test]
+fn renders_a_jpeg_page_small_at_the_requested_size() {
+    let page = image::RgbImage::from_pixel(64, 48, image::Rgb([200, 100, 50]));
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+        .encode_image(&page)
+        .unwrap();
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .start_file("1.jpg", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(&jpeg).unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    let doc = ComicEngine.open(PdfBytes::from(bytes)).unwrap();
+
+    let image = doc.render_page(0, 12, 9).unwrap();
+    assert_eq!((image.width(), image.height()), (12, 9));
+    for (got, want) in image.pixel(6, 4).into_iter().zip([200u8, 100, 50, 255]) {
+        assert!(got.abs_diff(want) <= 4, "{:?}", image.pixel(6, 4));
+    }
+}
+
+#[test]
 fn caps_a_render_at_the_images_own_pixels() {
     let doc = open_fixture();
     let image = doc.render_page(0, 100, 150).unwrap();

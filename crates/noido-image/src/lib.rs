@@ -6,6 +6,11 @@ use std::io::{Cursor, Read};
 
 use image::ImageDecoder;
 
+// libjpeg-turbo reports a refused JPEG by unwinding; under abort, every
+// broken comic page would end the process.
+#[cfg(panic = "abort")]
+compile_error!("noido-image needs panic = \"unwind\": libjpeg-turbo reports errors by unwinding");
+
 /// An image with more pixels than this is refused, so a zip bomb or a stray
 /// poster scan cannot take a render thread down.
 pub const MAX_PIXELS: u64 = 32 * 1024 * 1024;
@@ -155,6 +160,81 @@ pub fn decode(data: &[u8]) -> Result<image::RgbaImage, DecodeError> {
     }
     premultiply(&mut rgba);
     Ok(rgba)
+}
+
+/// Decodes `data` to premultiplied RGBA8, at least `width` x `height` but
+/// no larger than it has to be where the format allows: a JPEG is decoded
+/// by libjpeg-turbo at the smallest eighth of its size that covers the
+/// request, which skips most of the work of a thumbnail. Anything else, a
+/// CMYK JPEG, or a JPEG libjpeg-turbo refuses is decoded whole, as by
+/// [`decode`]. The size asked for, and the image returned, are as shown,
+/// after the EXIF orientation.
+pub fn decode_at_least(
+    data: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<image::RgbaImage, DecodeError> {
+    if !data.starts_with(&[0xff, 0xd8, 0xff]) {
+        return decode(data);
+    }
+    let orientation = orientation(data);
+    // libjpeg-turbo scales the image as stored.
+    let (width, height) = if turns_a_quarter(orientation) {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    match jpeg_at_least(data, width, height) {
+        Some(Ok(image)) => Ok(oriented(image, orientation)),
+        Some(Err(error)) => Err(error),
+        None => decode(data),
+    }
+}
+
+/// `data`, a JPEG, decoded by libjpeg-turbo as [`decode_at_least`] says
+/// but as stored, without its orientation; or `None` when libjpeg-turbo
+/// cannot turn it into RGBA.
+fn jpeg_at_least(
+    data: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<Result<image::RgbaImage, DecodeError>> {
+    // libjpeg-turbo reports an error by unwinding out of the call, without
+    // the panic hook, so a refused JPEG prints nothing; it falls back.
+    std::panic::catch_unwind(|| {
+        let mut jpeg = mozjpeg::Decompress::new_mem(data).ok()?;
+        let convertible = matches!(
+            jpeg.color_space(),
+            mozjpeg::ColorSpace::JCS_YCbCr
+                | mozjpeg::ColorSpace::JCS_RGB
+                | mozjpeg::ColorSpace::JCS_GRAYSCALE
+        );
+        if !convertible {
+            return None;
+        }
+        let (full_width, full_height) = (jpeg.width() as u64, jpeg.height() as u64);
+        let pixels = full_width * full_height;
+        if pixels > MAX_PIXELS {
+            return Some(Err(DecodeError::TooManyPixels(pixels)));
+        }
+        // libjpeg-turbo makes n/8 of each side, rounded up.
+        let eighth = |side: u64, n: u64| (side * n).div_ceil(8);
+        let n = (1..8)
+            .find(|&n| {
+                eighth(full_width, n) >= u64::from(width)
+                    && eighth(full_height, n) >= u64::from(height)
+            })
+            .unwrap_or(8);
+        jpeg.scale(n as u8);
+        let mut started = jpeg.rgba().ok()?;
+        let (width, height) = (started.width() as u32, started.height() as u32);
+        let rgba: Vec<u8> = started.read_scanlines().ok()?;
+        started.finish().ok()?;
+        // Every pixel's alpha is 255: already premultiplied.
+        image::RgbaImage::from_raw(width, height, rgba).map(Ok)
+    })
+    .ok()
+    .flatten()
 }
 
 /// `image` scaled to `width` x `height` with Catmull-Rom. Its alpha must
@@ -413,6 +493,123 @@ mod tests {
             (1, 3)
         );
         assert_eq!(oriented(wide, Orientation::Rotate180).dimensions(), (3, 1));
+    }
+
+    const ORANGE: [u8; 3] = [200, 100, 50];
+
+    /// A `width` x `height` JPEG of one colour.
+    fn jpeg(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+        let image = image::RgbImage::from_pixel(width, height, image::Rgb(rgb));
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95)
+            .encode_image(&image)
+            .unwrap();
+        out
+    }
+
+    /// A `width` x `height` CMYK JPEG of one colour.
+    fn cmyk_jpeg(width: u32, height: u32) -> Vec<u8> {
+        let mut compress = mozjpeg::Compress::new(mozjpeg::ColorSpace::JCS_CMYK);
+        compress.set_size(width as usize, height as usize);
+        let mut started = compress.start_compress(Vec::new()).unwrap();
+        let pixels = [0u8, 155, 205, 55].repeat((width * height) as usize);
+        started.write_scanlines(&pixels).unwrap();
+        started.finish().unwrap()
+    }
+
+    fn assert_solid(image: &image::RgbaImage, rgb: [u8; 3]) {
+        for pixel in image.pixels() {
+            for (got, want) in pixel.0.into_iter().zip([rgb[0], rgb[1], rgb[2], 255]) {
+                assert!(got.abs_diff(want) <= 4, "{:?} is not {rgb:?}", pixel.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_jpeg_decodes_at_the_smallest_eighth_that_covers_the_request() {
+        let data = jpeg(64, 48, ORANGE);
+        for (asked, decoded) in [
+            ((8, 6), (8, 6)),
+            ((9, 6), (16, 12)),
+            ((8, 7), (16, 12)),
+            ((33, 1), (40, 30)),
+            ((64, 48), (64, 48)),
+            ((100, 100), (64, 48)),
+        ] {
+            let image = decode_at_least(&data, asked.0, asked.1).unwrap();
+            assert_eq!(image.dimensions(), decoded, "asked for {asked:?}");
+            assert_solid(&image, ORANGE);
+        }
+    }
+
+    #[test]
+    fn a_turned_jpeg_decodes_small_and_turned() {
+        // 16x8 stored, shown 8x16. Asked for 4x9 as shown, it is 9x4 as
+        // stored: 5/8 of it, 10x5, shown 5x10.
+        let image = decode_at_least(&jpeg_red_blue(Some(6)), 4, 9).unwrap();
+        assert_eq!(image.dimensions(), (5, 10));
+        // Turned 90° clockwise, the left (red) half is on top.
+        assert!(
+            is_red(image.get_pixel(2, 1).0),
+            "{:?}",
+            image.get_pixel(2, 1)
+        );
+        assert!(
+            !is_red(image.get_pixel(2, 8).0),
+            "{:?}",
+            image.get_pixel(2, 8)
+        );
+    }
+
+    #[test]
+    fn a_greyscale_jpeg_decodes_small() {
+        let grey = image::GrayImage::from_pixel(64, 48, image::Luma([90]));
+        let mut data = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, 95)
+            .encode_image(&grey)
+            .unwrap();
+        let image = decode_at_least(&data, 8, 6).unwrap();
+        assert_eq!(image.dimensions(), (8, 6));
+        assert_solid(&image, [90, 90, 90]);
+    }
+
+    #[test]
+    fn a_png_decodes_whole_and_premultiplied() {
+        let image = decode_at_least(&png_1x1([200, 100, 50, 128]), 1, 1).unwrap();
+        assert_eq!(image, decode(&png_1x1([200, 100, 50, 128])).unwrap());
+    }
+
+    #[test]
+    fn a_cmyk_jpeg_decodes_whole() {
+        let data = cmyk_jpeg(64, 48);
+        let image = decode_at_least(&data, 8, 6).unwrap();
+        assert_eq!(image, decode(&data).unwrap());
+    }
+
+    #[test]
+    fn a_jpeg_cut_off_in_its_header_fails_as_decode_does() {
+        let data = jpeg(64, 48, ORANGE);
+        let cut = &data[..40];
+        let result = decode_at_least(cut, 8, 6);
+        assert!(result.is_err());
+        assert_eq!(result, decode(cut));
+    }
+
+    #[test]
+    fn a_jpeg_over_the_pixel_cap_is_refused() {
+        let mut data = jpeg(8, 8, ORANGE);
+        // The baseline frame header: FFC0, length, precision, height, width.
+        let sof = data
+            .windows(2)
+            .position(|bytes| bytes == [0xff, 0xc0])
+            .expect("a baseline frame");
+        data[sof + 5..sof + 7].copy_from_slice(&8000u16.to_be_bytes());
+        data[sof + 7..sof + 9].copy_from_slice(&8000u16.to_be_bytes());
+        let result = decode_at_least(&data, 8, 8);
+        assert!(
+            matches!(result, Err(DecodeError::TooManyPixels(64_000_000))),
+            "{result:?}"
+        );
     }
 
     #[test]
