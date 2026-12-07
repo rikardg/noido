@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use noido_core::{Highlight, HighlightColour, Location, Quote, anchor};
+use noido_core::{Annotation, AnnotationTarget, HighlightColour, Location, Quote, anchor};
 use noido_engine::{
     Document, EngineError, Glyph, PdfBytes, PdfEngine, PixelRect, Point, Quad, Rgba8Image, Size,
 };
@@ -716,15 +716,17 @@ fn highlight(
     start: (usize, usize),
     end: (usize, usize),
     quote: Option<(&str, &str, &str)>,
-) -> Highlight {
-    Highlight {
-        start: Location {
-            part: start.0,
-            char: start.1,
-        },
-        end: Location {
-            part: end.0,
-            char: end.1,
+) -> Annotation {
+    Annotation {
+        target: AnnotationTarget::Range {
+            start: Location {
+                part: start.0,
+                char: start.1,
+            },
+            end: Location {
+                part: end.0,
+                char: end.1,
+            },
         },
         colour: HighlightColour::Green,
         quote: quote.map(|(exact, prefix, suffix)| Quote {
@@ -737,7 +739,7 @@ fn highlight(
 }
 
 /// The answer to the anchoring that was asked for, once it arrives.
-fn until_anchored(searcher: &TextSearcher) -> (Vec<Highlight>, noido_core::Anchored) {
+fn until_anchored(searcher: &TextSearcher) -> (Vec<Annotation>, noido_core::Anchored) {
     let deadline = Instant::now() + HANG;
     loop {
         while let Some(update) = searcher.try_recv() {
@@ -804,7 +806,10 @@ fn moved_text_is_found_by_the_walk() {
     let (_, answer) = until_anchored(&searcher);
     let h = &answer.items[0];
     assert_eq!(
-        ((h.start.part, h.start.char), (h.end.part, h.end.char)),
+        {
+            let (s, e) = h.span();
+            ((s.part, s.char), (e.part, e.char))
+        },
         ((40, 4), (40, 9))
     );
     assert!(!h.orphaned);

@@ -3,7 +3,7 @@
 //! characters.
 
 use eframe::egui::Color32;
-use noido_core::{Anchored, Highlight, Hits};
+use noido_core::{Anchored, Annotation, Hits};
 use std::sync::Arc;
 
 use noido_core::PageTransform;
@@ -83,7 +83,7 @@ pub struct Search {
     /// Pages' text that arrived, for [`Search::take_texts`].
     texts: Vec<(usize, Arc<PageText>, PageTransform)>,
     /// Anchoring answers that arrived, for [`Search::take_anchored`].
-    anchored: Vec<(Vec<Highlight>, Anchored)>,
+    anchored: Vec<(Vec<Annotation>, Anchored)>,
 }
 
 impl Search {
@@ -322,7 +322,7 @@ impl Search {
 
     /// Asks the text thread to find `highlights` again; the answer comes
     /// through [`Search::take_anchored`]. `false` with no text thread.
-    pub fn anchor(&self, highlights: Vec<Highlight>, fill_missing: bool, relocate: bool) -> bool {
+    pub fn anchor(&self, highlights: Vec<Annotation>, fill_missing: bool, relocate: bool) -> bool {
         let Some(searcher) = &self.searcher else {
             return false;
         };
@@ -332,7 +332,7 @@ impl Search {
 
     /// The anchoring answers that arrived since last asked, each with the
     /// list that was asked about.
-    pub fn take_anchored(&mut self) -> Vec<(Vec<Highlight>, Anchored)> {
+    pub fn take_anchored(&mut self) -> Vec<(Vec<Annotation>, Anchored)> {
         std::mem::take(&mut self.anchored)
     }
 

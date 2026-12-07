@@ -1,4 +1,4 @@
-//! Highlights on the page: coloured character ranges, and the undo and
+//! Annotations on the page: coloured character ranges, and the undo and
 //! redo history of changes to them.
 
 use std::cmp::Reverse;
@@ -11,7 +11,7 @@ use crate::{Caret, DocPoint};
 
 pub use noido_engine::{Location, LocationMap};
 
-/// How many changes [`Highlights::undo`] can step back through.
+/// How many changes [`Annotations::undo`] can step back through.
 pub const UNDO_LIMIT: usize = 100;
 
 /// The colours a highlight can have.
@@ -35,18 +35,24 @@ impl HighlightColour {
     ];
 }
 
-/// A coloured run of characters, from `start` (included) to `end`
-/// (excluded) in document order; `start < end` always holds.
+/// Something the reader put on the document: a highlight, for now.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Highlight {
-    pub start: Location,
-    pub end: Location,
+pub struct Annotation {
+    pub target: AnnotationTarget,
     pub colour: HighlightColour,
     /// The text it was made over, to find it again if the text moves.
     pub quote: Option<Quote>,
     /// Whether it could not be found again: kept, but not drawn and not
     /// hit.
     pub orphaned: bool,
+}
+
+/// What an annotation is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnnotationTarget {
+    /// A run of characters, from `start` (included) to `end` (excluded)
+    /// in document order; `start < end`.
+    Range { start: Location, end: Location },
 }
 
 /// The text a highlight covers, with some around it.
@@ -57,14 +63,18 @@ pub struct Quote {
     pub suffix: String,
 }
 
-impl Highlight {
+impl Annotation {
     /// A highlight from `start` to `end`, with no quote, not orphaned. On
     /// fixed pages only, where a caret is its location; in text that
-    /// reflows, use [`Highlight::from_carets`].
+    /// reflows, use [`Annotation::from_carets`].
     pub fn new(start: Caret, end: Caret, colour: HighlightColour) -> Self {
+        Self::range(start.into(), end.into(), colour)
+    }
+
+    /// A highlight from `start` to `end`, with no quote, not orphaned.
+    pub fn range(start: Location, end: Location, colour: HighlightColour) -> Self {
         Self {
-            start: start.into(),
-            end: end.into(),
+            target: AnnotationTarget::Range { start, end },
             colour,
             quote: None,
             orphaned: false,
@@ -81,11 +91,23 @@ impl Highlight {
         map: &LocationMap,
     ) -> Option<Self> {
         let (start, end) = (a.min(b), a.max(b));
-        Some(Self {
-            start: map.location(start.page, start.char)?,
-            end: map.location(end.page, end.char)?,
-            ..Self::new(start, end, colour)
-        })
+        Some(Self::range(
+            map.location(start.page, start.char)?,
+            map.location(end.page, end.char)?,
+            colour,
+        ))
+    }
+
+    /// Where it starts and ends in the text.
+    pub fn span(&self) -> (Location, Location) {
+        match self.target {
+            AnnotationTarget::Range { start, end } => (start, end),
+        }
+    }
+
+    /// Puts it on the characters from `start` to `end`.
+    pub fn set_span(&mut self, start: Location, end: Location) {
+        self.target = AnnotationTarget::Range { start, end };
     }
 
     /// The highlighted characters on `page`, given its char count, with
@@ -118,40 +140,44 @@ impl Highlight {
     /// text.
     pub fn carets(&self, map: &LocationMap) -> Option<(Caret, Caret)> {
         let caret = |at: Location| map.page_char(at).map(|(page, char)| Caret { page, char });
-        Some((caret(self.start)?, caret(self.end)?))
+        let (start, end) = self.span();
+        Some((caret(start)?, caret(end)?))
     }
 }
 
 /// A document's highlights, with the snapshots its changes can be undone
 /// and redone through: each change keeps the list as it was before it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Highlights {
-    items: Vec<Highlight>,
-    undo: Vec<Vec<Highlight>>,
-    redo: Vec<Vec<Highlight>>,
+pub struct Annotations {
+    items: Vec<Annotation>,
+    undo: Vec<Vec<Annotation>>,
+    redo: Vec<Vec<Annotation>>,
 }
 
-impl Highlights {
+impl Annotations {
     /// The highlights in `items`, less any whose end is not after its
     /// start; no history to undo.
-    pub fn from_items(items: Vec<Highlight>) -> Self {
+    pub fn from_items(items: Vec<Annotation>) -> Self {
         Self {
-            items: items.into_iter().filter(|h| h.start < h.end).collect(),
+            items: items
+                .into_iter()
+                .filter(|h| h.span().0 < h.span().1)
+                .collect(),
             ..Self::default()
         }
     }
 
-    pub fn items(&self) -> &[Highlight] {
+    pub fn items(&self) -> &[Annotation] {
         &self.items
     }
 
-    pub fn get(&self, index: usize) -> Option<&Highlight> {
+    pub fn get(&self, index: usize) -> Option<&Annotation> {
         self.items.get(index)
     }
 
     /// Replaces the list with `items` without an undo step; with
     /// `relocated`, the old history no longer fits and is cleared.
-    pub fn anchored(&mut self, items: Vec<Highlight>, relocated: bool) {
+    pub fn anchored(&mut self, items: Vec<Annotation>, relocated: bool) {
         self.items = items;
         if relocated {
             self.undo.clear();
@@ -161,8 +187,8 @@ impl Highlights {
 
     /// Adds `highlight` as one change, keeping its index; `None`, and no
     /// change, for an empty or backwards range.
-    pub fn add(&mut self, highlight: Highlight) -> Option<usize> {
-        if highlight.start >= highlight.end {
+    pub fn add(&mut self, highlight: Annotation) -> Option<usize> {
+        if highlight.span().0 >= highlight.span().1 {
             return None;
         }
         let index = self.items.len();
@@ -196,20 +222,19 @@ impl Highlights {
         ) else {
             return false;
         };
-        if start >= end || (current.start, current.end) == (start, end) {
+        if start >= end || current.span() == (start, end) {
             return false;
         }
         self.record();
         let item = &mut self.items[index];
-        item.start = start;
-        item.end = end;
+        item.set_span(start, end);
         item.quote = None;
         true
     }
 
     /// Removes highlight `index`, returning it; `None` when there is no
     /// such highlight.
-    pub fn remove(&mut self, index: usize) -> Option<Highlight> {
+    pub fn remove(&mut self, index: usize) -> Option<Annotation> {
         if index >= self.items.len() {
             return None;
         }
@@ -241,7 +266,7 @@ impl Highlights {
     /// those covering it, the one spanning fewest pages and then fewest
     /// characters, the newest of equals.
     pub fn at_point(&self, p: DocPoint, text: &PageText, map: &LocationMap) -> Option<usize> {
-        let covers = |h: &Highlight| {
+        let covers = |h: &Annotation| {
             let Some(range) = h.on_page(p.page, text.char_count(), map) else {
                 return false;
             };
@@ -254,11 +279,9 @@ impl Highlights {
         // highlights in one part tie and characters decide, and one that
         // crosses into the next chapter counts as wider whatever the
         // layout; close enough for picking among overlapping highlights.
-        let span = |h: &Highlight| {
-            (
-                h.end.part - h.start.part,
-                h.end.char.saturating_sub(h.start.char),
-            )
+        let span = |h: &Annotation| {
+            let (start, end) = h.span();
+            (end.part - start.part, end.char.saturating_sub(start.char))
         };
         self.items
             .iter()
@@ -302,9 +325,11 @@ mod tests {
 
     #[test]
     fn a_highlight_draws_where_the_map_puts_it() {
-        let h = Highlight {
-            start: Location { part: 0, char: 123 },
-            end: Location { part: 0, char: 130 },
+        let h = Annotation {
+            target: AnnotationTarget::Range {
+                start: Location { part: 0, char: 123 },
+                end: Location { part: 0, char: 130 },
+            },
             ..highlight((0, 0), (0, 1), HighlightColour::Yellow)
         };
         assert_eq!(h.on_page(0, 120, &two_pages()), None);
@@ -314,28 +339,38 @@ mod tests {
 
     #[test]
     fn a_highlight_made_in_text_keeps_locations() {
-        let h = Highlight::from_carets(at(1, 3), at(1, 10), HighlightColour::Green, &two_pages())
+        let h = Annotation::from_carets(at(1, 3), at(1, 10), HighlightColour::Green, &two_pages())
             .unwrap();
-        assert_eq!(h.start, Location { part: 0, char: 123 });
-        assert_eq!(h.end, Location { part: 0, char: 130 });
+        assert_eq!(
+            h.span(),
+            (
+                Location { part: 0, char: 123 },
+                Location { part: 0, char: 130 }
+            )
+        );
     }
 
     #[test]
     fn a_highlight_resized_in_text_keeps_locations() {
-        let mut highlights = Highlights::default();
+        let mut highlights = Annotations::default();
         highlights.add(
-            Highlight::from_carets(at(1, 3), at(1, 10), HighlightColour::Green, &two_pages())
+            Annotation::from_carets(at(1, 3), at(1, 10), HighlightColour::Green, &two_pages())
                 .unwrap(),
         );
         assert!(highlights.set_range(0, at(0, 100), at(1, 10), &two_pages()));
-        assert_eq!(highlights.items()[0].start, Location { part: 0, char: 100 });
+        assert_eq!(
+            highlights.items()[0].span().0,
+            Location { part: 0, char: 100 }
+        );
     }
 
     #[test]
     fn a_highlight_past_the_text_is_on_no_page() {
-        let h = Highlight {
-            start: Location { part: 0, char: 900 },
-            end: Location { part: 0, char: 910 },
+        let h = Annotation {
+            target: AnnotationTarget::Range {
+                start: Location { part: 0, char: 900 },
+                end: Location { part: 0, char: 910 },
+            },
             ..highlight((0, 0), (0, 1), HighlightColour::Yellow)
         };
         assert_eq!(h.on_page(1, 30, &two_pages()), None);
@@ -350,8 +385,12 @@ mod tests {
         DocPoint { page: 0, x, y }
     }
 
-    fn highlight(start: (usize, usize), end: (usize, usize), colour: HighlightColour) -> Highlight {
-        Highlight::new(at(start.0, start.1), at(end.0, end.1), colour)
+    fn highlight(
+        start: (usize, usize),
+        end: (usize, usize),
+        colour: HighlightColour,
+    ) -> Annotation {
+        Annotation::new(at(start.0, start.1), at(end.0, end.1), colour)
     }
 
     fn quote(exact: &str) -> Quote {
@@ -362,7 +401,7 @@ mod tests {
         }
     }
 
-    fn orphan(mut h: Highlight) -> Highlight {
+    fn orphan(mut h: Annotation) -> Annotation {
         h.orphaned = true;
         h
     }
@@ -379,7 +418,7 @@ mod tests {
         let empty = highlight((0, 4), (0, 4), HighlightColour::Yellow);
         let backwards = highlight((2, 3), (0, 4), HighlightColour::Yellow);
         let mut highlights =
-            Highlights::from_items(vec![spanning.clone(), empty.clone(), backwards.clone()]);
+            Annotations::from_items(vec![spanning.clone(), empty.clone(), backwards.clone()]);
         assert_eq!(highlights.items(), std::slice::from_ref(&spanning));
         assert_eq!(highlights.add(empty.clone()), None);
         assert_eq!(highlights.add(backwards.clone()), None);
@@ -389,7 +428,7 @@ mod tests {
     #[test]
     fn set_colour_set_range_and_remove() {
         let yellow = HighlightColour::Yellow;
-        let mut highlights = Highlights::from_items(vec![highlight((0, 2), (0, 5), yellow)]);
+        let mut highlights = Annotations::from_items(vec![highlight((0, 2), (0, 5), yellow)]);
 
         assert!(highlights.set_colour(0, HighlightColour::Green));
         assert_eq!(highlights.get(0).unwrap().colour, HighlightColour::Green);
@@ -409,7 +448,7 @@ mod tests {
 
     #[test]
     fn undo_and_redo_lifecycle() {
-        let mut highlights = Highlights::default();
+        let mut highlights = Annotations::default();
         assert!(!highlights.undo());
         assert!(!highlights.redo());
 
@@ -452,7 +491,7 @@ mod tests {
         assert_eq!(highlights.items(), &[resized.clone(), pink.clone()]);
 
         // Changes that change nothing record no step.
-        let mut highlights = Highlights::from_items(vec![blue.clone()]);
+        let mut highlights = Annotations::from_items(vec![blue.clone()]);
         assert!(!highlights.set_colour(0, HighlightColour::Blue));
         assert!(!highlights.set_range(0, at(0, 0), at(0, 5), &fixed()));
         assert!(!highlights.undo());
@@ -460,7 +499,7 @@ mod tests {
 
     #[test]
     fn undo_limit_caps_history() {
-        let mut highlights = Highlights::default();
+        let mut highlights = Annotations::default();
         for char in 0..UNDO_LIMIT + 10 {
             let step = highlight((0, char), (0, char + 1), HighlightColour::Yellow);
             assert_eq!(highlights.add(step), Some(char));
@@ -476,7 +515,7 @@ mod tests {
     #[test]
     fn at_point_picks_shorter_then_newer() {
         let text = PageText::new(page(&["the cat sat", "on the mat"]));
-        let mut highlights = Highlights::default();
+        let mut highlights = Annotations::default();
         let line = highlight((0, 0), (0, 11), HighlightColour::Yellow);
         let word = highlight((0, 4), (0, 7), HighlightColour::Green);
         assert_eq!(highlights.add(line.clone()), Some(0));
@@ -496,7 +535,7 @@ mod tests {
         );
 
         // Two equal ranges: the newer wins.
-        let twins = Highlights::from_items(vec![line.clone(), word.clone(), word.clone()]);
+        let twins = Annotations::from_items(vec![line.clone(), word.clone(), word.clone()]);
         assert_eq!(twins.at_point(point(95.0, 95.0), &text, &fixed()), Some(2));
     }
 
@@ -511,7 +550,7 @@ mod tests {
     fn orphaned_highlight_is_not_hit() {
         let text = PageText::new(page(&["the cat sat", "on the mat"]));
         let h = orphan(highlight((0, 4), (0, 7), HighlightColour::Green));
-        let highlights = Highlights::from_items(vec![h]);
+        let highlights = Annotations::from_items(vec![h]);
         assert_eq!(
             highlights.at_point(point(95.0, 95.0), &text, &fixed()),
             None
@@ -522,7 +561,7 @@ mod tests {
     fn set_range_drops_the_quote() {
         let mut h = highlight((0, 2), (0, 5), HighlightColour::Yellow);
         h.quote = Some(quote("llo"));
-        let mut highlights = Highlights::from_items(vec![h]);
+        let mut highlights = Annotations::from_items(vec![h]);
         assert!(highlights.set_range(0, at(0, 2), at(0, 9), &fixed()));
         assert_eq!(highlights.get(0).unwrap().quote, None);
     }
@@ -532,7 +571,7 @@ mod tests {
         let new = PageText::new(page(&["so the cat"]));
         let mut h = highlight((0, 0), (0, 7), HighlightColour::Yellow);
         h.quote = Some(quote("the cat"));
-        let mut highlights = Highlights::default();
+        let mut highlights = Annotations::default();
         highlights.add(h);
         highlights.add(highlight((0, 8), (0, 9), HighlightColour::Green));
         assert!(highlights.undo());
@@ -545,7 +584,7 @@ mod tests {
 
     #[test]
     fn anchored_keeps_history_unless_relocated() {
-        let mut highlights = Highlights::default();
+        let mut highlights = Annotations::default();
         highlights.add(highlight((0, 0), (0, 3), HighlightColour::Yellow));
         highlights.add(highlight((0, 5), (0, 8), HighlightColour::Green));
         let mut with_quotes = highlights.items().to_vec();

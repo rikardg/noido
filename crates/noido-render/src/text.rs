@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
-use noido_core::{AnchorCheck, Anchored, Highlight, PageTransform, Walk, check, requote};
+use noido_core::{AnchorCheck, Anchored, Annotation, PageTransform, Walk, check, requote};
 use noido_engine::{Document, PdfBytes, PdfEngine};
 
 use crate::{Transformed, Transforms, open_transformed};
@@ -37,11 +37,11 @@ pub enum SearchUpdate {
     },
     /// The document's counts, once every page is counted.
     Counts(Counted),
-    /// Highlights anchored against the document's text. `asked` is the
+    /// Annotations anchored against the document's text. `asked` is the
     /// list [`TextSearcher::anchor`] was given, to compare with the
     /// window's current list.
     Anchored {
-        asked: Vec<Highlight>,
+        asked: Vec<Annotation>,
         answer: Anchored,
     },
 }
@@ -73,7 +73,7 @@ enum Command {
     Forget(usize),
     Count,
     Anchor {
-        highlights: Vec<Highlight>,
+        highlights: Vec<Annotation>,
         fill_missing: bool,
         relocate: bool,
     },
@@ -157,7 +157,7 @@ impl TextSearcher {
     /// [`SearchUpdate::Anchored`]. With `fill_missing`, highlights without
     /// a quote take one from the text where they are. Only with `relocate`
     /// are those that moved searched for in the whole document.
-    pub fn anchor(&self, highlights: Vec<Highlight>, fill_missing: bool, relocate: bool) {
+    pub fn anchor(&self, highlights: Vec<Annotation>, fill_missing: bool, relocate: bool) {
         let _ = self.commands.send(Command::Anchor {
             highlights,
             fill_missing,
@@ -191,7 +191,7 @@ enum Phase {
     /// Checking each highlight where it was, `next` being the one in hand.
     Check {
         next: usize,
-        pending: Vec<(usize, Highlight)>,
+        pending: Vec<(usize, Annotation)>,
     },
     /// Walking every page for the highlights that need searching.
     Walk {
@@ -205,8 +205,8 @@ enum Phase {
 
 /// An anchoring under way, holding only the pages its step needs.
 struct AnchorJob {
-    asked: Vec<Highlight>,
-    items: Vec<Highlight>,
+    asked: Vec<Annotation>,
+    items: Vec<Annotation>,
     fill_missing: bool,
     relocate: bool,
     /// A page it read could not be read.
@@ -608,7 +608,7 @@ impl<'a> Worker<'a> {
             .items
             .iter()
             .zip(&job.asked)
-            .any(|(a, b)| a.start != b.start || a.end != b.end || a.orphaned != b.orphaned);
+            .any(|(a, b)| a.span() != b.span() || a.orphaned != b.orphaned);
         self.send(SearchUpdate::Anchored {
             asked: job.asked,
             answer: Anchored {

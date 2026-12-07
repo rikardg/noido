@@ -10,7 +10,7 @@ use eframe::egui::scroll_area::{DragScroll, ScrollSource};
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{self, Color32, Rect, ScrollArea, Sense, Stroke, vec2};
 use noido_core::{
-    Action, Column, Eased, Highlight, Hits, Keep, Keymap, Layout, OutlineRow, OutlineTree, Pace,
+    Action, Annotation, Column, Eased, Hits, Keep, Keymap, Layout, OutlineRow, OutlineTree, Pace,
     PageNumber, PageNumbers, PageTextState, Pins, RenderTracker, SIDEBAR_MIN_WIDTH, SidebarState,
     SidebarTab, ViewMode, max_width, render_scale, render_side_limit, reveal_row,
 };
@@ -102,7 +102,7 @@ pub struct Input<'a> {
     /// thumb catches up gently.
     pub scrolling: bool,
     /// The document's highlights, drawn on the thumbnails they cover.
-    pub highlights: &'a [Highlight],
+    pub highlights: &'a [Annotation],
     /// The pages' text layouts, for placing the highlights.
     pub texts: &'a mut Texts,
     /// How to ask the text thread for a page's text.

@@ -3,8 +3,8 @@
 
 use eframe::egui::{self, Align2, Color32, Pos2, Rect, Vec2, pos2, vec2};
 use noido_core::{
-    Caret, DocPoint, DragKind, HighlightColour, Highlights, Layout, PageTextState, Selection, Spot,
-    spot_at,
+    Annotations, Caret, DocPoint, DragKind, HighlightColour, Layout, PageTextState, Selection,
+    Spot, spot_at,
 };
 
 use crate::texts::Texts;
@@ -249,7 +249,7 @@ pub struct State {
     /// With the select tool on, a plain drag selects.
     pub tool: bool,
     pub selection: Option<Selection>,
-    /// The highlight being edited: its index in [`Highlights::items`].
+    /// The highlight being edited: its index in [`Annotations::items`].
     pub editing: Option<usize>,
     pub drag: Option<Drag>,
     /// Where the mouse let go, projected to screen each frame into
@@ -361,7 +361,7 @@ impl State {
         &mut self,
         texts: &Texts,
         locations: &noido_engine::LocationMap,
-        highlights: &mut Highlights,
+        highlights: &mut Annotations,
     ) {
         if self.selection.is_some_and(|s| s.carets().is_none()) {
             self.pending = self.editing;
@@ -377,7 +377,7 @@ impl State {
         &mut self,
         texts: &Texts,
         locations: &noido_engine::LocationMap,
-        highlights: &mut Highlights,
+        highlights: &mut Annotations,
     ) {
         let Some(index) = self.editing else {
             return;
@@ -486,7 +486,7 @@ impl State {
         &mut self,
         pages: &Pages,
         ui: &egui::Ui,
-        highlights: &mut Highlights,
+        highlights: &mut Annotations,
         on_link: bool,
         glide: Glide,
     ) {
@@ -796,7 +796,7 @@ mod tests {
 
     #[test]
     fn settling_a_highlight_selects_it_where_the_map_puts_it() {
-        use noido_core::{Caret, Highlight, HighlightColour, Location};
+        use noido_core::{Annotation, Caret, HighlightColour, Location};
         use noido_engine::{LocationMap, Run};
         // Part 0, 100 characters a page.
         let map = LocationMap::from_lines(
@@ -814,11 +814,13 @@ mod tests {
                 })
                 .collect(),
         );
-        let mut highlights = Highlights::default();
-        highlights.add(Highlight {
-            start: Location { part: 0, char: 105 },
-            end: Location { part: 0, char: 110 },
-            ..Highlight::new(
+        let mut highlights = Annotations::default();
+        highlights.add(Annotation {
+            target: noido_core::AnnotationTarget::Range {
+                start: Location { part: 0, char: 105 },
+                end: Location { part: 0, char: 110 },
+            },
+            ..Annotation::new(
                 Caret { page: 0, char: 0 },
                 Caret { page: 0, char: 1 },
                 HighlightColour::Yellow,

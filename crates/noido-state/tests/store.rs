@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use noido_core::{
-    Caret, DocPoint, Highlight, HighlightColour, History, Location, PageTransform, PageTransforms,
+    Annotation, Caret, DocPoint, HighlightColour, History, Location, PageTransform, PageTransforms,
     Pins, Place, Quote, Rotation, SidebarState, SidebarTab, ViewAnchor, ViewState, ZoomMode,
 };
 use noido_state::{DocKey, DocState, Frame, Pagelet, Slot, Store};
@@ -26,7 +26,7 @@ fn state(page: usize) -> DocState {
         },
         sidebar: SidebarState::default(),
         history: History::default(),
-        highlights: Vec::new(),
+        annotations: Vec::new(),
         pins: Pins::default(),
         pagelet: None,
         anchor: None,
@@ -36,8 +36,8 @@ fn state(page: usize) -> DocState {
 }
 
 /// A highlight from `start` to `end`, each a page and a char.
-fn highlight(start: (usize, usize), end: (usize, usize), colour: HighlightColour) -> Highlight {
-    Highlight::new(
+fn highlight(start: (usize, usize), end: (usize, usize), colour: HighlightColour) -> Annotation {
+    Annotation::new(
         Caret {
             page: start.0,
             char: start.1,
@@ -484,7 +484,7 @@ fn prune_keeps_an_old_entry_with_highlights() {
     let plain = DocKey::new(b"plain", Path::new("/papers/plain.pdf"));
     let newer = DocKey::new(b"newer", Path::new("/papers/newer.pdf"));
     let saved = DocState {
-        highlights: vec![highlight((1, 3), (1, 9), HighlightColour::Yellow)],
+        annotations: vec![highlight((1, 3), (1, 9), HighlightColour::Yellow)],
         ..state(4)
     };
     store.save(&slot(&store, &annotated), &saved).unwrap();
@@ -903,7 +903,7 @@ fn an_unreadable_angle_keeps_the_rest_of_the_entry() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     let saved = DocState {
-        highlights: vec![highlight((1, 3), (1, 9), HighlightColour::Yellow)],
+        annotations: vec![highlight((1, 3), (1, 9), HighlightColour::Yellow)],
         pins: Pins::from_sorted([2, 7]),
         history: History::from_parts(vec![point(1), point(7)], vec![point(9)]),
         pagelet: Some(Pagelet {
@@ -952,7 +952,7 @@ fn a_row_whose_page_is_unreadable_drops_only_itself() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     let saved = DocState {
-        highlights: vec![highlight((1, 3), (1, 9), HighlightColour::Yellow)],
+        annotations: vec![highlight((1, 3), (1, 9), HighlightColour::Yellow)],
         pins: Pins::from_sorted([2, 7]),
         transforms: PageTransforms::from_records([(6, turned(Rotation::R90))]),
         ..state(4)
@@ -973,7 +973,7 @@ fn an_entry_whose_page_rows_all_fail_still_loads() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     let saved = DocState {
-        highlights: vec![highlight((2, 4), (2, 8), HighlightColour::Pink)],
+        annotations: vec![highlight((2, 4), (2, 8), HighlightColour::Pink)],
         transforms: PageTransforms::from_records([(4, turned(Rotation::R180))]),
         ..state(3)
     };
@@ -993,7 +993,7 @@ fn a_negative_or_full_angle_is_dropped() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     let saved = DocState {
-        highlights: vec![highlight((1, 3), (1, 9), HighlightColour::Blue)],
+        annotations: vec![highlight((1, 3), (1, 9), HighlightColour::Blue)],
         transforms: PageTransforms::from_records([(3, turned(Rotation::R90))]),
         ..state(3)
     };
@@ -1013,7 +1013,7 @@ fn an_angle_of_another_type_drops_only_its_row() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     let saved = DocState {
-        highlights: vec![highlight((1, 3), (1, 9), HighlightColour::Green)],
+        annotations: vec![highlight((1, 3), (1, 9), HighlightColour::Green)],
         transforms: PageTransforms::from_records([
             (7, turned(Rotation::R90)),
             (8, turned(Rotation::R270)),
@@ -1257,7 +1257,7 @@ fn highlights_round_trip() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     let saved = DocState {
-        highlights: vec![
+        annotations: vec![
             highlight((0, 3), (0, 9), HighlightColour::Yellow),
             highlight((1, 0), (3, 5), HighlightColour::Green),
             highlight((2, 10), (2, 12), HighlightColour::Blue),
@@ -1286,7 +1286,7 @@ fn entries_without_highlights_load_empty() {
     let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
     assert!(!text.contains("[[highlights]]"), "{text}");
     let restored = loaded(&store, &key).unwrap();
-    assert!(restored.highlights.is_empty());
+    assert!(restored.annotations.is_empty());
 }
 
 #[test]
@@ -1295,7 +1295,7 @@ fn malformed_highlight_ranges_are_dropped_on_load() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     let saved = DocState {
-        highlights: vec![highlight((1, 0), (2, 4), HighlightColour::Blue)],
+        annotations: vec![highlight((1, 0), (2, 4), HighlightColour::Blue)],
         ..state(3)
     };
     store.save(&slot(&store, &key), &saved).unwrap();
@@ -1329,10 +1329,10 @@ fn highlights_from_before_parts_still_load() {
     fs::write(&file, text).unwrap();
 
     let restored = loaded(&store, &key).unwrap();
-    assert_eq!(restored.highlights.len(), 1);
-    let h = &restored.highlights[0];
-    assert_eq!(h.start, Location { part: 3, char: 120 });
-    assert_eq!(h.end, Location { part: 3, char: 164 });
+    assert_eq!(restored.annotations.len(), 1);
+    let h = &restored.annotations[0];
+    assert_eq!(h.span().0, Location { part: 3, char: 120 });
+    assert_eq!(h.span().1, Location { part: 3, char: 164 });
     assert_eq!(h.quote, None);
     assert!(!h.orphaned);
 }
@@ -1343,7 +1343,7 @@ fn highlights_save_with_part_names() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     let saved = DocState {
-        highlights: vec![highlight((3, 120), (3, 164), HighlightColour::Yellow)],
+        annotations: vec![highlight((3, 120), (3, 164), HighlightColour::Yellow)],
         ..state(3)
     };
     store.save(&slot(&store, &key), &saved).unwrap();
@@ -1377,7 +1377,7 @@ fn quote_and_orphan_round_trip() {
     });
     h.orphaned = true;
     let saved = DocState {
-        highlights: vec![h],
+        annotations: vec![h],
         ..state(3)
     };
     store.save(&slot(&store, &key), &saved).unwrap();
