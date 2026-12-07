@@ -186,7 +186,7 @@ pub fn menu() -> Vec<Vec<MenuEntry>> {
             #[cfg(not(target_os = "macos"))]
             check(Action::ToggleFullScreen, "Full screen", Check::Fullscreen),
         ],
-        vec![select_tool_entry()],
+        vec![select_tool_entry(), entry(Action::AddNote, "Add note")],
         vec![entry(Action::Undo, "Undo"), entry(Action::Redo, "Redo")],
         vec![
             entry(Action::Back, "Back"),
@@ -253,7 +253,7 @@ mod tests {
                     "Scale to fit"
                 ],
                 sidebar,
-                vec!["Select text"],
+                vec!["Select text", "Add note"],
                 vec!["Undo", "Redo"],
                 vec!["Back", "Forward"],
                 vec!["Copy link to page", "Copy Markdown link to page"],
