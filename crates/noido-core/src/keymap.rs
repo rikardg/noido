@@ -18,6 +18,7 @@ pub enum Key {
     I,
     L,
     S,
+    N,
     Z,
     Y,
     Comma,
@@ -96,6 +97,8 @@ pub enum Action {
     /// Turns the select tool on or off: with it on, a plain drag selects
     /// text and Shift+drag pans.
     ToggleSelectTool,
+    /// Place a note: the next click on a page puts it there.
+    AddNote,
     /// Steps back through the highlights' changes.
     Undo,
     /// Steps forward through the undone highlight changes.
@@ -159,6 +162,7 @@ impl Keymap {
             (plain(Key::O), Action::ToggleOddLeft),
             (plain(Key::G), Action::ToggleGapless),
             (plain(Key::S), Action::ToggleSelectTool),
+            (plain(Key::N), Action::AddNote),
             (command(Key::Z), Action::Undo),
             (shift(command(Key::Z)), Action::Redo),
             (command(Key::Y), Action::Redo),
@@ -248,6 +252,7 @@ pub fn shortcut_label(press: KeyPress, platform: Platform) -> String {
         Key::I => "I",
         Key::L => "L",
         Key::S => "S",
+        Key::N => "N",
         Key::Z => "Z",
         Key::Y => "Y",
         Key::Comma => ",",
@@ -387,6 +392,17 @@ mod tests {
         );
         assert_eq!(keymap.action(press(Key::G, false), true), None);
         assert_eq!(shortcut_label(press(Key::G, false), Platform::Other), "G");
+    }
+
+    #[test]
+    fn n_adds_a_note() {
+        let keymap = Keymap::native();
+        assert_eq!(
+            keymap.action(press(Key::N, false), false),
+            Some(Action::AddNote)
+        );
+        assert_eq!(keymap.action(press(Key::N, false), true), None);
+        assert_eq!(shortcut_label(press(Key::N, false), Platform::Other), "N");
     }
 
     #[test]

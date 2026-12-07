@@ -4188,6 +4188,7 @@ fn core_key(key: egui::Key) -> Option<Key> {
         egui::Key::Q => Some(Key::Q),
         egui::Key::G => Some(Key::G),
         egui::Key::S => Some(Key::S),
+        egui::Key::N => Some(Key::N),
         egui::Key::Z => Some(Key::Z),
         egui::Key::Y => Some(Key::Y),
         egui::Key::I => Some(Key::I),

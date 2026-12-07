@@ -774,6 +774,7 @@ impl View {
             | Action::CopyLink
             | Action::Copy
             | Action::ToggleSelectTool
+            | Action::AddNote
             | Action::CopyMarkdownLink
             | Action::OpenDocument
             | Action::ShowDocumentInfo
