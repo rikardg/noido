@@ -84,9 +84,39 @@ struct Candidate {
     sure: bool,
 }
 
+/// Which part of a match is the place: a highlight takes the whole
+/// match; a spot, found by the text before it or after it, the match's
+/// end or start.
+#[derive(Clone, Copy)]
+enum Edge {
+    Whole,
+    End,
+    Start,
+}
+
+impl Edge {
+    fn of(self, span: Span) -> Span {
+        match self {
+            Edge::Whole => span,
+            Edge::End => Span {
+                start: span.end,
+                end: span.end,
+            },
+            Edge::Start => Span {
+                start: span.start,
+                end: span.start,
+            },
+        }
+    }
+}
+
 struct Pending {
     index: usize,
     highlight: Annotation,
+    edge: Edge,
+    /// A spot's text on the searched side ended in a space, which the
+    /// search left off: the spot goes past it.
+    spaced: bool,
     /// Into `Walk::queries`; `None` for a quote with nothing to search for.
     query: Option<usize>,
     /// The quote's prefix and suffix, folded once for scoring.
@@ -112,9 +142,24 @@ impl Walk {
         let pending = pending
             .into_iter()
             .map(|(index, highlight)| {
-                let query = highlight.quote.as_ref().and_then(|q| {
-                    *known.entry(q.exact.clone()).or_insert_with(|| {
-                        Query::new(&q.exact).map(|query| {
+                // A spot has no text of its own: it is looked for by the
+                // text before it, or at the very start by the text after.
+                let (edge, text, spaced) = match &highlight.quote {
+                    Some(q) if !highlight.is_highlight() => {
+                        if q.prefix.trim().is_empty() {
+                            let spaced = q.suffix.starts_with(char::is_whitespace);
+                            (Edge::Start, q.suffix.trim().to_owned(), spaced)
+                        } else {
+                            let spaced = q.prefix.ends_with(char::is_whitespace);
+                            (Edge::End, q.prefix.trim().to_owned(), spaced)
+                        }
+                    }
+                    Some(q) => (Edge::Whole, q.exact.clone(), false),
+                    None => (Edge::Whole, String::new(), false),
+                };
+                let query = highlight.quote.as_ref().and_then(|_| {
+                    *known.entry(text.clone()).or_insert_with(|| {
+                        Query::new(&text).map(|query| {
                             queries.push(query);
                             queries.len() - 1
                         })
@@ -127,6 +172,8 @@ impl Walk {
                 Pending {
                     index,
                     highlight,
+                    edge,
+                    spaced,
                     query,
                     prefix,
                     suffix,
@@ -178,7 +225,11 @@ impl Walk {
             let Some(query) = p.query else {
                 continue;
             };
-            for &span in &found[query] {
+            for &found in &found[query] {
+                let mut span = p.edge.of(found);
+                if p.spaced {
+                    span = past_space(window, span, p.edge);
+                }
                 let (back, forward) = window.agreement_folded(span, &p.prefix, &p.suffix);
                 let context = back + forward;
                 let full = |side: &[char], n: usize| !side.is_empty() && n == side.len();
@@ -225,7 +276,7 @@ impl Walk {
         let held: Vec<Span> = items
             .iter()
             .enumerate()
-            .filter(|(i, h)| !pending.contains(i) && !h.orphaned)
+            .filter(|(i, h)| !pending.contains(i) && !h.orphaned && h.is_highlight())
             .map(|(_, h)| h.text_span())
             .collect();
         // Each pending highlight's best candidate, if it is sure and free,
@@ -250,7 +301,9 @@ impl Walk {
                     .filter(|c| {
                         // Inside, as a kept highlight may hold its edge spaces too.
                         let inside = |h: &Span| h.start <= c.span.start && c.span.end <= h.end;
-                        c.sure && !held.iter().any(inside)
+                        // A spot holds no characters: it takes no place
+                        // from a highlight.
+                        c.sure && (!p.highlight.is_highlight() || !held.iter().any(inside))
                     })
                     .map(|c| (*c, distance(c)))
             })
@@ -259,6 +312,9 @@ impl Walk {
         // then the first in the list takes it.
         let mut taker: HashMap<Span, (Reverse<usize>, usize, usize)> = HashMap::new();
         for (p, c) in self.pending.iter().zip(&chosen) {
+            if !p.highlight.is_highlight() {
+                continue;
+            }
             if let Some((c, d)) = c {
                 let rank = (Reverse(c.context), *d, p.index);
                 taker
@@ -281,9 +337,10 @@ impl Walk {
             .zip(&chosen)
             .map(|(p, c)| {
                 c.as_ref().is_some_and(|(c, _)| {
-                    taker
-                        .get(&c.span)
-                        .is_some_and(|r| twins(by_index[&r.2], &p.highlight))
+                    !p.highlight.is_highlight()
+                        || taker
+                            .get(&c.span)
+                            .is_some_and(|r| twins(by_index[&r.2], &p.highlight))
                 })
             })
             .collect();
@@ -316,6 +373,23 @@ impl Walk {
     }
 }
 
+/// A spot at `span` moved past the space next to it on the side its
+/// search text was: forward after a prefix, back before a suffix; as it
+/// was where there is no space.
+fn past_space(window: &Joined, span: Span, edge: Edge) -> Span {
+    match edge {
+        Edge::Whole => span,
+        Edge::End => {
+            let end = window.widen(span, false, true).end;
+            Span { start: end, end }
+        }
+        Edge::Start => {
+            let start = window.widen(span, true, false).start;
+            Span { start, end: start }
+        }
+    }
+}
+
 /// The highlights after anchoring.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Anchored {
@@ -333,7 +407,8 @@ pub struct Anchored {
 /// that: copying puts the space into the selection, not the neighbour, so
 /// that side's neighbour doesn't end on whitespace.
 pub fn requote(h: &mut Annotation, window: &Joined) {
-    if let Some(q) = &h.quote {
+    // A spot has no edges to take a space in.
+    if let Some(q) = h.quote.as_ref().filter(|_| h.is_highlight()) {
         let before = q.prefix.chars().last().is_some_and(|c| !c.is_whitespace());
         let after = q.suffix.chars().next().is_some_and(|c| !c.is_whitespace());
         let wide = window.widen(h.text_span(), before, after);
@@ -994,5 +1069,107 @@ mod tests {
             walked < 6 * total,
             "walked {walked} characters over a document of {total}"
         );
+    }
+
+    /// A note at the gap before (`part`, `char`).
+    fn spot_at(part: usize, char: usize) -> Annotation {
+        Annotation::spot(loc(part, char), crate::Note::new("n"))
+    }
+
+    /// A note at the gap, with the quote `pages` give it there.
+    fn spot_made(pages: &[PageText], part: usize, char: usize) -> Annotation {
+        let at = (part, char);
+        let (exact, prefix, suffix) =
+            Joined::new(0, &refs(pages)).quote(Span { start: at, end: at });
+        Annotation {
+            quote: Some(Quote {
+                exact,
+                prefix,
+                suffix,
+            }),
+            ..spot_at(part, char)
+        }
+    }
+
+    #[test]
+    fn a_spot_where_it_was_is_kept() {
+        let pages = [text(&["the cat sat"])];
+        let out = anchor(&[spot_at(0, 7)], &refs(&pages), true, true);
+        let kept = &out.items[0];
+        assert_eq!(span_of(kept), ((0, 7), (0, 7)));
+        let quote = kept.quote.as_ref().unwrap();
+        assert_eq!(
+            (
+                quote.exact.as_str(),
+                quote.prefix.as_str(),
+                quote.suffix.as_str()
+            ),
+            ("", "the cat", " sat")
+        );
+        assert!(!out.relocated);
+        let again = anchor(&out.items, &refs(&pages), true, true);
+        assert_eq!(again.items, out.items);
+    }
+
+    #[test]
+    fn a_spot_follows_its_text() {
+        let old = [text(&["the cat sat"])];
+        let s = spot_made(&old, 0, 7);
+        let new = [text(&["a big dog and the cat sat"])];
+        let out = anchor(&[s], &refs(&new), true, true);
+        assert!(!out.items[0].orphaned);
+        assert_eq!(span_of(&out.items[0]), ((0, 21), (0, 21)));
+        assert!(out.relocated);
+    }
+
+    #[test]
+    fn a_spot_at_the_start_follows_its_suffix() {
+        let old = [text(&["the cat sat"])];
+        let s = spot_made(&old, 0, 0);
+        assert_eq!(s.quote.as_ref().unwrap().prefix, "");
+        let new = [text(&["new words", "the cat sat"])];
+        let out = anchor(&[s], &refs(&new), true, true);
+        assert!(!out.items[0].orphaned);
+        let (at, _) = out.items[0].span();
+        let after = Joined::new(0, &refs(&new)).quote(Span {
+            start: (at.part, at.char),
+            end: (at.part, at.char),
+        });
+        assert!(after.2.starts_with("the cat"), "{after:?}");
+    }
+
+    #[test]
+    fn a_spot_whose_text_went_is_orphaned() {
+        let old = [text(&["the cat sat"])];
+        let s = spot_made(&old, 0, 7);
+        let new = [text(&["nothing alike"])];
+        let out = anchor(std::slice::from_ref(&s), &refs(&new), true, true);
+        assert!(out.items[0].orphaned);
+        assert_eq!(out.items[0].span(), s.span());
+        assert_eq!(out.items[0].quote, s.quote);
+    }
+
+    #[test]
+    fn a_spot_inside_a_kept_highlight_still_moves() {
+        let old = [text(&["the cat sat"])];
+        let h = made(&old, (0, 0), (0, 11));
+        let s = spot_made(&old, 0, 7);
+        let new = [text(&["so the cat sat"])];
+        let out = anchor(&[h, s], &refs(&new), true, true);
+        assert!(!out.items[0].orphaned);
+        assert!(!out.items[1].orphaned);
+        assert_eq!(span_of(&out.items[1]), ((0, 10), (0, 10)));
+    }
+
+    #[test]
+    fn a_spot_after_a_space_stays_after_it() {
+        let old = [text(&["the cat sat"])];
+        let s = spot_made(&old, 0, 8);
+        let new = [text(&["so the cat sat"])];
+        let out = anchor(&[s], &refs(&new), true, true);
+        assert!(!out.items[0].orphaned);
+        assert_eq!(span_of(&out.items[0]), ((0, 11), (0, 11)));
+        let again = anchor(&out.items, &refs(&new), true, true);
+        assert_eq!(again.items, out.items, "found where it was next time");
     }
 }
