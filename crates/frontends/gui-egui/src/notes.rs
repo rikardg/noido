@@ -89,7 +89,25 @@ pub struct Cards {
     /// The note whose card or icon the pointer was over last frame: its
     /// icon is drawn in full.
     pub lit: Option<usize>,
+    /// A card being moved or resized: its note, which, and how far so far.
+    pub dragging: Option<(usize, Drag, Vec2)>,
+    /// The card's size, as drawn, when its resize began.
+    pub resize_from: Vec2,
 }
+
+/// What dragging a card does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Drag {
+    /// Its header moves an open card.
+    Move,
+    /// Its corner grip resizes it, open or peeked.
+    Resize,
+}
+
+/// The smallest a card is resized to, in points.
+pub const CARD_MIN: Vec2 = vec2(160.0, 80.0);
+/// The side of a card's resize grip, in points.
+pub const GRIP_SIZE: f32 = 12.0;
 
 /// Where a card's parts were drawn, on screen.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -99,6 +117,8 @@ pub struct Controls {
     pub delete: Rect,
     pub close: Rect,
     pub swatches: [Rect; 5],
+    /// The corner that resizes the card.
+    pub grip: Rect,
 }
 
 /// Text being written in a card: what the document gets when writing ends.
@@ -128,6 +148,22 @@ impl Cards {
             .rev()
             .find(|(_, c)| c.card.contains(pos))
             .map(|(index, _)| *index)
+    }
+
+    /// `items` with the draft written in: what a save keeps, so text
+    /// being written isn't lost to a quit. Only the items are copied, not
+    /// the history to undo.
+    pub fn written(&self, items: &[Annotation]) -> Vec<Annotation> {
+        let Some(draft) = &self.draft else {
+            return items.to_vec();
+        };
+        let mut list = Annotations::from_items(items.to_vec());
+        let mut cards = Cards {
+            draft: Some(draft.clone()),
+            ..Cards::default()
+        };
+        cards.commit(&mut list);
+        list.items().to_vec()
     }
 
     /// The cards to draw: those open, then the peeked one.
@@ -205,6 +241,9 @@ impl Cards {
         self.peek = self.peek.and_then(shift);
         self.open = self.open.iter().filter_map(|&i| shift(i)).collect();
         self.pressed = self.pressed.and_then(shift);
+        self.dragging = self
+            .dragging
+            .and_then(|(i, drag, by)| shift(i).map(|i| (i, drag, by)));
         if let Some(draft) = &mut self.draft
             && let DraftTarget::Note(i) = draft.target
         {
@@ -327,5 +366,24 @@ mod tests {
         assert!(!cards.commit(&mut list));
         assert!(list.items().is_empty());
         assert!(!list.undo(), "nothing to undo");
+    }
+
+    #[test]
+    fn what_a_save_keeps_has_the_draft_written_in() {
+        let list = list_of(2);
+        let cards = Cards {
+            draft: Some(Draft {
+                target: DraftTarget::Note(1),
+                text: "being written".into(),
+                colour: None,
+            }),
+            ..Cards::default()
+        };
+        // From the items alone: the undo history isn't copied for a save.
+        let kept = cards.written(list.items());
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].note.as_ref().unwrap().text, "0");
+        assert_eq!(kept[1].note.as_ref().unwrap().text, "being written");
+        assert_eq!(list.items()[1].note.as_ref().unwrap().text, "1");
     }
 }
