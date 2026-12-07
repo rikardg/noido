@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use noido_core::{
-    Annotation, Caret, DocPoint, HighlightColour, History, Location, PageTransform, PageTransforms,
-    Pins, Place, Quote, Rotation, SidebarState, SidebarTab, ViewAnchor, ViewState, ZoomMode,
+    Annotation, Caret, DocPoint, HighlightColour, History, Location, Note, PageTransform,
+    PageTransforms, Pins, Place, Quote, Rotation, SidebarState, SidebarTab, ViewAnchor, ViewState,
+    ZoomMode,
 };
 use noido_state::{DocKey, DocState, Frame, Pagelet, Slot, Store};
 use tempfile::TempDir;
@@ -1811,4 +1812,299 @@ fn a_path_fallback_tie_in_time_goes_to_the_greater_hash() {
             assert_eq!(restored.view.centre.page, page, "keys {i} then {j}");
         }
     }
+}
+
+/// A note at the gap before char `char` of part `part`.
+fn spot(part: usize, char: usize, text: &str) -> Annotation {
+    Annotation::spot(Location { part, char }, Note::new(text))
+}
+
+/// The text of `key`'s state file.
+fn file_of(dir: &TempDir, key: &DocKey) -> PathBuf {
+    docs(dir).join(format!("{}.toml", key.hex()))
+}
+
+#[test]
+fn notes_round_trip() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"notes", Path::new("/papers/notes.pdf"));
+    let mut noted = highlight((1, 3), (1, 9), HighlightColour::Blue);
+    noted.note = Some(Note {
+        text: "why?\nbecause".into(),
+        size: Some([300.0, 140.5]),
+        offset: Some([-20.0, 35.25]),
+    });
+    let mut coloured = spot(2, 4, "a spot");
+    coloured.colour = Some(HighlightColour::Pink);
+    coloured.quote = Some(Quote {
+        exact: String::new(),
+        prefix: "before".into(),
+        suffix: " after".into(),
+    });
+    let mut lost = spot(0, 0, "lost");
+    lost.orphaned = true;
+    let saved = DocState {
+        annotations: vec![
+            noted,
+            highlight((0, 1), (0, 4), HighlightColour::Yellow),
+            coloured,
+            spot(3, 0, "plain"),
+            lost,
+        ],
+        ..state(1)
+    };
+    store.save(&slot(&store, &key), &saved).unwrap();
+    assert_eq!(loaded(&store, &key), Some(saved));
+}
+
+#[test]
+fn old_files_load_without_notes() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"old", Path::new("/papers/old.pdf"));
+    let with = DocState {
+        annotations: vec![highlight((1, 3), (1, 9), HighlightColour::Yellow)],
+        ..state(1)
+    };
+    store.save(&slot(&store, &key), &with).unwrap();
+    store.flush();
+    let text = fs::read_to_string(file_of(&dir, &key)).unwrap();
+    assert!(!text.contains("note"), "{text}");
+    let loaded = loaded(&store, &key).unwrap();
+    assert_eq!(loaded.annotations[0].note, None);
+}
+
+#[test]
+fn unknown_fields_survive_a_save() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"future", Path::new("/papers/future.pdf"));
+    let with = DocState {
+        annotations: vec![
+            highlight((1, 3), (1, 9), HighlightColour::Yellow),
+            spot(1, 2, "kept"),
+        ],
+        ..state(1)
+    };
+    store.save(&slot(&store, &key), &with).unwrap();
+    store.flush();
+    let file = file_of(&dir, &key);
+    let text = fs::read_to_string(&file).unwrap();
+    // A newer build's additions: a field at the top, one on a highlight,
+    // a kind of note and a table of its own.
+    let mut value: toml::Table = toml::from_str(&text).unwrap();
+    value.insert("future".into(), toml::Value::Integer(1));
+    let rows = value["highlights"].as_array_mut().unwrap();
+    rows[0]
+        .as_table_mut()
+        .unwrap()
+        .insert("future_row".into(), toml::Value::String("x".into()));
+    let mut page_note = toml::Table::new();
+    page_note.insert("kind".into(), toml::Value::String("page".into()));
+    page_note.insert("page".into(), toml::Value::Integer(2));
+    page_note.insert("note".into(), toml::Value::String("on a page".into()));
+    value["notes"]
+        .as_array_mut()
+        .unwrap()
+        .push(toml::Value::Table(page_note));
+    let mut region = toml::Table::new();
+    region.insert("page".into(), toml::Value::Integer(5));
+    value.insert(
+        "regions".into(),
+        toml::Value::Array(vec![toml::Value::Table(region)]),
+    );
+    fs::write(&file, toml::to_string(&value).unwrap()).unwrap();
+
+    let (slot, state) = store.load(key.clone());
+    let state = state.unwrap();
+    assert_eq!(state.annotations, with.annotations, "the known part loads");
+    store.save(&slot, &state).unwrap();
+    store.flush();
+    let text = fs::read_to_string(&file).unwrap();
+    let value: toml::Table = toml::from_str(&text).unwrap();
+    assert_eq!(value["future"].as_integer(), Some(1), "{text}");
+    assert_eq!(
+        value["highlights"][0]["future_row"].as_str(),
+        Some("x"),
+        "{text}"
+    );
+    let notes = value["notes"].as_array().unwrap();
+    assert!(
+        notes.iter().any(|n| n["kind"].as_str() == Some("page")),
+        "{text}"
+    );
+    assert_eq!(value["regions"][0]["page"].as_integer(), Some(5), "{text}");
+    assert_eq!(loaded(&store, &key).unwrap().annotations, with.annotations);
+}
+
+#[test]
+fn old_highlight_names_are_not_written_back_twice() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"aliases", Path::new("/papers/aliases.pdf"));
+    let with = DocState {
+        annotations: vec![highlight((1, 3), (1, 9), HighlightColour::Yellow)],
+        ..state(1)
+    };
+    store.save(&slot(&store, &key), &with).unwrap();
+    store.flush();
+    let file = file_of(&dir, &key);
+    let text = fs::read_to_string(&file)
+        .unwrap()
+        .replace("start_part", "start_page")
+        .replace("end_part", "end_page")
+        .replace("colour = ", "future_row = 7\ncolour = ");
+    fs::write(&file, text).unwrap();
+    let (slot, state) = store.load(key.clone());
+    store.save(&slot, &state.unwrap()).unwrap();
+    store.flush();
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(!text.contains("start_page"), "{text}");
+    assert!(!text.contains("end_page"), "{text}");
+    assert!(text.contains("future_row = 7"), "{text}");
+    assert_eq!(loaded(&store, &key).unwrap().annotations, with.annotations);
+}
+
+#[test]
+fn prune_keeps_an_old_entry_with_notes() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let noted = DocKey::new(b"noted", Path::new("/papers/noted.pdf"));
+    let newer = DocKey::new(b"newer", Path::new("/papers/newer.pdf"));
+    let saved = DocState {
+        annotations: vec![spot(1, 2, "only a note")],
+        ..state(4)
+    };
+    store.save(&slot(&store, &noted), &saved).unwrap();
+    store.save(&slot(&store, &newer), &state(3)).unwrap();
+    store.flush();
+    set_age(&file_of(&dir, &noted), 300);
+    store.prune(1);
+    assert_eq!(loaded(&store, &noted), Some(saved));
+}
+
+#[test]
+fn unknown_fields_survive_a_rekey() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"before", Path::new("/papers/moved.pdf"));
+    let with = DocState {
+        annotations: vec![spot(1, 2, "kept")],
+        ..state(1)
+    };
+    store.save(&slot(&store, &key), &with).unwrap();
+    store.flush();
+    let file = file_of(&dir, &key);
+    let mut value: toml::Table = toml::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    value.insert("future".into(), toml::Value::Integer(1));
+    fs::write(&file, toml::to_string(&value).unwrap()).unwrap();
+
+    let (mut slot, state) = store.load(key.clone());
+    // The file changed on disk: its state moves to the new key.
+    let after = DocKey::new(b"after", Path::new("/papers/moved.pdf"));
+    store.rekey(&mut slot, after.clone());
+    store.save(&slot, &state.unwrap()).unwrap();
+    store.flush();
+    let text = fs::read_to_string(file_of(&dir, &after)).unwrap();
+    let value: toml::Table = toml::from_str(&text).unwrap();
+    assert_eq!(value["future"].as_integer(), Some(1), "{text}");
+}
+
+/// Saves `annotations`, lets `edit` change the file as a newer build
+/// would, loads and saves it again, and gives the file as written.
+fn resaved(annotations: Vec<Annotation>, edit: impl FnOnce(&mut toml::Table)) -> toml::Table {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"resaved", Path::new("/papers/resaved.pdf"));
+    let with = DocState {
+        annotations,
+        ..state(1)
+    };
+    store.save(&slot(&store, &key), &with).unwrap();
+    store.flush();
+    let file = file_of(&dir, &key);
+    let mut value: toml::Table = toml::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    edit(&mut value);
+    fs::write(&file, toml::to_string(&value).unwrap()).unwrap();
+    let (slot, state) = store.load(key);
+    store.save(&slot, &state.unwrap()).unwrap();
+    store.flush();
+    toml::from_str(&fs::read_to_string(&file).unwrap()).unwrap()
+}
+
+/// Gives `row` a field `future_row` set to `mark`.
+fn mark(row: &mut toml::Value, mark: &str) {
+    row.as_table_mut()
+        .unwrap()
+        .insert("future_row".into(), toml::Value::String(mark.into()));
+}
+
+#[test]
+fn unknown_fields_stay_with_each_of_two_notes_at_one_spot() {
+    let value = resaved(vec![spot(1, 2, "one"), spot(1, 2, "two")], |value| {
+        let notes = value["notes"].as_array_mut().unwrap();
+        mark(&mut notes[0], "a");
+        mark(&mut notes[1], "b");
+    });
+    let marks: Vec<_> = value["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["note"].as_str(),
+                row.get("future_row").and_then(|v| v.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(marks, [(Some("one"), Some("a")), (Some("two"), Some("b"))]);
+}
+
+#[test]
+fn unknown_fields_stay_with_each_of_two_highlights_on_one_range() {
+    let value = resaved(
+        vec![
+            highlight((1, 3), (1, 9), HighlightColour::Yellow),
+            highlight((1, 3), (1, 9), HighlightColour::Green),
+        ],
+        |value| {
+            let rows = value["highlights"].as_array_mut().unwrap();
+            mark(&mut rows[0], "a");
+            mark(&mut rows[1], "b");
+        },
+    );
+    let marks: Vec<_> = value["highlights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row.get("future_row").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(marks, [Some("a"), Some("b")]);
+}
+
+#[test]
+fn unknown_fields_stay_on_a_note_after_a_newer_kind_of_note() {
+    let value = resaved(vec![spot(1, 2, "known")], |value| {
+        let notes = value["notes"].as_array_mut().unwrap();
+        mark(&mut notes[0], "x");
+        let mut page_note = toml::Table::new();
+        page_note.insert("kind".into(), toml::Value::String("page".into()));
+        page_note.insert("page".into(), toml::Value::Integer(2));
+        notes.insert(0, toml::Value::Table(page_note));
+    });
+    let notes = value["notes"].as_array().unwrap();
+    let known = notes
+        .iter()
+        .find(|n| n["kind"].as_str() == Some("spot"))
+        .unwrap();
+    assert_eq!(
+        known.get("future_row").and_then(|v| v.as_str()),
+        Some("x"),
+        "{value}"
+    );
+    assert!(
+        notes.iter().any(|n| n["kind"].as_str() == Some("page")),
+        "{value}"
+    );
 }
