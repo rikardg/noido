@@ -2572,10 +2572,10 @@ impl NoidoApp {
                     } else {
                         highlight.on_page(page, text.char_count(), &self.locations)
                     };
-                    let Some(range) = range else {
+                    let (Some(range), Some(colour)) = (range, highlight.colour) else {
                         continue;
                     };
-                    let fill = select::highlight_fill(highlight.colour, dark);
+                    let fill = select::highlight_fill(colour, dark);
                     for area in text.rects(range) {
                         let min = rect.min + vec2(area.x, area.y) * layout.scale();
                         let size = vec2(area.width, area.height) * layout.scale();
@@ -2896,7 +2896,7 @@ impl NoidoApp {
                                 ui.painter()
                                     .circle_stroke(centre, select::SWATCH_RADIUS, stroke);
                             }
-                            if selected.is_some_and(|h| h.colour == colour) {
+                            if selected.is_some_and(|h| h.colour == Some(colour)) {
                                 let ring = ui.visuals().selection.stroke;
                                 ui.painter().circle_stroke(
                                     centre,
@@ -19357,11 +19357,17 @@ pub(crate) mod tests {
         let swatch = h.app.select.swatches[1].expect("the bar offers the colours");
         h.click(swatch.center());
         h.frames(1, vec![]);
-        assert_eq!(h.app.annotations.items()[0].colour, HighlightColour::ALL[1]);
+        assert_eq!(
+            h.app.annotations.items()[0].colour,
+            Some(HighlightColour::ALL[1])
+        );
         engine.open_gate();
         h.until(|h| h.app.annotations.items()[0].quote.is_some());
         assert!(h.app.annotations.items()[0].quote.is_some(), "no quote");
-        assert_eq!(h.app.annotations.items()[0].colour, HighlightColour::ALL[1]);
+        assert_eq!(
+            h.app.annotations.items()[0].colour,
+            Some(HighlightColour::ALL[1])
+        );
     }
 
     #[test]
@@ -20867,7 +20873,7 @@ pub(crate) mod tests {
         h.frames(1, vec![]);
         assert_eq!(
             h.app.annotations.get(0).unwrap().colour,
-            HighlightColour::Blue
+            Some(HighlightColour::Blue)
         );
         assert_eq!(h.app.select.editing, Some(0));
         assert_eq!(selected_on(&h, 0), Some(0..7));
@@ -20876,7 +20882,7 @@ pub(crate) mod tests {
         h.frames(1, vec![]);
         assert_eq!(
             h.app.annotations.get(0).unwrap().colour,
-            HighlightColour::Yellow
+            Some(HighlightColour::Yellow)
         );
     }
 

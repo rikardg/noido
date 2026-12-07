@@ -728,7 +728,8 @@ fn highlight(
                 char: end.1,
             },
         },
-        colour: HighlightColour::Green,
+        colour: Some(HighlightColour::Green),
+        note: None,
         quote: quote.map(|(exact, prefix, suffix)| Quote {
             exact: exact.into(),
             prefix: prefix.into(),

@@ -1035,11 +1035,13 @@ impl SidebarView {
                 && size.width > 0.0
             {
                 for highlight in input.highlights {
-                    let Some(range) = highlight.on_page(page, text.char_count(), input.locations)
-                    else {
+                    let (Some(range), Some(colour)) = (
+                        highlight.on_page(page, text.char_count(), input.locations),
+                        highlight.colour,
+                    ) else {
                         continue;
                     };
-                    let fill = highlight_fill(highlight.colour, dark);
+                    let fill = highlight_fill(colour, dark);
                     for area in text.rects(range) {
                         painter.rect_filled(mark_rect(rect, size.width, area), 0.0, fill);
                     }
