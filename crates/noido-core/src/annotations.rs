@@ -35,11 +35,15 @@ impl HighlightColour {
     ];
 }
 
-/// Something the reader put on the document: a highlight, for now.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Something the reader put on the document: a highlight, with or
+/// without a note, or a note at a spot in the text.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Annotation {
     pub target: AnnotationTarget,
-    pub colour: HighlightColour,
+    /// Always there on a highlight; a note at a spot may have one.
+    pub colour: Option<HighlightColour>,
+    /// The reader's note on it; a spot always has one.
+    pub note: Option<Note>,
     /// The text it was made over, to find it again if the text moves.
     pub quote: Option<Quote>,
     /// Whether it could not be found again: kept, but not drawn and not
@@ -53,6 +57,30 @@ pub enum AnnotationTarget {
     /// A run of characters, from `start` (included) to `end` (excluded)
     /// in document order; `start < end`.
     Range { start: Location, end: Location },
+    /// A spot in the text: the gap before `at`.
+    Spot { at: Location },
+}
+
+/// The reader's words on an annotation, and how its card was last left.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    /// As the reader wrote it: Markdown, shown as written.
+    pub text: String,
+    /// The card's width and height in points, once resized.
+    pub size: Option<[f32; 2]>,
+    /// The card's place from its icon in points, once moved.
+    pub offset: Option<[f32; 2]>,
+}
+
+impl Note {
+    /// A note holding `text`, its card as it first comes.
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            size: None,
+            offset: None,
+        }
+    }
 }
 
 /// The text a highlight covers, with some around it.
@@ -75,7 +103,8 @@ impl Annotation {
     pub fn range(start: Location, end: Location, colour: HighlightColour) -> Self {
         Self {
             target: AnnotationTarget::Range { start, end },
-            colour,
+            colour: Some(colour),
+            note: None,
             quote: None,
             orphaned: false,
         }
@@ -98,16 +127,54 @@ impl Annotation {
         ))
     }
 
-    /// Where it starts and ends in the text.
-    pub fn span(&self) -> (Location, Location) {
-        match self.target {
-            AnnotationTarget::Range { start, end } => (start, end),
+    /// A note at the gap before `at`, with no colour or quote.
+    pub fn spot(at: Location, note: Note) -> Self {
+        Self {
+            target: AnnotationTarget::Spot { at },
+            colour: None,
+            note: Some(note),
+            quote: None,
+            orphaned: false,
         }
     }
 
-    /// Puts it on the characters from `start` to `end`.
+    /// Whether it is a highlight: on a run of characters.
+    pub fn is_highlight(&self) -> bool {
+        matches!(self.target, AnnotationTarget::Range { .. })
+    }
+
+    /// Where it starts and ends in the text; a spot starts and ends at
+    /// its gap.
+    pub fn span(&self) -> (Location, Location) {
+        match self.target {
+            AnnotationTarget::Range { start, end } => (start, end),
+            AnnotationTarget::Spot { at } => (at, at),
+        }
+    }
+
+    /// Puts it from `start` to `end`: a highlight on those characters, a
+    /// spot at `start`.
     pub fn set_span(&mut self, start: Location, end: Location) {
-        self.target = AnnotationTarget::Range { start, end };
+        self.target = match self.target {
+            AnnotationTarget::Range { .. } => AnnotationTarget::Range { start, end },
+            AnnotationTarget::Spot { .. } => AnnotationTarget::Spot { at: start },
+        };
+    }
+
+    /// Whether it may be kept: a highlight on some characters, a spot
+    /// with a note.
+    fn is_whole(&self) -> bool {
+        match self.target {
+            AnnotationTarget::Range { start, end } => start < end,
+            AnnotationTarget::Spot { .. } => self.note.is_some(),
+        }
+    }
+
+    /// Where its note's icon goes, as a caret on the pages `map` lays
+    /// out: a spot's gap, a highlight's end.
+    pub fn caret(&self, map: &LocationMap) -> Option<Caret> {
+        let at = self.span().1;
+        map.page_char(at).map(|(page, char)| Caret { page, char })
     }
 
     /// The highlighted characters on `page`, given its char count, with
@@ -119,7 +186,7 @@ impl Annotation {
         char_count: usize,
         map: &LocationMap,
     ) -> Option<Range<usize>> {
-        if self.orphaned {
+        if self.orphaned || !self.is_highlight() {
             return None;
         }
         let (start, end) = self.carets(map)?;
@@ -147,7 +214,7 @@ impl Annotation {
 
 /// A document's highlights, with the snapshots its changes can be undone
 /// and redone through: each change keeps the list as it was before it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Annotations {
     items: Vec<Annotation>,
     undo: Vec<Vec<Annotation>>,
@@ -159,10 +226,7 @@ impl Annotations {
     /// start; no history to undo.
     pub fn from_items(items: Vec<Annotation>) -> Self {
         Self {
-            items: items
-                .into_iter()
-                .filter(|h| h.span().0 < h.span().1)
-                .collect(),
+            items: items.into_iter().filter(Annotation::is_whole).collect(),
             ..Self::default()
         }
     }
@@ -186,9 +250,9 @@ impl Annotations {
     }
 
     /// Adds `highlight` as one change, keeping its index; `None`, and no
-    /// change, for an empty or backwards range.
+    /// change, for an empty or backwards range, or a spot with no note.
     pub fn add(&mut self, highlight: Annotation) -> Option<usize> {
-        if highlight.span().0 >= highlight.span().1 {
+        if !highlight.is_whole() {
             return None;
         }
         let index = self.items.len();
@@ -200,12 +264,71 @@ impl Annotations {
     /// Gives highlight `index` the colour `colour`; `false`, and no
     /// change, when it is missing or already that colour.
     pub fn set_colour(&mut self, index: usize, colour: HighlightColour) -> bool {
-        if self.get(index).is_none_or(|h| h.colour == colour) {
+        if self.get(index).is_none_or(|h| h.colour == Some(colour)) {
             return false;
         }
         self.record();
-        self.items[index].colour = colour;
+        self.items[index].colour = Some(colour);
         true
+    }
+
+    /// Those with a note and a place, with their indices.
+    pub fn notes(&self) -> impl Iterator<Item = (usize, &Annotation)> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.note.is_some() && !a.orphaned)
+    }
+
+    /// Gives `index` the note `note`, as one change; `None` takes its
+    /// note away, and a spot with it. `false`, and no change, when it is
+    /// missing or already has that note.
+    pub fn set_note(&mut self, index: usize, note: Option<Note>) -> bool {
+        let Some(item) = self.get(index) else {
+            return false;
+        };
+        if item.note == note {
+            return false;
+        }
+        self.record();
+        if note.is_none() && !self.items[index].is_highlight() {
+            self.items.remove(index);
+        } else {
+            self.items[index].note = note;
+        }
+        true
+    }
+
+    /// Sets the text of `index`'s note, keeping its card; an empty text
+    /// takes the note away (see [`Annotations::set_note`]).
+    pub fn set_note_text(&mut self, index: usize, text: &str) -> bool {
+        let Some(item) = self.get(index) else {
+            return false;
+        };
+        let note = (!text.is_empty()).then(|| Note {
+            text: text.to_owned(),
+            ..item.note.clone().unwrap_or_else(|| Note::new(""))
+        });
+        self.set_note(index, note)
+    }
+
+    /// Sets where `index`'s card was left: its size and its offset from
+    /// the icon; `false` without a note, or with no change.
+    pub fn set_card(
+        &mut self,
+        index: usize,
+        size: Option<[f32; 2]>,
+        offset: Option<[f32; 2]>,
+    ) -> bool {
+        let Some(note) = self.get(index).and_then(|a| a.note.as_ref()) else {
+            return false;
+        };
+        let note = Note {
+            size,
+            offset,
+            ..note.clone()
+        };
+        self.set_note(index, Some(note))
     }
 
     /// Resizes highlight `index` to the range between `a` and `b`, in
@@ -213,7 +336,7 @@ impl Annotations {
     /// already that range, or the range holds nothing.
     pub fn set_range(&mut self, index: usize, a: Caret, b: Caret, map: &LocationMap) -> bool {
         let (start, end) = (a.min(b), a.max(b));
-        let Some(current) = self.get(index) else {
+        let Some(current) = self.get(index).filter(|a| a.is_highlight()) else {
             return false;
         };
         let (Some(start), Some(end)) = (
@@ -431,7 +554,10 @@ mod tests {
         let mut highlights = Annotations::from_items(vec![highlight((0, 2), (0, 5), yellow)]);
 
         assert!(highlights.set_colour(0, HighlightColour::Green));
-        assert_eq!(highlights.get(0).unwrap().colour, HighlightColour::Green);
+        assert_eq!(
+            highlights.get(0).unwrap().colour,
+            Some(HighlightColour::Green)
+        );
         assert!(!highlights.set_colour(0, HighlightColour::Green));
 
         assert!(highlights.set_range(0, at(0, 9), at(0, 2), &fixed()));
@@ -600,5 +726,121 @@ mod tests {
         assert_eq!(highlights.items(), moved.as_slice());
         assert!(!highlights.undo());
         assert!(!highlights.redo());
+    }
+
+    fn note(text: &str) -> Note {
+        Note {
+            text: text.into(),
+            size: None,
+            offset: None,
+        }
+    }
+
+    fn spot(part: usize, char: usize, text: &str) -> Annotation {
+        Annotation::spot(Location { part, char }, note(text))
+    }
+
+    #[test]
+    fn a_spot_needs_a_note() {
+        let mut list = Annotations::default();
+        let bare = Annotation {
+            note: None,
+            ..spot(0, 4, "x")
+        };
+        assert_eq!(list.add(bare.clone()), None);
+        assert_eq!(list.add(spot(0, 4, "x")), Some(0));
+        let loaded = Annotations::from_items(vec![bare, spot(0, 4, "y")]);
+        assert_eq!(loaded.items().len(), 1);
+        assert_eq!(loaded.items()[0].note.as_ref().unwrap().text, "y");
+    }
+
+    #[test]
+    fn emptying_a_spots_note_removes_it() {
+        let mut list = Annotations::default();
+        list.add(spot(0, 4, "keep me"));
+        assert!(list.set_note_text(0, ""));
+        assert!(list.items().is_empty());
+        assert!(list.undo());
+        assert_eq!(list.items()[0].note.as_ref().unwrap().text, "keep me");
+    }
+
+    #[test]
+    fn emptying_a_highlights_note_keeps_the_highlight() {
+        let mut list = Annotations::default();
+        list.add(highlight((0, 0), (0, 7), HighlightColour::Yellow));
+        assert!(list.set_note_text(0, "a thought"));
+        assert!(list.set_note_text(0, ""));
+        assert_eq!(list.items().len(), 1);
+        assert!(list.items()[0].is_highlight());
+        assert_eq!(list.items()[0].note, None);
+    }
+
+    #[test]
+    fn note_edits_share_the_highlight_history() {
+        let mut list = Annotations::default();
+        list.add(highlight((0, 0), (0, 7), HighlightColour::Yellow));
+        list.set_colour(0, HighlightColour::Green);
+        assert!(list.set_note_text(0, "x"));
+        assert!(!list.set_note_text(0, "x"), "the same text is no change");
+        assert!(list.set_card(0, Some([300.0, 120.0]), None));
+        assert_eq!(
+            list.items()[0].note.as_ref().unwrap().size,
+            Some([300.0, 120.0])
+        );
+        assert!(list.undo());
+        assert_eq!(list.items()[0].note.as_ref().unwrap().size, None);
+        assert!(list.undo());
+        assert_eq!(list.items()[0].note, None);
+        assert!(list.undo());
+        assert_eq!(list.items()[0].colour, Some(HighlightColour::Yellow));
+        assert!(list.undo());
+        assert!(list.items().is_empty());
+        assert!(!list.undo());
+    }
+
+    #[test]
+    fn removing_a_highlight_takes_its_note() {
+        let mut list = Annotations::default();
+        list.add(highlight((0, 0), (0, 7), HighlightColour::Yellow));
+        list.set_note_text(0, "x");
+        list.remove(0);
+        assert!(list.items().is_empty());
+        assert!(list.undo());
+        assert!(list.items()[0].is_highlight());
+        assert_eq!(list.items()[0].note.as_ref().unwrap().text, "x");
+    }
+
+    #[test]
+    fn a_spot_takes_a_colour() {
+        let mut list = Annotations::default();
+        list.add(spot(0, 4, "x"));
+        assert_eq!(list.items()[0].colour, None);
+        assert!(list.set_colour(0, HighlightColour::Pink));
+        assert_eq!(list.items()[0].colour, Some(HighlightColour::Pink));
+    }
+
+    #[test]
+    fn spots_are_not_hit_or_filled() {
+        let text = PageText::new(page(&["the cat sat", "on the mat"]));
+        let mut list = Annotations::default();
+        list.add(spot(0, 5, "x"));
+        assert_eq!(
+            list.items()[0].on_page(0, text.char_count(), &fixed()),
+            None
+        );
+        assert_eq!(list.at_point(point(95.0, 95.0), &text, &fixed()), None);
+        assert_eq!(
+            list.items()[0].caret(&fixed()),
+            Some(Caret { page: 0, char: 5 })
+        );
+    }
+
+    #[test]
+    fn notes_lists_only_those_with_a_note() {
+        let mut list = Annotations::default();
+        list.add(highlight((0, 0), (0, 7), HighlightColour::Yellow));
+        list.add(spot(0, 5, "x"));
+        let found: Vec<usize> = list.notes().map(|(i, _)| i).collect();
+        assert_eq!(found, vec![1]);
     }
 }

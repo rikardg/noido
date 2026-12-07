@@ -952,7 +952,12 @@ impl Entry {
             scale_to_fit: doc.transforms.scale_to_fit(),
             back: places(doc.history.back_entries()),
             forward: places(doc.history.forward_entries()),
-            highlights: doc.annotations.iter().map(StoredHighlight::new).collect(),
+            highlights: doc
+                .annotations
+                .iter()
+                .filter(|a| a.is_highlight())
+                .map(StoredHighlight::new)
+                .collect(),
             pins: doc.pins.places().iter().map(StoredPin::new).collect(),
             pagelet: doc.pagelet.map(|pagelet| StoredPagelet {
                 x: pagelet.x,
@@ -1060,7 +1065,7 @@ impl StoredHighlight {
             start_char: start.char,
             end_part: end.part,
             end_char: end.char,
-            colour: StoredColour::new(&highlight.colour),
+            colour: StoredColour::new(&highlight.colour.unwrap_or(HighlightColour::Yellow)),
             quote: quote.map(|q| q.exact.clone()),
             prefix: quote.map(|q| q.prefix.clone()).filter(|p| !p.is_empty()),
             suffix: quote.map(|q| q.suffix.clone()).filter(|p| !p.is_empty()),
@@ -1080,7 +1085,8 @@ impl StoredHighlight {
                     char: self.end_char,
                 },
             },
-            colour: self.colour.colour(),
+            colour: Some(self.colour.colour()),
+            note: None,
             // A quote loads only with its exact text; a missing prefix
             // or suffix is empty.
             quote: self.quote.as_ref().map(|exact| Quote {

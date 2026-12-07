@@ -35,7 +35,7 @@ impl Annotation {
 }
 
 /// What a check made of a highlight.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Check {
     /// It is where it was (with a quote filled in, if asked).
     Keep(Annotation),
@@ -317,7 +317,7 @@ impl Walk {
 }
 
 /// The highlights after anchoring.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Anchored {
     pub items: Vec<Annotation>,
     /// Whether any highlight's position or orphaned flag changed.
@@ -443,7 +443,8 @@ mod tests {
                 start: loc(start.0, start.1),
                 end: loc(end.0, end.1),
             },
-            colour: HighlightColour::Green,
+            colour: Some(HighlightColour::Green),
+            note: None,
             quote: None,
             orphaned: false,
         }
@@ -792,7 +793,8 @@ mod tests {
         let q = kept.quote.clone().unwrap();
         // Same quote, from a passage that is gone.
         let gone = Annotation {
-            colour: HighlightColour::Blue,
+            colour: Some(HighlightColour::Blue),
+            note: None,
             ..quoted((0, 40), (0, 47), &q.exact, &q.prefix, &q.suffix)
         };
         let out = anchor(&[gone.clone(), kept.clone()], &refs(&pages), false, true);
@@ -832,7 +834,8 @@ mod tests {
         let len = "counted the ships".len();
         let a = made(&old, (0, at), (0, at + len));
         let b = Annotation {
-            colour: HighlightColour::Blue,
+            colour: Some(HighlightColour::Blue),
+            note: None,
             ..made(&old, (0, second), (0, second + len))
         };
         let one = format!("Intro. {p}Outro.");
@@ -942,7 +945,8 @@ mod tests {
         let old = [text(&["aa the cat bb"])];
         let a = made(&old, (0, 3), (0, 10));
         let b = Annotation {
-            colour: HighlightColour::Blue,
+            colour: Some(HighlightColour::Blue),
+            note: None,
             ..a.clone()
         };
         let new = [text(&["more aa the cat bb"])];
