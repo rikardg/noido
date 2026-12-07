@@ -1377,6 +1377,8 @@ impl NoidoApp {
 
     /// Shows `reload`, a new version of the document, at the same place.
     fn reload(&mut self, reload: Reload, ctx: &egui::Context) {
+        // Text being written goes in before the text it hangs on moves.
+        self.cards.commit(&mut self.annotations);
         let current = self.view.state();
         let state = match (self.clamped, current) {
             (Some((wanted, left)), Some(current)) if same_place(&current, &left) => Some(wanted),
@@ -1568,7 +1570,7 @@ impl NoidoApp {
             view: self.view.state()?,
             sidebar: self.sidebar,
             history: self.history.clone(),
-            annotations: self.annotations.items().to_vec(),
+            annotations: self.cards.written(self.annotations.items()),
             pins: self.pins.clone(),
             pagelet: self.pagelet.map(|pagelet| Pagelet {
                 page: self
@@ -3042,7 +3044,8 @@ impl NoidoApp {
             }
             _ => {
                 if let Some(peek) = self.cards.peek {
-                    if on_card == Some(peek) || on_icon == Some(peek) {
+                    let held = self.cards.dragging.is_some_and(|(i, ..)| i == peek);
+                    if held || on_card == Some(peek) || on_icon == Some(peek) {
                         self.cards.peek_left = None;
                     } else {
                         let left = *self.cards.peek_left.get_or_insert(now);
@@ -3109,7 +3112,29 @@ impl NoidoApp {
             Some(draft) if draft.target == notes::DraftTarget::Note(index) => draft.text.clone(),
             _ => note.as_ref().map(|n| n.text.clone()).unwrap_or_default(),
         };
-        let at = notes::card_rect(icon, size, offset, view);
+        // A drag under way shows where the card goes; it is written to the
+        // note, as one change, when the button comes up.
+        let (moved, grown) = match self.cards.dragging {
+            Some((i, notes::Drag::Move, by)) if i == index => (by, Vec2::ZERO),
+            Some((i, notes::Drag::Resize, by)) if i == index => (Vec2::ZERO, by),
+            _ => (Vec2::ZERO, Vec2::ZERO),
+        };
+        let resizing = self
+            .cards
+            .dragging
+            .is_some_and(|(i, d, _)| i == index && d == notes::Drag::Resize);
+        // A card given a size is that size; until then it fits its text,
+        // up to the default.
+        let exact = resizing || note.as_ref().is_some_and(|n| n.size.is_some());
+        let size = if resizing {
+            (self.cards.resize_from + grown).max(notes::CARD_MIN)
+        } else {
+            size
+        };
+        let at = notes::card_rect(icon, size, offset, view).translate(moved);
+        let movable = self.cards.open.contains(&index);
+        let mut header = None;
+        let mut grip = None;
         let stroke = match colour {
             Some(colour) => egui::Stroke::new(2.0, select::swatch_colour(colour)),
             None => ctx.global_style().visuals.window_stroke,
@@ -3125,8 +3150,24 @@ impl NoidoApp {
                 egui::Frame::popup(ui.style())
                     .stroke(stroke)
                     .show(ui, |ui| {
-                        let inner = size.x - ui.spacing().menu_margin.sum().x;
+                        // The frame's margin and stroke are inside the size.
+                        let extra =
+                            ui.spacing().menu_margin.sum() + Vec2::splat(2.0 * stroke.width);
+                        let inner = size.x - extra.x;
                         ui.set_width(inner);
+                        if exact {
+                            ui.set_min_height(size.y - extra.y);
+                        }
+                        // Under the colours and buttons, which take their
+                        // own clicks: a drag anywhere else on it moves it.
+                        if movable {
+                            let row = Rect::from_min_size(ui.cursor().min, vec2(inner, 20.0));
+                            header = Some(ui.interact(
+                                row,
+                                ui.scope_id().with("note-header"),
+                                Sense::drag(),
+                            ));
+                        }
                         let mut swatches = [Rect::NOTHING; 5];
                         let (mut delete_rect, mut close_rect) = (Rect::NOTHING, Rect::NOTHING);
                         ui.horizontal(|ui| {
@@ -3159,10 +3200,10 @@ impl NoidoApp {
                                 },
                             );
                         });
-                        let room = (size.y - ui.min_rect().height()).max(40.0);
+                        let room = (size.y - extra.y - ui.min_rect().height()).max(40.0);
                         egui::ScrollArea::vertical()
                             .max_height(room)
-                            .auto_shrink([false, true])
+                            .auto_shrink([false, !exact])
                             .show(ui, |ui| {
                                 let response = ui.add(
                                     egui::TextEdit::multiline(&mut text)
@@ -3175,8 +3216,64 @@ impl NoidoApp {
                             });
                         parts = Some((swatches, delete_rect, close_rect));
                     });
+                let corner = ui.min_rect().max;
+                let rect = Rect::from_min_max(corner - Vec2::splat(notes::GRIP_SIZE), corner);
+                let response = ui.interact(rect, ui.scope_id().with("note-grip"), Sense::drag());
+                let ink = ui.visuals().weak_text_color();
+                for k in [4.0, 8.0] {
+                    ui.painter().line_segment(
+                        [
+                            pos2(corner.x - k, corner.y - 2.0),
+                            pos2(corner.x - 2.0, corner.y - k),
+                        ],
+                        egui::Stroke::new(1.0, ink),
+                    );
+                }
+                grip = Some(response);
             });
         let card = shown.response.rect;
+        let grip_rect = grip.as_ref().map_or(Rect::NOTHING, |g| g.rect);
+        // A moved card is tied to its icon by a line.
+        if offset.is_some() || moved != Vec2::ZERO {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::unique("note-lines"),
+            ));
+            let from = icon.center();
+            painter.line_segment(
+                [from, card.clamp(from)],
+                egui::Stroke::new(1.0, stroke.color),
+            );
+        }
+        for (response, drag) in [(header, notes::Drag::Move), (grip, notes::Drag::Resize)] {
+            let Some(response) = response else { continue };
+            if response.drag_started() && drag == notes::Drag::Resize {
+                self.cards.resize_from = card.size();
+            }
+            if response.dragged() {
+                let by = match self.cards.dragging {
+                    Some((i, d, by)) if i == index && d == drag => by,
+                    _ => Vec2::ZERO,
+                };
+                self.cards.dragging = Some((index, drag, by + response.drag_delta()));
+            }
+            if response.drag_stopped() && self.cards.dragging.is_some_and(|(i, ..)| i == index) {
+                self.cards.dragging = None;
+                let stored_size = note.as_ref().and_then(|n| n.size);
+                let stored_offset = note.as_ref().and_then(|n| n.offset);
+                match drag {
+                    notes::Drag::Move => {
+                        let offset = at.min - icon.min;
+                        self.annotations
+                            .set_card(index, stored_size, Some([offset.x, offset.y]));
+                    }
+                    notes::Drag::Resize => {
+                        self.annotations
+                            .set_card(index, Some([size.x, size.y]), stored_offset);
+                    }
+                }
+            }
+        }
         if let (Some((swatches, delete_rect, close_rect)), Some(field)) = (parts, &field) {
             self.cards.controls.push((
                 index,
@@ -3186,6 +3283,7 @@ impl NoidoApp {
                     delete: delete_rect,
                     close: close_rect,
                     swatches,
+                    grip: grip_rect,
                 },
             ));
         }
@@ -23956,5 +24054,165 @@ pub(crate) mod tests {
         h.frames(1, vec![]);
         assert_eq!(h.app.annotations.items().len(), 2);
         assert!(h.app.cards.open.is_empty());
+    }
+
+    // ---- Moving and resizing cards; drafts kept ----
+
+    /// A point on `index`'s card header between the colours and Delete.
+    fn header_of(h: &Harness, index: usize) -> egui::Pos2 {
+        let c = controls_of(h, index);
+        pos2(
+            (c.swatches[4].max.x + c.delete.min.x) / 2.0,
+            c.swatches[4].center().y,
+        )
+    }
+
+    fn card_of(h: &Harness, index: usize) -> Option<noido_core::Note> {
+        h.app.annotations.get(index).and_then(|a| a.note.clone())
+    }
+
+    /// Whether a line was drawn with an end at `at`.
+    fn line_from(h: &Harness, at: egui::Pos2) -> bool {
+        fn find(shape: &egui::Shape, at: egui::Pos2) -> bool {
+            match shape {
+                egui::Shape::LineSegment { points, .. } => {
+                    points.iter().any(|p| p.distance(at) < 1.0)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().any(|s| find(s, at)),
+                _ => false,
+            }
+        }
+        h.shapes.iter().any(|c| find(&c.shape, at))
+    }
+
+    #[test]
+    fn dragging_an_open_cards_header_moves_it_and_draws_a_line() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "moved");
+        open_card(&mut h, index);
+        let before = controls_of(&h, index).card;
+        let icon = icon_of(&h, index);
+        assert!(!line_from(&h, icon.center()), "a line before moving");
+        let at = header_of(&h, index);
+        h.drag(at, vec2(60.0, 40.0));
+        h.frames(1, vec![]);
+        let after = controls_of(&h, index).card;
+        assert!(
+            (after.min - before.min - vec2(60.0, 40.0)).length() < 1.0,
+            "{before:?} to {after:?}"
+        );
+        assert!(card_of(&h, index).unwrap().offset.is_some());
+        assert!(line_from(&h, icon.center()), "no line to the icon");
+        let at = away(&h);
+        hover(&mut h, at);
+        h.press(egui::Key::Z, Modifiers::COMMAND);
+        h.frames(1, vec![]);
+        assert_eq!(card_of(&h, index).unwrap().offset, None);
+    }
+
+    #[test]
+    fn the_grip_resizes_a_peek_card_but_its_header_does_not_move_it() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "peeked");
+        let at = icon_of(&h, index).center();
+        hover(&mut h, at);
+        h.frames(1, vec![]);
+        assert_eq!(h.app.cards.peek, Some(index));
+        let before = controls_of(&h, index).card;
+        let grip = controls_of(&h, index).grip.center();
+        h.drag(grip, vec2(40.0, 30.0));
+        h.frames(1, vec![]);
+        let size = card_of(&h, index).unwrap().size.expect("resized");
+        assert!(
+            (size[0] - (before.width() + 40.0)).abs() < 1.0,
+            "{size:?} from {before:?}"
+        );
+        assert!(h.app.cards.peek == Some(index), "the peek closed");
+        let at = header_of(&h, index);
+        h.drag(at, vec2(60.0, 40.0));
+        h.frames(1, vec![]);
+        assert_eq!(card_of(&h, index).unwrap().offset, None, "a peek moved");
+    }
+
+    #[test]
+    fn a_card_keeps_its_offset_when_reopened() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "here");
+        open_card(&mut h, index);
+        let at = header_of(&h, index);
+        h.drag(at, vec2(50.0, 30.0));
+        h.frames(1, vec![]);
+        let moved = controls_of(&h, index).card;
+        let close = controls_of(&h, index).close.center();
+        h.click(close);
+        h.frames(1, vec![]);
+        assert!(h.app.cards.open.is_empty());
+        open_card(&mut h, index);
+        assert!((controls_of(&h, index).card.min - moved.min).length() < 1.0);
+    }
+
+    #[test]
+    fn deleting_a_highlight_closes_its_card_not_another() {
+        let (mut h, _) = selecting();
+        noted_cat(&mut h, "on the cat");
+        let spot = add_spot(&mut h, 0, 15, "on the mat");
+        open_card(&mut h, 0);
+        open_card(&mut h, spot);
+        let at = away(&h);
+        hover(&mut h, at);
+        click_the_highlight(&mut h);
+        h.press(egui::Key::Backspace, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert_eq!(h.app.annotations.items().len(), 1);
+        assert_eq!(h.app.cards.open, vec![0]);
+        assert!(h.texts().iter().any(|t| t == "on the mat"));
+        assert!(!h.texts().iter().any(|t| t == "on the cat"));
+    }
+
+    #[test]
+    fn a_draft_survives_a_reload() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "old");
+        open_card(&mut h, index);
+        type_in(&mut h, index, "typed");
+        let moved =
+            TextEngine::new(&[&["so the cat sat", "on the mat"], &["a dog"], &["one more"]]);
+        h.reload(Arc::new(moved), recompiled_key());
+        // Written as the new version comes in, not whenever focus goes.
+        assert!(note_text(&h, index).unwrap().contains("typed"));
+        assert_eq!(h.app.cards.draft, None);
+    }
+
+    #[test]
+    fn a_draft_is_saved_with_the_document() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "old");
+        open_card(&mut h, index);
+        type_in(&mut h, index, "typed");
+        let state = h.app.doc_state().unwrap();
+        let text = &state.annotations[index].note.as_ref().unwrap().text;
+        assert!(text.contains("typed"), "{text}");
+        assert_eq!(
+            note_text(&h, index).as_deref(),
+            Some("old"),
+            "the draft was written"
+        );
+    }
+
+    #[test]
+    fn an_anchoring_answer_keeps_the_draft() {
+        let (mut h, engine) = selecting_gated();
+        highlight_the_cat(&mut h);
+        h.app.select.clear();
+        assert!(h.app.annotations.set_note_text(0, "old"));
+        h.frames(1, vec![]);
+        open_card(&mut h, 0);
+        type_in(&mut h, 0, "typed");
+        engine.open_gate();
+        h.until(|h| h.app.annotations.items()[0].quote.is_some());
+        h.frames(2, vec![]);
+        assert_eq!(h.app.cards.draft_on(), Some(0));
+        assert_eq!(note_text(&h, 0).as_deref(), Some("old"));
+        assert!(h.app.cards.draft.as_ref().unwrap().text.contains("typed"));
     }
 }
