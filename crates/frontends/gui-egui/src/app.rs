@@ -344,6 +344,8 @@ pub struct NoidoApp {
     /// The note icons drawn this frame, in drawing order, with the index
     /// of their note: what a press on the pages hits first.
     note_icons: Vec<(usize, Rect)>,
+    /// The note cards: peeked, open, and the text being written.
+    cards: notes::Cards,
     /// Picks a PDF when asked, in the desktop's own dialog, handing it to
     /// [`NoidoApp::open`] with the window as the dialog's parent and the
     /// open document's directory as the dialog's starting point: the real
@@ -524,6 +526,7 @@ impl NoidoApp {
             press_stopped_glide: false,
             clicks_after_glide: false,
             note_icons: Vec::new(),
+            cards: notes::Cards::default(),
             pick: Box::new(open::pick_document),
             requests: None,
             open: Arc::new(open::open),
@@ -1815,6 +1818,7 @@ impl NoidoApp {
                 .input(|i| i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete));
             if delete && let Some(index) = self.select.editing {
                 self.annotations.remove(index);
+                self.cards.removed(index);
                 self.select.clear();
             }
         }
@@ -2001,14 +2005,18 @@ impl NoidoApp {
             // Behind the settings or info page, where it can't be seen.
             Action::Undo | Action::Redo if self.page_open() => {}
             Action::Undo => {
+                self.cards.commit(&mut self.annotations);
                 if self.annotations.undo() {
                     self.select.clear();
+                    self.cards.reset();
                     self.anchor(true, false);
                 }
             }
             Action::Redo => {
+                self.cards.commit(&mut self.annotations);
                 if self.annotations.redo() {
                     self.select.clear();
+                    self.cards.reset();
                     self.anchor(true, false);
                 }
             }
@@ -2605,7 +2613,12 @@ impl NoidoApp {
                         .colour
                         .map_or(ui.visuals().window_fill, select::swatch_colour);
                     let ink = ui.visuals().text_color();
-                    notes::paint_icon(painter, icon, colour, ink, notes::ICON_ALPHA);
+                    let alpha = if self.cards.lit == Some(index) {
+                        1.0
+                    } else {
+                        notes::ICON_ALPHA
+                    };
+                    notes::paint_icon(painter, icon, colour, ink, alpha);
                     self.note_icons.push((index, icon));
                 }
             }
@@ -2768,8 +2781,11 @@ impl NoidoApp {
                 .is_some_and(|last| last.inner.contains(origin))
             && !egui::Popup::is_any_open(ctx)
             && !self.select.bar_rect.is_some_and(|bar| bar.contains(origin));
-        // A press on a note's icon is the note's, not the text's.
-        if on_pages && self.note_at(origin).is_none() {
+        // A press on a note's icon is the note's, not the text's; one on
+        // a card is the card's.
+        let note = self.note_at(origin).filter(|_| on_pages);
+        self.cards.pressed = note;
+        if on_pages && note.is_none() && self.cards.card_at(origin).is_none() {
             let handle = self.select.handle_at(origin);
             self.select.drag = Some(select::Drag {
                 kind: drag_kind(self.select.tool, shift, handle.is_some()),
@@ -2987,7 +3003,231 @@ impl NoidoApp {
         }
         if delete && let Some(index) = self.select.editing {
             self.annotations.remove(index);
+            self.cards.removed(index);
             self.select.clear();
+        }
+    }
+
+    /// The note cards: a click on an icon opens or closes its card,
+    /// hovering one peeks at it; then each card shown, with its colours,
+    /// Delete, close and text.
+    fn note_cards(&mut self, ctx: &egui::Context) {
+        let (pointer, released, origin, now) = ctx.input(|i| {
+            (
+                i.pointer.hover_pos(),
+                i.pointer.primary_released(),
+                i.pointer.press_origin(),
+                i.time,
+            )
+        });
+        if released && let Some(index) = self.cards.pressed.take() {
+            let threshold = ctx.options(|o| o.input_options.max_click_dist);
+            let click = match (origin, pointer) {
+                (Some(origin), Some(at)) => (at - origin).length() <= threshold,
+                _ => true,
+            };
+            if click && pointer.and_then(|at| self.note_at(at)) == Some(index) {
+                self.cards.toggle(index, &mut self.annotations);
+            }
+        }
+        // Peeking: the icon under the pointer, kept while the pointer is
+        // on its card, and for a moment after it leaves both.
+        let on_icon = pointer.and_then(|at| self.note_at(at));
+        let on_card = pointer.and_then(|at| self.cards.card_at(at));
+        self.cards.lit = on_card.or(on_icon);
+        match on_icon {
+            Some(index) if !self.cards.open.contains(&index) && !self.page_open() => {
+                self.cards.peek = Some(index);
+                self.cards.peek_left = None;
+            }
+            _ => {
+                if let Some(peek) = self.cards.peek {
+                    if on_card == Some(peek) || on_icon == Some(peek) {
+                        self.cards.peek_left = None;
+                    } else {
+                        let left = *self.cards.peek_left.get_or_insert(now);
+                        if now - left > notes::PEEK_GRACE {
+                            self.cards.peek = None;
+                            self.cards.peek_left = None;
+                        } else {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+        }
+        self.cards.controls.clear();
+        if self.page_open() {
+            return;
+        }
+        let Some(view) = self.last_scroll.map(|last| last.inner) else {
+            return;
+        };
+        for index in self.cards.shown() {
+            self.note_card(ctx, index, view);
+        }
+    }
+
+    /// One note's card, by its icon, inside `view`.
+    fn note_card(&mut self, ctx: &egui::Context, index: usize, view: Rect) {
+        let Some(icon) = self
+            .note_icons
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, r)| *r)
+        else {
+            return;
+        };
+        let Some(annotation) = self.annotations.get(index) else {
+            return;
+        };
+        let note = annotation.note.clone();
+        let colour = annotation.colour;
+        let size = note
+            .as_ref()
+            .and_then(|n| n.size)
+            .map_or(notes::CARD_SIZE, |[w, h]| vec2(w, h));
+        let offset = note
+            .as_ref()
+            .and_then(|n| n.offset)
+            .map(|[x, y]| vec2(x, y));
+        let text_id = egui::Id::unique("note-text").with(index);
+        // Writing starts when the field takes focus: the draft holds the
+        // text until it lets go.
+        if ctx.memory(|m| m.has_focus(text_id)) && self.cards.draft_on() != Some(index) {
+            self.cards.commit(&mut self.annotations);
+            self.cards.draft = Some(notes::Draft {
+                target: notes::DraftTarget::Note(index),
+                text: note.as_ref().map(|n| n.text.clone()).unwrap_or_default(),
+                colour: None,
+            });
+            if !self.cards.open.contains(&index) {
+                self.cards.toggle(index, &mut self.annotations);
+            }
+        }
+        let mut text = match &self.cards.draft {
+            Some(draft) if draft.target == notes::DraftTarget::Note(index) => draft.text.clone(),
+            _ => note.as_ref().map(|n| n.text.clone()).unwrap_or_default(),
+        };
+        let at = notes::card_rect(icon, size, offset, view);
+        let stroke = match colour {
+            Some(colour) => egui::Stroke::new(2.0, select::swatch_colour(colour)),
+            None => ctx.global_style().visuals.window_stroke,
+        };
+        let mut chosen = None;
+        let (mut delete, mut close) = (false, false);
+        let mut parts = None;
+        let mut field = None;
+        let shown = egui::Area::new(egui::Id::unique("note-card").with(index))
+            .order(egui::Order::Foreground)
+            .fixed_pos(at.min)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .stroke(stroke)
+                    .show(ui, |ui| {
+                        let inner = size.x - ui.spacing().menu_margin.sum().x;
+                        ui.set_width(inner);
+                        let mut swatches = [Rect::NOTHING; 5];
+                        let (mut delete_rect, mut close_rect) = (Rect::NOTHING, Rect::NOTHING);
+                        ui.horizontal(|ui| {
+                            for (i, swatch) in HighlightColour::ALL.into_iter().enumerate() {
+                                let (rect, response) =
+                                    ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                                ui.painter().circle_filled(
+                                    rect.center(),
+                                    6.0,
+                                    select::swatch_colour(swatch),
+                                );
+                                if colour == Some(swatch) {
+                                    let ring = ui.visuals().selection.stroke;
+                                    ui.painter().circle_stroke(rect.center(), 8.0, ring);
+                                }
+                                if response.clicked() {
+                                    chosen = Some(swatch);
+                                }
+                                swatches[i] = rect;
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let response = ui.button("×");
+                                    close = response.clicked();
+                                    close_rect = response.rect;
+                                    let response = ui.button("Delete");
+                                    delete = response.clicked();
+                                    delete_rect = response.rect;
+                                },
+                            );
+                        });
+                        let room = (size.y - ui.min_rect().height()).max(40.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(room)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                let response = ui.add(
+                                    egui::TextEdit::multiline(&mut text)
+                                        .id(text_id)
+                                        .frame(egui::Frame::NONE)
+                                        .desired_rows(2)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                field = Some(response);
+                            });
+                        parts = Some((swatches, delete_rect, close_rect));
+                    });
+            });
+        let card = shown.response.rect;
+        if let (Some((swatches, delete_rect, close_rect)), Some(field)) = (parts, &field) {
+            self.cards.controls.push((
+                index,
+                notes::Controls {
+                    card,
+                    text: field.rect,
+                    delete: delete_rect,
+                    close: close_rect,
+                    swatches,
+                },
+            ));
+        }
+        if let Some(field) = field {
+            if field.changed() {
+                match &mut self.cards.draft {
+                    Some(draft) if draft.target == notes::DraftTarget::Note(index) => {
+                        draft.text = text;
+                    }
+                    _ => {
+                        self.cards.commit(&mut self.annotations);
+                        self.cards.draft = Some(notes::Draft {
+                            target: notes::DraftTarget::Note(index),
+                            text,
+                            colour: None,
+                        });
+                    }
+                }
+            }
+            if field.lost_focus() && self.cards.draft_on() == Some(index) {
+                self.cards.commit(&mut self.annotations);
+                if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+            }
+        }
+        if let Some(colour) = chosen {
+            self.annotations.set_colour(index, colour);
+        }
+        if delete {
+            if self.cards.draft_on() == Some(index) {
+                self.cards.draft = None;
+            }
+            let before = self.annotations.items().len();
+            self.annotations.set_note(index, None);
+            if self.annotations.items().len() < before {
+                self.cards.removed(index);
+            } else {
+                self.cards.close(index, &mut self.annotations);
+            }
+        } else if close {
+            self.cards.close(index, &mut self.annotations);
         }
     }
 
@@ -4047,6 +4287,7 @@ impl NoidoApp {
         });
         self.pagelet(&ctx);
         self.selection_bar(&ctx, parent);
+        self.note_cards(&ctx);
         if !cfg!(target_os = "macos") {
             frame::border(&ctx);
         }
@@ -23465,5 +23706,255 @@ pub(crate) mod tests {
         let second = add_spot(&mut h, 0, 7, "second");
         let icon = icon_of(&h, second);
         assert_eq!(h.app.note_at(icon.center()), Some(second));
+    }
+
+    // ---- Note cards ----
+
+    fn hover(h: &mut Harness, at: egui::Pos2) {
+        h.frames(1, vec![Event::PointerMoved(at)]);
+    }
+
+    /// Somewhere on the first page away from its text and notes.
+    fn away(h: &Harness) -> egui::Pos2 {
+        screen_pos(h, 0, 400.0, 600.0)
+    }
+
+    fn controls_of(h: &Harness, index: usize) -> crate::notes::Controls {
+        h.app
+            .cards
+            .controls
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, c)| *c)
+            .expect("the card is drawn")
+    }
+
+    fn note_text(h: &Harness, index: usize) -> Option<String> {
+        h.app
+            .annotations
+            .get(index)
+            .and_then(|a| a.note.as_ref())
+            .map(|n| n.text.clone())
+    }
+
+    /// Opens `index`'s card with a click on its icon.
+    fn open_card(h: &mut Harness, index: usize) {
+        let icon = icon_of(h, index);
+        h.click(icon.center());
+        h.frames(1, vec![]);
+        assert!(h.app.cards.open.contains(&index), "not opened");
+    }
+
+    /// Clicks into `index`'s text field and types `text`.
+    fn type_in(h: &mut Harness, index: usize, text: &str) {
+        let field = controls_of(h, index).text;
+        h.click(field.center());
+        h.frames(1, vec![]);
+        h.typed(text);
+        h.frames(1, vec![]);
+    }
+
+    #[test]
+    fn hovering_an_icon_peeks_and_leaving_closes_after_the_grace() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "peeked at");
+        let at = icon_of(&h, index).center();
+        hover(&mut h, at);
+        h.frames(1, vec![]);
+        assert_eq!(h.app.cards.peek, Some(index));
+        assert!(
+            h.texts().iter().any(|t| t == "peeked at"),
+            "{:?}",
+            h.texts()
+        );
+        let at = away(&h);
+        hover(&mut h, at);
+        h.frames(5, vec![]);
+        assert_eq!(h.app.cards.peek, Some(index), "gone before the grace");
+        h.frames(30, vec![]);
+        assert_eq!(h.app.cards.peek, None);
+        assert!(!h.texts().iter().any(|t| t == "peeked at"));
+    }
+
+    #[test]
+    fn the_pointer_can_move_from_icon_into_the_peek() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "a long read");
+        let at = icon_of(&h, index).center();
+        hover(&mut h, at);
+        h.frames(1, vec![]);
+        let card = controls_of(&h, index).card;
+        let at = card.center();
+        hover(&mut h, at);
+        h.frames(30, vec![]);
+        assert_eq!(h.app.cards.peek, Some(index));
+    }
+
+    #[test]
+    fn a_click_opens_and_a_second_closes() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "opened");
+        open_card(&mut h, index);
+        let at = away(&h);
+        hover(&mut h, at);
+        h.frames(30, vec![]);
+        assert!(h.texts().iter().any(|t| t == "opened"), "closed by leaving");
+        open_card_again_closes(&mut h, index);
+    }
+
+    fn open_card_again_closes(h: &mut Harness, index: usize) {
+        let icon = icon_of(h, index);
+        h.click(icon.center());
+        h.frames(1, vec![]);
+        assert!(!h.app.cards.open.contains(&index), "still open");
+    }
+
+    #[test]
+    fn typing_and_leaving_commits_one_undo_step() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "old");
+        open_card(&mut h, index);
+        type_in(&mut h, index, "abc");
+        assert_eq!(
+            note_text(&h, index).as_deref(),
+            Some("old"),
+            "written early"
+        );
+        let at = away(&h);
+        h.click(at);
+        h.frames(1, vec![]);
+        let text = note_text(&h, index).unwrap();
+        assert!(text.contains("abc") && text.contains("old"), "{text}");
+        h.press(egui::Key::Z, Modifiers::COMMAND);
+        h.frames(1, vec![]);
+        assert_eq!(note_text(&h, index).as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn mod_z_in_the_field_undoes_typing_not_the_document() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "old");
+        open_card(&mut h, index);
+        type_in(&mut h, index, "abc");
+        h.press(egui::Key::Z, Modifiers::COMMAND);
+        h.frames(1, vec![]);
+        assert_eq!(
+            h.app.annotations.items().len(),
+            1,
+            "the document was undone"
+        );
+        assert!(h.app.cards.draft.is_some());
+    }
+
+    #[test]
+    fn esc_in_the_field_commits_and_closes() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "old");
+        open_card(&mut h, index);
+        type_in(&mut h, index, "abc");
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(1, vec![]);
+        assert!(note_text(&h, index).unwrap().contains("abc"));
+        assert!(!h.app.cards.shown().contains(&index));
+    }
+
+    #[test]
+    fn delete_on_a_spot_card_removes_the_spot() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "going");
+        open_card(&mut h, index);
+        let at = controls_of(&h, index).delete.center();
+        h.click(at);
+        h.frames(1, vec![]);
+        assert!(h.app.annotations.items().is_empty());
+        assert!(h.app.cards.open.is_empty());
+    }
+
+    #[test]
+    fn delete_on_a_highlight_card_keeps_the_highlight() {
+        let (mut h, _) = selecting();
+        noted_cat(&mut h, "going");
+        open_card(&mut h, 0);
+        let at = controls_of(&h, 0).delete.center();
+        h.click(at);
+        h.frames(1, vec![]);
+        assert_eq!(h.app.annotations.items().len(), 1);
+        assert_eq!(h.app.annotations.items()[0].note, None);
+        assert!(h.app.cards.open.is_empty());
+    }
+
+    #[test]
+    fn a_swatch_on_a_spot_card_colours_it() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "pink");
+        open_card(&mut h, index);
+        let pink = HighlightColour::ALL
+            .iter()
+            .position(|c| *c == HighlightColour::Pink)
+            .unwrap();
+        let at = controls_of(&h, index).swatches[pink].center();
+        h.click(at);
+        h.frames(1, vec![]);
+        assert_eq!(
+            h.app.annotations.items()[index].colour,
+            Some(HighlightColour::Pink)
+        );
+        assert!(h.app.cards.open.contains(&index), "the card stays open");
+    }
+
+    #[test]
+    fn hovering_a_card_brightens_its_icon() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "lit");
+        open_card(&mut h, index);
+        let full = h.ctx.global_style().visuals.window_fill;
+        let at = away(&h);
+        hover(&mut h, at);
+        h.frames(1, vec![]);
+        let icon = icon_of(&h, index);
+        let lit = |h: &Harness| filled_with(h, full).iter().any(|r| icon.contains_rect(*r));
+        assert!(!lit(&h), "lit without the pointer");
+        let at = controls_of(&h, index).card.center();
+        hover(&mut h, at);
+        h.frames(1, vec![]);
+        assert!(lit(&h), "not lit with the pointer on the card");
+    }
+
+    #[test]
+    fn an_open_card_scrolls_with_the_page() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 15, "scrolls");
+        open_card(&mut h, index);
+        let at = away(&h);
+        hover(&mut h, at);
+        let (card, icon) = (controls_of(&h, index).card, icon_of(&h, index));
+        h.press(egui::Key::ArrowDown, Modifiers::NONE);
+        h.frames(10, vec![]);
+        let moved = icon_of(&h, index).min - icon.min;
+        assert!(moved.y < -1.0, "the page did not scroll: {moved:?}");
+        let card_moved = controls_of(&h, index).card.min - card.min;
+        assert!(
+            (card_moved - moved).length() < 0.5,
+            "{card_moved:?} vs {moved:?}"
+        );
+    }
+
+    #[test]
+    fn undo_outside_the_field_closes_cards() {
+        let (mut h, _) = selecting();
+        let first = add_spot(&mut h, 0, 7, "first");
+        let second = add_spot(&mut h, 0, 15, "second");
+        open_card(&mut h, first);
+        open_card(&mut h, second);
+        let at = away(&h);
+        hover(&mut h, at);
+        h.press(egui::Key::Z, Modifiers::COMMAND);
+        h.frames(1, vec![]);
+        assert_eq!(h.app.annotations.items().len(), 1, "the second was undone");
+        assert!(h.app.cards.open.is_empty(), "{:?}", h.app.cards.open);
+        h.press(egui::Key::Z, Modifiers::COMMAND.plus(Modifiers::SHIFT));
+        h.frames(1, vec![]);
+        assert_eq!(h.app.annotations.items().len(), 2);
+        assert!(h.app.cards.open.is_empty());
     }
 }
