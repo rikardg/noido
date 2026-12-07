@@ -2,21 +2,24 @@
 //! state: `<hash>.toml` in `docs/` holds the document's [`DocState`],
 //! including its window's [`Frame`].
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use directories::ProjectDirs;
 use noido_core::{
-    Annotation, AnnotationTarget, Annotations, DocPoint, HighlightColour, History, Location,
+    Annotation, AnnotationTarget, Annotations, DocPoint, HighlightColour, History, Location, Note,
     PageTransform, PageTransforms, Pins, Place, Quote, Rotation, SIDEBAR_DEFAULT_WIDTH,
     SidebarState, SidebarTab, ViewAnchor, ViewState, ZoomMode,
 };
 use serde::{Deserialize, Serialize};
+use unknown::Unknown;
 use writer::{Job, Writer};
 
+mod unknown;
 mod writer;
 
 const VERSION: u32 = 1;
@@ -202,6 +205,9 @@ pub struct Store {
     dir: PathBuf,
     docs: PathBuf,
     writer: Arc<Writer>,
+    /// What a newer noido wrote into each loaded entry, by state file, to
+    /// write back with the next save.
+    unknown: Arc<Mutex<HashMap<PathBuf, Unknown>>>,
 }
 
 impl Store {
@@ -210,6 +216,7 @@ impl Store {
             dir: dir.to_path_buf(),
             docs: dir.join("docs"),
             writer: Arc::default(),
+            unknown: Arc::default(),
         }
     }
 
@@ -278,6 +285,19 @@ impl Store {
                 });
             }),
         };
+        let unknown = found
+            .as_ref()
+            .and_then(|(_, entry)| {
+                let known = toml::Table::try_from(entry).ok()?;
+                Some(Unknown::between(entry.raw.as_ref()?, &known))
+            })
+            .filter(|unknown| !unknown.is_empty());
+        if let Ok(mut kept) = self.unknown.lock() {
+            match unknown {
+                Some(unknown) => kept.insert(self.state_file(&key), unknown),
+                None => kept.remove(&self.state_file(&key)),
+            };
+        }
         match found {
             Some((_, entry)) => (
                 Slot {
@@ -312,8 +332,23 @@ impl Store {
     pub fn save(&self, slot: &Slot, state: &DocState) -> io::Result<()> {
         let key = &slot.key;
         let entry = Entry::new(&key.path, state);
-        let text = toml::to_string(&entry).map_err(io::Error::other)?;
         let target = self.state_file(key);
+        let unknown = self
+            .unknown
+            .lock()
+            .ok()
+            .and_then(|kept| kept.get(&target).cloned());
+        let text = match unknown {
+            // Only an entry a newer build wrote to goes through a table,
+            // which writes its keys in another order.
+            Some(unknown) => {
+                let mut table = toml::Table::try_from(&entry).map_err(io::Error::other)?;
+                unknown.merge_into(&mut table);
+                toml::to_string(&table)
+            }
+            None => toml::to_string(&entry),
+        }
+        .map_err(io::Error::other)?;
         let temp = self
             .docs
             .join(format!("{}.tmp-{}", key.hex(), std::process::id()));
@@ -412,6 +447,12 @@ impl Store {
             from: self.state_file(&slot.key),
             to: self.state_file(&key),
         });
+        // What a newer build wrote goes with the file.
+        if let Ok(mut kept) = self.unknown.lock()
+            && let Some(unknown) = kept.remove(&self.state_file(&slot.key))
+        {
+            kept.insert(self.state_file(&key), unknown);
+        }
         slot.key = key;
     }
 
@@ -429,8 +470,9 @@ impl Store {
             let state = self.docs.join(format!("{hex}{STATE_SUFFIX}"));
             // An entry that can't be read is pruned as before: nothing says
             // it holds annotations.
-            let annotated = read_entry(&state)
-                .is_some_and(|entry| !entry.highlights.is_empty() || !entry.pins.is_empty());
+            let annotated = read_entry(&state).is_some_and(|entry| {
+                !entry.highlights.is_empty() || !entry.notes.is_empty() || !entry.pins.is_empty()
+            });
             if !annotated {
                 let _ = fs::remove_file(&state);
             }
@@ -538,7 +580,8 @@ fn is_temp(name: &str) -> bool {
 
 fn read_entry(path: &Path) -> Option<Entry> {
     let text = fs::read_to_string(path).ok()?;
-    let entry = parse_entry(&text)?;
+    let mut entry = parse_entry(&text)?;
+    entry.raw = toml::from_str(&text).ok();
     (entry.version == VERSION).then_some(entry)
 }
 
@@ -614,6 +657,9 @@ struct Entry {
     // Absent from files written before highlights existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     highlights: Vec<StoredHighlight>,
+    // Absent from files written before notes existed, and without any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<StoredNote>,
     // Absent from files written before pins existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pins: Vec<StoredPin>,
@@ -627,6 +673,9 @@ struct Entry {
     // last: an array of tables ends the file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pages: Vec<StoredPage>,
+    /// The entry as read, for what a newer build wrote into it.
+    #[serde(skip)]
+    raw: Option<toml::Table>,
 }
 
 /// The TOML form of a page's transform: its rotation in degrees.
@@ -958,6 +1007,7 @@ impl Entry {
                 .filter(|a| a.is_highlight())
                 .map(StoredHighlight::new)
                 .collect(),
+            notes: doc.annotations.iter().filter_map(StoredNote::new).collect(),
             pins: doc.pins.places().iter().map(StoredPin::new).collect(),
             pagelet: doc.pagelet.map(|pagelet| StoredPagelet {
                 x: pagelet.x,
@@ -976,6 +1026,7 @@ impl Entry {
                     rotation: transform.rotation.degrees(),
                 })
                 .collect(),
+            raw: None,
         }
     }
 
@@ -1001,6 +1052,7 @@ impl Entry {
                 self.highlights
                     .iter()
                     .map(StoredHighlight::highlight)
+                    .chain(self.notes.iter().filter_map(StoredNote::annotation))
                     .collect(),
             )
             .items()
@@ -1054,6 +1106,116 @@ struct StoredHighlight {
     suffix: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     orphaned: bool,
+    #[serde(flatten)]
+    note: StoredNoteText,
+}
+
+/// A note's text and card, as the fields of the row it is on; all absent
+/// on a highlight without a note.
+#[derive(Default, Serialize, Deserialize)]
+struct StoredNoteText {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note_width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note_height: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note_dx: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note_dy: Option<f32>,
+}
+
+impl StoredNoteText {
+    fn new(note: Option<&Note>) -> Self {
+        let Some(note) = note else {
+            return Self::default();
+        };
+        Self {
+            note: Some(note.text.clone()),
+            note_width: note.size.map(|s| s[0]),
+            note_height: note.size.map(|s| s[1]),
+            note_dx: note.offset.map(|o| o[0]),
+            note_dy: note.offset.map(|o| o[1]),
+        }
+    }
+
+    fn note(&self) -> Option<Note> {
+        let pair = |a: Option<f32>, b: Option<f32>| Some([a?, b?]);
+        Some(Note {
+            text: self.note.clone()?,
+            size: pair(self.note_width, self.note_height),
+            offset: pair(self.note_dx, self.note_dy),
+        })
+    }
+}
+
+/// The TOML form of a note that isn't on a highlight. `kind` says what
+/// it is on: "spot" for a gap in the text; a row of another kind (from a
+/// newer build) is kept as it was, not read.
+#[derive(Serialize, Deserialize)]
+struct StoredNote {
+    kind: String,
+    #[serde(default)]
+    part: usize,
+    #[serde(default)]
+    char: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    colour: Option<StoredColour>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    suffix: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    orphaned: bool,
+    #[serde(flatten)]
+    note: StoredNoteText,
+}
+
+impl StoredNote {
+    /// The row for `annotation`; `None` for a highlight, which is a
+    /// highlights row.
+    fn new(annotation: &Annotation) -> Option<Self> {
+        let AnnotationTarget::Spot { at } = annotation.target else {
+            return None;
+        };
+        let quote = annotation.quote.as_ref();
+        Some(Self {
+            kind: "spot".into(),
+            part: at.part,
+            char: at.char,
+            colour: annotation.colour.as_ref().map(StoredColour::new),
+            quote: quote.map(|q| q.exact.clone()),
+            prefix: quote.map(|q| q.prefix.clone()).filter(|p| !p.is_empty()),
+            suffix: quote.map(|q| q.suffix.clone()).filter(|p| !p.is_empty()),
+            orphaned: annotation.orphaned,
+            note: StoredNoteText::new(annotation.note.as_ref()),
+        })
+    }
+
+    /// The note this row holds; `None` for a kind this build doesn't
+    /// know, or a row without its text.
+    fn annotation(&self) -> Option<Annotation> {
+        if self.kind != "spot" {
+            return None;
+        }
+        let at = Location {
+            part: self.part,
+            char: self.char,
+        };
+        Some(Annotation {
+            colour: self.colour.as_ref().map(StoredColour::colour),
+            quote: self.quote.as_ref().map(|exact| Quote {
+                exact: exact.clone(),
+                prefix: self.prefix.clone().unwrap_or_default(),
+                suffix: self.suffix.clone().unwrap_or_default(),
+            }),
+            orphaned: self.orphaned,
+            ..Annotation::spot(at, self.note.note()?)
+        })
+    }
 }
 
 impl StoredHighlight {
@@ -1070,6 +1232,7 @@ impl StoredHighlight {
             prefix: quote.map(|q| q.prefix.clone()).filter(|p| !p.is_empty()),
             suffix: quote.map(|q| q.suffix.clone()).filter(|p| !p.is_empty()),
             orphaned: highlight.orphaned,
+            note: StoredNoteText::new(highlight.note.as_ref()),
         }
     }
 
@@ -1086,7 +1249,7 @@ impl StoredHighlight {
                 },
             },
             colour: Some(self.colour.colour()),
-            note: None,
+            note: self.note.note(),
             // A quote loads only with its exact text; a missing prefix
             // or suffix is empty.
             quote: self.quote.as_ref().map(|exact| Quote {
