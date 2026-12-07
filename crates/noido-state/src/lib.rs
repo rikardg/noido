@@ -10,9 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use directories::ProjectDirs;
 use noido_core::{
-    DocPoint, Highlight, HighlightColour, Highlights, History, Location, PageTransform,
-    PageTransforms, Pins, Place, Quote, Rotation, SIDEBAR_DEFAULT_WIDTH, SidebarState, SidebarTab,
-    ViewAnchor, ViewState, ZoomMode,
+    Annotation, AnnotationTarget, Annotations, DocPoint, HighlightColour, History, Location,
+    PageTransform, PageTransforms, Pins, Place, Quote, Rotation, SIDEBAR_DEFAULT_WIDTH,
+    SidebarState, SidebarTab, ViewAnchor, ViewState, ZoomMode,
 };
 use serde::{Deserialize, Serialize};
 use writer::{Job, Writer};
@@ -161,7 +161,7 @@ pub struct DocState {
     pub view: ViewState,
     pub sidebar: SidebarState,
     pub history: History,
-    pub highlights: Vec<Highlight>,
+    pub annotations: Vec<Annotation>,
     pub pins: Pins,
     pub pagelet: Option<Pagelet>,
     /// Where the view was in text that reflows; `None` on fixed pages.
@@ -952,7 +952,7 @@ impl Entry {
             scale_to_fit: doc.transforms.scale_to_fit(),
             back: places(doc.history.back_entries()),
             forward: places(doc.history.forward_entries()),
-            highlights: doc.highlights.iter().map(StoredHighlight::new).collect(),
+            highlights: doc.annotations.iter().map(StoredHighlight::new).collect(),
             pins: doc.pins.places().iter().map(StoredPin::new).collect(),
             pagelet: doc.pagelet.map(|pagelet| StoredPagelet {
                 x: pagelet.x,
@@ -990,9 +990,9 @@ impl Entry {
                 last: tab,
             },
             history: History::from_parts(states(&self.back), states(&self.forward)),
-            // Loading through `Highlights` drops the rows whose end is not
+            // Loading through `Annotations` drops the rows whose end is not
             // after their start, which noido never writes.
-            highlights: Highlights::from_items(
+            annotations: Annotations::from_items(
                 self.highlights
                     .iter()
                     .map(StoredHighlight::highlight)
@@ -1052,13 +1052,14 @@ struct StoredHighlight {
 }
 
 impl StoredHighlight {
-    fn new(highlight: &Highlight) -> Self {
+    fn new(highlight: &Annotation) -> Self {
         let quote = highlight.quote.as_ref();
+        let (start, end) = highlight.span();
         Self {
-            start_part: highlight.start.part,
-            start_char: highlight.start.char,
-            end_part: highlight.end.part,
-            end_char: highlight.end.char,
+            start_part: start.part,
+            start_char: start.char,
+            end_part: end.part,
+            end_char: end.char,
             colour: StoredColour::new(&highlight.colour),
             quote: quote.map(|q| q.exact.clone()),
             prefix: quote.map(|q| q.prefix.clone()).filter(|p| !p.is_empty()),
@@ -1067,15 +1068,17 @@ impl StoredHighlight {
         }
     }
 
-    fn highlight(&self) -> Highlight {
-        Highlight {
-            start: Location {
-                part: self.start_part,
-                char: self.start_char,
-            },
-            end: Location {
-                part: self.end_part,
-                char: self.end_char,
+    fn highlight(&self) -> Annotation {
+        Annotation {
+            target: AnnotationTarget::Range {
+                start: Location {
+                    part: self.start_part,
+                    char: self.start_char,
+                },
+                end: Location {
+                    part: self.end_part,
+                    char: self.end_char,
+                },
             },
             colour: self.colour.colour(),
             // A quote loads only with its exact text; a missing prefix
@@ -1150,7 +1153,7 @@ mod writer_tests {
             },
             sidebar: SidebarState::default(),
             history: History::default(),
-            highlights: Vec::new(),
+            annotations: Vec::new(),
             pins: Pins::default(),
             pagelet: None,
             anchor: None,

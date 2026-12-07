@@ -11,23 +11,25 @@ use noido_text::{
     Joined, PageText, Query, Span, context_full, folded_prefix, folded_suffix, same_text,
 };
 
-use crate::{Highlight, Location, Quote};
+use crate::{Annotation, Location, Quote};
 
-impl Highlight {
+impl Annotation {
     /// The pages a check reads: from the page before its start to the page
     /// after its end, clamped to the document. `None` when its start is
     /// past the last page.
     pub fn window(&self, page_count: usize) -> Option<RangeInclusive<usize>> {
-        if self.start.part >= page_count {
+        let (start, end) = self.span();
+        if start.part >= page_count {
             return None;
         }
-        Some(self.start.part.saturating_sub(1)..=(self.end.part + 1).min(page_count - 1))
+        Some(start.part.saturating_sub(1)..=(end.part + 1).min(page_count - 1))
     }
 
-    fn span(&self) -> Span {
+    fn text_span(&self) -> Span {
+        let (start, end) = self.span();
         Span {
-            start: (self.start.part, self.start.char),
-            end: (self.end.part, self.end.char),
+            start: (start.part, start.char),
+            end: (end.part, end.char),
         }
     }
 }
@@ -36,7 +38,7 @@ impl Highlight {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Check {
     /// It is where it was (with a quote filled in, if asked).
-    Keep(Highlight),
+    Keep(Annotation),
     /// Its text has to be looked for.
     Search,
 }
@@ -45,8 +47,8 @@ pub enum Check {
 /// which holds the pages of `h.window(..)`. A highlight without a quote
 /// has nothing to compare and is kept, taking a quote from the window when
 /// `fill_missing`.
-pub fn check(h: &Highlight, window: &Joined, fill_missing: bool) -> Check {
-    let span = h.span();
+pub fn check(h: &Annotation, window: &Joined, fill_missing: bool) -> Check {
+    let span = h.text_span();
     let text = window.text_at(span);
     let mut kept = h.clone();
     match &h.quote {
@@ -84,7 +86,7 @@ struct Candidate {
 
 struct Pending {
     index: usize,
-    highlight: Highlight,
+    highlight: Annotation,
     /// Into `Walk::queries`; `None` for a quote with nothing to search for.
     query: Option<usize>,
     /// The quote's prefix and suffix, folded once for scoring.
@@ -104,7 +106,7 @@ pub struct Walk {
 
 impl Walk {
     /// `pending` holds each highlight with its index in the list.
-    pub fn new(pending: Vec<(usize, Highlight)>) -> Walk {
+    pub fn new(pending: Vec<(usize, Annotation)>) -> Walk {
         let mut queries = Vec::new();
         let mut known: HashMap<String, Option<usize>> = HashMap::new();
         let pending = pending
@@ -141,7 +143,10 @@ impl Walk {
     pub fn span(&self) -> usize {
         self.pending
             .iter()
-            .map(|p| p.highlight.end.part.saturating_sub(p.highlight.start.part) + 1)
+            .map(|p| {
+                let (start, end) = p.highlight.span();
+                end.part.saturating_sub(start.part) + 1
+            })
             .max()
             .unwrap_or(1)
     }
@@ -204,7 +209,7 @@ impl Walk {
     /// span with the same quote, moves with it. Otherwise it is orphaned
     /// where it was, keeping its quote. `items` is the whole list, by the
     /// indices the walk was given.
-    pub fn finish(self, char_counts: &[usize], items: &[Highlight]) -> Vec<(usize, Highlight)> {
+    pub fn finish(self, char_counts: &[usize], items: &[Annotation]) -> Vec<(usize, Annotation)> {
         let mut before = Vec::with_capacity(char_counts.len());
         let mut total = 0;
         for &count in char_counts {
@@ -221,7 +226,7 @@ impl Walk {
             .iter()
             .enumerate()
             .filter(|(i, h)| !pending.contains(i) && !h.orphaned)
-            .map(|(_, h)| h.span())
+            .map(|(_, h)| h.text_span())
             .collect();
         // Each pending highlight's best candidate, if it is sure and free,
         // with its distance from the old start.
@@ -229,7 +234,8 @@ impl Walk {
             .pending
             .iter()
             .map(|p| {
-                let old = global((p.highlight.start.part, p.highlight.start.char));
+                let start = p.highlight.span().0;
+                let old = global((start.part, start.char));
                 let distance = |c: &Candidate| global(c.span.start).abs_diff(old);
                 p.best
                     .iter()
@@ -261,16 +267,14 @@ impl Walk {
                     .or_insert(rank);
             }
         }
-        // Highlights on one span with one quote (two colours, two notes)
+        // Annotations on one span with one quote (two colours, two notes)
         // are twins: where one takes a span, the other moves with it.
-        let by_index: HashMap<usize, &Highlight> = self
+        let by_index: HashMap<usize, &Annotation> = self
             .pending
             .iter()
             .map(|p| (p.index, &p.highlight))
             .collect();
-        let twins = |a: &Highlight, b: &Highlight| {
-            a.start == b.start && a.end == b.end && a.quote == b.quote
-        };
+        let twins = |a: &Annotation, b: &Annotation| a.span() == b.span() && a.quote == b.quote;
         let takes: Vec<bool> = self
             .pending
             .iter()
@@ -292,14 +296,16 @@ impl Walk {
                 let mut h = p.highlight;
                 match best {
                     Some(c) => {
-                        h.start = Location {
-                            part: c.span.start.0,
-                            char: c.span.start.1,
-                        };
-                        h.end = Location {
-                            part: c.span.end.0,
-                            char: c.span.end.1,
-                        };
+                        h.set_span(
+                            Location {
+                                part: c.span.start.0,
+                                char: c.span.start.1,
+                            },
+                            Location {
+                                part: c.span.end.0,
+                                char: c.span.end.1,
+                            },
+                        );
                         h.orphaned = false;
                     }
                     None => h.orphaned = true,
@@ -313,7 +319,7 @@ impl Walk {
 /// The highlights after anchoring.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Anchored {
-    pub items: Vec<Highlight>,
+    pub items: Vec<Annotation>,
     /// Whether any highlight's position or orphaned flag changed.
     pub relocated: bool,
 }
@@ -326,21 +332,23 @@ pub struct Anchored {
 /// edge takes it in again where the new place has one. Its quote shows
 /// that: copying puts the space into the selection, not the neighbour, so
 /// that side's neighbour doesn't end on whitespace.
-pub fn requote(h: &mut Highlight, window: &Joined) {
+pub fn requote(h: &mut Annotation, window: &Joined) {
     if let Some(q) = &h.quote {
         let before = q.prefix.chars().last().is_some_and(|c| !c.is_whitespace());
         let after = q.suffix.chars().next().is_some_and(|c| !c.is_whitespace());
-        let wide = window.widen(h.span(), before, after);
-        h.start = Location {
-            part: wide.start.0,
-            char: wide.start.1,
-        };
-        h.end = Location {
-            part: wide.end.0,
-            char: wide.end.1,
-        };
+        let wide = window.widen(h.text_span(), before, after);
+        h.set_span(
+            Location {
+                part: wide.start.0,
+                char: wide.start.1,
+            },
+            Location {
+                part: wide.end.0,
+                char: wide.end.1,
+            },
+        );
     }
-    let (exact, prefix, suffix) = window.quote(h.span());
+    let (exact, prefix, suffix) = window.quote(h.text_span());
     h.quote = Some(Quote {
         exact,
         prefix,
@@ -359,7 +367,7 @@ thread_local! {
 /// it was, then, with `relocate`, walks the pages for those that need
 /// searching; without it they are left as they are.
 pub fn anchor(
-    highlights: &[Highlight],
+    highlights: &[Annotation],
     pages: &[&PageText],
     fill_missing: bool,
     relocate: bool,
@@ -405,7 +413,7 @@ pub fn anchor(
     let relocated = items
         .iter()
         .zip(highlights)
-        .any(|(a, b)| a.start != b.start || a.end != b.end || a.orphaned != b.orphaned);
+        .any(|(a, b)| a.span() != b.span() || a.orphaned != b.orphaned);
     Anchored { items, relocated }
 }
 
@@ -415,7 +423,7 @@ mod tests {
     use noido_text::{Joined, PageText, Span};
 
     use super::*;
-    use crate::{Highlight, HighlightColour, Location, Quote};
+    use crate::{Annotation, AnnotationTarget, HighlightColour, Location, Quote};
 
     fn text(lines: &[&str]) -> PageText {
         PageText::new(page(lines))
@@ -429,10 +437,12 @@ mod tests {
         Location { part, char }
     }
 
-    fn plain(start: (usize, usize), end: (usize, usize)) -> Highlight {
-        Highlight {
-            start: loc(start.0, start.1),
-            end: loc(end.0, end.1),
+    fn plain(start: (usize, usize), end: (usize, usize)) -> Annotation {
+        Annotation {
+            target: AnnotationTarget::Range {
+                start: loc(start.0, start.1),
+                end: loc(end.0, end.1),
+            },
             colour: HighlightColour::Green,
             quote: None,
             orphaned: false,
@@ -440,9 +450,9 @@ mod tests {
     }
 
     /// A highlight with the quote `pages` give its range.
-    fn made(pages: &[PageText], start: (usize, usize), end: (usize, usize)) -> Highlight {
+    fn made(pages: &[PageText], start: (usize, usize), end: (usize, usize)) -> Annotation {
         let (exact, prefix, suffix) = Joined::new(0, &refs(pages)).quote(Span { start, end });
-        Highlight {
+        Annotation {
             quote: Some(Quote {
                 exact,
                 prefix,
@@ -458,8 +468,8 @@ mod tests {
         exact: &str,
         prefix: &str,
         suffix: &str,
-    ) -> Highlight {
-        Highlight {
+    ) -> Annotation {
+        Annotation {
             quote: Some(Quote {
                 exact: exact.into(),
                 prefix: prefix.into(),
@@ -469,8 +479,11 @@ mod tests {
         }
     }
 
-    fn span_of(h: &Highlight) -> ((usize, usize), (usize, usize)) {
-        ((h.start.part, h.start.char), (h.end.part, h.end.char))
+    fn span_of(h: &Annotation) -> ((usize, usize), (usize, usize)) {
+        {
+            let (s, e) = h.span();
+            ((s.part, s.char), (e.part, e.char))
+        }
     }
 
     #[test]
@@ -778,7 +791,7 @@ mod tests {
         let kept = made(&pages, (0, 3), (0, 10));
         let q = kept.quote.clone().unwrap();
         // Same quote, from a passage that is gone.
-        let gone = Highlight {
+        let gone = Annotation {
             colour: HighlightColour::Blue,
             ..quoted((0, 40), (0, 47), &q.exact, &q.prefix, &q.suffix)
         };
@@ -818,7 +831,7 @@ mod tests {
         let second = at + p.len();
         let len = "counted the ships".len();
         let a = made(&old, (0, at), (0, at + len));
-        let b = Highlight {
+        let b = Annotation {
             colour: HighlightColour::Blue,
             ..made(&old, (0, second), (0, second + len))
         };
@@ -928,7 +941,7 @@ mod tests {
     fn two_highlights_on_one_span_move_together() {
         let old = [text(&["aa the cat bb"])];
         let a = made(&old, (0, 3), (0, 10));
-        let b = Highlight {
+        let b = Annotation {
             colour: HighlightColour::Blue,
             ..a.clone()
         };

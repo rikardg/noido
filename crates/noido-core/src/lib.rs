@@ -1,12 +1,12 @@
 //! noido viewer state, independent of any UI toolkit.
 
 mod anchor;
+mod annotations;
 mod bars;
 mod column;
 mod defaults;
 mod fonts;
 mod glide;
-mod highlights;
 mod history;
 mod hits;
 mod keymap;
@@ -31,12 +31,12 @@ mod window;
 
 // The menu has a `Check` of its own, so this one leaves as `AnchorCheck`.
 pub use anchor::{Anchored, Check as AnchorCheck, Walk, anchor, check, requote};
+pub use annotations::*;
 pub use bars::*;
 pub use column::*;
 pub use defaults::*;
 pub use fonts::*;
 pub use glide::*;
-pub use highlights::*;
 pub use history::*;
 pub use hits::*;
 pub use keymap::*;

@@ -6,7 +6,7 @@ use std::time::Duration;
 use eframe::egui::scroll_area::{DragScroll, ScrollSource};
 use eframe::egui::{self, Color32, Rect, ScrollArea, Sense, Stroke, Vec2, pos2, vec2};
 use noido_core::{
-    Action, Defaults, Direction, DragKind, Highlight, HighlightColour, Highlights, History, Keep,
+    Action, Annotation, Annotations, Defaults, Direction, DragKind, HighlightColour, History, Keep,
     Key, KeyPress, Keymap, PageRect, PageTextState, Pins, RenderTracker, SidebarState, Spot,
     THUMBNAIL_BUDGET, Target, View, ViewMode, ViewState, drag_kind, fit_page, page_point,
     render_bytes, render_scale, render_side_limit, window_keep, window_order,
@@ -167,7 +167,7 @@ pub(crate) fn glide_of(ctx: &egui::Context, id: Option<egui::Id>) -> (bool, bool
 #[derive(Default)]
 struct Anchoring {
     /// The list last sent; an answer to any other is out of date.
-    sent: Option<Vec<Highlight>>,
+    sent: Option<Vec<Annotation>>,
     /// Whether the request under way lets highlights without a quote take
     /// one.
     fill: bool,
@@ -216,7 +216,7 @@ pub struct NoidoApp {
     /// The settings the text was laid out under: the key of its anchors.
     layout_key: Option<String>,
     /// The document's highlights.
-    highlights: Highlights,
+    annotations: Annotations,
     /// The pages the reader pinned.
     pins: Pins,
     /// The pagelet, while it is open.
@@ -468,7 +468,7 @@ impl NoidoApp {
             history: History::default(),
             locations: info.locations,
             layout_key: info.layout_key,
-            highlights: Highlights::default(),
+            annotations: Annotations::default(),
             pins: Pins::default(),
             pagelet: None,
             pending_pagelet: None,
@@ -837,13 +837,13 @@ impl NoidoApp {
         // The text thread reads parts as pages: highlights in text that
         // reflows are left as they are until it reads them as parts
         // (with the first reflowable engine).
-        if self.highlights.items().is_empty() || self.locations.reflows() {
+        if self.annotations.items().is_empty() || self.locations.reflows() {
             return;
         }
         let pending = self.anchoring.sent.is_some();
         let fill = fill_missing || (pending && self.anchoring.fill);
         let relocate = relocate || (pending && self.anchoring.relocate);
-        let items = self.highlights.items().to_vec();
+        let items = self.annotations.items().to_vec();
         if self.search_state.anchor(items.clone(), fill, relocate) {
             self.anchoring = Anchoring {
                 sent: Some(items),
@@ -864,8 +864,8 @@ impl NoidoApp {
                 // A newer answer is coming.
                 continue;
             }
-            if asked == self.highlights.items() {
-                self.highlights.anchored(answer.items, answer.relocated);
+            if asked == self.annotations.items() {
+                self.annotations.anchored(answer.items, answer.relocated);
                 if answer.relocated {
                     // The selection and the edited highlight are at the old place.
                     self.select.clear();
@@ -1522,7 +1522,7 @@ impl NoidoApp {
             );
             self.sidebar = state.sidebar;
             self.history = state.history.clone();
-            self.highlights = Highlights::from_items(state.highlights.clone());
+            self.annotations = Annotations::from_items(state.annotations.clone());
             self.pins = state.pins.clone();
             self.pins
                 .retain_below(self.view.layout().page_count(), &self.locations);
@@ -1560,7 +1560,7 @@ impl NoidoApp {
             view: self.view.state()?,
             sidebar: self.sidebar,
             history: self.history.clone(),
-            highlights: self.highlights.items().to_vec(),
+            annotations: self.annotations.items().to_vec(),
             pins: self.pins.clone(),
             pagelet: self.pagelet.map(|pagelet| Pagelet {
                 page: self
@@ -1809,7 +1809,7 @@ impl NoidoApp {
             let delete = ctx
                 .input(|i| i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete));
             if delete && let Some(index) = self.select.editing {
-                self.highlights.remove(index);
+                self.annotations.remove(index);
                 self.select.clear();
             }
         }
@@ -1996,13 +1996,13 @@ impl NoidoApp {
             // Behind the settings or info page, where it can't be seen.
             Action::Undo | Action::Redo if self.page_open() => {}
             Action::Undo => {
-                if self.highlights.undo() {
+                if self.annotations.undo() {
                     self.select.clear();
                     self.anchor(true, false);
                 }
             }
             Action::Redo => {
-                if self.highlights.redo() {
+                if self.annotations.redo() {
                     self.select.clear();
                     self.anchor(true, false);
                 }
@@ -2450,7 +2450,7 @@ impl NoidoApp {
         if let Some(highlight) = self
             .select
             .editing
-            .and_then(|index| self.highlights.get(index))
+            .and_then(|index| self.annotations.get(index))
         {
             let search = &self.search_state;
             for page in highlight.pages(&self.locations) {
@@ -2476,7 +2476,7 @@ impl NoidoApp {
         let editing = self
             .select
             .editing
-            .and_then(|index| self.highlights.get(index))
+            .and_then(|index| self.annotations.get(index))
             .map(|highlight| highlight.pages(&self.locations));
         let needed = |page: usize| {
             let ends = selection.is_some_and(|s| {
@@ -2518,7 +2518,7 @@ impl NoidoApp {
             select::Glide::None
         };
         self.select
-            .update(&shown, ui, &mut self.highlights, on_link, glide);
+            .update(&shown, ui, &mut self.annotations, on_link, glide);
         self.select.place(&shown);
         let visible_pages = visible.clone();
         // Not over a scroll bar, the sidebar or a popup: the response
@@ -2562,7 +2562,7 @@ impl NoidoApp {
             // handle resizes it on screen; while an end of the selection
             // waits for its page's text, it shows the range it has.
             if let PageTextState::Known(text) = self.texts.get(page) {
-                for (index, highlight) in self.highlights.items().iter().enumerate() {
+                for (index, highlight) in self.annotations.items().iter().enumerate() {
                     let editing = self.select.editing == Some(index);
                     let placed = self.select.selection.is_some_and(|s| s.carets().is_some());
                     let range = if editing && placed {
@@ -2853,7 +2853,7 @@ impl NoidoApp {
         let selected = self
             .select
             .editing
-            .and_then(|index| self.highlights.get(index));
+            .and_then(|index| self.annotations.get(index));
         let shown = egui::Area::new(egui::Id::unique("selection-bar"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
@@ -2934,17 +2934,18 @@ impl NoidoApp {
             // of the selection and keeps it selected, so the bar stays
             // open on it.
             if let Some(index) = self.select.editing {
-                self.highlights.set_colour(index, colour);
+                self.annotations.set_colour(index, colour);
             } else if let Some((start, end)) = self.select.selection.and_then(|s| s.carets())
                 && start < end
-                && let Some(highlight) = Highlight::from_carets(start, end, colour, &self.locations)
+                && let Some(highlight) =
+                    Annotation::from_carets(start, end, colour, &self.locations)
             {
-                self.select.editing = self.highlights.add(highlight);
+                self.select.editing = self.annotations.add(highlight);
                 self.anchor(true, false);
             }
         }
         if delete && let Some(index) = self.select.editing {
-            self.highlights.remove(index);
+            self.annotations.remove(index);
             self.select.clear();
         }
     }
@@ -3735,7 +3736,7 @@ impl NoidoApp {
                 scrolling: self
                     .pages_scrolled_at
                     .is_some_and(|at| ctx.input(|i| i.time) - at < 0.25),
-                highlights: self.highlights.items(),
+                highlights: self.annotations.items(),
                 texts: &mut self.texts,
                 request_text: &|page| self.search_state.request_text(page),
                 numbers: &self.links.numbers,
@@ -4214,7 +4215,7 @@ pub(crate) mod tests {
     use egui::{Event, Modifiers, RawInput, pos2};
     use noido_engine::{Document, EngineError, PdfBytes, PdfEngine, PixelRect, Rgba8Image, Size};
 
-    use noido_core::{Caret, Highlight, HighlightColour, SidebarState, ViewState};
+    use noido_core::{Annotation, Caret, HighlightColour, SidebarState, ViewState};
     use noido_render::{TextSearcher, Thumbnailer};
     use noido_settings::{Settings, SettingsFile};
     use noido_state::{DocKey, DocState, Frame, Store};
@@ -4299,7 +4300,7 @@ pub(crate) mod tests {
                 Box::new(|| {}),
             ))
         });
-        h.app.highlights.add(Highlight::new(
+        h.app.annotations.add(Annotation::new(
             Caret { page: 0, char: 0 },
             Caret { page: 0, char: 5 },
             HighlightColour::Yellow,
@@ -4328,7 +4329,7 @@ pub(crate) mod tests {
             },
             sidebar: SidebarState::default(),
             history: History::default(),
-            highlights: Vec::new(),
+            annotations: Vec::new(),
             pins: Pins::default(),
             pagelet: None,
             anchor: Some(noido_core::ViewAnchor {
@@ -6982,7 +6983,7 @@ pub(crate) mod tests {
             view: state,
             sidebar: SidebarState::default(),
             history: History::default(),
-            highlights: Vec::new(),
+            annotations: Vec::new(),
             pins: Pins::default(),
             pagelet: None,
             anchor: None,
@@ -7048,7 +7049,7 @@ pub(crate) mod tests {
             },
             sidebar: SidebarState::default(),
             history: History::default(),
-            highlights: Vec::new(),
+            annotations: Vec::new(),
             pins: Pins::default(),
             pagelet: None,
             anchor: None,
@@ -7105,7 +7106,7 @@ pub(crate) mod tests {
             },
             sidebar: SidebarState::default(),
             history: History::default(),
-            highlights: Vec::new(),
+            annotations: Vec::new(),
             pins: Pins::default(),
             pagelet: None,
             anchor: None,
@@ -7575,7 +7576,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             history: History::default(),
-            highlights: Vec::new(),
+            annotations: Vec::new(),
             pins: Pins::default(),
             pagelet: None,
             anchor: None,
@@ -12976,7 +12977,7 @@ pub(crate) mod tests {
             },
             sidebar: SidebarState::default(),
             history: History::default(),
-            highlights: Vec::new(),
+            annotations: Vec::new(),
             pins: Pins::from_sorted([2, 7]),
             pagelet: None,
             anchor: None,
@@ -13650,7 +13651,7 @@ pub(crate) mod tests {
             },
             sidebar: SidebarState::default(),
             history: History::default(),
-            highlights: Vec::new(),
+            annotations: Vec::new(),
             pins: Pins::from_sorted([2]),
             pagelet: Some(noido_state::Pagelet {
                 x: 300.0,
@@ -13695,7 +13696,7 @@ pub(crate) mod tests {
             },
             sidebar: SidebarState::default(),
             history: History::default(),
-            highlights: Vec::new(),
+            annotations: Vec::new(),
             pins: Pins::from_sorted([2]),
             pagelet: Some(noido_state::Pagelet {
                 x: 300.0,
@@ -13741,7 +13742,7 @@ pub(crate) mod tests {
             },
             sidebar: SidebarState::default(),
             history: History::default(),
-            highlights: Vec::new(),
+            annotations: Vec::new(),
             pins: Pins::from_sorted([2]),
             pagelet: Some(noido_state::Pagelet {
                 x: 300.0,
@@ -13785,7 +13786,7 @@ pub(crate) mod tests {
             },
             sidebar: SidebarState::default(),
             history: History::default(),
-            highlights: Vec::new(),
+            annotations: Vec::new(),
             pins: Pins::from_sorted([2]),
             pagelet: Some(noido_state::Pagelet {
                 x: 300.0,
@@ -15067,7 +15068,7 @@ pub(crate) mod tests {
             "a mark before the highlight was made"
         );
 
-        h.app.highlights.add(Highlight::new(
+        h.app.annotations.add(Annotation::new(
             Caret { page: 0, char: 0 },
             Caret { page: 0, char: 7 },
             HighlightColour::Yellow,
@@ -15103,7 +15104,7 @@ pub(crate) mod tests {
         let (mut h, engine) = selecting();
         h.press(egui::Key::F9, Modifiers::NONE);
         h.until(|h| drawn_pages(h).contains(&1));
-        h.app.highlights.add(Highlight::new(
+        h.app.annotations.add(Annotation::new(
             Caret { page: 0, char: 5 },
             Caret { page: 1, char: 3 },
             HighlightColour::Blue,
@@ -15131,7 +15132,7 @@ pub(crate) mod tests {
         let mut h = searching(&engine);
         h.press(egui::Key::F9, Modifiers::NONE);
         h.frames(2, vec![]);
-        h.app.highlights.add(Highlight::new(
+        h.app.annotations.add(Annotation::new(
             Caret { page: 0, char: 0 },
             Caret { page: 0, char: 7 },
             HighlightColour::Green,
@@ -15158,7 +15159,7 @@ pub(crate) mod tests {
         let (mut h, _) = selecting();
         h.press(egui::Key::F9, Modifiers::NONE);
         h.until(|h| drawn_pages(h).contains(&0));
-        h.app.highlights.add(Highlight::new(
+        h.app.annotations.add(Annotation::new(
             Caret { page: 0, char: 0 },
             Caret { page: 0, char: 7 },
             HighlightColour::Pink,
@@ -17596,9 +17597,11 @@ pub(crate) mod tests {
     fn a_click_that_stops_a_glide_selects_no_highlight() {
         let mut h = text_everywhere();
         let caret = |page| Caret { page, char: 0 };
-        h.app
-            .highlights
-            .add(Highlight::new(caret(0), caret(10), HighlightColour::Yellow));
+        h.app.annotations.add(Annotation::new(
+            caret(0),
+            caret(10),
+            HighlightColour::Yellow,
+        ));
         let at = stop_a_glide_with_a_click(&mut h, Modifiers::NONE);
         h.frames(2, vec![]);
         assert_eq!(h.app.select.editing, None);
@@ -18079,7 +18082,7 @@ pub(crate) mod tests {
             },
             sidebar: SidebarState::default(),
             history: History::default(),
-            highlights: Vec::new(),
+            annotations: Vec::new(),
             pins: Pins::default(),
             pagelet: None,
             anchor: None,
@@ -19161,17 +19164,17 @@ pub(crate) mod tests {
         // The quote may arrive from the text thread at any time.
         let items: Vec<_> = h
             .app
-            .highlights
+            .annotations
             .items()
             .iter()
-            .map(|i| Highlight {
+            .map(|i| Annotation {
                 quote: None,
                 ..i.clone()
             })
             .collect();
         assert_eq!(
             items,
-            [Highlight::new(
+            [Annotation::new(
                 Caret { page: 0, char: 0 },
                 Caret { page: 0, char: 7 },
                 HighlightColour::Yellow
@@ -19205,7 +19208,7 @@ pub(crate) mod tests {
 
     fn quotes(h: &Harness) -> Vec<Option<String>> {
         h.app
-            .highlights
+            .annotations
             .items()
             .iter()
             .map(|i| i.quote.as_ref().map(|q| q.exact.clone()))
@@ -19216,7 +19219,7 @@ pub(crate) mod tests {
     fn made_highlight_gains_a_quote() {
         let (mut h, _) = selecting();
         highlight_the_cat(&mut h);
-        h.until(|h| h.app.highlights.items()[0].quote.is_some());
+        h.until(|h| h.app.annotations.items()[0].quote.is_some());
         assert_eq!(quotes(&h), vec![Some("the cat".to_owned())]);
     }
 
@@ -19224,13 +19227,13 @@ pub(crate) mod tests {
     fn reload_moves_a_highlight_with_its_text() {
         let (mut h, _) = selecting();
         highlight_the_cat(&mut h);
-        h.until(|h| h.app.highlights.items()[0].quote.is_some());
+        h.until(|h| h.app.annotations.items()[0].quote.is_some());
         let moved =
             TextEngine::new(&[&["so the cat sat", "on the mat"], &["a dog"], &["one more"]]);
         h.reload(Arc::new(moved), recompiled_key());
-        h.until(|h| h.app.highlights.items()[0].start.char == 3);
-        let item = &h.app.highlights.items()[0];
-        assert_eq!((item.start.char, item.end.char), (3, 10));
+        h.until(|h| h.app.annotations.items()[0].span().0.char == 3);
+        let item = &h.app.annotations.items()[0];
+        assert_eq!((item.span().0.char, item.span().1.char), (3, 10));
         assert!(!item.orphaned);
     }
 
@@ -19238,25 +19241,25 @@ pub(crate) mod tests {
     fn a_highlight_made_during_a_reload_gets_its_quote() {
         let (mut h, _) = selecting();
         highlight_the_cat(&mut h);
-        h.until(|h| h.app.highlights.items()[0].quote.is_some());
+        h.until(|h| h.app.annotations.items()[0].quote.is_some());
         let moved =
             TextEngine::new(&[&["so the cat sat", "on the mat"], &["a dog"], &["one more"]])
                 .gated();
         h.reload(Arc::new(moved.clone()), recompiled_key());
-        h.app.highlights.add(Highlight::new(
+        h.app.annotations.add(Annotation::new(
             Caret { page: 1, char: 0 },
             Caret { page: 1, char: 5 },
             HighlightColour::Yellow,
         ));
         h.app.anchor(true, false);
-        assert_eq!(h.app.highlights.items().len(), 2);
+        assert_eq!(h.app.annotations.items().len(), 2);
         moved.open_gate();
         h.until(|h| {
-            let items = h.app.highlights.items();
-            items[0].start.char == 3 && items[1].quote.is_some()
+            let items = h.app.annotations.items();
+            items[0].span().0.char == 3 && items[1].quote.is_some()
         });
-        let items = h.app.highlights.items();
-        assert_eq!(items[0].start.char, 3);
+        let items = h.app.annotations.items();
+        assert_eq!(items[0].span().0.char, 3);
         assert!(items[1].quote.is_some(), "no quote: {:?}", quotes(&h));
     }
 
@@ -19264,36 +19267,36 @@ pub(crate) mod tests {
     fn reload_orphans_a_highlight_whose_text_went() {
         let (mut h, _) = selecting();
         highlight_the_cat(&mut h);
-        h.until(|h| h.app.highlights.items()[0].quote.is_some());
+        h.until(|h| h.app.annotations.items()[0].quote.is_some());
         let gone = TextEngine::new(&[&["a dog sat", "on the mat"], &["a dog"], &["one more"]]);
         h.reload(Arc::new(gone), recompiled_key());
-        h.until(|h| h.app.highlights.items()[0].orphaned);
-        assert!(h.app.highlights.items()[0].orphaned);
+        h.until(|h| h.app.annotations.items()[0].orphaned);
+        assert!(h.app.annotations.items()[0].orphaned);
         h.frames(2, vec![]);
         let dark = h.ctx.global_style().visuals.dark_mode;
         let fill = select::highlight_fill(HighlightColour::Yellow, dark);
         assert!(filled_with(&h, fill).is_empty(), "still drawn");
-        assert_eq!(h.app.doc_state().unwrap().highlights.len(), 1);
+        assert_eq!(h.app.doc_state().unwrap().annotations.len(), 1);
     }
 
     #[test]
     fn reload_with_fewer_pages_keeps_drawing() {
         let (mut h, _) = selecting();
-        h.app.highlights.add(Highlight::new(
+        h.app.annotations.add(Annotation::new(
             Caret { page: 2, char: 0 },
             Caret { page: 2, char: 3 },
             HighlightColour::Yellow,
         ));
         h.app.anchor(true, false);
-        h.until(|h| h.app.highlights.items()[0].quote.is_some());
+        h.until(|h| h.app.annotations.items()[0].quote.is_some());
         let shorter = TextEngine::new(&[&["the cat sat", "on the mat"]]);
         h.reload(Arc::new(shorter), recompiled_key());
         h.until(|h| {
-            let item = &h.app.highlights.items()[0];
-            item.orphaned || item.start.part == 0
+            let item = &h.app.annotations.items()[0];
+            item.orphaned || item.span().0.part == 0
         });
-        let item = &h.app.highlights.items()[0];
-        assert!(item.orphaned || item.start.part == 0, "{item:?}");
+        let item = &h.app.annotations.items()[0];
+        assert!(item.orphaned || item.span().0.part == 0, "{item:?}");
     }
 
     #[test]
@@ -19315,11 +19318,11 @@ pub(crate) mod tests {
         let swatch = h.app.select.swatches[index].expect("the bar offers the colours");
         h.click(swatch.center());
         h.frames(1, vec![]);
-        assert_eq!(h.app.highlights.items().len(), 2);
+        assert_eq!(h.app.annotations.items().len(), 2);
         engine.open_gate();
-        h.until(|h| h.app.highlights.items().iter().all(|i| i.quote.is_some()));
+        h.until(|h| h.app.annotations.items().iter().all(|i| i.quote.is_some()));
         assert!(quotes(&h).iter().all(Option::is_some), "{:?}", quotes(&h));
-        assert_eq!(h.app.highlights.items().len(), 2);
+        assert_eq!(h.app.annotations.items().len(), 2);
     }
 
     /// A gated `selecting()`: the text thread reads page 0 again behind a
@@ -19354,11 +19357,11 @@ pub(crate) mod tests {
         let swatch = h.app.select.swatches[1].expect("the bar offers the colours");
         h.click(swatch.center());
         h.frames(1, vec![]);
-        assert_eq!(h.app.highlights.items()[0].colour, HighlightColour::ALL[1]);
+        assert_eq!(h.app.annotations.items()[0].colour, HighlightColour::ALL[1]);
         engine.open_gate();
-        h.until(|h| h.app.highlights.items()[0].quote.is_some());
-        assert!(h.app.highlights.items()[0].quote.is_some(), "no quote");
-        assert_eq!(h.app.highlights.items()[0].colour, HighlightColour::ALL[1]);
+        h.until(|h| h.app.annotations.items()[0].quote.is_some());
+        assert!(h.app.annotations.items()[0].quote.is_some(), "no quote");
+        assert_eq!(h.app.annotations.items()[0].colour, HighlightColour::ALL[1]);
     }
 
     #[test]
@@ -19366,14 +19369,14 @@ pub(crate) mod tests {
         let (mut h, engine) = selecting_gated();
         highlight_the_cat(&mut h);
         highlight_on_the(&mut h);
-        assert_eq!(h.app.highlights.items().len(), 2);
+        assert_eq!(h.app.annotations.items().len(), 2);
         let delete = h.app.select.delete_rect.expect("the bar offers delete");
         h.click(delete.center());
         h.frames(1, vec![]);
-        assert_eq!(h.app.highlights.items().len(), 1);
+        assert_eq!(h.app.annotations.items().len(), 1);
         engine.open_gate();
-        h.until(|h| h.app.highlights.items()[0].quote.is_some());
-        assert_eq!(h.app.highlights.items().len(), 1);
+        h.until(|h| h.app.annotations.items()[0].quote.is_some());
+        assert_eq!(h.app.annotations.items().len(), 1);
         assert_eq!(quotes(&h), vec![Some("the cat".to_owned())]);
     }
 
@@ -19381,14 +19384,14 @@ pub(crate) mod tests {
     fn a_relocation_drops_editing() {
         let (mut h, _) = selecting();
         highlight_the_cat(&mut h);
-        h.until(|h| h.app.highlights.items()[0].quote.is_some());
+        h.until(|h| h.app.annotations.items()[0].quote.is_some());
         let moved =
             TextEngine::new(&[&["so the cat sat", "on the mat"], &["a dog"], &["one more"]])
                 .gated();
         h.reload(Arc::new(moved.clone()), recompiled_key());
         let (start, end) = {
-            let item = &h.app.highlights.items()[0];
-            (item.start, item.end)
+            let item = &h.app.annotations.items()[0];
+            (item.span().0, item.span().1)
         };
         h.app.select.editing = Some(0);
         h.app.select.selection = Some(noido_core::Selection {
@@ -19396,8 +19399,8 @@ pub(crate) mod tests {
             focus: noido_core::Spot::At(end.into()),
         });
         moved.open_gate();
-        h.until(|h| h.app.highlights.items()[0].start.char == 3);
-        assert_eq!(h.app.highlights.items()[0].start.char, 3);
+        h.until(|h| h.app.annotations.items()[0].span().0.char == 3);
+        assert_eq!(h.app.annotations.items()[0].span().0.char, 3);
         assert_eq!(h.app.select.editing, None);
         assert_eq!(h.app.select.selection, None);
     }
@@ -19406,7 +19409,7 @@ pub(crate) mod tests {
     /// `edited` since or not.
     fn opened_with(
         engine: TextEngine,
-        highlight: Highlight,
+        highlight: Annotation,
         edited: bool,
     ) -> (Harness, tempfile::TempDir) {
         let dir = tempfile::TempDir::new().unwrap();
@@ -19433,7 +19436,7 @@ pub(crate) mod tests {
             },
             sidebar: SidebarState::default(),
             history: History::default(),
-            highlights: vec![highlight],
+            annotations: vec![highlight],
             pins: Pins::default(),
             pagelet: None,
             anchor: None,
@@ -19574,7 +19577,7 @@ pub(crate) mod tests {
         let swatch = h.app.select.swatches[0].expect("the bar offers the colours");
         h.click(swatch.center());
         h.frames(1, vec![]);
-        let made = h.app.highlights.items().to_vec();
+        let made = h.app.annotations.items().to_vec();
         assert_eq!(made.len(), 1);
 
         let state = h.app.doc_state().unwrap();
@@ -19583,15 +19586,15 @@ pub(crate) mod tests {
         store.flush();
         drop(h);
         let again = markdown_harness(&bytes, dir.path());
-        let restored = again.app.highlights.items();
+        let restored = again.app.annotations.items();
         assert_eq!(
-            (restored[0].start, restored[0].end),
-            (made[0].start, made[0].end)
+            (restored[0].span().0, restored[0].span().1),
+            (made[0].span().0, made[0].span().1)
         );
         assert!(!restored[0].orphaned);
 
         let map = document.locations();
-        let selected = |highlight: &Highlight| {
+        let selected = |highlight: &Annotation| {
             let text = noido_text::PageText::new(glyphs.clone());
             let range = highlight.on_page(0, text.char_count(), &map).unwrap();
             text.text()
@@ -19604,8 +19607,8 @@ pub(crate) mod tests {
         assert_eq!(selected(&restored[0]), "heading");
     }
 
-    fn the_cat() -> Highlight {
-        Highlight::new(
+    fn the_cat() -> Annotation {
+        Annotation::new(
             Caret { page: 0, char: 0 },
             Caret { page: 0, char: 7 },
             HighlightColour::Yellow,
@@ -19616,7 +19619,7 @@ pub(crate) mod tests {
     fn opening_fills_a_missing_quote() {
         let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"], &["one more"]]);
         let (mut h, _dir) = opened_with(engine, the_cat(), false);
-        h.until(|h| h.app.highlights.items()[0].quote.is_some());
+        h.until(|h| h.app.annotations.items()[0].quote.is_some());
         assert_eq!(quotes(&h), vec![Some("the cat".to_owned())]);
     }
 
@@ -19636,14 +19639,14 @@ pub(crate) mod tests {
     fn a_resized_highlight_gets_a_quote_for_its_new_range() {
         let (mut h, _) = selecting();
         highlight_the_cat(&mut h);
-        h.until(|h| h.app.highlights.items()[0].quote.is_some());
+        h.until(|h| h.app.annotations.items()[0].quote.is_some());
         h.frames(1, vec![]);
         let end = h.app.select.handles[1].expect("the end's handle shows");
         let step = screen_pos(&h, 0, 126.0, 95.0).x - screen_pos(&h, 0, 114.0, 95.0).x;
         h.drag(end, vec2(step, 0.0));
         h.frames(1, vec![]);
-        assert_eq!(h.app.highlights.items()[0].end.char, 9);
-        h.until(|h| h.app.highlights.items()[0].quote.is_some());
+        assert_eq!(h.app.annotations.items()[0].span().1.char, 9);
+        h.until(|h| h.app.annotations.items()[0].quote.is_some());
         assert_eq!(quotes(&h), vec![Some("the cat s".to_owned())]);
     }
 
@@ -19653,10 +19656,10 @@ pub(crate) mod tests {
         highlight_the_cat(&mut h);
         highlight_on_the(&mut h);
         engine.open_gate();
-        h.until(|h| h.app.highlights.items().iter().all(|i| i.quote.is_some()));
+        h.until(|h| h.app.annotations.items().iter().all(|i| i.quote.is_some()));
         // The list before the second highlight was kept without a quote.
         h.press(egui::Key::Z, Modifiers::COMMAND);
-        h.until(|h| h.app.highlights.items().len() == 1 && h.app.anchoring.sent.is_none());
+        h.until(|h| h.app.annotations.items().len() == 1 && h.app.anchoring.sent.is_none());
         assert_eq!(quotes(&h), vec![Some("the cat".to_owned())]);
     }
 
@@ -19664,19 +19667,19 @@ pub(crate) mod tests {
     fn undo_and_redo_highlight_creation() {
         let (mut h, _) = selecting();
         highlight_the_cat(&mut h);
-        assert_eq!(h.app.highlights.items().len(), 1);
+        assert_eq!(h.app.annotations.items().len(), 1);
         h.press(egui::Key::Z, Modifiers::COMMAND);
         h.frames(1, vec![]);
-        assert!(h.app.highlights.items().is_empty());
+        assert!(h.app.annotations.items().is_empty());
         h.press(egui::Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
         h.frames(1, vec![]);
-        assert_eq!(h.app.highlights.items().len(), 1);
+        assert_eq!(h.app.annotations.items().len(), 1);
         h.press(egui::Key::Z, Modifiers::COMMAND);
         h.frames(1, vec![]);
-        assert!(h.app.highlights.items().is_empty());
+        assert!(h.app.annotations.items().is_empty());
         h.press(egui::Key::Y, Modifiers::COMMAND);
         h.frames(1, vec![]);
-        assert_eq!(h.app.highlights.items().len(), 1);
+        assert_eq!(h.app.annotations.items().len(), 1);
     }
 
     // Editing a highlight.
@@ -19746,9 +19749,11 @@ pub(crate) mod tests {
         let caret = |char| Caret { page: 0, char };
         // "the cat sat": a highlight long enough that its end sits well
         // away from a click near its start.
-        h.app
-            .highlights
-            .add(Highlight::new(caret(0), caret(11), HighlightColour::Yellow));
+        h.app.annotations.add(Annotation::new(
+            caret(0),
+            caret(11),
+            HighlightColour::Yellow,
+        ));
         let click = screen_pos(&h, 0, 75.0, 95.0);
         h.click(click);
         h.frames(1, vec![]);
@@ -19817,9 +19822,11 @@ pub(crate) mod tests {
     fn clicking_a_highlight_keeps_the_bar_by_the_mouse() {
         let (mut h, _) = selecting();
         let caret = |char| Caret { page: 0, char };
-        h.app
-            .highlights
-            .add(Highlight::new(caret(0), caret(21), HighlightColour::Yellow));
+        h.app.annotations.add(Annotation::new(
+            caret(0),
+            caret(21),
+            HighlightColour::Yellow,
+        ));
         let click = screen_pos(&h, 0, 127.0, 95.0);
         h.click(click);
         h.frames(2, vec![]);
@@ -19859,9 +19866,11 @@ pub(crate) mod tests {
     fn bar_goes_above_a_highlights_start_handle_let_go() {
         let (mut h, _) = selecting();
         let caret = |char| Caret { page: 0, char };
-        h.app
-            .highlights
-            .add(Highlight::new(caret(0), caret(11), HighlightColour::Yellow));
+        h.app.annotations.add(Annotation::new(
+            caret(0),
+            caret(11),
+            HighlightColour::Yellow,
+        ));
         h.click(screen_pos(&h, 0, 127.0, 95.0));
         h.frames(1, vec![]);
         let knob = h.app.select.handles[0].expect("the start's handle shows");
@@ -19928,9 +19937,11 @@ pub(crate) mod tests {
     /// A highlight over the two lines, clicked so that its bar is by the mouse.
     fn two_line_highlight(h: &mut Harness, click: (f32, f32)) {
         let caret = |char| Caret { page: 0, char };
-        h.app
-            .highlights
-            .add(Highlight::new(caret(0), caret(21), HighlightColour::Yellow));
+        h.app.annotations.add(Annotation::new(
+            caret(0),
+            caret(21),
+            HighlightColour::Yellow,
+        ));
         h.click(screen_pos(h, 0, click.0, click.1));
         h.frames(2, vec![]);
         assert_eq!(h.app.select.editing, Some(0));
@@ -19989,9 +20000,11 @@ pub(crate) mod tests {
         let mut h = searching(&engine);
         h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
         let caret = |char| Caret { page: 0, char };
-        h.app
-            .highlights
-            .add(Highlight::new(caret(0), caret(55), HighlightColour::Yellow));
+        h.app.annotations.add(Annotation::new(
+            caret(0),
+            caret(55),
+            HighlightColour::Yellow,
+        ));
         h.frames(2, vec![]);
         h.click(screen_pos(&h, 0, 80.0, 155.0));
         h.frames(2, vec![]);
@@ -20074,8 +20087,8 @@ pub(crate) mod tests {
         let (mut h, _) = selecting();
         let caret = |char| Caret { page: 0, char };
         h.app
-            .highlights
-            .add(Highlight::new(caret(0), caret(7), HighlightColour::Yellow));
+            .annotations
+            .add(Annotation::new(caret(0), caret(7), HighlightColour::Yellow));
         h.click(screen_pos(&h, 0, 80.0, 95.0));
         h.frames(2, vec![]);
         past_double_click(&mut h);
@@ -20093,7 +20106,7 @@ pub(crate) mod tests {
         let (mut h, _) = selecting();
         let caret = |char| Caret { page: 0, char };
         // Only the second line.
-        h.app.highlights.add(Highlight::new(
+        h.app.annotations.add(Annotation::new(
             caret(12),
             caret(21),
             HighlightColour::Yellow,
@@ -20275,9 +20288,11 @@ pub(crate) mod tests {
     fn clicking_a_highlight_moves_the_bar_off_a_handle_it_would_cover() {
         let (mut h, _) = selecting();
         let caret = |char| Caret { page: 0, char };
-        h.app
-            .highlights
-            .add(Highlight::new(caret(0), caret(21), HighlightColour::Yellow));
+        h.app.annotations.add(Annotation::new(
+            caret(0),
+            caret(21),
+            HighlightColour::Yellow,
+        ));
         // On the second line, the bar over the mouse lands on the first's knob.
         h.click(screen_pos(&h, 0, 110.0, 115.0));
         h.frames(2, vec![]);
@@ -20328,9 +20343,11 @@ pub(crate) mod tests {
     fn bar_follows_the_clicked_line_when_the_view_moves() {
         let (mut h, _) = selecting();
         let caret = |char| Caret { page: 0, char };
-        h.app
-            .highlights
-            .add(Highlight::new(caret(0), caret(11), HighlightColour::Yellow));
+        h.app.annotations.add(Annotation::new(
+            caret(0),
+            caret(11),
+            HighlightColour::Yellow,
+        ));
         let click = screen_pos(&h, 0, 75.0, 95.0);
         h.click(click);
         h.frames(1, vec![]);
@@ -20369,9 +20386,11 @@ pub(crate) mod tests {
     fn bar_hides_when_the_clicked_line_leaves_the_view() {
         let (mut h, _) = selecting();
         let caret = |char| Caret { page: 0, char };
-        h.app
-            .highlights
-            .add(Highlight::new(caret(0), caret(11), HighlightColour::Yellow));
+        h.app.annotations.add(Annotation::new(
+            caret(0),
+            caret(11),
+            HighlightColour::Yellow,
+        ));
         h.click(screen_pos(&h, 0, 75.0, 95.0));
         h.frames(1, vec![]);
         assert!(h.app.select.bar_rect.is_some(), "the bar is drawn");
@@ -20464,7 +20483,7 @@ pub(crate) mod tests {
         h.click(delete.center());
         h.frames(1, vec![]);
         assert!(
-            h.app.highlights.items().is_empty(),
+            h.app.annotations.items().is_empty(),
             "a disabled Delete acted"
         );
         assert_eq!(selected_on(&h, 0), Some(0..7));
@@ -20552,12 +20571,12 @@ pub(crate) mod tests {
         let step = screen_pos(&h, 0, 126.0, 95.0).x - screen_pos(&h, 0, 114.0, 95.0).x;
         h.drag(end, vec2(step, 0.0));
         h.frames(1, vec![]);
-        assert_eq!(h.app.highlights.get(0).unwrap().end.char, 9);
+        assert_eq!(h.app.annotations.get(0).unwrap().span().1.char, 9);
         assert_eq!(h.app.select.editing, Some(0));
         h.press(egui::Key::Z, Modifiers::COMMAND);
         h.frames(1, vec![]);
-        assert_eq!(h.app.highlights.get(0).unwrap().end.char, 7);
-        assert_eq!(h.app.highlights.get(0).unwrap().start.char, 0);
+        assert_eq!(h.app.annotations.get(0).unwrap().span().1.char, 7);
+        assert_eq!(h.app.annotations.get(0).unwrap().span().0.char, 0);
         assert_eq!(h.app.select.editing, None);
     }
 
@@ -20611,7 +20630,7 @@ pub(crate) mod tests {
         );
         h.frames(1, vec![]);
         assert_eq!(
-            h.app.highlights.get(0).unwrap().end.char,
+            h.app.annotations.get(0).unwrap().span().1.char,
             7,
             "the highlight keeps its range until the text says what it is"
         );
@@ -20634,7 +20653,7 @@ pub(crate) mod tests {
         };
         assert_eq!(caret.page, 1);
         assert_eq!(
-            h.app.highlights.get(0).unwrap().end,
+            h.app.annotations.get(0).unwrap().span().1,
             noido_engine::Location {
                 part: 1,
                 char: caret.char,
@@ -20724,7 +20743,7 @@ pub(crate) mod tests {
             "the turn must move the caret the point lands at"
         );
         assert_eq!(
-            h.app.highlights.get(0).unwrap().end,
+            h.app.annotations.get(0).unwrap().span().1,
             noido_engine::Location {
                 part: 1,
                 char: here.char,
@@ -20754,7 +20773,7 @@ pub(crate) mod tests {
         let onto = screen_pos(&h, 1, 110.0, 110.0);
         h.drag(end, onto - end);
         h.frames(1, vec![]);
-        assert_eq!(h.app.highlights.get(0).unwrap().end.part, 1);
+        assert_eq!(h.app.annotations.get(0).unwrap().span().1.part, 1);
         let dark = h.ctx.global_style().visuals.dark_mode;
         let fill = select::highlight_fill(HighlightColour::Yellow, dark);
         let covered = screen_pos(&h, 1, 75.0, 95.0);
@@ -20802,7 +20821,7 @@ pub(crate) mod tests {
             }],
         );
         h.frames(1, vec![Event::PointerMoved(end + vec2(step, 0.0))]);
-        assert_eq!(h.app.highlights.get(0).unwrap().end.char, 7);
+        assert_eq!(h.app.annotations.get(0).unwrap().span().1.char, 7);
         let dark = h.ctx.global_style().visuals.dark_mode;
         let fill = select::highlight_fill(HighlightColour::Yellow, dark);
         let live = screen_pos(&h, 0, 120.0, 95.0);
@@ -20822,8 +20841,8 @@ pub(crate) mod tests {
         drag_text(&mut h, 0, (90.0, 95.0), (112.0, 95.0), Modifiers::NONE);
         assert_eq!(h.app.select.editing, None);
         assert_eq!(selected_on(&h, 0), Some(3..7));
-        let highlight = h.app.highlights.get(0).expect("the highlight is kept");
-        assert_eq!((highlight.start.char, highlight.end.char), (0, 7));
+        let highlight = h.app.annotations.get(0).expect("the highlight is kept");
+        assert_eq!((highlight.span().0.char, highlight.span().1.char), (0, 7));
     }
 
     #[test]
@@ -20834,8 +20853,8 @@ pub(crate) mod tests {
         let end = h.app.select.handles[1].expect("the end's handle shows");
         h.drag(end, start - end);
         h.frames(1, vec![]);
-        let highlight = h.app.highlights.get(0).expect("the highlight is kept");
-        assert_eq!((highlight.start.char, highlight.end.char), (0, 7));
+        let highlight = h.app.annotations.get(0).expect("the highlight is kept");
+        assert_eq!((highlight.span().0.char, highlight.span().1.char), (0, 7));
         assert_eq!(selected_on(&h, 0), Some(0..7));
     }
 
@@ -20847,7 +20866,7 @@ pub(crate) mod tests {
         h.click(swatch.center());
         h.frames(1, vec![]);
         assert_eq!(
-            h.app.highlights.get(0).unwrap().colour,
+            h.app.annotations.get(0).unwrap().colour,
             HighlightColour::Blue
         );
         assert_eq!(h.app.select.editing, Some(0));
@@ -20856,7 +20875,7 @@ pub(crate) mod tests {
         h.press(egui::Key::Z, Modifiers::COMMAND);
         h.frames(1, vec![]);
         assert_eq!(
-            h.app.highlights.get(0).unwrap().colour,
+            h.app.annotations.get(0).unwrap().colour,
             HighlightColour::Yellow
         );
     }
@@ -20868,24 +20887,24 @@ pub(crate) mod tests {
         let delete = h.app.select.delete_rect.expect("the bar offers delete");
         h.click(delete.center());
         h.frames(1, vec![]);
-        assert!(h.app.highlights.items().is_empty());
+        assert!(h.app.annotations.items().is_empty());
         assert_eq!(h.app.select.editing, None);
         assert_eq!(h.app.select.selection, None);
 
         h.press(egui::Key::Z, Modifiers::COMMAND);
         h.frames(1, vec![]);
-        assert_eq!(h.app.highlights.items().len(), 1);
+        assert_eq!(h.app.annotations.items().len(), 1);
         click_the_highlight(&mut h);
         h.press(egui::Key::Backspace, Modifiers::NONE);
         h.frames(1, vec![]);
-        assert!(h.app.highlights.items().is_empty());
+        assert!(h.app.annotations.items().is_empty());
 
         h.press(egui::Key::Z, Modifiers::COMMAND);
         h.frames(1, vec![]);
         click_the_highlight(&mut h);
         h.press(egui::Key::Delete, Modifiers::NONE);
         h.frames(1, vec![]);
-        assert!(h.app.highlights.items().is_empty());
+        assert!(h.app.annotations.items().is_empty());
     }
 
     #[test]
@@ -20904,7 +20923,7 @@ pub(crate) mod tests {
         open_settings(&mut h);
         h.press(egui::Key::Backspace, Modifiers::NONE);
         h.frames(1, vec![]);
-        assert_eq!(h.app.highlights.items().len(), 1);
+        assert_eq!(h.app.annotations.items().len(), 1);
     }
 
     #[test]
@@ -20914,7 +20933,7 @@ pub(crate) mod tests {
         open_settings(&mut h);
         h.press(egui::Key::Delete, Modifiers::NONE);
         h.frames(1, vec![]);
-        assert_eq!(h.app.highlights.items().len(), 1);
+        assert_eq!(h.app.annotations.items().len(), 1);
     }
 
     #[test]
@@ -20924,11 +20943,11 @@ pub(crate) mod tests {
         open_settings(&mut h);
         h.press(egui::Key::Z, Modifiers::COMMAND);
         h.frames(1, vec![]);
-        assert_eq!(h.app.highlights.items().len(), 1);
-        h.app.highlights.undo();
+        assert_eq!(h.app.annotations.items().len(), 1);
+        h.app.annotations.undo();
         h.press(egui::Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
         h.frames(1, vec![]);
-        assert!(h.app.highlights.items().is_empty());
+        assert!(h.app.annotations.items().is_empty());
     }
 
     #[test]
@@ -20938,7 +20957,7 @@ pub(crate) mod tests {
         open_settings(&mut h);
         h.app.queued.push(Action::Undo);
         h.frames(1, vec![]);
-        assert_eq!(h.app.highlights.items().len(), 1);
+        assert_eq!(h.app.annotations.items().len(), 1);
     }
 
     #[test]
@@ -20950,7 +20969,7 @@ pub(crate) mod tests {
         h.press(egui::Key::Backspace, Modifiers::NONE);
         h.press(egui::Key::Z, Modifiers::COMMAND);
         h.frames(1, vec![]);
-        assert_eq!(h.app.highlights.items().len(), 1);
+        assert_eq!(h.app.annotations.items().len(), 1);
     }
 
     #[test]
@@ -20961,8 +20980,8 @@ pub(crate) mod tests {
         let at = |page, char| noido_core::Spot::At(Caret { page, char });
         let index = h
             .app
-            .highlights
-            .add(Highlight::new(
+            .annotations
+            .add(Annotation::new(
                 Caret { page: 0, char: 0 },
                 Caret { page: 1, char: 3 },
                 HighlightColour::Yellow,
@@ -20986,11 +21005,11 @@ pub(crate) mod tests {
         let caret = |char| Caret { page: 0, char };
         let colour = HighlightColour::Yellow;
         h.app
-            .highlights
-            .add(Highlight::new(caret(0), caret(11), colour));
+            .annotations
+            .add(Annotation::new(caret(0), caret(11), colour));
         h.app
-            .highlights
-            .add(Highlight::new(caret(4), caret(7), HighlightColour::Green));
+            .annotations
+            .add(Annotation::new(caret(4), caret(7), HighlightColour::Green));
         // A point inside both highlights picks the shorter one.
         let cat = screen_pos(&h, 0, 99.0, 95.0);
         h.click(cat);
@@ -21015,7 +21034,7 @@ pub(crate) mod tests {
     #[test]
     fn link_and_highlight_plain_click_follows_link_shift_click_selects_highlight() {
         let mut h = linking_text();
-        h.app.highlights.add(Highlight::new(
+        h.app.annotations.add(Annotation::new(
             Caret { page: 0, char: 0 },
             Caret { page: 0, char: 10 },
             HighlightColour::Yellow,
@@ -21045,14 +21064,14 @@ pub(crate) mod tests {
         assert_eq!(h.app.chosen, None);
         assert_eq!(selected_on(&h, 0), Some(0..8));
         // The extend reached the stored highlight, not just the selection.
-        assert_eq!(h.app.highlights.get(0).unwrap().end.char, 8);
+        assert_eq!(h.app.annotations.get(0).unwrap().span().1.char, 8);
 
         // A Shift+click back onto the start swaps the selection's ends
         // rather than collapsing it, so the stored range stays put.
         past_double_click(&mut h);
         click_times(&mut h, (73.0, 95.0), 1, Modifiers::SHIFT);
-        let highlight = h.app.highlights.get(0).expect("the highlight is kept");
-        assert_eq!((highlight.start.char, highlight.end.char), (0, 8));
+        let highlight = h.app.annotations.get(0).expect("the highlight is kept");
+        assert_eq!((highlight.span().0.char, highlight.span().1.char), (0, 8));
         assert_eq!(selected_on(&h, 0), Some(0..8));
 
         // A Shift+click while the selection has collapsed to one caret
@@ -21065,8 +21084,8 @@ pub(crate) mod tests {
         });
         past_double_click(&mut h);
         click_times(&mut h, (121.0, 95.0), 1, Modifiers::SHIFT);
-        let highlight = h.app.highlights.get(0).expect("the highlight is kept");
-        assert_eq!((highlight.start.char, highlight.end.char), (0, 8));
+        let highlight = h.app.annotations.get(0).expect("the highlight is kept");
+        assert_eq!((highlight.span().0.char, highlight.span().1.char), (0, 8));
         assert_eq!(selected_on(&h, 0), Some(0..8));
     }
 
@@ -21076,15 +21095,15 @@ pub(crate) mod tests {
         let store = Store::at(dir.path());
         let mut h =
             Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
-        h.app.highlights.add(Highlight::new(
+        h.app.annotations.add(Annotation::new(
             Caret { page: 0, char: 0 },
             Caret { page: 0, char: 7 },
             HighlightColour::Yellow,
         ));
         h.frames(150, vec![]);
         assert_eq!(
-            store.load(test_key()).1.unwrap().highlights,
-            h.app.highlights.items()
+            store.load(test_key()).1.unwrap().annotations,
+            h.app.annotations.items()
         );
     }
 
@@ -23129,7 +23148,7 @@ pub(crate) mod tests {
     #[test]
     fn a_highlight_follows_its_text_when_scaled() {
         let mut h = fitting(&mixed_engine());
-        h.app.highlights.add(Highlight::new(
+        h.app.annotations.add(Annotation::new(
             Caret { page: 4, char: 0 },
             Caret { page: 4, char: 7 },
             HighlightColour::Yellow,
