@@ -21,6 +21,10 @@ pub struct State {
     /// a thumbnail or a pin card are about that card, not the tool: they
     /// pass `None` and leave the entry out.
     pub select_tool: Option<bool>,
+    /// Whether a note can be placed where the menu was opened: `None`
+    /// leaves the entry out (a thumbnail, a pin card), `Some(false)`
+    /// shows it disabled (a page without text).
+    pub note_here: Option<bool>,
 }
 
 impl State {
@@ -49,6 +53,8 @@ pub enum Choice {
     Action(Action),
     /// Copy the link to the page, as Markdown when `markdown`.
     CopyLink { markdown: bool },
+    /// Start a note where the menu was opened.
+    AddNoteHere,
 }
 
 /// The side of a View mode submenu button, in points.
@@ -161,6 +167,19 @@ fn page_menu(ui: &mut egui::Ui, state: State, keymap: &Keymap) -> Option<Choice>
             .shortcut_text(shortcut(entry.action));
         if ui.add(button).clicked() {
             chosen = Some(Choice::Action(entry.action));
+            ui.close();
+        }
+        if state.note_here.is_none() {
+            ui.separator();
+        }
+    }
+    if let Some(enabled) = state.note_here {
+        let label = RichText::new("Add note here").color(text);
+        if ui
+            .add_enabled(enabled, egui::Button::new((mark(false), label)))
+            .clicked()
+        {
+            chosen = Some(Choice::AddNoteHere);
             ui.close();
         }
         ui.separator();
