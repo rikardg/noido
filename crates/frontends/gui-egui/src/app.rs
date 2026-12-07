@@ -344,6 +344,16 @@ pub struct NoidoApp {
     /// The note icons drawn this frame, in drawing order, with the index
     /// of their note: what a press on the pages hits first.
     note_icons: Vec<(usize, Rect)>,
+    /// Add note was asked for: the next click on a page's text places one.
+    placing_note: bool,
+    /// The pass Add note was asked in: a click in it (on the menu entry)
+    /// isn't one off the pages.
+    placing_from: u64,
+    /// The colour last picked in the bar: what a highlight made by its
+    /// Note button takes.
+    last_colour: HighlightColour,
+    /// Where on its page the page menu was opened.
+    menu_point: Option<noido_core::DocPoint>,
     /// The note cards: peeked, open, and the text being written.
     cards: notes::Cards,
     /// Picks a PDF when asked, in the desktop's own dialog, handing it to
@@ -526,6 +536,10 @@ impl NoidoApp {
             press_stopped_glide: false,
             clicks_after_glide: false,
             note_icons: Vec::new(),
+            placing_note: false,
+            placing_from: 0,
+            last_colour: HighlightColour::Yellow,
+            menu_point: None,
             cards: notes::Cards::default(),
             pick: Box::new(open::pick_document),
             requests: None,
@@ -1799,7 +1813,9 @@ impl NoidoApp {
         // frame's focus that tells. Backspace and Delete remove the
         // highlight being edited.
         if !editing && !self.select.widget_focused && !egui::Popup::is_any_open(ctx) {
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.placing_note {
+                self.placing_note = false;
+            } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 // With nothing else for it to do, it leaves fullscreen. A
                 // dialog takes Esc itself: this isn't reached while one is
                 // open. Only a plain Esc, pressed afresh (a held one clears
@@ -2120,6 +2136,14 @@ impl NoidoApp {
                     self.reader_moved();
                 }
             }
+            Action::AddNote => {
+                // Behind a settings or info page there are no pages to
+                // place it on.
+                if !self.page_open() {
+                    self.placing_note = true;
+                    self.placing_from = ctx.cumulative_pass_nr();
+                }
+            }
             Action::ShowDocumentInfo => {
                 if let Some(source) = &self.source {
                     // So Esc closes the page, not the search behind it.
@@ -2230,13 +2254,44 @@ impl NoidoApp {
         // A right-click on a page (not the desk or a gap) opens its menu;
         // the page is kept while the menu is open.
         if response.secondary_clicked() {
-            self.menu_page = response.interact_pointer_pos().and_then(|pos| {
+            self.menu_point = response.interact_pointer_pos().and_then(|pos| {
                 let (x, y) = (pos.x - content.min.x, pos.y - content.min.y);
                 let p = layout.doc_point(x, y)?;
                 let size = layout.page_size(p.page)?;
                 ((0.0..=size.width).contains(&p.x) && (0.0..=size.height).contains(&p.y))
-                    .then_some(p.page)
+                    .then_some(p)
             });
+            self.menu_page = self.menu_point.map(|p| p.page);
+        }
+        // Placing a note: a click on a page's text starts it there; one on
+        // a page without text is ignored, one off the pages gives up, and
+        // one on a note's icon opens that note instead. A link under the
+        // click isn't followed.
+        let placing = self.placing_note;
+        if placing {
+            let on_note = response
+                .interact_pointer_pos()
+                .and_then(|pos| self.note_at(pos))
+                .is_some_and(|i| i != notes::NEW);
+            if response.clicked() && on_note {
+                self.placing_note = false;
+            } else if response.clicked() {
+                let at = response.interact_pointer_pos().and_then(|pos| {
+                    let p = layout.doc_point(pos.x - content.min.x, pos.y - content.min.y)?;
+                    self.note_location(layout, p)
+                });
+                if let Some(at) = at {
+                    // Inline: `layout` holds the view.
+                    self.placing_note = false;
+                    self.select.clear();
+                    self.cards.write_new(at, &mut self.annotations);
+                }
+            } else if ui.input(|i| i.pointer.primary_clicked())
+                && !response.hovered()
+                && ui.ctx().cumulative_pass_nr() > self.placing_from
+            {
+                self.placing_note = false;
+            }
         }
         let mut turn = None;
         let mut view_mode = None;
@@ -2248,6 +2303,11 @@ impl NoidoApp {
                 gapless: self.view.gapless(),
                 scale_to_fit: self.transforms.scale_to_fit(),
                 select_tool: Some(self.select.tool),
+                note_here: Some(
+                    self.menu_point
+                        .and_then(|p| self.note_location(layout, p))
+                        .is_some(),
+                ),
             };
             match crate::rotation_menu::on(&response, state, &self.keymap) {
                 None => self.menu_page = None,
@@ -2263,6 +2323,14 @@ impl NoidoApp {
                 }
                 Some(Some(crate::rotation_menu::Choice::CopyLink { markdown })) => {
                     self.copy_page_link(ui.ctx(), page, markdown);
+                }
+                Some(Some(crate::rotation_menu::Choice::AddNoteHere)) => {
+                    if let Some(at) = self.menu_point.and_then(|p| self.note_location(layout, p)) {
+                        // Inline: `layout` holds the view.
+                        self.placing_note = false;
+                        self.select.clear();
+                        self.cards.write_new(at, &mut self.annotations);
+                    }
                 }
                 Some(None) => {}
             }
@@ -2556,6 +2624,7 @@ impl NoidoApp {
         let now = ui.input(|i| i.time);
         let mut fading = false;
         self.note_icons.clear();
+        let drafted = self.drafted();
         for page in visible {
             let Some(r) = layout.page_rect(page) else {
                 continue;
@@ -2599,9 +2668,14 @@ impl NoidoApp {
                     }
                 }
             }
-            // Notes' icons, over the highlights they belong to.
+            // Notes' icons, over the highlights they belong to; and the
+            // icon of one being written, not yet in the list.
             if let PageTextState::Known(text) = self.texts.get(page) {
-                for (index, annotation) in self.annotations.notes() {
+                for (index, annotation) in self.annotations.notes().chain(
+                    drafted
+                        .iter()
+                        .map(|(index, annotation)| (*index, annotation)),
+                ) {
                     let Some(at) = notes::icon_anchor(annotation, page, text, &self.locations)
                     else {
                         continue;
@@ -2697,6 +2771,7 @@ impl NoidoApp {
                 && !extends
                 && !on_handle
                 && !on_note
+                && !placing
                 && !self.press_stopped_glide
             {
                 self.clicked_link = Some(link.clone());
@@ -2786,8 +2861,9 @@ impl NoidoApp {
         // A press on a note's icon is the note's, not the text's; one on
         // a card is the card's.
         let note = self.note_at(origin).filter(|_| on_pages);
-        self.cards.pressed = note;
-        if on_pages && note.is_none() && self.cards.card_at(origin).is_none() {
+        self.cards.pressed = note.filter(|&i| i != notes::NEW);
+        if on_pages && !self.placing_note && note.is_none() && self.cards.card_at(origin).is_none()
+        {
             let handle = self.select.handle_at(origin);
             self.select.drag = Some(select::Drag {
                 kind: drag_kind(self.select.tool, shift, handle.is_some()),
@@ -2871,6 +2947,7 @@ impl NoidoApp {
         self.select.bar_rect = None;
         self.select.swatches = [None; select::SWATCH_COUNT];
         self.select.delete_rect = None;
+        self.select.note_rect = None;
         if self.select.drag.is_some() || self.page_open() {
             return;
         }
@@ -2908,6 +2985,7 @@ impl NoidoApp {
         let mut copy = false;
         let mut clicked = None;
         let mut delete = false;
+        let mut note = false;
         // The colour of the highlight being edited, ringed in the bar.
         let selected = self
             .select
@@ -2968,6 +3046,9 @@ impl NoidoApp {
                             }
                             self.select.swatches[i] = Some(rect);
                         }
+                        let response = ui.button("Note");
+                        note = response.clicked();
+                        self.select.note_rect = Some(response.rect);
                         // Always there, so the bar keeps its width as
                         // a highlight is made or selected; it acts only
                         // on a highlight being edited.
@@ -2989,24 +3070,87 @@ impl NoidoApp {
             self.apply(ctx, parent, Action::Copy);
         }
         if let Some(colour) = clicked {
+            self.last_colour = colour;
             // A swatch recolours the highlight being edited, or makes one
             // of the selection and keeps it selected, so the bar stays
             // open on it.
             if let Some(index) = self.select.editing {
                 self.annotations.set_colour(index, colour);
-            } else if let Some((start, end)) = self.select.selection.and_then(|s| s.carets())
-                && start < end
-                && let Some(highlight) =
-                    Annotation::from_carets(start, end, colour, &self.locations)
-            {
-                self.select.editing = self.annotations.add(highlight);
-                self.anchor(true, false);
+            } else {
+                self.select.editing = self.highlight_selection(colour);
+            }
+        }
+        if note {
+            // The note of the highlight being edited, or of one made of the
+            // selection in the colour last picked: the bar gives way to
+            // its card.
+            let index = match self.select.editing {
+                Some(index) => Some(index),
+                None => self.highlight_selection(self.last_colour),
+            };
+            if let Some(index) = index {
+                self.select.clear();
+                if let Some(index) = self.cards.write(index, &mut self.annotations) {
+                    self.cards.focus = Some(index);
+                }
             }
         }
         if delete && let Some(index) = self.select.editing {
             self.annotations.remove(index);
             self.cards.removed(index);
             self.select.clear();
+        }
+    }
+
+    /// Makes the selection a highlight in `colour`, and anchors it; its
+    /// index, or `None` with nothing selected.
+    fn highlight_selection(&mut self, colour: HighlightColour) -> Option<usize> {
+        let (start, end) = self.select.selection.and_then(|s| s.carets())?;
+        if start >= end {
+            return None;
+        }
+        let highlight = Annotation::from_carets(start, end, colour, &self.locations)?;
+        let index = self.annotations.add(highlight)?;
+        self.anchor(true, false);
+        Some(index)
+    }
+
+    /// Where a note placed at `p` goes: the caret there, on a page whose
+    /// text is known and has some; `None` elsewhere.
+    fn note_location(
+        &self,
+        layout: &noido_core::Layout,
+        p: noido_core::DocPoint,
+    ) -> Option<noido_core::Location> {
+        let size = layout.page_size(p.page)?;
+        let inside = (0.0..=size.width).contains(&p.x) && (0.0..=size.height).contains(&p.y);
+        let PageTextState::Known(text) = self.texts.get(p.page) else {
+            return None;
+        };
+        if !inside || text.char_count() == 0 {
+            return None;
+        }
+        let char = text.caret_at(p.x, p.y)?;
+        self.locations.location(p.page, char)
+    }
+
+    /// The note being written that has no icon of its own yet: a new
+    /// note's, or a highlight's first; keyed as its card is.
+    fn drafted(&self) -> Option<(usize, Annotation)> {
+        let draft = self.cards.draft.as_ref()?;
+        match draft.target {
+            notes::DraftTarget::Note(index) => self
+                .annotations
+                .get(index)
+                .filter(|a| a.note.is_none())
+                .map(|a| (index, a.clone())),
+            notes::DraftTarget::NewSpot(at) => Some((
+                notes::NEW,
+                Annotation {
+                    colour: draft.colour,
+                    ..Annotation::spot(at, noido_core::Note::new(""))
+                },
+            )),
         }
     }
 
@@ -3034,7 +3178,10 @@ impl NoidoApp {
         }
         // Peeking: the icon under the pointer, kept while the pointer is
         // on its card, and for a moment after it leaves both.
-        let on_icon = pointer.and_then(|at| self.note_at(at));
+        // A note being made has its card already, and no note to open.
+        let on_icon = pointer
+            .and_then(|at| self.note_at(at))
+            .filter(|&i| i != notes::NEW);
         let on_card = pointer.and_then(|at| self.cards.card_at(at));
         self.cards.lit = on_card.or(on_icon);
         match on_icon {
@@ -3066,8 +3213,32 @@ impl NoidoApp {
         let Some(view) = self.last_scroll.map(|last| last.inner) else {
             return;
         };
+        self.settle_cards();
         for index in self.cards.shown() {
             self.note_card(ctx, index, view);
+            // The indices after a removed spot have moved: the rest are
+            // drawn next frame, where they are then.
+            if !self.cards.gone.is_empty() {
+                self.settle_cards();
+                ctx.request_repaint();
+                break;
+            }
+        }
+        if std::mem::take(&mut self.cards.commit_later) {
+            self.cards.commit(&mut self.annotations);
+        }
+        self.settle_cards();
+    }
+
+    /// What the cards' commits did, carried to the rest of the window: a
+    /// spot taken away moves the selection with the indices after it; a
+    /// note made is anchored.
+    fn settle_cards(&mut self) {
+        for index in std::mem::take(&mut self.cards.gone) {
+            self.select.removed(index);
+        }
+        if std::mem::take(&mut self.cards.added) {
+            self.anchor(true, false);
         }
     }
 
@@ -3081,11 +3252,19 @@ impl NoidoApp {
         else {
             return;
         };
-        let Some(annotation) = self.annotations.get(index) else {
-            return;
+        // A note being made has no annotation yet: its draft stands in.
+        let new = index == notes::NEW;
+        let (note, colour) = if new {
+            let Some(draft) = &self.cards.draft else {
+                return;
+            };
+            (None, draft.colour)
+        } else {
+            let Some(annotation) = self.annotations.get(index) else {
+                return;
+            };
+            (annotation.note.clone(), annotation.colour)
         };
-        let note = annotation.note.clone();
-        let colour = annotation.colour;
         let size = note
             .as_ref()
             .and_then(|n| n.size)
@@ -3094,22 +3273,22 @@ impl NoidoApp {
             .as_ref()
             .and_then(|n| n.offset)
             .map(|[x, y]| vec2(x, y));
-        let text_id = egui::Id::unique("note-text").with(index);
+        let text_id = self.cards.field_id(index);
+        let key = self.cards.key(index);
         // Writing starts when the field takes focus: the draft holds the
         // text until it lets go.
-        if ctx.memory(|m| m.has_focus(text_id)) && self.cards.draft_on() != Some(index) {
-            self.cards.commit(&mut self.annotations);
-            self.cards.draft = Some(notes::Draft {
-                target: notes::DraftTarget::Note(index),
-                text: note.as_ref().map(|n| n.text.clone()).unwrap_or_default(),
-                colour: None,
-            });
-            if !self.cards.open.contains(&index) {
-                self.cards.toggle(index, &mut self.annotations);
+        if !new && ctx.memory(|m| m.has_focus(text_id)) && !self.cards.draft_is(index) {
+            if self.cards.draft.is_some() {
+                // Another note's draft is written once every card is drawn
+                // (it may take a spot away and move this index); this one
+                // starts next frame. Drawn meanwhile, the field keeps focus.
+                self.cards.commit_later = true;
+            } else if self.cards.write(index, &mut self.annotations) != Some(index) {
+                return;
             }
         }
         let mut text = match &self.cards.draft {
-            Some(draft) if draft.target == notes::DraftTarget::Note(index) => draft.text.clone(),
+            Some(draft) if self.cards.draft_is(index) => draft.text.clone(),
             _ => note.as_ref().map(|n| n.text.clone()).unwrap_or_default(),
         };
         // A drag under way shows where the card goes; it is written to the
@@ -3131,8 +3310,18 @@ impl NoidoApp {
         } else {
             size
         };
-        let at = notes::card_rect(icon, size, offset, view).translate(moved);
-        let movable = self.cards.open.contains(&index);
+        // Out of view with its icon, rather than held at the edge.
+        if !view.intersects(icon) {
+            return;
+        }
+        // Moved from where it stands, and kept in view while moving.
+        let placed = notes::card_rect(icon, size, offset, view);
+        let at = if moved == Vec2::ZERO {
+            placed
+        } else {
+            notes::card_rect(icon, size, Some(placed.min - icon.min + moved), view)
+        };
+        let movable = !new && self.cards.open.contains(&index);
         let mut header = None;
         let mut grip = None;
         let stroke = match colour {
@@ -3143,7 +3332,7 @@ impl NoidoApp {
         let (mut delete, mut close) = (false, false);
         let mut parts = None;
         let mut field = None;
-        let shown = egui::Area::new(egui::Id::unique("note-card").with(index))
+        let shown = egui::Area::new(egui::Id::unique("note-card").with(key))
             .order(egui::Order::Foreground)
             .fixed_pos(at.min)
             .show(ctx, |ui| {
@@ -3216,6 +3405,10 @@ impl NoidoApp {
                             });
                         parts = Some((swatches, delete_rect, close_rect));
                     });
+                // A note not yet made has nowhere to keep a size.
+                if new {
+                    return;
+                }
                 let corner = ui.min_rect().max;
                 let rect = Rect::from_min_max(corner - Vec2::splat(notes::GRIP_SIZE), corner);
                 let response = ui.interact(rect, ui.scope_id().with("note-grip"), Sense::drag());
@@ -3239,6 +3432,8 @@ impl NoidoApp {
                 egui::Order::Middle,
                 egui::Id::unique("note-lines"),
             ));
+            // Over the pages only, never the bars around them.
+            let painter = painter.with_clip_rect(painter.clip_rect().intersect(view));
             let from = icon.center();
             painter.line_segment(
                 [from, card.clamp(from)],
@@ -3288,27 +3483,49 @@ impl NoidoApp {
             ));
         }
         if let Some(field) = field {
+            if self.cards.focus == Some(index) {
+                self.cards.focus = None;
+                field.request_focus();
+            }
             if field.changed() {
-                match &mut self.cards.draft {
-                    Some(draft) if draft.target == notes::DraftTarget::Note(index) => {
-                        draft.text = text;
-                    }
-                    _ => {
-                        self.cards.commit(&mut self.annotations);
-                        self.cards.draft = Some(notes::Draft {
-                            target: notes::DraftTarget::Note(index),
-                            text,
-                            colour: None,
-                        });
-                    }
+                // Typed before its draft started: start it now, keeping
+                // the keys; a moved index is drawn where it is next frame.
+                let at = if self.cards.draft_is(index) {
+                    Some(index)
+                } else if new {
+                    None
+                } else {
+                    self.cards.write(index, &mut self.annotations)
+                };
+                if let Some(draft) = self.cards.draft.as_mut().filter(|_| at.is_some()) {
+                    draft.text = text;
+                }
+                if at != Some(index) {
+                    return;
                 }
             }
-            if field.lost_focus() && self.cards.draft_on() == Some(index) {
-                self.cards.commit(&mut self.annotations);
+            if field.lost_focus() && self.cards.draft_is(index) {
+                // Esc closes the card, which writes it.
                 if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                     close = true;
+                } else {
+                    self.cards.commit_later = true;
                 }
             }
+        }
+        if new {
+            // Its colour waits in the draft; Delete drops it, × writes it.
+            if let Some(colour) = chosen
+                && let Some(draft) = &mut self.cards.draft
+            {
+                draft.colour = Some(colour);
+            }
+            if delete {
+                self.cards.draft = None;
+            } else if close {
+                self.cards.commit(&mut self.annotations);
+            }
+            return;
         }
         if let Some(colour) = chosen {
             self.annotations.set_colour(index, colour);
@@ -4364,6 +4581,9 @@ impl NoidoApp {
                     .is_some_and(|pos| self.select.handle_at(pos).is_some());
             if cursor_free && on_handle {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+            }
+            if self.placing_note && self.select.pages_hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             }
 
             let moved = self.last_scroll.is_some_and(|last| {
@@ -24111,6 +24331,64 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_line_to_a_moved_card_is_clipped_to_the_view() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "tied");
+        open_card(&mut h, index);
+        let at = header_of(&h, index);
+        h.drag(at, vec2(60.0, 40.0));
+        h.frames(1, vec![]);
+        let view = h.app.last_scroll.unwrap().inner;
+        let from = icon_of(&h, index).center();
+        let clips: Vec<Rect> = h
+            .shapes
+            .iter()
+            .filter(|c| match &c.shape {
+                egui::Shape::LineSegment { points, .. } => {
+                    points.iter().any(|p| p.distance(from) < 1.0)
+                }
+                _ => false,
+            })
+            .map(|c| c.clip_rect)
+            .collect();
+        assert!(!clips.is_empty(), "no line");
+        for clip in clips {
+            assert!(view.contains_rect(clip), "{clip:?} beyond {view:?}");
+        }
+    }
+
+    #[test]
+    fn a_card_moved_past_the_view_stays_in_it_while_moving() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "far");
+        open_card(&mut h, index);
+        let view = h.app.last_scroll.unwrap().inner;
+        let at = header_of(&h, index);
+        let past = at + vec2(view.width() * 2.0, view.height() * 2.0);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frames(1, vec![Event::PointerMoved(at)]);
+        h.frames(1, vec![button(at, true)]);
+        for step in 1..=4 {
+            let pos = at + (past - at) * (step as f32 / 4.0);
+            h.frames(1, vec![Event::PointerMoved(pos)]);
+        }
+        let moving = controls_of(&h, index).card;
+        assert!(view.contains_rect(moving), "{moving:?} out of {view:?}");
+        h.frames(1, vec![button(past, false)]);
+        h.frames(1, vec![]);
+        let placed = controls_of(&h, index).card;
+        assert!(
+            (placed.min - moving.min).length() < 1.0,
+            "jumped from {moving:?} to {placed:?}"
+        );
+    }
+
+    #[test]
     fn the_grip_resizes_a_peek_card_but_its_header_does_not_move_it() {
         let (mut h, _) = selecting();
         let index = add_spot(&mut h, 0, 7, "peeked");
@@ -24214,5 +24492,316 @@ pub(crate) mod tests {
         assert_eq!(h.app.cards.draft_on(), Some(0));
         assert_eq!(note_text(&h, 0).as_deref(), Some("old"));
         assert!(h.app.cards.draft.as_ref().unwrap().text.contains("typed"));
+    }
+
+    // ---- Making notes ----
+
+    fn press_note(h: &mut Harness) {
+        let note = h.app.select.note_rect.expect("the bar offers Note");
+        h.click(note.center());
+        h.frames(1, vec![]);
+    }
+
+    fn focused_on(h: &Harness, index: usize) -> bool {
+        h.app
+            .cards
+            .text_id(index)
+            .is_some_and(|id| h.ctx.memory(|m| m.has_focus(id)))
+    }
+
+    /// Types `text` into the focused field and clicks away to end writing.
+    fn write_and_leave(h: &mut Harness, text: &str) {
+        h.typed(text);
+        h.frames(1, vec![]);
+        let at = away(h);
+        h.click(at);
+        h.frames(1, vec![]);
+    }
+
+    /// A harness on one page with no text, its text known.
+    fn textless() -> Harness {
+        let engine = TextEngine::new(&[&[]]);
+        let mut h = searching(&engine);
+        h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+        h
+    }
+
+    #[test]
+    fn note_on_a_fresh_selection_makes_a_highlight_and_opens_its_note() {
+        let (mut h, _) = selecting();
+        select_the_cat(&mut h);
+        h.frames(1, vec![]);
+        press_note(&mut h);
+        assert_eq!(h.app.annotations.items().len(), 1);
+        assert!(focused_on(&h, 0), "the note's field has no focus");
+        write_and_leave(&mut h, "x");
+        let item = &h.app.annotations.items()[0];
+        assert_eq!(item.colour, Some(HighlightColour::Yellow));
+        assert_eq!(item.note.as_ref().map(|n| n.text.as_str()), Some("x"));
+        assert!(item.is_highlight());
+        h.press(egui::Key::Z, Modifiers::COMMAND);
+        h.frames(1, vec![]);
+        assert_eq!(h.app.annotations.items()[0].note, None);
+        h.press(egui::Key::Z, Modifiers::COMMAND);
+        h.frames(1, vec![]);
+        assert!(h.app.annotations.items().is_empty());
+    }
+
+    #[test]
+    fn note_uses_the_colour_last_picked() {
+        let (mut h, _) = selecting();
+        highlight_the_cat_in(&mut h, HighlightColour::Pink);
+        h.press(egui::Key::Backspace, Modifiers::NONE);
+        h.frames(1, vec![]);
+        assert!(h.app.annotations.items().is_empty());
+        select_the_cat(&mut h);
+        h.frames(1, vec![]);
+        press_note(&mut h);
+        assert_eq!(
+            h.app.annotations.items()[0].colour,
+            Some(HighlightColour::Pink)
+        );
+    }
+
+    #[test]
+    fn note_on_a_selected_highlight_opens_its_card_with_its_text() {
+        let (mut h, _) = selecting();
+        noted_cat(&mut h, "hello");
+        click_the_highlight(&mut h);
+        assert_eq!(h.app.select.editing, Some(0));
+        press_note(&mut h);
+        assert_eq!(h.app.select.editing, None, "the bar stayed");
+        assert!(h.app.cards.open.contains(&0));
+        assert_eq!(h.app.cards.draft_on(), Some(0));
+        assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "hello");
+        assert!(focused_on(&h, 0));
+    }
+
+    #[test]
+    fn n_then_a_click_on_text_starts_a_note_there() {
+        let (mut h, _) = selecting();
+        h.press(egui::Key::N, Modifiers::NONE);
+        assert!(h.app.placing_note);
+        let at = screen_pos(&h, 0, 112.0, 95.0);
+        h.click(at);
+        h.frames(1, vec![]);
+        assert!(!h.app.placing_note);
+        let draft = h.app.cards.draft.clone().expect("a draft");
+        let cat = noido_core::Location { part: 0, char: 7 };
+        assert_eq!(draft.target, crate::notes::DraftTarget::NewSpot(cat));
+        assert!(
+            focused_on(&h, crate::notes::NEW),
+            "the new note's field has no focus"
+        );
+        assert_eq!(h.app.select.selection, None, "the click selected");
+        write_and_leave(&mut h, "here");
+        let item = &h.app.annotations.items()[0];
+        assert_eq!(item.span(), (cat, cat));
+        assert_eq!(item.note.as_ref().unwrap().text, "here");
+    }
+
+    #[test]
+    fn n_then_a_click_on_a_note_opens_it_and_places_nothing() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "there");
+        h.press(egui::Key::N, Modifiers::NONE);
+        h.click(icon_of(&h, index).center());
+        h.frames(1, vec![]);
+        assert!(!h.app.placing_note, "still placing");
+        assert_eq!(h.app.cards.draft, None, "a new note was started");
+        assert!(h.app.cards.open.contains(&index), "the note did not open");
+        assert_eq!(h.app.annotations.items().len(), 1);
+    }
+
+    #[test]
+    fn n_then_esc_places_nothing() {
+        let (mut h, _) = selecting();
+        h.press(egui::Key::N, Modifiers::NONE);
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(1, vec![]);
+        assert!(!h.app.placing_note);
+        let at = screen_pos(&h, 0, 112.0, 95.0);
+        h.click(at);
+        h.frames(1, vec![]);
+        assert_eq!(h.app.cards.draft, None);
+    }
+
+    #[test]
+    fn n_then_a_click_on_a_page_without_text_keeps_placing() {
+        let mut h = textless();
+        h.press(egui::Key::N, Modifiers::NONE);
+        let at = screen_pos(&h, 0, 300.0, 400.0);
+        h.click(at);
+        h.frames(1, vec![]);
+        assert!(h.app.placing_note);
+        assert_eq!(h.app.cards.draft, None);
+    }
+
+    #[test]
+    fn a_new_note_left_empty_leaves_nothing() {
+        let (mut h, _) = selecting();
+        h.press(egui::Key::N, Modifiers::NONE);
+        let at = screen_pos(&h, 0, 112.0, 95.0);
+        h.click(at);
+        h.frames(1, vec![]);
+        assert!(h.app.cards.draft.is_some());
+        write_and_leave(&mut h, "");
+        assert_eq!(h.app.cards.draft, None);
+        assert!(h.app.annotations.items().is_empty());
+        assert!(!h.app.annotations.undo(), "an undo step for nothing");
+    }
+
+    #[test]
+    fn add_note_here_places_at_the_right_click() {
+        let (mut h, _) = selecting();
+        let at = screen_pos(&h, 0, 112.0, 95.0);
+        h.right_click(at);
+        let entry = h.text_rect("Add note here").expect("the menu offers it");
+        h.click(entry.center());
+        h.frames(1, vec![]);
+        let draft = h.app.cards.draft.clone().expect("a draft");
+        let cat = noido_core::Location { part: 0, char: 7 };
+        assert_eq!(draft.target, crate::notes::DraftTarget::NewSpot(cat));
+        assert!(focused_on(&h, crate::notes::NEW));
+    }
+
+    #[test]
+    fn add_note_here_is_disabled_on_a_page_without_text() {
+        let mut h = textless();
+        let at = screen_pos(&h, 0, 300.0, 400.0);
+        h.right_click(at);
+        let entry = h.text_rect("Add note here").expect("the menu offers it");
+        h.click(entry.center());
+        h.frames(1, vec![]);
+        assert_eq!(h.app.cards.draft, None);
+        assert!(!h.app.placing_note);
+    }
+
+    // ---- Review fixes ----
+
+    /// Clicks at the end of `index`'s text and takes one character away.
+    fn backspace_in(h: &mut Harness, index: usize) {
+        let field = controls_of(h, index).text;
+        h.click(field.right_center() - vec2(4.0, 0.0));
+        h.frames(1, vec![]);
+        h.press(egui::Key::End, Modifiers::NONE);
+        h.press(egui::Key::Backspace, Modifiers::NONE);
+        h.frames(1, vec![]);
+    }
+
+    #[test]
+    fn writing_in_a_card_after_a_spot_was_emptied_edits_that_card() {
+        let (mut h, _) = selecting();
+        let a = add_spot(&mut h, 0, 3, "A");
+        let b = add_spot(&mut h, 0, 15, "B");
+        let c = add_spot(&mut h, 0, 18, "C");
+        // Apart, so each field can be clicked.
+        h.app.annotations.set_card(b, None, Some([300.0, 20.0]));
+        h.app.annotations.set_card(c, None, Some([0.0, 260.0]));
+        h.app.annotations.set_card(a, None, Some([0.0, 20.0]));
+        // Opened as clicks would, without clicking past the cards.
+        h.app.cards.open = vec![a, b, c];
+        h.frames(1, vec![]);
+        let at = away(&h);
+        hover(&mut h, at);
+        backspace_in(&mut h, a);
+        assert_eq!(
+            h.app.cards.draft.as_ref().map(|d| d.text.as_str()),
+            Some("")
+        );
+        let field = controls_of(&h, b).text;
+        h.click(field.center());
+        h.frames(2, vec![]);
+        h.typed("X");
+        h.frames(1, vec![]);
+        let at = away(&h);
+        h.click(at);
+        h.frames(2, vec![]);
+        let texts: Vec<String> = (0..h.app.annotations.items().len())
+            .filter_map(|i| note_text(&h, i))
+            .collect();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(
+            texts[0].contains('B') && texts[0].contains('X'),
+            "{texts:?}"
+        );
+        assert_eq!(texts[1], "C", "{texts:?}");
+    }
+
+    #[test]
+    fn typing_in_a_new_note_with_the_pointer_on_its_icon_types_once() {
+        let (mut h, _) = selecting();
+        h.press(egui::Key::N, Modifiers::NONE);
+        let at = screen_pos(&h, 0, 112.0, 95.0);
+        h.click(at);
+        h.frames(1, vec![]);
+        let icon = icon_of(&h, crate::notes::NEW);
+        hover(&mut h, icon.center());
+        h.frames(1, vec![]);
+        h.typed("ab");
+        h.frames(1, vec![]);
+        assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "ab");
+    }
+
+    #[test]
+    fn a_spot_emptied_in_its_card_leaves_the_bar_on_the_highlight_clicked() {
+        let (mut h, _) = selecting();
+        let spot = add_spot(&mut h, 0, 15, "A");
+        highlight_the_cat(&mut h);
+        h.app.select.clear();
+        h.frames(1, vec![]);
+        open_card(&mut h, spot);
+        backspace_in(&mut h, spot);
+        click_the_highlight(&mut h);
+        h.frames(1, vec![]);
+        assert_eq!(h.app.annotations.items().len(), 1);
+        assert_eq!(h.app.select.editing, Some(0));
+    }
+
+    #[test]
+    fn add_note_from_the_title_bar_menu_waits_for_a_click() {
+        let (mut h, _) = selecting();
+        open_menu(&mut h);
+        let entry = h.text_rect("Add note").expect("no Add note");
+        h.click(entry.center());
+        h.frames(2, vec![]);
+        assert!(h.app.placing_note);
+    }
+
+    #[test]
+    fn an_open_card_goes_with_its_icon_out_of_view() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "goes");
+        open_card(&mut h, index);
+        let at = away(&h);
+        hover(&mut h, at);
+        let view = h.app.last_scroll.unwrap().inner;
+        for _ in 0..60 {
+            if icon_of(&h, index).max.y < view.min.y {
+                break;
+            }
+            h.press(egui::Key::ArrowDown, Modifiers::NONE);
+            h.frames(2, vec![]);
+        }
+        assert!(icon_of(&h, index).max.y < view.min.y, "never scrolled out");
+        h.frames(1, vec![]);
+        let drawn = h.app.cards.controls.iter().find(|(i, _)| *i == index);
+        assert!(
+            drawn.is_none_or(|(_, c)| !view.intersects(c.card) || c.card.min.y < view.min.y),
+            "held in view: {drawn:?}"
+        );
+        assert!(h.app.cards.open.contains(&index), "closed");
+    }
+
+    #[test]
+    fn a_new_note_gets_its_quote() {
+        let (mut h, _) = selecting();
+        h.press(egui::Key::N, Modifiers::NONE);
+        let at = screen_pos(&h, 0, 112.0, 95.0);
+        h.click(at);
+        h.frames(1, vec![]);
+        write_and_leave(&mut h, "x");
+        assert_eq!(h.app.annotations.items().len(), 1);
+        h.until(|h| h.app.annotations.items()[0].quote.is_some());
     }
 }

@@ -278,6 +278,8 @@ pub struct State {
     pub swatches: [Option<Rect>; SWATCH_COUNT],
     /// Where the bar's delete button was drawn last frame.
     pub delete_rect: Option<Rect>,
+    /// Where the bar's Note button was drawn last frame.
+    pub note_rect: Option<Rect>,
     /// The pages (not a scroll bar, the sidebar or a popup over them) are
     /// under the pointer.
     pub pages_hovered: bool,
@@ -335,6 +337,18 @@ impl State {
         {
             point.doc = f(point.doc);
         }
+    }
+
+    /// Forgets annotation `index`, which was removed: a highlight being
+    /// edited past it moves down one; it, if it was the one, is dropped.
+    pub fn removed(&mut self, index: usize) {
+        if self.editing == Some(index) {
+            self.clear();
+            return;
+        }
+        let shift = |i: usize| if i > index { i - 1 } else { i };
+        self.editing = self.editing.map(shift);
+        self.pending = self.pending.filter(|&i| i != index).map(shift);
     }
 
     /// Drops the selection and any drag: a new version of the document.
