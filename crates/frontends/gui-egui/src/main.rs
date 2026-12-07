@@ -16,6 +16,7 @@ mod instance;
 mod interrupt;
 mod links;
 mod load;
+mod notes;
 mod open;
 mod rotation_menu;
 mod search;

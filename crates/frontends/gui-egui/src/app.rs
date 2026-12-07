@@ -20,6 +20,7 @@ use crate::image::{Fades, PageImage, paint_failure, paint_page};
 use crate::info;
 use crate::instance::Activation;
 use crate::links::{FLASH_SECONDS, Links, Named};
+use crate::notes;
 use crate::open;
 use crate::search::{self, Search};
 use crate::select;
@@ -340,6 +341,9 @@ pub struct NoidoApp {
     /// Whether the clicks counting toward a double or triple click began
     /// with one that stopped a glide: that one counts for none.
     clicks_after_glide: bool,
+    /// The note icons drawn this frame, in drawing order, with the index
+    /// of their note: what a press on the pages hits first.
+    note_icons: Vec<(usize, Rect)>,
     /// Picks a PDF when asked, in the desktop's own dialog, handing it to
     /// [`NoidoApp::open`] with the window as the dialog's parent and the
     /// open document's directory as the dialog's starting point: the real
@@ -519,6 +523,7 @@ impl NoidoApp {
             press_in_menu: false,
             press_stopped_glide: false,
             clicks_after_glide: false,
+            note_icons: Vec::new(),
             pick: Box::new(open::pick_document),
             requests: None,
             open: Arc::new(open::open),
@@ -2540,6 +2545,7 @@ impl NoidoApp {
         let dark = ui.visuals().dark_mode;
         let now = ui.input(|i| i.time);
         let mut fading = false;
+        self.note_icons.clear();
         for page in visible {
             let Some(r) = layout.page_rect(page) else {
                 continue;
@@ -2581,6 +2587,26 @@ impl NoidoApp {
                         let size = vec2(area.width, area.height) * layout.scale();
                         painter.rect_filled(Rect::from_min_size(min, size), 0.0, fill);
                     }
+                }
+            }
+            // Notes' icons, over the highlights they belong to.
+            if let PageTextState::Known(text) = self.texts.get(page) {
+                for (index, annotation) in self.annotations.notes() {
+                    let Some(at) = notes::icon_anchor(annotation, page, text, &self.locations)
+                    else {
+                        continue;
+                    };
+                    let anchor = Rect::from_min_size(
+                        rect.min + vec2(at.x, at.y) * layout.scale(),
+                        vec2(0.0, at.height * layout.scale()),
+                    );
+                    let icon = notes::icon_rect(anchor);
+                    let colour = annotation
+                        .colour
+                        .map_or(ui.visuals().window_fill, select::swatch_colour);
+                    let ink = ui.visuals().text_color();
+                    notes::paint_icon(painter, icon, colour, ink, notes::ICON_ALPHA);
+                    self.note_icons.push((index, icon));
                 }
             }
             // The selection, under the matches; a highlight being edited
@@ -2649,7 +2675,15 @@ impl NoidoApp {
             }
             // Shift+click with a selection extends it instead.
             let extends = ui.input(|i| i.modifiers.shift) && self.select.selection.is_some();
-            if response.clicked() && !extends && !on_handle && !self.press_stopped_glide {
+            let on_note = response
+                .interact_pointer_pos()
+                .is_some_and(|pos| self.note_at(pos).is_some());
+            if response.clicked()
+                && !extends
+                && !on_handle
+                && !on_note
+                && !self.press_stopped_glide
+            {
                 self.clicked_link = Some(link.clone());
             }
             if let noido_engine::LinkTarget::Web(uri) = &link.target {
@@ -2704,6 +2738,12 @@ impl NoidoApp {
         }
     }
 
+    /// The note whose icon is at `pos`, as last drawn; the newest of
+    /// several.
+    fn note_at(&self, pos: egui::Pos2) -> Option<usize> {
+        notes::note_at(&self.note_icons, pos)
+    }
+
     /// Takes a press on the pages: what its drag will do is decided now,
     /// before the pages' scroll area decides whether to pan.
     fn start_drag(&mut self, ctx: &egui::Context) {
@@ -2728,7 +2768,8 @@ impl NoidoApp {
                 .is_some_and(|last| last.inner.contains(origin))
             && !egui::Popup::is_any_open(ctx)
             && !self.select.bar_rect.is_some_and(|bar| bar.contains(origin));
-        if on_pages {
+        // A press on a note's icon is the note's, not the text's.
+        if on_pages && self.note_at(origin).is_none() {
             let handle = self.select.handle_at(origin);
             self.select.drag = Some(select::Drag {
                 kind: drag_kind(self.select.tool, shift, handle.is_some()),
@@ -23308,5 +23349,121 @@ pub(crate) mod tests {
         assert!(h.app.transforms.scale_to_fit());
         open_menu(&mut h);
         assert!(checked(&h, "Scale to fit"));
+    }
+
+    // ---- Notes ----
+
+    /// A note at the gap before char `char` of page `page` (fixed pages:
+    /// the part is the page).
+    fn add_spot(h: &mut Harness, page: usize, char: usize, text: &str) -> usize {
+        let at = noido_core::Location { part: page, char };
+        let index = h
+            .app
+            .annotations
+            .add(Annotation::spot(at, noido_core::Note::new(text)))
+            .expect("a spot with a note is kept");
+        h.frames(1, vec![]);
+        index
+    }
+
+    /// Makes "the cat" a highlight carrying the note `text`.
+    fn noted_cat(h: &mut Harness, text: &str) {
+        highlight_the_cat(h);
+        h.app.select.clear();
+        assert!(h.app.annotations.set_note_text(0, text));
+        h.frames(1, vec![]);
+    }
+
+    /// Where the caret before char `char` of page `page` stands on screen.
+    fn caret_on_screen(h: &Harness, page: usize, char: usize) -> Rect {
+        let noido_core::PageTextState::Known(text) = h.app.texts.get(page) else {
+            panic!("page {page}'s text is not known");
+        };
+        let r = text.caret_rect(char).expect("a caret on the text");
+        let top = screen_pos(h, page, r.x, r.y);
+        let bottom = screen_pos(h, page, r.x, r.y + r.height);
+        Rect::from_min_max(top, bottom)
+    }
+
+    fn icon_of(h: &Harness, index: usize) -> Rect {
+        h.app
+            .note_icons
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, rect)| *rect)
+            .expect("the note has an icon")
+    }
+
+    #[test]
+    fn a_spot_note_draws_an_icon_above_its_caret() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "a note");
+        let icon = icon_of(&h, index);
+        let caret = caret_on_screen(&h, 0, 7);
+        assert!(
+            (icon.width() - crate::notes::ICON_SIZE).abs() < 0.01,
+            "{icon:?}"
+        );
+        assert!(
+            (icon.height() - crate::notes::ICON_SIZE).abs() < 0.01,
+            "{icon:?}"
+        );
+        assert!((icon.max.y - caret.min.y).abs() < 0.5, "{icon:?} {caret:?}");
+        assert!((icon.min.x - caret.min.x).abs() < 0.5, "{icon:?} {caret:?}");
+        h.press(egui::Key::Equals, Modifiers::COMMAND);
+        h.frames(3, vec![]);
+        let zoomed = icon_of(&h, index);
+        assert!(
+            (zoomed.width() - crate::notes::ICON_SIZE).abs() < 0.01,
+            "{zoomed:?}"
+        );
+        let caret = caret_on_screen(&h, 0, 7);
+        assert!(
+            (zoomed.max.y - caret.min.y).abs() < 0.5,
+            "{zoomed:?} {caret:?}"
+        );
+    }
+
+    #[test]
+    fn a_highlight_note_draws_its_icon_at_the_highlights_end() {
+        let (mut h, _) = selecting();
+        noted_cat(&mut h, "why");
+        let icon = icon_of(&h, 0);
+        let end = caret_on_screen(&h, 0, 7);
+        assert!((icon.min.x - end.min.x).abs() < 0.5, "{icon:?} {end:?}");
+        assert!((icon.max.y - end.min.y).abs() < 0.5, "{icon:?} {end:?}");
+    }
+
+    #[test]
+    fn a_plain_highlight_has_no_icon() {
+        let (mut h, _) = selecting();
+        highlight_the_cat(&mut h);
+        h.frames(1, vec![]);
+        assert!(h.app.note_icons.is_empty(), "{:?}", h.app.note_icons);
+    }
+
+    #[test]
+    fn a_press_on_an_icon_is_not_the_texts() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 12, "here");
+        let icon = icon_of(&h, index);
+        // Shift+drag from the icon across the line under it selects
+        // nothing: the press was the note's.
+        let to = screen_pos(&h, 0, 200.0, 115.0);
+        h.modifiers = Modifiers::SHIFT;
+        h.drag(icon.center(), to - icon.center());
+        h.frames(1, vec![]);
+        h.modifiers = Modifiers::NONE;
+        assert_eq!(h.app.select.selection, None);
+        assert_eq!(h.app.select.editing, None);
+    }
+
+    #[test]
+    fn two_notes_at_one_spot_pick_the_newest() {
+        let (mut h, _) = selecting();
+        add_spot(&mut h, 0, 7, "first");
+        let second = add_spot(&mut h, 0, 7, "second");
+        let icon = icon_of(&h, second);
+        assert_eq!(h.app.note_at(icon.center()), Some(second));
     }
 }
