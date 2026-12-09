@@ -124,6 +124,22 @@ impl Text {
         }
     }
 
+    /// Appends `other`, its styles and segments moved along by this
+    /// text's length; their sources are kept.
+    pub fn append(&mut self, other: &Text) {
+        let at = self.string.len();
+        self.string.push_str(&other.string);
+        self.styles.extend(other.styles.iter().map(|s| Styled {
+            style: s.style.clone(),
+            drawn: s.drawn.start + at..s.drawn.end + at,
+            span: s.span.clone(),
+        }));
+        self.segments.extend(other.segments.iter().map(|s| Segment {
+            drawn: s.drawn + at,
+            source: s.source.clone(),
+        }));
+    }
+
     /// Where segment `i` ends in the string.
     fn drawn_end(&self, i: usize) -> usize {
         self.segments
@@ -194,6 +210,27 @@ fn split_chars(s: &str, max: usize) -> (&str, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appended_text_keeps_both_source_maps() {
+        let mut a = Text::default();
+        a.push("ab", 0..2);
+        let mut b = Text::default();
+        b.push("cd", 10..12);
+        b.styles.push(Styled {
+            style: Style::Strong,
+            drawn: 1..2,
+            span: 11..12,
+        });
+        a.append(&b);
+        assert_eq!(a.string, "abcd");
+        assert_eq!(a.source_of(1), 1);
+        assert_eq!(a.source_of(2), 10);
+        assert_eq!(a.source_of(3), 11);
+        assert_eq!(a.styles.len(), 1);
+        assert_eq!(a.styles[0].drawn, 3..4);
+        assert_eq!(a.styles[0].span, 11..12);
+    }
 
     #[test]
     fn one_to_one_text_maps_each_character() {
