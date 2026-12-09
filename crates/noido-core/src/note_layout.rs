@@ -1,0 +1,577 @@
+//! Where notes' cards go when every card is shown: beside their page when
+//! the wallpaper there has room, on the page otherwise, and never over one
+//! another. Pure: the window measures, this decides.
+
+/// The least room beside a page, after the gaps, for its cards to go there.
+pub const MARGIN_MIN: f32 = 160.0;
+/// The space between a card and the page, its icon, or another card.
+pub const GAP: f32 = 8.0;
+
+/// A rectangle in screen points; y grows downward.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Area {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Area {
+    pub fn right(&self) -> f32 {
+        self.x + self.width
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.y + self.height
+    }
+
+    /// Whether the two share more than an edge.
+    pub fn overlaps(&self, other: &Area) -> bool {
+        self.x < other.right()
+            && other.x < self.right()
+            && self.y < other.bottom()
+            && other.y < self.bottom()
+    }
+}
+
+/// Which side of its page a page's margin cards go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// A page shown, as the layout sees it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaidPage {
+    pub page: usize,
+    pub rect: Area,
+    pub side: Side,
+}
+
+/// A card to place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaidCard {
+    /// The window's name for it: the note's index.
+    pub key: usize,
+    pub page: usize,
+    pub icon: Area,
+    /// The card's own width: stored, or the default.
+    pub width: f32,
+    /// Where it is kept, as given: moved by hand, being written, or new.
+    pub fixed: Option<Area>,
+}
+
+/// Every card's place, in the order of `cards`. `view_x` is the view's
+/// horizontal extent, which bounds the margins; `doc_x` the document's,
+/// which bounds cards on a page. `height` gives a card's height at a
+/// width: the window measures text, this doesn't.
+///
+/// Fixed cards are kept and the rest go around them. A page with room
+/// beside it stacks its cards there, each at its icon's height if it can
+/// be, sliding the stack up to stay within the page; a stack taller than
+/// its page runs on and pushes the next page's down. A page without room
+/// gives each card the first free place below, above, right or left of
+/// its icon, or else below the cards in its way.
+pub fn lay_out(
+    pages: &[LaidPage],
+    cards: &[LaidCard],
+    view_x: (f32, f32),
+    doc_x: (f32, f32),
+    height: impl Fn(usize, f32) -> f32,
+) -> Vec<(usize, Area)> {
+    let mut placed: Vec<(usize, Area)> = cards
+        .iter()
+        .filter_map(|c| c.fixed.map(|f| (c.key, f)))
+        .collect();
+    let mut order: Vec<&LaidCard> = cards.iter().filter(|c| c.fixed.is_none()).collect();
+    order.sort_by(|a, b| {
+        (a.page, a.icon.y, a.icon.x, a.key)
+            .partial_cmp(&(b.page, b.icon.y, b.icon.x, b.key))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut start = 0;
+    while start < order.len() {
+        let page_no = order[start].page;
+        let end = start
+            + order[start..]
+                .iter()
+                .take_while(|c| c.page == page_no)
+                .count();
+        let group = &order[start..end];
+        let page = pages.iter().find(|p| p.page == page_no);
+        match page.and_then(|p| room(p, view_x).map(|room| (p, room))) {
+            Some((page, room)) => margin(page, room, group, &height, &mut placed),
+            None => {
+                for card in group {
+                    on_page(card, page, doc_x, &height, &mut placed);
+                }
+            }
+        }
+        start = end;
+    }
+    cards
+        .iter()
+        .filter_map(|c| placed.iter().find(|(k, _)| *k == c.key).copied())
+        .collect()
+}
+
+/// The room beside `page` on its side, after the gaps, if enough.
+fn room(page: &LaidPage, view_x: (f32, f32)) -> Option<f32> {
+    let room = match page.side {
+        Side::Right => view_x.1 - page.rect.right(),
+        Side::Left => page.rect.x - view_x.0,
+    } - 2.0 * GAP;
+    (room >= MARGIN_MIN).then_some(room)
+}
+
+/// The lowest bottom among `placed` that `area` overlaps.
+fn lowest_in_the_way(area: &Area, placed: &[(usize, Area)]) -> Option<f32> {
+    placed
+        .iter()
+        .filter(|(_, p)| p.overlaps(area))
+        .map(|(_, p)| p.bottom())
+        .reduce(f32::max)
+}
+
+/// `area` moved down until it overlaps nothing in `placed`.
+fn below_the_rest(mut area: Area, placed: &[(usize, Area)]) -> Area {
+    while let Some(bottom) = lowest_in_the_way(&area, placed) {
+        area.y = bottom + GAP;
+    }
+    area
+}
+
+/// Stacks `group`, one page's cards in reading order, in its margin.
+fn margin(
+    page: &LaidPage,
+    room: f32,
+    group: &[&LaidCard],
+    height: &impl Fn(usize, f32) -> f32,
+    placed: &mut Vec<(usize, Area)>,
+) {
+    let before = placed.len();
+    let mut last_bottom = f32::NEG_INFINITY;
+    for card in group {
+        let width = card.width.min(room);
+        let x = match page.side {
+            Side::Right => page.rect.right() + GAP,
+            Side::Left => page.rect.x - GAP - width,
+        };
+        let y = card.icon.y.max(last_bottom + GAP);
+        let area = Area {
+            x,
+            y,
+            width,
+            height: height(card.key, width),
+        };
+        let area = below_the_rest(area, placed);
+        last_bottom = area.bottom();
+        placed.push((card.key, area));
+    }
+    // Past the page's bottom: the stack slides up as a whole, as far as the
+    // page's top, unless that would take it into a card already there.
+    let stack = &placed[before..];
+    let (Some(first), Some(_)) = (stack.first(), stack.last()) else {
+        return;
+    };
+    let over = last_bottom - page.rect.bottom();
+    let up = over.min(first.1.y - page.rect.y);
+    if up <= 0.0 {
+        return;
+    }
+    let slid: Vec<(usize, Area)> = stack
+        .iter()
+        .map(|&(k, a)| (k, Area { y: a.y - up, ..a }))
+        .collect();
+    let others = &placed[..before];
+    if slid
+        .iter()
+        .all(|(_, a)| others.iter().all(|(_, o)| !o.overlaps(a)))
+    {
+        placed.truncate(before);
+        placed.extend(slid);
+    }
+}
+
+/// Puts `card` on `page`, by its icon: a free place within the page's
+/// height first, so a card doesn't hang into the next page and make that
+/// page's cards depend on whether this one is drawn.
+fn on_page(
+    card: &LaidCard,
+    page: Option<&LaidPage>,
+    doc_x: (f32, f32),
+    height: &impl Fn(usize, f32) -> f32,
+    placed: &mut Vec<(usize, Area)>,
+) {
+    let width = card.width;
+    let h = height(card.key, width);
+    let icon = card.icon;
+    let clamp = |x: f32| x.min(doc_x.1 - width).max(doc_x.0);
+    let at = |x: f32, y: f32| Area {
+        x: clamp(x),
+        y,
+        width,
+        height: h,
+    };
+    let below = at(icon.x, icon.bottom() + GAP);
+    let candidates = [
+        below,
+        at(icon.x, icon.y - GAP - h),
+        at(icon.right() + GAP, icon.y),
+        at(icon.x - GAP - width, icon.y),
+    ];
+    let within = |a: &Area| page.is_none_or(|p| a.y >= p.rect.y && a.bottom() <= p.rect.bottom());
+    let free = |a: &Area| lowest_in_the_way(a, placed).is_none();
+    let area = candidates
+        .into_iter()
+        .find(|a| within(a) && free(a))
+        .or_else(|| candidates.into_iter().find(free))
+        .unwrap_or_else(|| below_the_rest(below, placed));
+    placed.push((card.key, area));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: Area = Area {
+        x: 100.0,
+        y: 0.0,
+        width: 600.0,
+        height: 800.0,
+    };
+    /// Room on the right: 1100 − 700 − 2 gaps.
+    const WIDE: (f32, f32) = (0.0, 1100.0);
+    /// Room on the right: 150 − 2 gaps, under the threshold.
+    const NARROW: (f32, f32) = (0.0, 850.0);
+    const DOC: (f32, f32) = (0.0, 1000.0);
+
+    fn page(page: usize, y: f32, side: Side) -> LaidPage {
+        LaidPage {
+            page,
+            rect: Area { y, ..PAGE },
+            side,
+        }
+    }
+
+    fn card(key: usize, page: usize, x: f32, y: f32) -> LaidCard {
+        LaidCard {
+            key,
+            page,
+            icon: Area {
+                x,
+                y,
+                width: 16.0,
+                height: 16.0,
+            },
+            width: 280.0,
+            fixed: None,
+        }
+    }
+
+    fn fixed(key: usize, page: usize, area: Area) -> LaidCard {
+        LaidCard {
+            fixed: Some(area),
+            ..card(key, page, area.x, area.y)
+        }
+    }
+
+    fn tall(_: usize, _: f32) -> f32 {
+        100.0
+    }
+
+    fn place(out: &[(usize, Area)], key: usize) -> Area {
+        out.iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, a)| *a)
+            .expect("the card is placed")
+    }
+
+    fn apart(out: &[(usize, Area)], cards: &[LaidCard]) {
+        let fixed = |key| cards.iter().any(|c| c.key == key && c.fixed.is_some());
+        for (i, (a, ra)) in out.iter().enumerate() {
+            for (b, rb) in &out[i + 1..] {
+                if fixed(*a) && fixed(*b) {
+                    continue;
+                }
+                assert!(!ra.overlaps(rb), "{a} {ra:?} overlaps {b} {rb:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn margin_cards_sit_at_their_icons_heights() {
+        let cards = [card(0, 0, 200.0, 100.0), card(1, 0, 300.0, 400.0)];
+        let out = lay_out(&[page(0, 0.0, Side::Right)], &cards, WIDE, DOC, tall);
+        assert_eq!(place(&out, 0).y, 100.0);
+        assert_eq!(place(&out, 1).y, 400.0);
+        assert_eq!(place(&out, 0).x, PAGE.right() + GAP);
+        assert_eq!(place(&out, 0).width, 280.0);
+    }
+
+    #[test]
+    fn margin_cards_stack_when_they_would_overlap() {
+        let cards = [card(0, 0, 200.0, 100.0), card(1, 0, 300.0, 110.0)];
+        let out = lay_out(&[page(0, 0.0, Side::Right)], &cards, WIDE, DOC, tall);
+        assert_eq!(place(&out, 1).y, place(&out, 0).bottom() + GAP);
+    }
+
+    #[test]
+    fn a_stack_past_the_page_bottom_slides_up() {
+        let cards = [card(0, 0, 200.0, 700.0), card(1, 0, 300.0, 720.0)];
+        let out = lay_out(&[page(0, 0.0, Side::Right)], &cards, WIDE, DOC, tall);
+        assert!(place(&out, 1).bottom() <= PAGE.bottom(), "{out:?}");
+        assert!(place(&out, 0).y >= PAGE.y);
+        assert_eq!(place(&out, 1).y, place(&out, 0).bottom() + GAP);
+    }
+
+    #[test]
+    fn a_stack_taller_than_its_page_pushes_the_next_pages_stack() {
+        let mut cards: Vec<_> = (0..10)
+            .map(|i| card(i, 0, 200.0, i as f32 * 50.0))
+            .collect();
+        cards.push(card(10, 1, 200.0, 830.0));
+        let pages = [page(0, 0.0, Side::Right), page(1, 820.0, Side::Right)];
+        let out = lay_out(&pages, &cards, WIDE, DOC, tall);
+        assert_eq!(place(&out, 0).y, PAGE.y, "slid up to the top");
+        let last = place(&out, 9);
+        assert!(last.bottom() > PAGE.bottom());
+        assert!(place(&out, 10).y >= last.bottom() + GAP);
+        apart(&out, &cards);
+    }
+
+    #[test]
+    fn the_left_page_of_a_spread_uses_the_left_margin() {
+        let cards = [card(0, 0, 200.0, 100.0)];
+        let out = lay_out(
+            &[page(0, 0.0, Side::Left)],
+            &cards,
+            (-400.0, 1100.0),
+            DOC,
+            tall,
+        );
+        assert_eq!(place(&out, 0).right(), PAGE.x - GAP);
+    }
+
+    #[test]
+    fn below_the_threshold_cards_go_on_the_page() {
+        let cards = [card(0, 0, 200.0, 100.0)];
+        let out = lay_out(&[page(0, 0.0, Side::Right)], &cards, NARROW, DOC, tall);
+        let at = place(&out, 0);
+        assert_eq!((at.x, at.y), (200.0, 116.0 + GAP));
+        // Exactly the threshold is room enough.
+        let view = (0.0, PAGE.right() + MARGIN_MIN + 2.0 * GAP);
+        let out = lay_out(&[page(0, 0.0, Side::Right)], &cards, view, DOC, tall);
+        assert_eq!(place(&out, 0).x, PAGE.right() + GAP);
+        assert_eq!(place(&out, 0).width, MARGIN_MIN);
+    }
+
+    #[test]
+    fn a_margin_card_is_narrowed_to_the_room() {
+        let cards = [card(0, 0, 200.0, 100.0)];
+        let view = (0.0, PAGE.right() + 200.0 + 2.0 * GAP);
+        let height = |_: usize, width: f32| if width < 280.0 { 150.0 } else { 100.0 };
+        let out = lay_out(&[page(0, 0.0, Side::Right)], &cards, view, DOC, height);
+        assert_eq!(place(&out, 0).width, 200.0);
+        assert_eq!(place(&out, 0).height, 150.0);
+    }
+
+    #[test]
+    fn page_cards_try_below_above_right_left() {
+        let icon = card(0, 0, 300.0, 300.0);
+        let w = 280.0;
+        let below = Area {
+            x: 300.0,
+            y: 316.0 + GAP,
+            width: w,
+            height: 100.0,
+        };
+        let above = Area {
+            x: 300.0,
+            y: 300.0 - GAP - 100.0,
+            width: w,
+            height: 100.0,
+        };
+        let right = Area {
+            x: 316.0 + GAP,
+            y: 300.0,
+            width: w,
+            height: 100.0,
+        };
+        let left = Area {
+            x: 300.0 - GAP - w,
+            y: 300.0,
+            width: w,
+            height: 100.0,
+        };
+        // A small block inside each candidate and no other, so blocking one
+        // leaves the next free.
+        let only = |x: f32, y: f32| Area {
+            x,
+            y,
+            width: 2.0,
+            height: 2.0,
+        };
+        let blocks = [
+            only(310.0, 410.0),
+            only(310.0, 200.0),
+            only(590.0, 350.0),
+            only(100.0, 350.0),
+        ];
+        let candidates = [below, above, right, left];
+        for (i, (expected, block)) in candidates.iter().zip(&blocks).enumerate() {
+            for (j, other) in candidates.iter().enumerate() {
+                assert_eq!(other.overlaps(block), i == j, "block {i} in candidate {j}");
+            }
+            let mut cards = vec![icon];
+            cards.extend(
+                blocks[..i]
+                    .iter()
+                    .enumerate()
+                    .map(|(j, a)| fixed(10 + j, 0, *a)),
+            );
+            let out = lay_out(&[page(0, 0.0, Side::Right)], &cards, NARROW, DOC, tall);
+            assert_eq!(place(&out, 0), *expected, "candidate {i}");
+        }
+    }
+
+    #[test]
+    fn a_page_card_with_no_free_candidate_goes_below() {
+        let wall = Area {
+            x: 0.0,
+            y: 0.0,
+            width: 1000.0,
+            height: 600.0,
+        };
+        let cards = [card(0, 0, 300.0, 300.0), fixed(1, 0, wall)];
+        let out = lay_out(&[page(0, 0.0, Side::Right)], &cards, NARROW, DOC, tall);
+        assert_eq!(place(&out, 0).y, wall.bottom() + GAP);
+        apart(&out, &cards);
+    }
+
+    #[test]
+    fn fixed_cards_are_kept_and_avoided() {
+        let held = Area {
+            x: 710.0,
+            y: 90.0,
+            width: 280.0,
+            height: 120.0,
+        };
+        let cards = [card(0, 0, 200.0, 100.0), fixed(1, 0, held)];
+        for view in [WIDE, NARROW] {
+            let out = lay_out(&[page(0, 0.0, Side::Right)], &cards, view, DOC, tall);
+            assert_eq!(place(&out, 1), held);
+            apart(&out, &cards);
+        }
+    }
+
+    #[test]
+    fn a_page_card_near_its_pages_bottom_stays_on_its_page() {
+        // Below would run past the page into the next one, whose cards
+        // would then depend on whether this page is drawn.
+        let cards = [card(0, 0, 300.0, 760.0)];
+        let out = lay_out(&[page(0, 0.0, Side::Right)], &cards, NARROW, DOC, tall);
+        let at = place(&out, 0);
+        assert!(at.bottom() <= PAGE.bottom(), "{at:?} past the page");
+        assert_eq!(at.y, 760.0 - GAP - 100.0, "not above its icon");
+    }
+
+    #[test]
+    fn page_cards_stay_within_the_document_width() {
+        let cards = [card(0, 0, DOC.1 - 10.0, 300.0)];
+        let out = lay_out(&[page(0, 0.0, Side::Right)], &cards, NARROW, DOC, tall);
+        assert!(place(&out, 0).right() <= DOC.1);
+        assert!(place(&out, 0).x >= DOC.0);
+    }
+
+    /// 40 cards over two pages at pseudo-random places, and two fixed.
+    fn crowd() -> Vec<LaidCard> {
+        let mut seed: u32 = 12345;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let mut cards: Vec<_> = (0..40)
+            .map(|i| {
+                let page = i % 2;
+                let x = PAGE.x + next() * (PAGE.width - 16.0);
+                let y = page as f32 * 820.0 + next() * (PAGE.height - 16.0);
+                card(i, page, x, y)
+            })
+            .collect();
+        cards.push(fixed(
+            40,
+            0,
+            Area {
+                x: 150.0,
+                y: 200.0,
+                width: 280.0,
+                height: 90.0,
+            },
+        ));
+        cards.push(fixed(
+            41,
+            1,
+            Area {
+                x: 710.0,
+                y: 900.0,
+                width: 280.0,
+                height: 90.0,
+            },
+        ));
+        cards
+    }
+
+    #[test]
+    fn crowded_notes_never_overlap() {
+        let cards = crowd();
+        let pages = [page(0, 0.0, Side::Right), page(1, 820.0, Side::Right)];
+        let height = |key: usize, _: f32| 60.0 + (key % 5) as f32 * 30.0;
+        for view in [WIDE, NARROW] {
+            let out = lay_out(&pages, &cards, view, DOC, height);
+            assert_eq!(out.len(), cards.len());
+            apart(&out, &cards);
+        }
+    }
+
+    #[test]
+    fn a_translated_input_gives_a_translated_layout() {
+        let cards = crowd();
+        let pages = [page(0, 0.0, Side::Right), page(1, 820.0, Side::Right)];
+        let moved = |by: f32| -> (Vec<LaidPage>, Vec<LaidCard>) {
+            let pages = pages
+                .iter()
+                .map(|p| LaidPage {
+                    rect: Area {
+                        y: p.rect.y + by,
+                        ..p.rect
+                    },
+                    ..*p
+                })
+                .collect();
+            let cards = cards
+                .iter()
+                .map(|c| LaidCard {
+                    icon: Area {
+                        y: c.icon.y + by,
+                        ..c.icon
+                    },
+                    fixed: c.fixed.map(|f| Area { y: f.y + by, ..f }),
+                    ..*c
+                })
+                .collect();
+            (pages, cards)
+        };
+        for view in [WIDE, NARROW] {
+            let before = lay_out(&pages, &cards, view, DOC, tall);
+            let (p, c) = moved(300.0);
+            let after = lay_out(&p, &c, view, DOC, tall);
+            for ((k, a), (l, b)) in before.iter().zip(&after) {
+                assert_eq!(k, l);
+                assert_eq!(a.x, b.x);
+                assert!((b.y - a.y - 300.0).abs() < 0.01, "{k}: {a:?} to {b:?}");
+            }
+        }
+    }
+}

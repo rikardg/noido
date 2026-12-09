@@ -12,6 +12,7 @@ mod hits;
 mod keymap;
 mod layout;
 mod menu;
+pub mod note_layout;
 mod outline;
 mod page_numbers;
 mod paper;
