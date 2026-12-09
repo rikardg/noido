@@ -1920,6 +1920,7 @@ impl NoidoApp {
             odd_left: self.view.odd_left(),
             gapless: self.view.gapless(),
             scale_to_fit: self.transforms.scale_to_fit(),
+            notes: self.settings.show_notes,
             select_tool: self.select.tool,
             keymap: &self.keymap,
             counter: self.search_state.counter(),
@@ -2302,6 +2303,7 @@ impl NoidoApp {
                 odd_left: self.view.odd_left(),
                 gapless: self.view.gapless(),
                 scale_to_fit: self.transforms.scale_to_fit(),
+                notes: self.settings.show_notes,
                 select_tool: Some(self.select.tool),
                 note_here: Some(
                     self.menu_point
@@ -4346,6 +4348,7 @@ impl NoidoApp {
                 odd_left: self.view.odd_left(),
                 gapless: self.view.gapless(),
                 scale_to_fit: self.transforms.scale_to_fit(),
+                notes: self.settings.show_notes,
                 keymap: &self.keymap,
             };
             let output = self.sidebar_view.show(ui, &mut self.sidebar, &mut input);
@@ -12442,14 +12445,14 @@ pub(crate) mod tests {
     #[test]
     fn the_menu_may_use_the_whole_window() {
         let mut h = Harness::new();
-        h.size = vec2(900.0, 1300.0);
+        h.size = vec2(900.0, 1400.0);
         h.frames(2, vec![]);
         h.click(h.app.bar.menu.center());
         h.frames(30, vec![]);
         let quit = h
             .text_rect("Quit")
             .expect("a tall window shows the whole menu");
-        assert!(quit.bottom() <= 1300.0, "{quit:?} is inside the window");
+        assert!(quit.bottom() <= 1400.0, "{quit:?} is inside the window");
     }
 
     #[test]

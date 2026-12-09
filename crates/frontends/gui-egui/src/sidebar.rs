@@ -125,6 +125,8 @@ pub struct Input<'a> {
     pub odd_left: bool,
     pub gapless: bool,
     pub scale_to_fit: bool,
+    /// Every note's card is shown.
+    pub notes: bool,
     /// The bindings, for the right-click menu's shortcut labels.
     pub keymap: &'a Keymap,
     /// The page the pagelet shows, if it is open.
@@ -997,6 +999,7 @@ impl SidebarView {
                 odd_left: input.odd_left,
                 gapless: input.gapless,
                 scale_to_fit: input.scale_to_fit,
+                notes: input.notes,
                 select_tool: None,
                 note_here: None,
             };

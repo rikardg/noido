@@ -15,6 +15,8 @@ pub enum Check {
     ScaleToFit,
     Sidebar,
     SelectTool,
+    /// Every note's card is shown.
+    Notes,
     /// The window is in fullscreen.
     Fullscreen,
 }
@@ -142,6 +144,7 @@ pub fn view_entries() -> Vec<MenuEntry> {
         check(Action::ToggleOddLeft, "Odd pages left", Check::OddLeft),
         check(Action::ToggleGapless, "Gapless mode", Check::Gapless),
         check(Action::ToggleScaleToFit, "Scale to fit", Check::ScaleToFit),
+        check(Action::ToggleNotes, "Show notes", Check::Notes),
     ]
 }
 
@@ -219,6 +222,16 @@ mod tests {
     use crate::Keymap;
 
     #[test]
+    fn view_entries_offer_show_notes_checked() {
+        let entry = view_entries()
+            .into_iter()
+            .find(|e| e.action == Action::ToggleNotes)
+            .expect("a Show notes entry");
+        assert_eq!(entry.label, "Show notes");
+        assert_eq!(entry.check, Some(Check::Notes));
+    }
+
+    #[test]
     fn menu_sections() {
         let menu = menu();
         let labels: Vec<Vec<&str>> = menu
@@ -250,7 +263,8 @@ mod tests {
                     "Dual page",
                     "Odd pages left",
                     "Gapless mode",
-                    "Scale to fit"
+                    "Scale to fit",
+                    "Show notes"
                 ],
                 sidebar,
                 vec!["Select text", "Add note"],
@@ -274,11 +288,12 @@ mod tests {
             "Odd pages left",
             "Gapless mode",
             "Scale to fit",
+            "Show notes",
             "Show sidebar",
             "Select text",
         ];
         if !cfg!(target_os = "macos") {
-            expected.insert(6, "Full screen");
+            expected.insert(7, "Full screen");
         }
         assert_eq!(checked, expected);
     }

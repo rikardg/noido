@@ -55,6 +55,8 @@ pub struct Bar<'a> {
     pub odd_left: bool,
     pub gapless: bool,
     pub scale_to_fit: bool,
+    /// Every note's card is shown.
+    pub notes: bool,
     /// The select tool is on.
     pub select_tool: bool,
     pub keymap: &'a Keymap,
@@ -325,6 +327,7 @@ fn menu_entries(
                 Some(Check::OddLeft) => bar.odd_left,
                 Some(Check::Gapless) => bar.gapless,
                 Some(Check::ScaleToFit) => bar.scale_to_fit,
+                Some(Check::Notes) => bar.notes,
                 Some(Check::Sidebar) => bar.sidebar.open,
                 Some(Check::SelectTool) => bar.select_tool,
                 Some(Check::Fullscreen) => fullscreen,
