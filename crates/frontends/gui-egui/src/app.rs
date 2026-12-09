@@ -346,8 +346,9 @@ pub struct NoidoApp {
     note_icons: Vec<(usize, Rect)>,
     /// The page of each of `note_icons`, in the same order.
     note_icon_pages: Vec<usize>,
-    /// The pages drawn this frame, on screen: where notes' cards go round.
-    drawn_pages: Vec<(usize, Rect)>,
+    /// The pages drawn this frame, on screen, and whether each is the left
+    /// page of a spread: where notes' cards go round.
+    drawn_pages: Vec<(usize, Rect, bool)>,
     /// The content's horizontal extent on screen this frame: the
     /// document's width, which cards on a page stay within.
     content_x: (f32, f32),
@@ -2646,7 +2647,9 @@ impl NoidoApp {
                 continue;
             };
             let rect = Rect::from_min_size(content.min + vec2(r.x, r.y), vec2(r.width, r.height));
-            self.drawn_pages.push((page, rect));
+            let spread = layout.spread_pages(layout.spread_of(page));
+            let left = spread.len() > 1 && page == spread.start;
+            self.drawn_pages.push((page, rect, left));
             fading |= paint_page(
                 painter,
                 rect,
@@ -3240,6 +3243,13 @@ impl NoidoApp {
             return;
         };
         self.settle_cards();
+        if self
+            .cards
+            .pinned
+            .is_some_and(|(i, _)| !self.cards.draft_is(i))
+        {
+            self.cards.pinned = None;
+        }
         // With every card shown, the layout places them; a peek at a hidden
         // one, and a note being made, are drawn by their icons as before.
         let places = if self.settings.show_notes {
@@ -3249,8 +3259,10 @@ impl NoidoApp {
         };
         let mut shown: Vec<usize> = places.iter().map(|(i, _)| *i).collect();
         for index in self.cards.shown() {
-            let extra =
-                !self.settings.show_notes || index == notes::NEW || self.cards.peek == Some(index);
+            let extra = !self.settings.show_notes
+                || index == notes::NEW
+                || self.cards.peek == Some(index)
+                || self.cards.draft_is(index);
             if extra && !shown.contains(&index) {
                 shown.push(index);
             }
@@ -3299,14 +3311,12 @@ impl NoidoApp {
                 self.cards.peek = None;
             }
         } else {
+            let before = self.annotations.items().len();
             self.cards.close(index, &mut self.annotations);
-            self.settle_cards();
-            // Writing it may have taken an emptied spot away.
-            if self
-                .annotations
-                .get(index)
-                .is_some_and(|a| a.note.is_some())
-            {
+            // Writing it may have taken an emptied spot away, and `index`
+            // with it: then there is nothing to hide. What was taken is left
+            // for the caller to settle.
+            if self.annotations.items().len() == before {
                 self.cards.hidden.push(index);
             }
         }
@@ -3353,35 +3363,10 @@ impl NoidoApp {
         let pages: Vec<LaidPage> = self
             .drawn_pages
             .iter()
-            .map(|&(page, rect)| {
-                // The left page of a spread has its partner beside it.
-                let left = self.drawn_pages.iter().any(|&(other, r)| {
-                    other != page && (r.min.y - rect.min.y).abs() < 1.0 && r.min.x > rect.min.x
-                });
-                LaidPage {
-                    page,
-                    rect: area(rect),
-                    side: if left { Side::Left } else { Side::Right },
-                }
-            })
-            .collect();
-        let cards: Vec<LaidCard> = self
-            .note_icons
-            .iter()
-            .zip(&self.note_icon_pages)
-            .filter(|((index, _), _)| self.laid_out(*index))
-            .map(|(&(index, icon), &page)| {
-                let size = self
-                    .annotations
-                    .get(index)
-                    .and_then(|a| a.note.as_ref()?.size);
-                LaidCard {
-                    key: index,
-                    page,
-                    icon: area(icon),
-                    width: size.map_or(notes::CARD_SIZE.x, |[w, _]| w),
-                    fixed: None,
-                }
+            .map(|&(page, rect, left)| LaidPage {
+                page,
+                rect: area(rect),
+                side: if left { Side::Left } else { Side::Right },
             })
             .collect();
         let height = |index: usize, width: f32| {
@@ -3395,6 +3380,46 @@ impl NoidoApp {
             };
             notes::card_height(ctx, text, width)
         };
+        // Kept where they are: a card moved by hand, the one being written,
+        // and a note being made, hanging from its icon.
+        let making = self
+            .cards
+            .draft
+            .as_ref()
+            .is_some_and(|d| matches!(d.target, notes::DraftTarget::NewSpot(_)));
+        let cards: Vec<LaidCard> = self
+            .note_icons
+            .iter()
+            .zip(&self.note_icon_pages)
+            .filter(|((index, _), _)| self.laid_out(*index) || (*index == notes::NEW && making))
+            .map(|(&(index, icon), &page)| {
+                let note = self.annotations.get(index).and_then(|a| a.note.as_ref());
+                let width = note
+                    .and_then(|n| n.size)
+                    .map_or(notes::CARD_SIZE.x, |[w, _]| w);
+                let from = match self.cards.pinned {
+                    Some((i, at)) if i == index => Some(at),
+                    _ if index == notes::NEW => {
+                        let size = vec2(width, height(index, width));
+                        Some(notes::card_rect(icon, size, None, view).min - icon.min)
+                    }
+                    _ => note.and_then(|n| n.offset).map(|[x, y]| vec2(x, y)),
+                };
+                let fixed = from.map(|from| Area {
+                    x: icon.min.x + from.x,
+                    y: icon.min.y + from.y,
+                    width,
+                    height: height(index, width),
+                });
+                LaidCard {
+                    key: index,
+                    page,
+                    icon: area(icon),
+                    width,
+                    fixed,
+                }
+            })
+            .collect();
         lay_out(
             &pages,
             &cards,
@@ -3526,6 +3551,9 @@ impl NoidoApp {
                         if exact {
                             ui.set_min_height(size.y - extra.y);
                         }
+                        // The minimum height stretches the min rect: the
+                        // header is measured by the cursor instead.
+                        let top = ui.cursor().min.y;
                         // Under the colours and buttons, which take their
                         // own clicks: a drag anywhere else on it moves it.
                         if movable {
@@ -3571,7 +3599,7 @@ impl NoidoApp {
                         // A laid-out card is exactly its place, so it
                         // overlaps no other: its text gets what is left.
                         let room = if place.is_some() {
-                            let used = ui.min_rect().height() + ui.spacing().item_spacing.y;
+                            let used = ui.cursor().min.y - top;
                             (size.y - extra.y - used).max(0.0)
                         } else {
                             (size.y - extra.y - ui.min_rect().height()).max(40.0)
@@ -3613,8 +3641,9 @@ impl NoidoApp {
             });
         let card = shown.response.rect;
         let grip_rect = grip.as_ref().map_or(Rect::NOTHING, |g| g.rect);
-        // A moved or laid-out card is tied to its icon by a line.
-        if place.is_some() || offset.is_some() || moved != Vec2::ZERO {
+        // A moved or laid-out card is tied to its icon by a line; a note
+        // being made hangs from it.
+        if (place.is_some() && !new) || offset.is_some() || moved != Vec2::ZERO {
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Middle,
                 egui::Id::unique("note-lines"),
@@ -3668,6 +3697,15 @@ impl NoidoApp {
                     grip: grip_rect,
                 },
             ));
+        }
+        if let Some(field) = &field
+            && place.is_some()
+            && field.has_focus()
+            && self.cards.draft_is(index)
+            && self.cards.pinned.is_none_or(|(i, _)| i != index)
+        {
+            // Writing began: the layout keeps the card where it is.
+            self.cards.pinned = Some((index, card.min - icon.min));
         }
         if let Some(field) = field {
             if self.cards.focus == Some(index) {
@@ -25004,6 +25042,165 @@ pub(crate) mod tests {
             .try_iter()
             .any(|r| matches!(r, crate::shell::Request::SettingsSaved(s) if !s.show_notes));
         assert!(shared, "other windows not told");
+    }
+
+    #[test]
+    fn a_moved_card_stays_where_it_was_put_and_undo_puts_it_back() {
+        let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+        showing(&mut h);
+        let laid = controls_of(&h, 1).card;
+        let by = vec2(-500.0, 300.0);
+        let at = header_of(&h, 1);
+        h.drag(at, by);
+        h.frames(2, vec![]);
+        assert!(card_of(&h, 1).unwrap().offset.is_some(), "no offset kept");
+        let moved = controls_of(&h, 1).card;
+        assert!(
+            (moved.min - laid.min - by).length() < 1.0,
+            "{laid:?} to {moved:?}"
+        );
+        assert!(none_overlap(&cards_drawn(&h)), "{:?}", cards_drawn(&h));
+        let at = away(&h);
+        hover(&mut h, at);
+        h.press(egui::Key::Z, Modifiers::COMMAND);
+        h.frames(3, vec![]);
+        assert_eq!(card_of(&h, 1).unwrap().offset, None);
+        assert_eq!(controls_of(&h, 1).card, laid, "not back in its place");
+    }
+
+    #[test]
+    fn a_card_being_written_does_not_move_when_a_note_is_added() {
+        let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+        showing(&mut h);
+        type_in(&mut h, 2, "x");
+        assert!(focused_on(&h, 2), "not writing");
+        let writing = controls_of(&h, 2).card;
+        // First in reading order: the stack would push the others down.
+        let first = add_spot(&mut h, 0, 0, "first");
+        h.frames(2, vec![]);
+        assert!(focused_on(&h, 2), "the field lost focus");
+        assert_eq!(controls_of(&h, 2).card.min, writing.min, "it moved");
+        assert!(cards_drawn(&h).iter().any(|(i, _)| *i == first));
+        assert!(none_overlap(&cards_drawn(&h)), "{:?}", cards_drawn(&h));
+    }
+
+    #[test]
+    fn a_card_rejoins_the_layout_when_writing_ends_without_an_offset() {
+        let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+        showing(&mut h);
+        type_in(&mut h, 2, "x");
+        add_spot(&mut h, 0, 0, "first");
+        h.frames(2, vec![]);
+        let at = away(&h);
+        h.click(at);
+        h.frames(2, vec![]);
+        assert!(!focused_on(&h, 2));
+        assert_eq!(card_of(&h, 2).unwrap().offset, None, "kept as moved");
+        assert!(none_overlap(&cards_drawn(&h)), "{:?}", cards_drawn(&h));
+    }
+
+    #[test]
+    fn a_note_deleted_from_its_card_keeps_the_others_shown() {
+        let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+        showing(&mut h);
+        h.click(controls_of(&h, 2).close.center());
+        h.frames(1, vec![]);
+        h.click(controls_of(&h, 0).delete.center());
+        h.frames(2, vec![]);
+        let drawn: Vec<usize> = cards_drawn(&h).iter().map(|(i, _)| *i).collect();
+        assert_eq!(drawn, vec![0], "the note after it was lost");
+        assert_eq!(h.app.cards.hidden, vec![1], "the hidden one moved");
+    }
+
+    #[test]
+    fn hiding_an_emptied_card_hides_no_other() {
+        let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+        showing(&mut h);
+        backspace_in(&mut h, 1);
+        for _ in 0..3 {
+            h.press(egui::Key::Backspace, Modifiers::NONE);
+        }
+        h.frames(1, vec![]);
+        h.click(controls_of(&h, 1).close.center());
+        h.frames(2, vec![]);
+        assert_eq!(
+            h.app.annotations.items().len(),
+            2,
+            "the emptied spot stayed"
+        );
+        assert!(h.app.cards.hidden.is_empty(), "{:?}", h.app.cards.hidden);
+        let drawn: Vec<usize> = cards_drawn(&h).iter().map(|(i, _)| *i).collect();
+        assert_eq!(drawn, vec![0, 1]);
+    }
+
+    #[test]
+    fn a_hidden_card_peeked_at_can_be_written_in() {
+        let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+        showing(&mut h);
+        h.click(controls_of(&h, 1).close.center());
+        h.frames(1, vec![]);
+        let icon = icon_of(&h, 1).center();
+        hover(&mut h, icon);
+        h.frames(1, vec![]);
+        assert_eq!(h.app.cards.peek, Some(1), "no peek");
+        type_in(&mut h, 1, "z");
+        let at = away(&h);
+        hover(&mut h, at);
+        h.frames(30, vec![]);
+        assert!(focused_on(&h, 1), "the field lost focus");
+        assert!(
+            cards_drawn(&h).iter().any(|(i, _)| *i == 1),
+            "the card being written vanished"
+        );
+    }
+
+    #[test]
+    fn the_left_page_of_a_spread_of_unequal_pages_uses_the_left_margin() {
+        let size = |height| Size {
+            width: 612.0,
+            height,
+        };
+        let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"]])
+            .with_sizes(vec![size(792.0), size(500.0)]);
+        let mut h = searching(&engine);
+        h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+        h.size = vec2(2200.0, 1000.0);
+        h.press(egui::Key::D, Modifiers::NONE);
+        h.press(egui::Key::F, Modifiers::NONE);
+        h.frames(3, vec![]);
+        let (left, right) = (page_on_screen(&h, 0), page_on_screen(&h, 1));
+        assert!(
+            left.max.x <= right.min.x,
+            "not a spread: {left:?} {right:?}"
+        );
+        let index = add_spot(&mut h, 0, 2, "left");
+        showing(&mut h);
+        let card = controls_of(&h, index).card;
+        assert!(card.max.x <= left.min.x, "{card:?} not left of {left:?}");
+    }
+
+    #[test]
+    fn a_new_note_near_the_bottom_opens_in_view() {
+        let (mut h, _) = selecting();
+        h.size = vec2(700.0, 260.0);
+        h.press(egui::Key::W, Modifiers::NONE);
+        h.frames(2, vec![]);
+        showing(&mut h);
+        h.press(egui::Key::Home, Modifiers::NONE);
+        h.frames(3, vec![]);
+        let at = screen_pos(&h, 0, 112.0, 95.0);
+        let view = h.app.last_scroll.unwrap().inner;
+        assert!(
+            view.contains(at) && at.y > view.center().y,
+            "{at:?} in {view:?}"
+        );
+        h.press(egui::Key::N, Modifiers::NONE);
+        h.click(at);
+        h.frames(2, vec![]);
+        assert!(h.app.cards.draft.is_some(), "no note started");
+        let card = controls_of(&h, crate::notes::NEW).card;
+        let view = h.app.last_scroll.unwrap().inner;
+        assert!(view.contains_rect(card), "{card:?} out of {view:?}");
     }
 
     #[test]

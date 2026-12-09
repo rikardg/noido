@@ -120,6 +120,10 @@ pub struct Cards {
     /// With every card shown: the notes whose cards were hidden one by
     /// one, by a click on the icon, the card's × or Esc.
     pub hidden: Vec<usize>,
+    /// With every card shown: the card being written, and where it was
+    /// from its icon when writing began. The layout keeps it there, so it
+    /// doesn't move under the cursor.
+    pub pinned: Option<(usize, Vec2)>,
 }
 
 /// What dragging a card does.
@@ -378,6 +382,7 @@ impl Cards {
         self.peek = self.peek.and_then(shift);
         self.open = self.open.iter().filter_map(|&i| shift(i)).collect();
         self.hidden = self.hidden.iter().filter_map(|&i| shift(i)).collect();
+        self.pinned = self.pinned.and_then(|(i, at)| shift(i).map(|i| (i, at)));
         self.pressed = self.pressed.and_then(shift);
         self.focus = self
             .focus
@@ -420,14 +425,21 @@ pub fn card_height(ctx: &egui::Context, text: &str, width: f32) -> f32 {
     let style = ctx.global_style();
     let spacing = &style.spacing;
     let frame = spacing.menu_margin.sum() + Vec2::splat(4.0);
-    let header = spacing.interact_size.y.max(18.0) + spacing.item_spacing.y;
     let font = egui::TextStyle::Body.resolve(&style);
+    let button_font = egui::TextStyle::Button.resolve(&style);
     // The text field's own margin, and a little slack.
     let wrap = (width - frame.x - 8.0).max(1.0);
-    let (body, row) = ctx.fonts_mut(|f| {
+    let (body, row, label) = ctx.fonts_mut(|f| {
         let galley = f.layout(text.to_owned(), font.clone(), Color32::WHITE, wrap);
-        (galley.size().y, f.row_height(&font))
+        (
+            galley.size().y,
+            f.row_height(&font),
+            f.row_height(&button_font),
+        )
     });
+    // The header's buttons, sized as egui sizes a button, or its swatches.
+    let button = (label + 2.0 * spacing.button_padding.y).max(spacing.interact_size.y);
+    let header = button.max(18.0) + spacing.item_spacing.y;
     let text = body.max(2.0 * row) + 8.0;
     (frame.y + header + text).clamp(CARD_MIN.y, CARD_SIZE.y)
 }
