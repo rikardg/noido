@@ -15,7 +15,15 @@
 //! - a `new_page` flow starts a page unless it is already first on one;
 //! - space before is dropped at a page's top; space after is not carried
 //!   over a page break;
-//! - flows without lines are skipped.
+//! - flows without lines are skipped;
+//! - a table's lines are its units (its header, its rows): it breaks
+//!   between them, never leaves one row alone at either side of a break,
+//!   needs its header and two rows to start on a page (`min_start`), and
+//!   repeats its header at the top of each page it goes on to (`head`);
+//! - a run of turned flows (a table set sideways) has pages of its own,
+//!   placed in a frame `turned_height` tall from y = 0;
+//! - after a `grid_after` flow, y goes on to the next whole leading from
+//!   the top, at least half a leading below it.
 //!
 //! When a rule cannot be met because the page is already empty (a line or
 //! a heading taller than the page, a page holding a single line), the page
@@ -33,22 +41,65 @@ pub(crate) struct Flow {
     /// caption after it, a caption with its figure or more caption after.
     pub keep: bool,
     pub new_page: bool,
+    /// Its first line is a header, this tall, repeated at the top of
+    /// each page it goes on to.
+    pub head: Option<f32>,
+    /// Lines that must open it on a page: 2 for a paragraph, 3 for a
+    /// table with a header.
+    pub min_start: usize,
+    /// What follows starts on the grid.
+    pub grid_after: bool,
+    /// Set sideways, on pages of its own.
+    pub turned: bool,
+}
+
+impl Flow {
+    /// A flow with nothing of a table's: no header, two lines to start a
+    /// page, not on the grid, upright.
+    pub(crate) fn plain(lines: Vec<f32>, split: bool, keep: bool, new_page: bool) -> Flow {
+        Flow {
+            lines,
+            before: 0.0,
+            after: 0.0,
+            split,
+            keep,
+            new_page,
+            head: None,
+            min_start: 2,
+            grid_after: false,
+            turned: false,
+        }
+    }
 }
 
 pub(crate) struct Placed {
     pub flow: usize,
     pub line: usize,
     pub page: usize,
-    /// Top of the line on its page.
+    /// Top of the line on its page; in a turned page's frame for a
+    /// turned flow.
     pub y: f32,
+    /// A table's header drawn again on a page it goes on to.
+    #[cfg_attr(not(test), allow(dead_code))] // tables plan: read from Task 7
+    pub repeat: bool,
 }
+
+use crate::house::LEADING;
 
 const EPS: f32 = 1e-3;
 
 /// How many of `lines`, starting at `start`, go on this page.
 /// `splittable` false: all or nothing. `fresh`: the page is empty, so
 /// rules that cannot be met give way to filling the page.
-fn take(lines: &[f32], start: f32, limit: f32, splittable: bool, fresh: bool) -> usize {
+/// `min_start`: fewer lines than this don't start it on a page.
+fn take(
+    lines: &[f32],
+    start: f32,
+    limit: f32,
+    splittable: bool,
+    fresh: bool,
+    min_start: usize,
+) -> usize {
     let n = lines.len();
     let mut y = start;
     let mut fit = 0;
@@ -69,7 +120,7 @@ fn take(lines: &[f32], start: f32, limit: f32, splittable: bool, fresh: bool) ->
     if n - k == 1 {
         k = k.saturating_sub(1);
     }
-    if k < 2 {
+    if k < min_start {
         k = 0;
     }
     if k == 0 && fresh {
@@ -78,10 +129,16 @@ fn take(lines: &[f32], start: f32, limit: f32, splittable: bool, fresh: bool) ->
     k
 }
 
-pub(crate) fn paginate(flows: &[Flow], top: f32, height: f32) -> (Vec<Placed>, usize) {
-    let limit = top + height;
+pub(crate) fn paginate(
+    flows: &[Flow],
+    top: f32,
+    height: f32,
+    turned_height: f32,
+) -> (Vec<Placed>, usize) {
     let mut out = Vec::new();
     let mut page = 0;
+    let mut turned = false;
+    let (mut frame_top, mut limit) = (top, top + height);
     let mut y = top;
     let mut fresh = true;
 
@@ -90,29 +147,59 @@ pub(crate) fn paginate(flows: &[Flow], top: f32, height: f32) -> (Vec<Placed>, u
         if n == 0 {
             continue;
         }
+        if f.turned != turned {
+            // Into or out of a run of turned flows: a page of its own.
+            if !fresh {
+                page += 1;
+                fresh = true;
+            }
+            turned = f.turned;
+            (frame_top, limit) = if turned {
+                (0.0, turned_height)
+            } else {
+                (top, top + height)
+            };
+            y = frame_top;
+        }
         if f.new_page && !fresh {
             page += 1;
-            y = top;
+            y = frame_top;
             fresh = true;
         }
         let mut done = 0;
         while done < n {
+            if done > 0
+                && fresh
+                && let Some(head) = f.head
+            {
+                out.push(Placed {
+                    flow: i,
+                    line: 0,
+                    page,
+                    y,
+                    repeat: true,
+                });
+                y += head;
+            }
             let before = if done == 0 && !fresh { f.before } else { 0.0 };
             let start = y + before;
             let rest = &f.lines[done..];
-            let mut k = take(rest, start, limit, f.split, fresh);
-            if k > 0 && f.keep && !fresh {
+            let min_start = if done == 0 { f.min_start } else { 2 };
+            let mut k = take(rest, start, limit, f.split, fresh, min_start);
+            // Keep only binds the flow's end: a flow broken over the page
+            // has its end on a later one.
+            if k > 0 && k == rest.len() && f.keep && !fresh {
                 // Keep with what follows: through further flows that are
-                // not split and keep, all of one that is not split, or a
-                // paragraph's first two lines.
+                // not split and keep, all of one that is not split, or the
+                // lines that must open one that is.
                 let mut end = start + rest.iter().sum::<f32>() + f.after;
                 for next in flows[i + 1..].iter().filter(|n| !n.lines.is_empty()) {
-                    if next.new_page {
+                    if next.new_page || next.turned != f.turned {
                         break;
                     }
                     let at = end + next.before;
                     if !next.split {
-                        let got = take(&next.lines, at, limit, false, false);
+                        let got = take(&next.lines, at, limit, false, false, next.min_start);
                         if got == 0 {
                             k = 0;
                             break;
@@ -122,8 +209,9 @@ pub(crate) fn paginate(flows: &[Flow], top: f32, height: f32) -> (Vec<Placed>, u
                             break;
                         }
                     } else {
-                        let need = next.lines.len().min(2);
-                        if take(&next.lines, at, limit, true, false) < need {
+                        let need = next.lines.len().min(next.min_start);
+                        let got = take(&next.lines, at, limit, true, false, next.min_start);
+                        if got < need {
                             k = 0;
                         }
                         break;
@@ -132,7 +220,7 @@ pub(crate) fn paginate(flows: &[Flow], top: f32, height: f32) -> (Vec<Placed>, u
             }
             if k == 0 {
                 page += 1;
-                y = top;
+                y = frame_top;
                 fresh = true;
                 continue;
             }
@@ -143,6 +231,7 @@ pub(crate) fn paginate(flows: &[Flow], top: f32, height: f32) -> (Vec<Placed>, u
                     line: done + j,
                     page,
                     y,
+                    repeat: false,
                 });
                 y += h;
             }
@@ -150,10 +239,14 @@ pub(crate) fn paginate(flows: &[Flow], top: f32, height: f32) -> (Vec<Placed>, u
             done += k;
             if done < n {
                 page += 1;
-                y = top;
+                y = frame_top;
                 fresh = true;
             } else {
                 y += f.after;
+                if f.grid_after {
+                    let lines = ((y + LEADING / 2.0 - frame_top) / LEADING - EPS).ceil();
+                    y = frame_top + lines * LEADING;
+                }
             }
         }
     }
@@ -167,25 +260,11 @@ mod tests {
     const L: f32 = 14.0;
 
     fn para(n: usize) -> Flow {
-        Flow {
-            lines: vec![L; n],
-            before: 0.0,
-            after: 0.0,
-            split: true,
-            keep: false,
-            new_page: false,
-        }
+        Flow::plain(vec![L; n], true, false, false)
     }
 
     fn heading(new_page: bool) -> Flow {
-        Flow {
-            lines: vec![L],
-            before: 0.0,
-            after: 0.0,
-            split: false,
-            keep: true,
-            new_page,
-        }
+        Flow::plain(vec![L], false, true, new_page)
     }
 
     /// A figure `lines` leadings tall; `keep`: its caption follows.
@@ -206,6 +285,111 @@ mod tests {
             keep,
             ..para(n)
         }
+    }
+
+    /// A table of `units` (heights); `head`: the first is a header.
+    fn table(units: &[f32], head: bool) -> Flow {
+        Flow {
+            lines: units.to_vec(),
+            head: head.then(|| units[0]),
+            min_start: if head { 3 } else { 2 },
+            ..para(0)
+        }
+    }
+
+    fn rows(head: f32, n: usize) -> Vec<f32> {
+        std::iter::once(head)
+            .chain(std::iter::repeat_n(19.0, n))
+            .collect()
+    }
+
+    fn pages_of(placed: &[Placed], flow: usize) -> Vec<usize> {
+        placed
+            .iter()
+            .filter(|p| p.flow == flow && !p.repeat)
+            .map(|p| p.page)
+            .collect()
+    }
+
+    #[test]
+    fn a_table_breaks_between_rows_and_repeats_its_header() {
+        let (placed, pages) = run(&[table(&rows(26.0, 40), true)]);
+        assert!(pages > 1);
+        let repeats: Vec<&Placed> = placed.iter().filter(|p| p.repeat).collect();
+        assert_eq!(repeats.len(), pages - 1);
+        assert!(repeats.iter().all(|r| r.line == 0 && r.y == 0.0));
+        let first_on_two = placed.iter().find(|p| p.page == 1 && !p.repeat).unwrap();
+        assert_eq!(first_on_two.y, 26.0);
+        // Every unit placed once.
+        assert_eq!(placed.iter().filter(|p| !p.repeat).count(), 41);
+    }
+
+    #[test]
+    fn a_table_leaves_no_single_row_at_a_page_head() {
+        // 70 points left: header and two of three rows would fit.
+        let (placed, _) = run(&[para(5), table(&rows(26.0, 3), true)]);
+        assert_eq!(pages_of(&placed, 1), [1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn a_table_needs_its_header_and_two_rows_to_start_a_page() {
+        // 56 points left: the header and one row would fit.
+        let (placed, _) = run(&[para(6), table(&rows(26.0, 5), true)]);
+        assert!(pages_of(&placed, 1).iter().all(|&p| p == 1));
+    }
+
+    #[test]
+    fn a_caption_keeping_a_table_moves_with_its_header_and_two_rows() {
+        let (placed, _) = run(&[para(4), caption(2, true), table(&rows(26.0, 4), true)]);
+        assert_eq!(pages_of(&placed, 0), [0, 0, 0, 0]);
+        assert_eq!(pages_of(&placed, 1), [1, 1]);
+    }
+
+    #[test]
+    fn text_after_a_table_returns_to_the_grid() {
+        let grid = Flow {
+            grid_after: true,
+            ..table(&[19.0, 19.0, 19.0], false)
+        };
+        let (placed, _) = run(&[para(2), grid, para(2)]);
+        let next = placed.iter().find(|p| p.flow == 2).unwrap();
+        // The table ends at 28 + 57 = 85: half a leading on, the next grid
+        // line is 98.
+        assert_eq!(next.y, 98.0);
+    }
+
+    #[test]
+    fn a_turned_table_has_pages_of_its_own() {
+        let turned = Flow {
+            turned: true,
+            ..table(&rows(26.0, 6), true)
+        };
+        let (placed, pages) = paginate(&[para(2), turned, para(2)], 0.0, 10.0 * L, 100.0);
+        assert_eq!(pages_of(&placed, 0), [0, 0]);
+        let table: Vec<&Placed> = placed.iter().filter(|p| p.flow == 1).collect();
+        assert_eq!(table[0].page, 1);
+        assert_eq!(table[0].y, 0.0);
+        // 26 + 3 · 19 fits the turned frame of 100: the rest goes on, its
+        // header repeated.
+        assert!(table.iter().any(|p| p.repeat && p.page == 2));
+        assert!(
+            table
+                .iter()
+                .all(|p| p.y + 19.0 <= 100.0 + 1e-3 || p.line == 0)
+        );
+        let after = pages_of(&placed, 2);
+        assert_eq!(after[0], pages - 1);
+        assert!(after[0] > table.last().unwrap().page);
+        assert_eq!(placed.iter().find(|p| p.flow == 2).unwrap().y, 0.0);
+    }
+
+    #[test]
+    fn a_unit_taller_than_the_page_still_advances() {
+        let (placed, _) = run(&[para(3), table(&[26.0, 200.0, 19.0, 19.0], true)]);
+        assert_eq!(
+            placed.iter().filter(|p| p.flow == 1 && !p.repeat).count(),
+            4
+        );
     }
 
     #[test]
@@ -254,7 +438,7 @@ mod tests {
     }
 
     fn run(flows: &[Flow]) -> (Vec<Placed>, usize) {
-        paginate(flows, 0.0, 10.0 * L)
+        paginate(flows, 0.0, 10.0 * L, 10.0 * L)
     }
 
     fn per_page(placed: &[Placed], pages: usize) -> Vec<usize> {
@@ -386,7 +570,7 @@ mod tests {
 
     #[test]
     fn a_top_offset_shifts_every_line() {
-        let (placed, _) = paginate(&[para(2)], 56.0, 10.0 * L);
+        let (placed, _) = paginate(&[para(2)], 56.0, 10.0 * L, 10.0 * L);
         assert_eq!(placed[0].y, 56.0);
         assert_eq!(placed[1].y, 56.0 + L);
     }
@@ -419,6 +603,31 @@ mod tests {
         assert_eq!(pages, 3);
         assert_eq!(placed[1].page, 1);
         assert_eq!(placed[2].page, 1);
+    }
+
+    #[test]
+    fn a_table_kept_with_its_caption_after_starts_where_it_fits() {
+        // A caption over it, the table (split, kept with the caption
+        // under it), that caption: the table breaks over the page, so
+        // only its end need keep with the caption after.
+        let over = Flow {
+            split: false,
+            keep: true,
+            ..para(1)
+        };
+        let table = Flow {
+            keep: true,
+            min_start: 3,
+            ..para(12)
+        };
+        let after = Flow {
+            split: false,
+            ..para(1)
+        };
+        let (placed, _) = run(&[para(2), over, table, after]);
+        assert_eq!(placed[2].page, 0, "the caption over it");
+        assert_eq!(placed[3].page, 0, "the table's first unit");
+        assert_eq!(placed.last().unwrap().page, 1);
     }
 
     #[test]
@@ -467,10 +676,11 @@ mod tests {
                         split: !whole,
                         keep: heading || (whole && rng.next(2) == 0),
                         new_page: rng.next(5) == 0,
+                        ..Flow::plain(Vec::new(), false, false, false)
                     }
                 })
                 .collect();
-            let (placed, pages) = paginate(&flows, top, height);
+            let (placed, pages) = paginate(&flows, top, height, height);
             let expect: Vec<(usize, usize)> = flows
                 .iter()
                 .enumerate()
