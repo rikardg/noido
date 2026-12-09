@@ -1,6 +1,6 @@
 //! noido's settings, in `settings.toml` in the platform's directory for
-//! application config: what a new document opens with, and the paper
-//! colour.
+//! application config: what a new document opens with, the paper
+//! colour, and whether notes are shown.
 
 use std::fs;
 use std::io;
@@ -14,12 +14,25 @@ const VERSION: u32 = 1;
 const FILE_NAME: &str = "settings.toml";
 
 /// Everything the reader can set.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     /// The view a document with no saved state opens with.
     pub new_documents: Defaults,
     /// The colour pages are shown on, in every document.
     pub paper: Paper,
+    /// Every note's card shown, in every document (`Shift+N`).
+    pub show_notes: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            new_documents: Defaults::default(),
+            paper: Paper::default(),
+            // Notes are written to be read.
+            show_notes: true,
+        }
+    }
 }
 
 /// `noido` under the `XDG_CONFIG_HOME` value if it is an absolute path;
@@ -128,6 +141,7 @@ impl SettingsFile {
             version: VERSION,
             new_documents: NewDocuments::from(&settings.new_documents),
             paper: paper_name(settings.paper).to_owned(),
+            show_notes: settings.show_notes,
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         let temp = self
@@ -171,9 +185,11 @@ fn read(contents: &str, mended: &mut Vec<String>) -> Result<Settings, LoadError>
     let paper = text(&table, mended, "paper", paper_name(Paper::default()))
         .map(paper_from_name)
         .unwrap_or_default();
+    let show_notes = boolean(&table, mended, "show_notes", true);
     Ok(Settings {
         new_documents,
         paper,
+        show_notes,
     })
 }
 
@@ -271,6 +287,7 @@ struct File {
     version: u32,
     new_documents: NewDocuments,
     paper: String,
+    show_notes: bool,
 }
 
 fn paper_name(paper: Paper) -> &'static str {
@@ -363,6 +380,7 @@ mod tests {
                 sidebar: true,
             },
             paper: Paper::Sepia,
+            show_notes: false,
         };
         file(&dir).save(&settings).unwrap();
         assert_eq!(file(&dir).load().unwrap(), settings);
@@ -508,6 +526,36 @@ mod tests {
         let loaded = file(&dir).load().unwrap();
         assert_eq!(loaded.new_documents, Defaults::default());
         assert_eq!(loaded.paper, Paper::Sepia);
+    }
+
+    #[test]
+    fn show_notes_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            show_notes: false,
+            ..Settings::default()
+        };
+        file(&dir).save(&settings).unwrap();
+        assert_eq!(file(&dir).load().unwrap(), settings);
+    }
+
+    #[test]
+    fn a_file_without_show_notes_shows_them() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "version = 1\npaper = \"sepia\"\n");
+        assert!(file(&dir).load().unwrap().show_notes);
+        assert!(Settings::default().show_notes);
+    }
+
+    #[test]
+    fn a_wrong_typed_show_notes_is_on_and_noted() {
+        let mut mended = Vec::new();
+        let settings = read("version = 1\nshow_notes = \"x\"\n", &mut mended).unwrap();
+        assert!(settings.show_notes);
+        assert!(
+            mended.iter().any(|note| note.contains("show_notes")),
+            "{mended:?}"
+        );
     }
 
     #[test]
