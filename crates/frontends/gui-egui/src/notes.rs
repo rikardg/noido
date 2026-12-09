@@ -117,6 +117,9 @@ pub struct Cards {
     keys: Vec<(usize, u64)>,
     /// The key the next card is given; 0 is [`NEW`]'s.
     next_key: u64,
+    /// With every card shown: the notes whose cards were hidden one by
+    /// one, by a click on the icon, the card's × or Esc.
+    pub hidden: Vec<usize>,
 }
 
 /// What dragging a card does.
@@ -374,6 +377,7 @@ impl Cards {
         let shift = |i: usize| (i != index).then(|| if i > index { i - 1 } else { i });
         self.peek = self.peek.and_then(shift);
         self.open = self.open.iter().filter_map(|&i| shift(i)).collect();
+        self.hidden = self.hidden.iter().filter_map(|&i| shift(i)).collect();
         self.pressed = self.pressed.and_then(shift);
         self.focus = self
             .focus
@@ -406,6 +410,26 @@ impl Cards {
             ..Self::default()
         };
     }
+}
+
+/// How tall a card `width` wide is drawn for `text` when it fits its
+/// text: its frame, header and text, at least two rows, at most the
+/// default height. Measured as the window lays the card out.
+pub fn card_height(ctx: &egui::Context, text: &str, width: f32) -> f32 {
+    // Resolved before the fonts are borrowed: nested locks deadlock.
+    let style = ctx.global_style();
+    let spacing = &style.spacing;
+    let frame = spacing.menu_margin.sum() + Vec2::splat(4.0);
+    let header = spacing.interact_size.y.max(18.0) + spacing.item_spacing.y;
+    let font = egui::TextStyle::Body.resolve(&style);
+    // The text field's own margin, and a little slack.
+    let wrap = (width - frame.x - 8.0).max(1.0);
+    let (body, row) = ctx.fonts_mut(|f| {
+        let galley = f.layout(text.to_owned(), font.clone(), Color32::WHITE, wrap);
+        (galley.size().y, f.row_height(&font))
+    });
+    let text = body.max(2.0 * row) + 8.0;
+    (frame.y + header + text).clamp(CARD_MIN.y, CARD_SIZE.y)
 }
 
 /// Where a card of `size` goes for an icon at `icon`: hanging below it,
