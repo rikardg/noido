@@ -24556,11 +24556,17 @@ pub(crate) mod tests {
         );
         assert!(card_of(&h, index).unwrap().offset.is_some());
         assert!(line_from(&h, icon.center()), "no line to the icon");
+        // Where a card sits is no undo step: undo takes the note's writing,
+        // and redo brings the card back where it was moved to.
+        let offset = card_of(&h, index).unwrap().offset;
         let at = away(&h);
         hover(&mut h, at);
         h.press(egui::Key::Z, Modifiers::COMMAND);
         h.frames(1, vec![]);
-        assert_eq!(card_of(&h, index).unwrap().offset, None);
+        assert_eq!(card_of(&h, index), None, "undo took the move");
+        h.press(egui::Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+        h.frames(1, vec![]);
+        assert_eq!(card_of(&h, index).unwrap().offset, offset);
     }
 
     #[test]
@@ -25045,11 +25051,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_moved_card_stays_where_it_was_put_and_undo_puts_it_back() {
-        let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    fn a_moved_card_on_the_page_stays_where_it_was_put() {
+        let mut h = three_notes(vec2(700.0, 1000.0), egui::Key::W);
         showing(&mut h);
         let laid = controls_of(&h, 1).card;
-        let by = vec2(-500.0, 300.0);
+        let by = vec2(40.0, 300.0);
         let at = header_of(&h, 1);
         h.drag(at, by);
         h.frames(2, vec![]);
@@ -25060,12 +25066,12 @@ pub(crate) mod tests {
             "{laid:?} to {moved:?}"
         );
         assert!(none_overlap(&cards_drawn(&h)), "{:?}", cards_drawn(&h));
+        // Undo leaves it: where a card sits is no undo step.
         let at = away(&h);
         hover(&mut h, at);
         h.press(egui::Key::Z, Modifiers::COMMAND);
         h.frames(3, vec![]);
-        assert_eq!(card_of(&h, 1).unwrap().offset, None);
-        assert_eq!(controls_of(&h, 1).card, laid, "not back in its place");
+        assert_eq!(controls_of(&h, 1).card.min, moved.min, "undo moved it");
     }
 
     #[test]
