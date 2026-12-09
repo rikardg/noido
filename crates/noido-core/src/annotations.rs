@@ -313,22 +313,23 @@ impl Annotations {
     }
 
     /// Sets where `index`'s card was left: its size and its offset from
-    /// the icon; `false` without a note, or with no change.
+    /// the icon; `false` without a note, or with no change. Not an undo
+    /// step: where a card sits is the reader's arrangement, not an edit.
     pub fn set_card(
         &mut self,
         index: usize,
         size: Option<[f32; 2]>,
         offset: Option<[f32; 2]>,
     ) -> bool {
-        let Some(note) = self.get(index).and_then(|a| a.note.as_ref()) else {
+        let Some(note) = self.items.get_mut(index).and_then(|a| a.note.as_mut()) else {
             return false;
         };
-        let note = Note {
-            size,
-            offset,
-            ..note.clone()
-        };
-        self.set_note(index, Some(note))
+        if note.size == size && note.offset == offset {
+            return false;
+        }
+        note.size = size;
+        note.offset = offset;
+        true
     }
 
     /// Resizes highlight `index` to the range between `a` and `b`, in
@@ -371,7 +372,9 @@ impl Annotations {
         let Some(previous) = self.undo.pop() else {
             return false;
         };
-        self.redo.push(std::mem::replace(&mut self.items, previous));
+        let now = std::mem::replace(&mut self.items, previous);
+        keep_cards(&now, &mut self.items);
+        self.redo.push(now);
         true
     }
 
@@ -381,7 +384,9 @@ impl Annotations {
         let Some(next) = self.redo.pop() else {
             return false;
         };
-        self.undo.push(std::mem::replace(&mut self.items, next));
+        let now = std::mem::replace(&mut self.items, next);
+        keep_cards(&now, &mut self.items);
+        self.undo.push(now);
         true
     }
 
@@ -423,6 +428,35 @@ impl Annotations {
         }
         self.undo.push(items);
         self.redo.clear();
+    }
+}
+
+/// Gives each note in `into` the card size and place of the note on the
+/// same target in `from`: undo and redo step through edits, and leave the
+/// cards where the reader put them. A highlight resized between the two
+/// has a new target: then the one in its place, when the lists are as
+/// long and it carries the same note.
+fn keep_cards(from: &[Annotation], into: &mut [Annotation]) {
+    let as_long = from.len() == into.len();
+    for (index, item) in into.iter_mut().enumerate() {
+        let Some(note) = item.note.as_mut() else {
+            continue;
+        };
+        let in_place = || {
+            from.get(index)
+                .filter(|_| as_long)
+                .and_then(|a| a.note.as_ref())
+                .filter(|n| n.text == note.text)
+        };
+        let same = from
+            .iter()
+            .find(|a| a.target == item.target)
+            .and_then(|a| a.note.as_ref())
+            .or_else(in_place);
+        if let Some(same) = same {
+            note.size = same.size;
+            note.offset = same.offset;
+        }
     }
 }
 
@@ -782,13 +816,6 @@ mod tests {
         list.set_colour(0, HighlightColour::Green);
         assert!(list.set_note_text(0, "x"));
         assert!(!list.set_note_text(0, "x"), "the same text is no change");
-        assert!(list.set_card(0, Some([300.0, 120.0]), None));
-        assert_eq!(
-            list.items()[0].note.as_ref().unwrap().size,
-            Some([300.0, 120.0])
-        );
-        assert!(list.undo());
-        assert_eq!(list.items()[0].note.as_ref().unwrap().size, None);
         assert!(list.undo());
         assert_eq!(list.items()[0].note, None);
         assert!(list.undo());
@@ -796,6 +823,56 @@ mod tests {
         assert!(list.undo());
         assert!(list.items().is_empty());
         assert!(!list.undo());
+    }
+
+    #[test]
+    fn a_cards_place_and_size_are_no_undo_step() {
+        let mut list = Annotations::default();
+        list.add(highlight((0, 0), (0, 7), HighlightColour::Yellow));
+        list.set_note_text(0, "x");
+        list.set_note_text(0, "y");
+        assert!(list.set_card(0, Some([300.0, 120.0]), Some([10.0, 20.0])));
+        let card = |list: &Annotations| {
+            let note = list.items()[0].note.clone().unwrap();
+            (note.text, note.size, note.offset)
+        };
+        assert!(list.undo(), "the text's edit");
+        assert_eq!(
+            card(&list),
+            ("x".into(), Some([300.0, 120.0]), Some([10.0, 20.0])),
+            "the card moved back with the text"
+        );
+        assert!(list.redo());
+        assert_eq!(
+            card(&list),
+            ("y".into(), Some([300.0, 120.0]), Some([10.0, 20.0]))
+        );
+    }
+
+    #[test]
+    fn undoing_a_highlights_resize_keeps_its_card_where_it_was_moved() {
+        let mut list = Annotations::from_items(vec![Annotation {
+            note: Some(Note::new("x")),
+            ..highlight((0, 0), (0, 7), HighlightColour::Yellow)
+        }]);
+        assert!(list.set_range(0, at(0, 0), at(0, 9), &fixed()));
+        assert!(list.set_card(0, None, Some([10.0, 20.0])));
+        assert!(list.undo());
+        let note = list.items()[0].note.clone().unwrap();
+        assert_eq!(note.offset, Some([10.0, 20.0]), "the card moved back");
+        assert!(list.redo());
+        let note = list.items()[0].note.clone().unwrap();
+        assert_eq!(note.offset, Some([10.0, 20.0]));
+    }
+
+    #[test]
+    fn moving_a_card_alone_leaves_nothing_to_undo() {
+        let mut list = Annotations::from_items(vec![Annotation {
+            note: Some(Note::new("x")),
+            ..highlight((0, 0), (0, 7), HighlightColour::Yellow)
+        }]);
+        assert!(list.set_card(0, None, Some([10.0, 20.0])));
+        assert!(!list.undo(), "a move was an undo step");
     }
 
     #[test]
