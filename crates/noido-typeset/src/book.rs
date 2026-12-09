@@ -16,11 +16,14 @@ use crate::folio;
 use crate::fonts::FaceId;
 use crate::house::{LEADING, LEFT, LINES, MEASURE, PAPER, TOP};
 use crate::images::{ImageId, Images, fit, natural};
-use crate::lines::{SetGlyph, SetLine, Shaper};
+use crate::lines::{SetGlyph, SetLine, Shaper, shift};
 use crate::links::{Marks, epub_marks, marks};
 use crate::pages::{Flow, Placed, paginate};
 use crate::paragraphs::{Notes, Para, Role, front_matter, no_images, paragraphs};
 use crate::runs::runs;
+use crate::tables::{
+    self, Fit, Placement, SetTable, book_size, placement, set_table, spacing, wants,
+};
 
 /// Where a glyph's box reaches above and below its baseline, in ems: the
 /// PDF engine's.
@@ -221,6 +224,43 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
     let mut map_pages: Vec<Vec<(usize, Run)>> = Vec::new();
     let mut ink: Vec<PageInk> = Vec::new();
     let mut out = Vec::with_capacity(parts.len());
+    // Every part's paragraphs first: the book's tables share one size.
+    let mut prepared: Vec<Option<(Vec<Para>, Notes, bool)>> = Vec::with_capacity(parts.len());
+    for content in parts {
+        prepared.push(match content {
+            Content::Blocks(tree, Some(path)) => {
+                let (paras, notes) = paragraphs(
+                    tree,
+                    &mut |src, width, height| {
+                        let src = src.split('#').next().unwrap_or_default();
+                        let (id, px) = images.size(&noido_epub::resolve(path, src))?;
+                        Some((id, natural(px, width, height)?))
+                    },
+                    &mut shaper,
+                );
+                Some((paras, notes, false))
+            }
+            Content::Blocks(tree, None) => {
+                let (paras, notes) = paragraphs(tree, &mut no_images, &mut shaper);
+                Some((paras, notes, false))
+            }
+            Content::Drawn(paras) => Some((paras.clone(), Notes(HashMap::new()), true)),
+            Content::Cover(..) => None,
+        });
+    }
+    let mut fits: Vec<Fit> = Vec::new();
+    for (paras, notes, _) in prepared.iter().flatten() {
+        for para in paras.iter().filter(|p| matches!(p.role, Role::Table(_))) {
+            let want = wants(&mut shaper, para, notes, lang);
+            fits.push(tables::fit(
+                &want,
+                MEASURE - para.inset,
+                LINES as f32 * LEADING,
+            ));
+        }
+    }
+    let tables_size = book_size(&fits);
+    let mut fits = fits.into_iter();
     for (number, content) in parts.iter().enumerate() {
         if let Content::Cover(id, (width, height)) = content {
             // One page, the image centred on the paper, by the same
@@ -275,29 +315,25 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
             });
             continue;
         }
-        let (mut paras, notes, drawn) = match content {
-            Content::Blocks(tree, Some(path)) => {
-                let (paras, notes) = paragraphs(
-                    tree,
-                    &mut |src, width, height| {
-                        let src = src.split('#').next().unwrap_or_default();
-                        let (id, px) = images.size(&noido_epub::resolve(path, src))?;
-                        Some((id, natural(px, width, height)?))
-                    },
-                    &mut shaper,
-                );
-                (paras, notes, false)
-            }
-            Content::Blocks(tree, None) => {
-                let (paras, notes) = paragraphs(tree, &mut no_images, &mut shaper);
-                (paras, notes, false)
-            }
-            Content::Drawn(paras) => (paras.clone(), Notes(HashMap::new()), true),
-            Content::Cover(..) => unreachable!("a cover is set above"),
-        };
-        let mut set: Vec<Vec<SetLine>> = paras
+        let (mut paras, notes, drawn) = prepared[number]
+            .take()
+            .expect("every part but a cover is prepared");
+        let tables: Vec<Option<OnPage>> = paras
             .iter()
             .map(|para| {
+                matches!(para.role, Role::Table(_)).then(|| {
+                    let place = placement(fits.next().unwrap_or_default(), tables_size);
+                    laid_out(&mut shaper, para, &notes, lang, place)
+                })
+            })
+            .collect();
+        let mut set: Vec<Vec<SetLine>> = paras
+            .iter()
+            .zip(&tables)
+            .map(|(para, table)| {
+                if let Some(t) = table {
+                    return t.table.lines.clone();
+                }
                 let mut lines = shaper.set(para, &notes, lang);
                 if lines.is_empty() {
                     // A blank line, so the paragraph (a rule) keeps its place.
@@ -310,6 +346,17 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
             })
             .collect();
         let ties = ties(&paras, &set);
+        // A table's caption: as wide as the table (half the width it was
+        // set in at least), centred on it.
+        for (c, tie) in ties.iter().enumerate() {
+            let Some(t) = tie.owner.and_then(|o| tables[o].as_ref()) else {
+                continue;
+            };
+            let (left, avail) = t.room;
+            let width = t.table.width.max(avail / 2.0).min(avail);
+            let x = (t.table.x + (t.table.width - width) / 2.0).clamp(left, left + avail - width);
+            set[c] = shaper.set_within(&paras[c], &notes, lang, x, width);
+        }
         for (i, tie) in ties.iter().enumerate() {
             let Some(lines) = tie.captioned else { continue };
             let headings = headings_before(&paras, &set, &ties, i);
@@ -325,11 +372,24 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
             }
         }
         let flows: Vec<Flow> = (0..paras.len())
-            .map(|i| flow(&paras[i], &set[i], ties[i]))
+            .map(|i| {
+                let mut f = flow(&paras[i], &set[i], ties[i], tables[i].as_ref());
+                // A caption goes where its table goes.
+                f.turned |= ties[i]
+                    .owner
+                    .and_then(|o| tables[o].as_ref())
+                    .is_some_and(|t| t.turned);
+                f
+            })
             .collect();
-        let (mut placed, count) = paginate(&flows, TOP, LINES as f32 * LEADING, MEASURE);
+        let (units, count) = paginate(&flows, TOP, LINES as f32 * LEADING, MEASURE);
+        let mut rules: Vec<(usize, f32, f32, f32, f32)> = Vec::new();
+        let mut placed = expand(&units, &tables, &mut rules);
 
         let mut pages: Vec<Page> = (0..count).map(|_| Page::default()).collect();
+        for &(page, x0, x1, y, thick) in &rules {
+            pages[page].ink.add_rule(x0, x1, y, thick);
+        }
         for at in &placed {
             let line = &set[at.flow][at.line];
             let text = &paras[at.flow].text;
@@ -340,8 +400,8 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
             for g in &line.glyphs {
                 page.sources.push(if g.text.is_empty() {
                     Vec::new()
-                } else if drawn {
-                    // Drawn text has no source.
+                } else if drawn || at.repeat {
+                    // Drawn text has no source, nor has a repeated header.
                     vec![None; g.text.nfc().count()]
                 } else {
                     glyph_chars(text, g)
@@ -351,7 +411,9 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
                 // in a line has no place of its own, as its stand-in had not.
                 let figure = matches!(paras[at.flow].role, Role::Figure { .. });
                 page.points.push(match (&g.image, &g.drawn) {
-                    (Some(_), Some(range)) if !drawn && figure => Some(text.source_of(range.start)),
+                    (Some(_), Some(range)) if !drawn && !at.repeat && figure => {
+                        Some(text.source_of(range.start))
+                    }
                     _ => None,
                 });
             }
@@ -386,6 +448,8 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
             glyph_pages.push(page.glyphs);
             ink.push(page.ink);
         }
+        // Links and marks are of the text: a repeated header has none.
+        placed.retain(|at| !at.repeat);
         for at in &mut placed {
             at.page += first_page;
         }
@@ -401,6 +465,94 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
         ink,
         parts: out,
     }
+}
+
+/// A table laid out for its page: upright in the measure (less its
+/// inset) or turned on a page of its own.
+#[derive(Clone)]
+struct OnPage {
+    table: SetTable,
+    turned: bool,
+    /// The left and width of the room it was set in: its x is from the
+    /// measure's left (upright) or the turned frame's.
+    room: (f32, f32),
+}
+
+fn laid_out(
+    shaper: &mut Shaper,
+    para: &Para,
+    notes: &Notes,
+    lang: Lang,
+    place: Placement,
+) -> OnPage {
+    let turned = !matches!(place, Placement::Upright(_));
+    let (left, avail, frame) = if turned {
+        (0.0, LINES as f32 * LEADING, MEASURE)
+    } else {
+        (para.inset, MEASURE - para.inset, LINES as f32 * LEADING)
+    };
+    let mut table = set_table(shaper, para, notes, lang, place, avail, frame);
+    // A row as tall as a page, under a repeated header, would not fit.
+    let head = if table.head {
+        table.units[0].height
+    } else {
+        0.0
+    };
+    if table.units.iter().skip(1).any(|u| u.height > frame - head) {
+        table = set_table(shaper, para, notes, lang, place, avail, frame - head);
+    }
+    if left > 0.0 {
+        for line in &mut table.lines {
+            shift(line, left);
+        }
+        table.x += left;
+    }
+    OnPage {
+        table,
+        turned,
+        room: (left, avail),
+    }
+}
+
+/// The lines of the units `paginate` placed: a table's unit becomes its
+/// lines and its rules (`rules`: page, x0, x1, y, thickness); a table
+/// broken at a page's foot gets a light rule under its last unit there.
+fn expand(
+    units: &[Placed],
+    tables: &[Option<OnPage>],
+    rules: &mut Vec<(usize, f32, f32, f32, f32)>,
+) -> Vec<Placed> {
+    let mut out = Vec::with_capacity(units.len());
+    for (n, at) in units.iter().enumerate() {
+        let Some(t) = &tables[at.flow] else {
+            out.push(Placed { ..*at });
+            continue;
+        };
+        let table = &t.table;
+        let unit = &table.units[at.line];
+        let (x0, x1) = (table.x, table.x + table.width);
+        for &(line, dy) in &unit.lines {
+            out.push(Placed {
+                line,
+                y: at.y + dy,
+                ..*at
+            });
+        }
+        for &(dy, thick) in &unit.rules {
+            rules.push((at.page, x0, x1, at.y + dy, thick));
+        }
+        let broken = !at.repeat
+            && units[n + 1..]
+                .iter()
+                .find(|p| p.flow == at.flow && !p.repeat)
+                .is_some_and(|p| p.page > at.page);
+        if broken {
+            let s = spacing(table.size);
+            let y = at.y + unit.height + s.before_bottom - s.pad;
+            rules.push((at.page, x0, x1, y, s.mid_rule));
+        }
+    }
+    out
 }
 
 /// The runs of a page, read off the characters `PageText` makes of its
@@ -506,6 +658,8 @@ struct Tie {
     keep: bool,
     /// A figure's caption lines, before and after it.
     captioned: Option<usize>,
+    /// A caption's figure or table.
+    owner: Option<usize>,
 }
 
 /// Ties each figure to its caption: a run of captions directly after it,
@@ -515,7 +669,7 @@ fn ties(paras: &[Para], set: &[Vec<SetLine>]) -> Vec<Tie> {
     let n = paras.len();
     let mut ties = vec![Tie::default(); n];
     let is = |i: usize, f: fn(&Role) -> bool| i < n && f(&paras[i].role);
-    let figure = |r: &Role| matches!(r, Role::Figure { .. });
+    let figure = |r: &Role| matches!(r, Role::Figure { .. } | Role::Table(_));
     let caption = |r: &Role| matches!(r, Role::Caption);
     let mut i = 0;
     while i < n {
@@ -544,6 +698,7 @@ fn ties(paras: &[Para], set: &[Vec<SetLine>]) -> Vec<Tie> {
         for tie in &mut ties[start..i] {
             tie.whole = true;
             tie.keep = true;
+            tie.owner = Some(owner);
         }
         if after {
             ties[owner].keep = true;
@@ -569,7 +724,7 @@ fn headings_before(paras: &[Para], set: &[Vec<SetLine>], ties: &[Tie], i: usize)
         .unwrap_or(j);
     (first..j)
         .map(|k| {
-            let f = flow(&paras[k], &set[k], ties[k]);
+            let f = flow(&paras[k], &set[k], ties[k], None);
             let before = if k == first { 0.0 } else { f.before };
             before + f.lines.iter().sum::<f32>() + f.after
         })
@@ -579,10 +734,27 @@ fn headings_before(paras: &[Para], set: &[Vec<SetLine>], ties: &[Tie], i: usize)
 /// How a paragraph's lines flow: body and code lines are one leading
 /// each; a heading's are its own, with room around it. `tie` keeps a
 /// figure and its caption together.
-fn flow(para: &Para, lines: &[SetLine], tie: Tie) -> Flow {
+fn flow(para: &Para, lines: &[SetLine], tie: Tie, table: Option<&OnPage>) -> Flow {
     match para.role {
-        // A table, until it is set as one: its cells' text, run on.
-        Role::Body { .. } | Role::Code | Role::Caption | Role::Table(_) => Flow {
+        Role::Table(_) => {
+            let t = table.expect("a table is laid out before it flows");
+            let units = if t.table.lines.is_empty() {
+                Vec::new() // no cells: nothing to draw
+            } else {
+                t.table.units.iter().map(|u| u.height).collect()
+            };
+            Flow {
+                before: LEADING / 2.0,
+                head: t.table.head.then(|| t.table.units[0].height),
+                // The top rule or header and two rows: never one row
+                // alone at a page's foot.
+                min_start: 3,
+                grid_after: true,
+                turned: t.turned,
+                ..Flow::plain(units, true, tie.keep, para.new_page)
+            }
+        }
+        Role::Body { .. } | Role::Code | Role::Caption => Flow {
             lines: vec![LEADING; lines.len()],
             before: 0.0,
             after: 0.0,
@@ -772,6 +944,86 @@ mod tests {
             invisible: false,
             run: 0,
         }
+    }
+
+    #[test]
+    fn one_size_for_all_tables_in_a_book() {
+        // Five wrapping columns need 9 pt to fit; the small table follows.
+        let cell = "alpha beta gamma delta epsilon zeta eta theta";
+        let wide = format!(
+            "| A | B | C | D | E |\n|---|---|---|---|---|\n| {cell} | {cell} | {cell} | {cell} | {cell} |\n"
+        );
+        let md = format!("{wide}\nText.\n\n| Q | Z |\n|---|---|\n| Q | Z |\n");
+        let book = typeset(&md);
+        let sizes: Vec<f32> = (0..book.page_count())
+            .flat_map(|p| book.glyphs(p))
+            .filter(|g| g.text == "Q" || g.text == "E")
+            .map(|g| g.size)
+            .collect();
+        assert!(sizes.len() >= 3, "{sizes:?}");
+        assert!(sizes.iter().all(|&s| (s - 9.0).abs() < 1e-3), "{sizes:?}");
+    }
+
+    #[test]
+    fn a_table_without_a_header_leaves_no_row_alone_at_a_page_foot() {
+        for fill in 20..34 {
+            let mut html = String::from(
+                "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>t</title></head><body>",
+            );
+            html.push_str(&"<p>Filler.</p>".repeat(fill));
+            html.push_str("<table>");
+            html.push_str(&"<tr><td>Zed</td><td>one</td></tr>".repeat(10));
+            html.push_str("</table></body></html>");
+            let x = noido_blocks::xhtml::parse(html.as_bytes()).unwrap();
+            let set = set_parts(
+                &[Content::Blocks(&x.tree, None)],
+                Lang::English,
+                &mut Images::none(),
+            );
+            let rows: Vec<usize> = set
+                .pages
+                .iter()
+                .map(|page| page.iter().filter(|g| g.text == "Z").count())
+                .collect();
+            assert!(
+                !rows.contains(&1),
+                "{fill} paragraphs: rows by page {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tied_caption_sits_over_its_table() {
+        let x = noido_blocks::xhtml::parse(
+            b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>t</title></head><body>\
+              <table><caption>Rivers</caption>\
+              <tr><th>River</th><th>Continent</th><th>Length</th></tr>\
+              <tr><td>Mississippi</td><td>North America</td><td>6275</td></tr>\
+              </table></body></html>",
+        )
+        .unwrap();
+        let set = set_parts(
+            &[Content::Blocks(&x.tree, None)],
+            Lang::English,
+            &mut Images::none(),
+        );
+        let glyphs = &set.pages[0];
+        let first = |text: &str| glyphs.iter().find(|g| g.text == text).unwrap();
+        let caption = first("R");
+        let river = glyphs.iter().filter(|g| g.text == "R").nth(1).unwrap();
+        assert!(caption.origin.y < river.origin.y);
+        let table_left = glyphs
+            .iter()
+            .filter(|g| g.origin.y > caption.origin.y + 1.0)
+            .map(|g| g.origin.x)
+            .fold(f32::MAX, f32::min);
+        assert!(
+            (caption.origin.x - table_left).abs() < 0.5,
+            "{} vs {table_left}",
+            caption.origin.x
+        );
+        // The table is narrower than the measure: centred, not at its left.
+        assert!(table_left > LEFT + 10.0, "{table_left}");
     }
 
     #[test]

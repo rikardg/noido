@@ -3,9 +3,6 @@
 //! Widths are measured at 11 pt (the body size) and scale with the size a
 //! table is set at.
 
-// Used from Task 7 of the tables plan on; until then only by tests.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::ops::Range;
 
 use hypher::Lang;

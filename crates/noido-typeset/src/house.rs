@@ -21,4 +21,4 @@ pub(crate) const CODE_SCALE: f32 = 0.85;
 pub(crate) const INDENT_EM: f32 = 1.0;
 /// Between a list item's hung marker and its text.
 pub(crate) const MARKER_GAP: f32 = 0.5 * BODY;
-pub(crate) const LAYOUT_KEY: &str = "b-format 11/14 images lists";
+pub(crate) const LAYOUT_KEY: &str = "b-format 11/14 images lists tables";
