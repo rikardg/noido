@@ -14,6 +14,7 @@ use crate::house::{BODY, CODE_SCALE, FOLIO, HEADING, INDENT_EM, LEADING, MARKER_
 use crate::images::{ImageId, fit};
 use crate::kp::{self, INFINITY, Item};
 use crate::paragraphs::{Notes, Para, Role};
+use crate::tables::{Want, spacing};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SetGlyph {
@@ -129,6 +130,64 @@ impl Shaper {
         lines
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // tables plan: used from Task 7
+    /// The lines of a table cell `width` wide, from its left.
+    pub(crate) fn set_cell(
+        &mut self,
+        para: &Para,
+        notes: &Notes,
+        lang: hypher::Lang,
+        width: f32,
+    ) -> Vec<SetLine> {
+        self.set_width(para, notes, lang, width)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // tables plan: used from Task 7
+    /// The lines of a paragraph `width` wide, moved `x` to the right: a
+    /// caption over a table.
+    pub(crate) fn set_within(
+        &mut self,
+        para: &Para,
+        notes: &Notes,
+        lang: hypher::Lang,
+        x: f32,
+        width: f32,
+    ) -> Vec<SetLine> {
+        let mut lines = self.set_width(para, notes, lang, width);
+        for line in &mut lines {
+            shift(line, x);
+        }
+        lines
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // tables plan: used from Task 7
+    /// How wide a cell would be: its widest word (no hyphenation), its
+    /// widest line unwrapped, and whether it has a space to break at.
+    pub(crate) fn want(&mut self, para: &Para, notes: &Notes, _lang: hypher::Lang) -> Want {
+        let shape = Shape::new(para, notes);
+        let layout = self.shape(&shape, para, Face::of(&para.role));
+        let atoms = atoms_of(&layout, &shape.text);
+        let (mut min, mut max, mut wraps) = (0.0f32, 0.0f32, false);
+        for segment in segments(&atoms) {
+            let atoms = &atoms[segment];
+            let end = atoms
+                .iter()
+                .rposition(|a| a.kind != Kind::Space)
+                .map_or(0, |i| i + 1);
+            let start = atoms[..end]
+                .iter()
+                .position(|a| a.kind != Kind::Space)
+                .unwrap_or(end);
+            let atoms = &atoms[start..end];
+            max = max.max(atoms.iter().map(|a| a.advance).sum());
+            for word in atoms.split(|a| a.kind == Kind::Space) {
+                min = min.max(word.iter().map(|a| a.advance).sum());
+            }
+            wraps |= atoms.iter().any(|a| a.kind == Kind::Space);
+        }
+        Want { min, max, wraps }
+    }
+
     /// The width of a list marker set as body text.
     pub(crate) fn marker_width(&mut self, marker: &str) -> f32 {
         self.marker_line(marker, hypher::Lang::English)
@@ -181,18 +240,14 @@ impl Shaper {
         {
             return vec![figure_line(para, image, fig_width, fig_height, width)];
         }
-        let (family, size, bold) = match para.role {
-            Role::Body { .. } | Role::Caption | Role::Figure { .. } => (Family::Body, BODY, false),
-            Role::Heading(level) => {
-                let level = usize::from(level.clamp(1, 6)) - 1;
-                (Family::Heading, HEADING[level], true)
-            }
-            Role::Code => (Family::Code, BODY * CODE_SCALE, false),
-            Role::Folio => (Family::Body, FOLIO, false),
-        };
+        let face = Face::of(&para.role);
+        let size = face.size;
         let shape = Shape::new(para, notes);
-        let layout = self.shape(&shape, para, family, size, bold);
-        let metrics = Metrics::of(&layout, size);
+        let layout = self.shape(&shape, para, face);
+        let metrics = match para.role {
+            Role::Cell { size, .. } => Metrics::in_box(&layout, size, spacing(size).leading),
+            _ => Metrics::of(&layout, size),
+        };
         let mut atoms = atoms_of(&layout, &shape.text);
         // An image in the line: one glyph at the text's height at most.
         for inline in &shape.inline {
@@ -243,6 +298,7 @@ impl Shaper {
                 Role::Heading(_) => ctx.set_text(atoms, false, true, &mut lines),
                 Role::Body { indent } => ctx.set_text(atoms, indent && n == 0, false, &mut lines),
                 Role::Caption => ctx.set_text(atoms, false, false, &mut lines),
+                Role::Cell { .. } => ctx.set_cell(atoms, &mut lines),
                 Role::Folio => ctx.set_text(atoms, false, false, &mut lines),
                 Role::Figure { .. } => {} // set above
             }
@@ -255,14 +311,13 @@ impl Shaper {
         lines
     }
 
-    fn shape(
-        &mut self,
-        shape: &Shape,
-        para: &Para,
-        family: Family,
-        size: f32,
-        bold: bool,
-    ) -> parley::Layout<()> {
+    fn shape(&mut self, shape: &Shape, para: &Para, face: Face) -> parley::Layout<()> {
+        let Face {
+            family,
+            size,
+            bold,
+            italic,
+        } = face;
         let text = shape.text.as_str();
         let mut b = self
             .layout_cx
@@ -271,6 +326,9 @@ impl Shaper {
         b.push_default(StyleProperty::FontSize(size));
         if bold {
             b.push_default(StyleProperty::FontWeight(FontWeight::BOLD));
+        }
+        if italic {
+            b.push_default(StyleProperty::FontStyle(FontStyle::Italic));
         }
         for styled in &para.text.styles {
             let range = shape.pos(styled.drawn.start)..shape.pos(styled.drawn.end);
@@ -607,6 +665,38 @@ fn segments(atoms: &[Atom]) -> Vec<Range<usize>> {
     out
 }
 
+/// The face and size a paragraph is set in.
+#[derive(Clone, Copy)]
+struct Face {
+    family: Family,
+    size: f32,
+    bold: bool,
+    italic: bool,
+}
+
+impl Face {
+    fn of(role: &Role) -> Face {
+        let face = |family, size, bold, italic| Face {
+            family,
+            size,
+            bold,
+            italic,
+        };
+        match *role {
+            Role::Body { .. } | Role::Caption | Role::Figure { .. } => {
+                face(Family::Body, BODY, false, false)
+            }
+            Role::Heading(level) => {
+                let level = usize::from(level.clamp(1, 6)) - 1;
+                face(Family::Heading, HEADING[level], true, false)
+            }
+            Role::Code => face(Family::Code, BODY * CODE_SCALE, false, false),
+            Role::Folio => face(Family::Body, FOLIO, false, false),
+            Role::Cell { header, size } => face(Family::Body, size, false, header),
+        }
+    }
+}
+
 struct Metrics {
     height: f32,
     ascent: f32,
@@ -624,6 +714,20 @@ impl Metrics {
             (ascent, descent) = (size * 0.8, size * 0.2);
         }
         let height = LEADING * (size / LEADING).ceil().max(1.0);
+        Metrics::centred(height, ascent, descent)
+    }
+
+    /// The text centred in a line box `height` tall.
+    fn in_box(layout: &parley::Layout<()>, size: f32, height: f32) -> Self {
+        let Metrics { ascent, .. } = Metrics::of(layout, size);
+        let box_of = LEADING * (size / LEADING).ceil().max(1.0);
+        Metrics {
+            height,
+            ascent: ascent - (box_of - height) / 2.0,
+        }
+    }
+
+    fn centred(height: f32, ascent: f32, descent: f32) -> Self {
         Metrics {
             height,
             ascent: (height - (ascent + descent)) / 2.0 + ascent,
@@ -825,12 +929,13 @@ impl Ctx<'_> {
     }
 
     /// How far an atom hangs past a line's start and its end. A prefix
-    /// (a note's number), an image and a page number (centred, with no
-    /// margin to hang into) don't hang.
+    /// (a note's number), an image, a page number (centred, with no
+    /// margin to hang into) and a table cell (its column's edge is no
+    /// margin) don't hang.
     fn hang_of(&self, atom: &Atom) -> (f32, f32) {
         if atom.image.is_some()
             || atom.range.start < self.shape.prefix
-            || self.para.role == Role::Folio
+            || matches!(self.para.role, Role::Folio | Role::Cell { .. })
         {
             return (0.0, 0.0);
         }
@@ -869,12 +974,29 @@ impl Ctx<'_> {
         }
     }
 
-    /// Justified (or ragged) Knuth–Plass lines of one run of atoms.
+    /// Justified (or ragged) Knuth–Plass lines of one run of atoms;
+    /// ragged text is not hyphenated.
     fn set_text(&self, atoms: &[Atom], indent: bool, ragged: bool, lines: &mut Vec<SetLine>) {
-        let soft = if ragged {
-            HashSet::new()
-        } else {
+        self.set_lines(atoms, indent, ragged, !ragged, lines);
+    }
+
+    /// A table cell: ragged and hyphenated.
+    fn set_cell(&self, atoms: &[Atom], lines: &mut Vec<SetLine>) {
+        self.set_lines(atoms, false, true, true, lines);
+    }
+
+    fn set_lines(
+        &self,
+        atoms: &[Atom],
+        indent: bool,
+        ragged: bool,
+        hyphenate: bool,
+        lines: &mut Vec<SetLine>,
+    ) {
+        let soft = if hyphenate {
             self.soft_points()
+        } else {
+            HashSet::new()
         };
         let text = &self.shape.text;
         // Trailing spaces hang: they are set, with no width, after the
@@ -1824,6 +1946,114 @@ mod tests {
             figure.x + figure.advance / 2.0,
             inset + (MEASURE - inset) / 2.0
         ));
+    }
+
+    fn cell(text: &str, header: bool, size: f32) -> Para {
+        let mut t = Text::default();
+        t.push(text, 0..text.chars().count());
+        Para {
+            role: Role::Cell { header, size },
+            text: t,
+            prefix: None,
+            markers: Vec::new(),
+            inset: 0.0,
+            new_page: false,
+            note: None,
+            images: Vec::new(),
+        }
+    }
+
+    fn set_cell(para: &Para, width: f32) -> Vec<SetLine> {
+        Shaper::new().set_cell(para, &Notes(HashMap::new()), Lang::English, width)
+    }
+
+    const WORDS: &str = "Internationalization representation extraordinarily \
+        documentation typographers wonderfully";
+
+    #[test]
+    fn a_cell_is_ragged_and_hyphenated() {
+        let para = cell(WORDS, false, 11.0);
+        let natural = set_cell(&para, 10_000.0);
+        let space = natural[0]
+            .glyphs
+            .iter()
+            .find(|g| g.text == " ")
+            .unwrap()
+            .advance;
+        let lines = set_cell(&para, 60.0);
+        assert!(lines.len() > 2, "{lines:#?}");
+        for line in &lines {
+            assert!(end_of(line) <= 60.0 + 1e-3, "{}", text_of(line));
+            for g in line.glyphs.iter().filter(|g| g.text == " ") {
+                assert!(g.advance <= space + 1e-3, "stretched: {}", text_of(line));
+            }
+        }
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.glyphs.last().is_some_and(|g| g.text == "\u{ad}")),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn a_header_cell_is_italic() {
+        let italic = |header| {
+            let g = &set_cell(&cell("Length", header, 11.0), 100.0)[0].glyphs[0];
+            noido_fonts::faces()[usize::from(g.face.0)].italic
+        };
+        assert!(italic(true));
+        assert!(!italic(false));
+    }
+
+    #[test]
+    fn a_cell_is_set_at_its_size() {
+        let lines = set_cell(&cell("Nile", false, 9.0), 100.0);
+        assert!((lines[0].glyphs[0].size - 9.0).abs() < 1e-3);
+        assert!((lines[0].height - 14.0 * 9.0 / 11.0).abs() < 1e-3);
+        assert!(lines[0].ascent < lines[0].height);
+    }
+
+    #[test]
+    fn a_cell_does_not_hang_into_its_column_gap() {
+        // Hanging is for a page's margins: in a column it would stand out
+        // of the column's edge.
+        for text in ["(3) wet", "\u{201c}Quoted\u{201d} words wrap here"] {
+            for line in set_cell(&cell(text, false, 11.0), 60.0) {
+                assert!(line.glyphs[0].x >= 0.0, "{text}: {}", line.glyphs[0].x);
+            }
+        }
+    }
+
+    #[test]
+    fn want_is_the_longest_word_and_the_whole_line() {
+        let notes = Notes(HashMap::new());
+        let width = |text: &str| end_of(&set_cell(&cell(text, false, 11.0), 10_000.0)[0]);
+        let w = Shaper::new().want(&cell("a bb ccc", false, 11.0), &notes, Lang::English);
+        assert!((w.min - width("ccc")).abs() < 1e-3, "{w:?}");
+        assert!((w.max - width("a bb ccc")).abs() < 1e-3, "{w:?}");
+        assert!(w.wraps);
+        let w = Shaper::new().want(&cell("6650", false, 11.0), &notes, Lang::English);
+        assert!((w.min - w.max).abs() < 1e-3 && !w.wraps, "{w:?}");
+    }
+
+    #[test]
+    fn set_within_shifts_and_narrows() {
+        let (paras, notes) = paragraphs(&parse(LONG), &mut no_images, &mut Shaper::new());
+        let lines = Shaper::new().set_within(&paras[0], &notes, Lang::English, 20.0, 100.0);
+        assert!(lines.len() > 5);
+        for line in &lines {
+            // Within, but for what its edge glyphs hang by.
+            let first = &line.glyphs[0];
+            assert!(first.x + start_hang(first) >= 20.0 - 1e-3);
+            assert!(line.glyphs.iter().skip(1).all(|g| g.x >= 20.0 - 1e-3));
+            let last = line.glyphs.iter().rfind(|g| g.text != " ").unwrap();
+            assert!(
+                last.x + last.advance - end_hang(last) <= 120.0 + 0.5,
+                "{}",
+                text_of(line)
+            );
+        }
     }
 
     #[test]

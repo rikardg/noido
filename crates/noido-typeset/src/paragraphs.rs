@@ -23,6 +23,13 @@ pub(crate) enum Role {
     /// Marked as a caption by the reader; set as a body paragraph, never
     /// indented. Kept with the figure next to it, if there is one.
     Caption,
+    #[cfg_attr(not(test), allow(dead_code))] // tables plan: used from Task 7
+    /// A table cell, set ragged and hyphenated at the table's `size`;
+    /// a header cell in italic.
+    Cell {
+        header: bool,
+        size: f32,
+    },
     /// The page's number at the foot of the page; set in the bottom
     /// margin, never paginated.
     Folio,
