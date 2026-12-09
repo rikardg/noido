@@ -99,6 +99,8 @@ pub enum Action {
     ToggleSelectTool,
     /// Place a note: the next click on a page puts it there.
     AddNote,
+    /// Shows every note's card, or hides them all.
+    ToggleNotes,
     /// Steps back through the highlights' changes.
     Undo,
     /// Steps forward through the undone highlight changes.
@@ -163,6 +165,7 @@ impl Keymap {
             (plain(Key::G), Action::ToggleGapless),
             (plain(Key::S), Action::ToggleSelectTool),
             (plain(Key::N), Action::AddNote),
+            (shift(plain(Key::N)), Action::ToggleNotes),
             (command(Key::Z), Action::Undo),
             (shift(command(Key::Z)), Action::Redo),
             (command(Key::Y), Action::Redo),
@@ -403,6 +406,20 @@ mod tests {
         );
         assert_eq!(keymap.action(press(Key::N, false), true), None);
         assert_eq!(shortcut_label(press(Key::N, false), Platform::Other), "N");
+    }
+
+    #[test]
+    fn shift_n_toggles_notes() {
+        let keymap = Keymap::native();
+        assert_eq!(
+            keymap.action(shifted(Key::N, false), false),
+            Some(Action::ToggleNotes)
+        );
+        assert_eq!(
+            keymap.action(press(Key::N, false), false),
+            Some(Action::AddNote)
+        );
+        assert_eq!(keymap.action(shifted(Key::N, false), true), None);
     }
 
     #[test]

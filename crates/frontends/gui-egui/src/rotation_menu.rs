@@ -17,6 +17,8 @@ pub struct State {
     pub odd_left: bool,
     pub gapless: bool,
     pub scale_to_fit: bool,
+    /// Every note's card is shown.
+    pub notes: bool,
     /// The select tool's state, for the page in the main view. The menus on
     /// a thumbnail or a pin card are about that card, not the tool: they
     /// pass `None` and leave the entry out.
@@ -36,6 +38,7 @@ impl State {
             Some(Check::OddLeft) => self.odd_left,
             Some(Check::Gapless) => self.gapless,
             Some(Check::ScaleToFit) => self.scale_to_fit,
+            Some(Check::Notes) => self.notes,
             Some(Check::SelectTool) => self.select_tool == Some(true),
             Some(Check::Sidebar | Check::Fullscreen) | None => false,
         }
