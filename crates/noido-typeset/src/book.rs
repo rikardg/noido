@@ -613,6 +613,7 @@ fn flow(para: &Para, lines: &[SetLine], tie: Tie) -> Flow {
         },
         // A page's number is painted into the margin, never paginated.
         Role::Folio => unreachable!("a folio is not part of a part"),
+        Role::Cell { .. } => unreachable!("a cell is set inside its table"),
     }
 }
 
