@@ -1887,12 +1887,30 @@ impl NoidoApp {
         let elsewhere = self
             .last_scroll
             .is_some_and(|last| pointer.is_some_and(|p| !last.inner.contains(p)));
-        let over_popup = pointer.is_some_and(|p| {
-            ctx.layer_id_at(p).is_some_and(|layer| {
-                matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip)
-            })
+        // A note's card whose text all shows passes the wheel to the pages
+        // under it; one whose text scrolls keeps it, as a popup does.
+        let through_card = pointer.is_some_and(|p| {
+            self.cards
+                .controls
+                .iter()
+                .any(|(_, c)| !c.scrolls && c.card.contains(p))
         });
+        let over_popup = !through_card
+            && pointer.is_some_and(|p| {
+                ctx.layer_id_at(p).is_some_and(|layer| {
+                    matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip)
+                })
+            });
         let over_pages = !elsewhere && !over_popup;
+        if over_pages && through_card && !self.view.wheel_flips() {
+            // egui scrolls only the area under the pointer, which here is
+            // the card: scroll the pages as egui would have.
+            let by = ctx.input(|i| i.smooth_scroll_delta);
+            if by != Vec2::ZERO {
+                let (x, y) = self.view.offset();
+                self.view.scrolled_to(x - by.x, y - by.y);
+            }
+        }
         if over_pages {
             let spread = self.view.current_spread();
             for step in wheel {
@@ -3536,6 +3554,7 @@ impl NoidoApp {
         let (mut delete, mut close) = (false, false);
         let mut parts = None;
         let mut field = None;
+        let mut scrolls = false;
         let shown = egui::Area::new(egui::Id::unique("note-card").with(key))
             .order(egui::Order::Foreground)
             .fixed_pos(at.min)
@@ -3604,7 +3623,7 @@ impl NoidoApp {
                         } else {
                             (size.y - extra.y - ui.min_rect().height()).max(40.0)
                         };
-                        egui::ScrollArea::vertical()
+                        let text_area = egui::ScrollArea::vertical()
                             .max_height(room)
                             .min_scrolled_height(room.min(64.0))
                             .auto_shrink([false, !exact])
@@ -3618,6 +3637,7 @@ impl NoidoApp {
                                 );
                                 field = Some(response);
                             });
+                        scrolls = text_area.content_size.y > text_area.inner_rect.height() + 0.5;
                         parts = Some((swatches, delete_rect, close_rect));
                     });
                 // A note not yet made has nowhere to keep a size.
@@ -3695,6 +3715,7 @@ impl NoidoApp {
                     close: close_rect,
                     swatches,
                     grip: grip_rect,
+                    scrolls,
                 },
             ));
         }
@@ -24897,6 +24918,48 @@ pub(crate) mod tests {
             add_spot(&mut h, 0, char, text);
         }
         h
+    }
+
+    /// One wheel step down, with the pointer at `at`.
+    fn wheel_at(h: &mut Harness, at: egui::Pos2) {
+        hover(h, at);
+        let step = wheel(
+            egui::MouseWheelUnit::Line,
+            -1.0,
+            egui::MouseWheelSource::Wheel,
+        );
+        h.frames(10, vec![step]);
+    }
+
+    #[test]
+    fn the_wheel_over_a_short_card_scrolls_the_document() {
+        let (mut h, _) = selecting();
+        h.size = vec2(700.0, 500.0);
+        h.press(egui::Key::W, Modifiers::NONE);
+        h.press(egui::Key::Home, Modifiers::NONE);
+        h.frames(2, vec![]);
+        let index = add_spot(&mut h, 0, 2, "short");
+        open_card(&mut h, index);
+        let before = h.app.view.offset().1;
+        let controls = controls_of(&h, index);
+        wheel_at(&mut h, controls.text.intersect(controls.card).center());
+        assert!(h.app.view.offset().1 > before, "the document stayed put");
+    }
+
+    #[test]
+    fn the_wheel_over_a_long_cards_text_scrolls_the_text() {
+        let (mut h, _) = selecting();
+        h.size = vec2(700.0, 500.0);
+        h.press(egui::Key::W, Modifiers::NONE);
+        h.press(egui::Key::Home, Modifiers::NONE);
+        h.frames(2, vec![]);
+        let long = (1..=30).map(|n| format!("line {n}")).collect::<Vec<_>>();
+        let index = add_spot(&mut h, 0, 2, &long.join("\n"));
+        open_card(&mut h, index);
+        let before = h.app.view.offset().1;
+        let controls = controls_of(&h, index);
+        wheel_at(&mut h, controls.text.intersect(controls.card).center());
+        assert_eq!(h.app.view.offset().1, before, "the document scrolled");
     }
 
     #[test]

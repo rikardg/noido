@@ -150,6 +150,9 @@ pub struct Controls {
     pub swatches: [Rect; 5],
     /// The corner that resizes the card.
     pub grip: Rect,
+    /// Whether the text is longer than the card shows, so the wheel over the
+    /// card scrolls it; otherwise the wheel scrolls the document.
+    pub scrolls: bool,
 }
 
 /// Text being written in a card: what the document gets when writing ends.
