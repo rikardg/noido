@@ -75,6 +75,18 @@ mod tests {
     }
 
     #[test]
+    fn a_number_does_not_hang_off_its_centre() {
+        // 1, 4 and 7 hang at a margin; a centred number has none.
+        for number in [1, 7, 147] {
+            let (set, _) = set(number);
+            let left = set.glyphs.first().unwrap().x;
+            let right = set.glyphs.last().unwrap().x + set.glyphs.last().unwrap().advance;
+            let centre = (left + right) / 2.0;
+            assert!((centre - MEASURE / 2.0).abs() < 1e-3, "{number}: {centre}");
+        }
+    }
+
+    #[test]
     fn the_number_is_set_in_the_body_face_at_folio_size() {
         let mut shaper = Shaper::new();
         let (number, _) = line(42, &mut shaper);
