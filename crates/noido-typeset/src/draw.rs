@@ -14,7 +14,7 @@ use tiny_skia::{
 
 use crate::book::{ASCENT, Book, DESCENT};
 use crate::fonts::{FaceId, fonts};
-use crate::house::LEFT;
+use crate::house::{LEFT, turn};
 use crate::images::ImageId;
 use crate::lines::{Decoration, SetGlyph, SetLine};
 
@@ -38,6 +38,8 @@ struct Ink {
     size: f32,
     x: f32,
     y: f32,
+    /// On a turned page: drawn running up the page.
+    turned: bool,
 }
 
 /// An underline or strike-through: from `x0` to `x1`, hung from the
@@ -50,12 +52,13 @@ struct Bar {
     em: f32,
 }
 
-/// A table's rule: from `x0` to `x1`, its top at `y`, `thick` points.
+/// A filled rectangle on the page, in points: a table's rule, or a
+/// decoration or frame on a turned page. At least a pixel each way.
 struct RuleInk {
-    x0: f32,
-    x1: f32,
+    x: f32,
     y: f32,
-    thick: f32,
+    width: f32,
+    height: f32,
 }
 
 /// An image's rectangle on the page, in points.
@@ -100,6 +103,7 @@ impl PageInk {
                 size: g.size,
                 x: LEFT + g.x,
                 y: baseline - g.rise,
+                turned: false,
             });
         }
         for &(kind, x0, x1) in &line.decorations {
@@ -126,11 +130,60 @@ impl PageInk {
     /// left), its top at `y`.
     pub(crate) fn add_rule(&mut self, x0: f32, x1: f32, y: f32, thick: f32) {
         self.rules.push(RuleInk {
-            x0: LEFT + x0,
-            x1: LEFT + x1,
+            x: LEFT + x0,
             y,
-            thick,
+            width: x1 - x0,
+            height: thick,
         });
+    }
+
+    /// A rule of a turned page's frame (as `add_rule` has it), turned.
+    pub(crate) fn add_rule_turned(&mut self, x0: f32, x1: f32, y: f32, thick: f32) {
+        let (x, top) = turn(LEFT + x1, y);
+        self.rules.push(RuleInk {
+            x,
+            y: top,
+            width: thick,
+            height: x1 - x0,
+        });
+    }
+
+    /// A line of a turned page's frame, its top at `top` in the frame:
+    /// its glyphs running up the page, its decorations turned with it, an
+    /// image as its frame.
+    pub(crate) fn add_line_turned(&mut self, line: &SetLine, top: f32) {
+        let baseline = top + line.ascent;
+        for g in &line.glyphs {
+            let y = baseline - g.rise;
+            if let Some((_, height)) = g.image {
+                for (x0, x1, y0, y1) in [
+                    (g.x, g.x + g.advance, y - height, y - height + HAIRLINE),
+                    (g.x, g.x + g.advance, y - HAIRLINE, y),
+                    (g.x, g.x + HAIRLINE, y - height, y),
+                    (g.x + g.advance - HAIRLINE, g.x + g.advance, y - height, y),
+                ] {
+                    self.add_rule_turned(x0, x1, y0, y1 - y0);
+                }
+                continue;
+            }
+            let (x, y) = turn(LEFT + g.x, y);
+            self.glyphs.push(Ink {
+                face: g.face,
+                id: g.id,
+                size: g.size,
+                x,
+                y,
+                turned: true,
+            });
+        }
+        for &(kind, x0, x1) in &line.decorations {
+            let em = line.glyphs.iter().map(|g| g.size).fold(0.0, f32::max);
+            let y = match kind {
+                Decoration::Underline => baseline + UNDERLINE * em,
+                Decoration::Strike => baseline - STRIKE * em,
+            };
+            self.add_rule_turned(x0, x1, y - HAIRLINE / 2.0, HAIRLINE);
+        }
     }
 
     /// Whether nothing painted on the page reaches between `top` and
@@ -151,7 +204,7 @@ impl PageInk {
                 // of it either side of its centre.
                 y - HAIRLINE < bottom && y + HAIRLINE > top
             })
-            && !self.rules.iter().any(|r| overlaps(r.y, r.y + r.thick))
+            && !self.rules.iter().any(|r| overlaps(r.y, r.y + r.height))
     }
 }
 
@@ -246,7 +299,12 @@ impl Book {
             let k = g.size * scale;
             // Placed on the page first and moved into the tile after, so
             // that a tile's coordinates are the page's, less whole pixels.
-            let on_page = Transform::from_row(k, 0.0, 0.0, k, g.x * scale, g.y * scale);
+            let on_page = if g.turned {
+                // Up the page: the glyph's x along -y, its y along x.
+                Transform::from_row(0.0, -k, k, 0.0, g.x * scale, g.y * scale)
+            } else {
+                Transform::from_row(k, 0.0, 0.0, k, g.x * scale, g.y * scale)
+            };
             let Some(placed) = Path::clone(&path)
                 .transform(on_page)
                 .and_then(|p| p.transform(Transform::from_translate(-dx, -dy)))
@@ -283,10 +341,10 @@ impl Book {
 
         for rule in &ink.rules {
             let line = Rect::from_xywh(
-                rule.x0 * scale - dx,
+                rule.x * scale - dx,
                 rule.y * scale - dy,
-                (rule.x1 - rule.x0) * scale,
-                (rule.thick * scale).max(1.0),
+                (rule.width * scale).max(1.0),
+                (rule.height * scale).max(1.0),
             );
             if let Some(line) = line {
                 pixmap.fill_rect(line, &paint, Transform::identity(), None);
@@ -440,6 +498,37 @@ mod tests {
         let groups =
             ruled.windows(2).filter(|p| p[1] > p[0] + 1).count() + usize::from(!ruled.is_empty());
         assert_eq!(groups, 3, "{ruled:?}");
+    }
+
+    #[test]
+    fn a_sideways_table_is_drawn_turned() {
+        let mut md = String::from(
+            "| Alpha | Bravo | Charlie | Delta | Echo | Foxtrot | Golfing | Hotel | India |\n\
+             |---|---|---|---|---|---|---|---|---|\n",
+        );
+        for _ in 0..3 {
+            md.push_str("| a | b | c | d | e | f | g | h | i |\n");
+        }
+        let scale = 2.0;
+        let image = whole(&typeset(&md), scale);
+        let w = image.width() as usize;
+        let px = image.pixels();
+        let dark = |x: usize, y: usize| !is_white(&px[(y * w + x) * 4..(y * w + x) * 4 + 4]);
+        // The top rule: a column of ink near the measure's left, taller
+        // than the measure is wide.
+        let tall = (300.0 * scale) as usize;
+        let ruled = (0..(LEFT as usize + 10) * 2).any(|x| {
+            let mut run = 0;
+            (0..image.height() as usize).any(|y| {
+                run = if dark(x, y) { run + 1 } else { 0 };
+                run >= tall
+            })
+        });
+        assert!(ruled, "no vertical rule near the left");
+        // The page number, upright in its place.
+        let folio = (0..w)
+            .any(|x| ((505.0 * scale) as usize..(535.0 * scale) as usize).any(|y| dark(x, y)));
+        assert!(folio, "no page number");
     }
 
     #[test]
@@ -934,6 +1023,7 @@ mod tests {
             size: 9.0,
             x: 0.0,
             y: 530.0,
+            turned: false,
         });
         assert!(!ink.free_between(510.0, 530.0), "a glyph's box reaches it");
         assert!(ink.free_between(400.0, 450.0));
@@ -947,6 +1037,7 @@ mod tests {
             size: 9.0,
             x: 0.0,
             y: 500.0,
+            turned: false,
         });
         ink.bars.push(Bar {
             kind: Decoration::Underline,

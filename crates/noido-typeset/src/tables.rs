@@ -17,6 +17,10 @@ pub(crate) const SIZES: [f32; 4] = [11.0, 10.0, 9.0, 8.0];
 pub(crate) const BOOK_FLOOR: f32 = 9.0;
 /// A wrapping text column is not made narrower than this many ems.
 pub(crate) const READABLE_EM: f32 = 5.0;
+/// A cell is set this much wider than its column: a word measured at
+/// 11 pt and scaled can come out a hair wider set at its size, and a
+/// column at its narrowest would break it. The gap takes it.
+const SLACK: f32 = 0.5;
 /// The size widths are measured at.
 pub(crate) const MEASURED: f32 = 11.0;
 
@@ -435,7 +439,7 @@ pub(crate) fn set_table(
                 .enumerate()
                 .map(|(c, range)| {
                     let para = cell_para(table, range.clone(), spec.head && r == 0, size);
-                    let mut lines = shaper.set_cell(&para, notes, lang, widths[c]);
+                    let mut lines = shaper.set_cell(&para, notes, lang, widths[c] + SLACK);
                     for line in &mut lines {
                         for g in &mut line.glyphs {
                             if let Some(d) = &mut g.drawn {
@@ -801,6 +805,21 @@ mod tests {
             }
         }
         assert!(seen.iter().all(|&n| n == 1), "{seen:?}");
+    }
+
+    #[test]
+    fn a_column_at_its_narrowest_keeps_its_longest_word_whole() {
+        let md = "| Country | Capital | Population | Area (km²) | Density | GDP (bn $) | Language | Currency | Calling code |\n\
+                  |---|---|---|---|---|---|---|---|---|\n\
+                  | Denmark | Copenhagen | 5 950 000 | 42 933 | 138.6 | 404.2 | Norwegian | Krone | +45 |\n";
+        let t = set(md, Placement::Sideways(8.0), 434.0, 270.0);
+        for line in &t.lines {
+            assert!(
+                !line.glyphs.iter().any(|g| g.text == "\u{ad}"),
+                "broken: {}",
+                text_of(line)
+            );
+        }
     }
 
     #[test]

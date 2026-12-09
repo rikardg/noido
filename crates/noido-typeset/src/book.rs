@@ -14,7 +14,7 @@ use unicode_normalization::UnicodeNormalization;
 use crate::draw::{Outlines, PageInk};
 use crate::folio;
 use crate::fonts::FaceId;
-use crate::house::{LEADING, LEFT, LINES, MEASURE, PAPER, TOP};
+use crate::house::{LEADING, LEFT, LINES, MEASURE, PAPER, TOP, TURNED_WIDTH, turn};
 use crate::images::{ImageId, Images, fit, natural};
 use crate::lines::{SetGlyph, SetLine, Shaper, shift};
 use crate::links::{Marks, epub_marks, marks};
@@ -78,6 +78,8 @@ pub(crate) struct SetPart {
     pub paras: Vec<Para>,
     pub set: Vec<Vec<SetLine>>,
     pub placed: Vec<Placed>,
+    /// Per paragraph: set on a turned page.
+    pub turned: Vec<bool>,
 }
 
 /// A book set part by part, joined.
@@ -99,6 +101,7 @@ pub fn typeset(source: &str) -> Book {
         &part.paras,
         &part.set,
         &part.placed,
+        &part.turned,
         set.pages.len(),
         &front,
     );
@@ -312,6 +315,7 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
                 paras: Vec::new(),
                 set: Vec::new(),
                 placed: Vec::new(),
+                turned: Vec::new(),
             });
             continue;
         }
@@ -383,20 +387,38 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
             })
             .collect();
         let (units, count) = paginate(&flows, TOP, LINES as f32 * LEADING, MEASURE);
-        let mut rules: Vec<(usize, f32, f32, f32, f32)> = Vec::new();
+        let mut rules: Vec<Rule> = Vec::new();
         let mut placed = expand(&units, &tables, &mut rules);
 
         let mut pages: Vec<Page> = (0..count).map(|_| Page::default()).collect();
-        for &(page, x0, x1, y, thick) in &rules {
-            pages[page].ink.add_rule(x0, x1, y, thick);
+        for r in &rules {
+            if r.turned {
+                pages[r.page].ink.add_rule_turned(r.x0, r.x1, r.y, r.thick);
+            } else {
+                pages[r.page].ink.add_rule(r.x0, r.x1, r.y, r.thick);
+            }
         }
         for at in &placed {
             let line = &set[at.flow][at.line];
             let text = &paras[at.flow].text;
             let page = &mut pages[at.page];
-            page.glyphs.extend(glyphs_of(line, at.y, page.lines));
+            let turned = flows[at.flow].turned;
+            let mut glyphs = glyphs_of(line, at.y, page.lines);
+            if turned {
+                for g in &mut glyphs {
+                    let (x, y) = turn(g.origin.x, g.origin.y);
+                    g.origin = Point { x, y };
+                    for c in &mut g.quad.corners {
+                        let (x, y) = turn(c.x, c.y);
+                        *c = Point { x, y };
+                    }
+                }
+                page.ink.add_line_turned(line, at.y);
+            } else {
+                page.ink.add_line(line, at.y);
+            }
+            page.glyphs.extend(glyphs);
             page.lines += 1;
-            page.ink.add_line(line, at.y);
             for g in &line.glyphs {
                 page.sources.push(if g.text.is_empty() {
                     Vec::new()
@@ -406,7 +428,12 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
                 } else {
                     glyph_chars(text, g)
                 });
-                page.spans.push((at.y, at.y + line.height));
+                // A turned page's lines all span its text block.
+                page.spans.push(if turned {
+                    (TOP, TOP + TURNED_WIDTH)
+                } else {
+                    (at.y, at.y + line.height)
+                });
                 // A figure is a run of no characters at its place; an image
                 // in a line has no place of its own, as its stand-in had not.
                 let figure = matches!(paras[at.flow].role, Role::Figure { .. });
@@ -453,7 +480,13 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
         for at in &mut placed {
             at.page += first_page;
         }
-        out.push(SetPart { paras, set, placed });
+        let turned = flows.iter().map(|f| f.turned).collect();
+        out.push(SetPart {
+            paras,
+            set,
+            placed,
+            turned,
+        });
     }
     for (page, ink) in ink.iter_mut().enumerate() {
         // Counted from the book's first page, as the window counts them.
@@ -487,7 +520,7 @@ fn laid_out(
 ) -> OnPage {
     let turned = !matches!(place, Placement::Upright(_));
     let (left, avail, frame) = if turned {
-        (0.0, LINES as f32 * LEADING, MEASURE)
+        (0.0, TURNED_WIDTH, MEASURE)
     } else {
         (para.inset, MEASURE - para.inset, LINES as f32 * LEADING)
     };
@@ -514,14 +547,21 @@ fn laid_out(
     }
 }
 
+/// A table's rule: across `x0..x1` (from the measure's left), its top at
+/// `y`, on `page`; in the turned frame when `turned`.
+struct Rule {
+    page: usize,
+    x0: f32,
+    x1: f32,
+    y: f32,
+    thick: f32,
+    turned: bool,
+}
+
 /// The lines of the units `paginate` placed: a table's unit becomes its
-/// lines and its rules (`rules`: page, x0, x1, y, thickness); a table
-/// broken at a page's foot gets a light rule under its last unit there.
-fn expand(
-    units: &[Placed],
-    tables: &[Option<OnPage>],
-    rules: &mut Vec<(usize, f32, f32, f32, f32)>,
-) -> Vec<Placed> {
+/// lines and its rules; a table broken at a page's foot gets a light
+/// rule under its last unit there.
+fn expand(units: &[Placed], tables: &[Option<OnPage>], rules: &mut Vec<Rule>) -> Vec<Placed> {
     let mut out = Vec::with_capacity(units.len());
     for (n, at) in units.iter().enumerate() {
         let Some(t) = &tables[at.flow] else {
@@ -538,8 +578,16 @@ fn expand(
                 ..*at
             });
         }
+        let rule = |y: f32, thick: f32| Rule {
+            page: at.page,
+            x0,
+            x1,
+            y,
+            thick,
+            turned: t.turned,
+        };
         for &(dy, thick) in &unit.rules {
-            rules.push((at.page, x0, x1, at.y + dy, thick));
+            rules.push(rule(at.y + dy, thick));
         }
         let broken = !at.repeat
             && units[n + 1..]
@@ -549,7 +597,7 @@ fn expand(
         if broken {
             let s = spacing(table.size);
             let y = at.y + unit.height + s.before_bottom - s.pad;
-            rules.push((at.page, x0, x1, y, s.mid_rule));
+            rules.push(rule(y, s.mid_rule));
         }
     }
     out

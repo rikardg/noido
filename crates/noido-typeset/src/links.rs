@@ -9,7 +9,7 @@ use noido_engine::{
 use noido_epub::{Epub, PartKind, TocEntry};
 
 use crate::book::{Book, SetPart};
-use crate::house::LEFT;
+use crate::house::{LEFT, turn};
 use crate::lines::SetLine;
 use crate::pages::Placed;
 use crate::paragraphs::{Front, Para, Role};
@@ -84,6 +84,7 @@ fn gather(
     paras: &[Para],
     set: &[Vec<SetLine>],
     placed: &[Placed],
+    turned: &[bool],
     raw: &mut [Vec<RawLink>],
     mut first_line: impl FnMut(&Placed, &Para),
 ) {
@@ -93,11 +94,22 @@ fn gather(
             first_line(at, para);
         }
         for (dest, x0, x1) in &line.links {
-            let area = Rect {
-                x: LEFT + x0,
-                y: at.y,
-                width: x1 - x0,
-                height: line.height,
+            let area = if turned.get(at.flow).copied().unwrap_or(false) {
+                // Turned: the line runs up the page.
+                let (x, y) = turn(LEFT + x1, at.y);
+                Rect {
+                    x,
+                    y,
+                    width: line.height,
+                    height: x1 - x0,
+                }
+            } else {
+                Rect {
+                    x: LEFT + x0,
+                    y: at.y,
+                    width: x1 - x0,
+                    height: line.height,
+                }
             };
             let page = &mut raw[at.page];
             // The same link carried on from the line before.
@@ -123,6 +135,7 @@ pub(crate) fn marks(
     paras: &[Para],
     set: &[Vec<SetLine>],
     placed: &[Placed],
+    turned: &[bool],
     pages: usize,
     front: &Front,
 ) -> Marks {
@@ -131,7 +144,7 @@ pub(crate) fn marks(
     let mut notes = HashMap::new();
     let mut headings = Vec::new();
     let mut raw: Vec<Vec<RawLink>> = (0..pages).map(|_| Vec::new()).collect();
-    gather(paras, set, placed, &mut raw, |at, para| {
+    gather(paras, set, placed, turned, &mut raw, |at, para| {
         let here = Destination {
             page: at.page,
             x: None,
@@ -190,7 +203,14 @@ pub(crate) fn epub_marks(epub: &Epub, parts: &[SetPart], map: &LocationMap, page
     let mut links: Vec<Vec<Link>> = (0..pages).map(|_| Vec::new()).collect();
     for (number, part) in parts.iter().enumerate() {
         let mut raw: Vec<Vec<RawLink>> = (0..pages).map(|_| Vec::new()).collect();
-        gather(&part.paras, &part.set, &part.placed, &mut raw, |_, _| {});
+        gather(
+            &part.paras,
+            &part.set,
+            &part.placed,
+            &part.turned,
+            &mut raw,
+            |_, _| {},
+        );
         for (page, found) in raw.into_iter().enumerate() {
             for l in found {
                 let target = if has_scheme(&l.dest) {
