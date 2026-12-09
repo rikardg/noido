@@ -581,7 +581,8 @@ fn headings_before(paras: &[Para], set: &[Vec<SetLine>], ties: &[Tie], i: usize)
 /// figure and its caption together.
 fn flow(para: &Para, lines: &[SetLine], tie: Tie) -> Flow {
     match para.role {
-        Role::Body { .. } | Role::Code | Role::Caption => Flow {
+        // A table, until it is set as one: its cells' text, run on.
+        Role::Body { .. } | Role::Code | Role::Caption | Role::Table(_) => Flow {
             lines: vec![LEADING; lines.len()],
             before: 0.0,
             after: 0.0,
