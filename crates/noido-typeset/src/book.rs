@@ -327,7 +327,7 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
         let flows: Vec<Flow> = (0..paras.len())
             .map(|i| flow(&paras[i], &set[i], ties[i]))
             .collect();
-        let (mut placed, count) = paginate(&flows, TOP, LINES as f32 * LEADING);
+        let (mut placed, count) = paginate(&flows, TOP, LINES as f32 * LEADING, MEASURE);
 
         let mut pages: Vec<Page> = (0..count).map(|_| Page::default()).collect();
         for at in &placed {
@@ -589,6 +589,7 @@ fn flow(para: &Para, lines: &[SetLine], tie: Tie) -> Flow {
             split: !tie.whole,
             keep: tie.keep,
             new_page: para.new_page,
+            ..Flow::plain(Vec::new(), false, false, false)
         },
         Role::Figure {
             height, heading, ..
@@ -599,6 +600,7 @@ fn flow(para: &Para, lines: &[SetLine], tie: Tie) -> Flow {
             split: false,
             keep: heading.is_some() || tie.keep,
             new_page: para.new_page,
+            ..Flow::plain(Vec::new(), false, false, false)
         },
         Role::Heading(level) => Flow {
             lines: lines.iter().map(|l| l.height).collect(),
@@ -611,6 +613,7 @@ fn flow(para: &Para, lines: &[SetLine], tie: Tie) -> Flow {
             split: false,
             keep: true,
             new_page: para.new_page,
+            ..Flow::plain(Vec::new(), false, false, false)
         },
         // A page's number is painted into the margin, never paginated.
         Role::Folio => unreachable!("a folio is not part of a part"),
