@@ -474,3 +474,10 @@ fn a_link_in_a_sideways_table_covers_its_text() {
         links[0].areas
     );
 }
+
+#[test]
+fn the_tables_fixture_reads_as_it_is_set() {
+    let md = std::fs::read_to_string(fixture("tables.md")).unwrap();
+    let pages = page_text_and_runs_agree_on(&md, 10);
+    assert!(pages >= 3, "{pages}");
+}
