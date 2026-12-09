@@ -12,6 +12,8 @@ use unicode_normalization::UnicodeNormalization;
 
 /// B-format, as the window sees it.
 const PAGE: (f32, f32) = (365.67, 561.26);
+/// The left of the measure on B-format.
+const LEFT: f32 = (365.67 - 270.0) / 2.0;
 
 /// A page's text as the window builds it: only the glyphs on the paper.
 fn window_text(glyphs: Vec<noido_engine::Glyph>) -> PageText {
@@ -314,4 +316,70 @@ fn a_document_nested_too_deep_is_set_without_running_out_of_stack() {
             .join()
             .unwrap_or_else(|_| panic!("{what:?}"));
     }
+}
+
+/// Tables of every kind the window meets in markdown: links, a note and
+/// code in cells, a short row, a table that breaks over pages, one in a
+/// list item.
+fn tables_source() -> String {
+    let mut md = String::from(
+        "Before the tables.\n\n\
+         | Name | Link | Note | Code |\n|---|---|---|---|\n\
+         | a | [site](http://x.org) | see[^n] | `x = 1` |\n| b | c |\n\n\
+         | Headword | Value |\n|---|---:|\n",
+    );
+    for i in 0..60 {
+        md.push_str(&format!("| word{i} | {i}.5 |\n"));
+    }
+    md.push_str("\n- item\n\n  | Pq | Qq |\n  |---|---|\n  | Rr | Ss |\n\n[^n]: A note.\n");
+    md
+}
+
+#[test]
+fn page_text_and_runs_agree_in_tables() {
+    let pages = page_text_and_runs_agree_on(&tables_source(), 20);
+    assert!(pages >= 3, "the long table breaks: {pages} pages");
+}
+
+#[test]
+fn a_repeated_header_is_found_once() {
+    let source = tables_source();
+    let book = typeset(&source);
+    let map = book.locations();
+    let at = source[..source.find("Headword").unwrap()].chars().count();
+    let mut shown = 0;
+    let mut mapped = 0;
+    for page in 0..book.page_count() {
+        let text = window_text(book.glyphs(page));
+        if text.text().contains("Headword") {
+            shown += 1;
+        }
+        for (_, run) in placed_runs(&map, page, text.char_count()) {
+            if run.start.char <= at && at < run.start.char + run.chars {
+                mapped += 1;
+            }
+        }
+    }
+    assert!(shown >= 2, "the header repeats: {shown}");
+    assert_eq!(mapped, 1);
+}
+
+/// The left of the first glyph drawing `text`, over all pages.
+fn left_of(source: &str, text: &str) -> f32 {
+    let book = typeset(source);
+    (0..book.page_count())
+        .flat_map(|p| book.glyphs(p))
+        .find(|g| g.text == text)
+        .map(|g| g.quad.bounds().0.x)
+        .expect("drawn")
+}
+
+#[test]
+fn a_table_in_a_list_is_centred_in_the_inset_measure() {
+    let table = "| Pq | Qq |\n|---|---|\n| Rr | Ss |\n";
+    let plain = left_of(table, "P");
+    let listed = left_of(&format!("- item\n\n  {}", table.replace('\n', "\n  ")), "P");
+    // Centred: a narrow table is not at the left of its measure.
+    assert!(plain > LEFT + 10.0, "{plain}");
+    assert!(listed > plain + 1.0, "{listed} vs {plain}");
 }

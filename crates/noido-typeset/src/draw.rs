@@ -50,6 +50,14 @@ struct Bar {
     em: f32,
 }
 
+/// A table's rule: from `x0` to `x1`, its top at `y`, `thick` points.
+struct RuleInk {
+    x0: f32,
+    x1: f32,
+    y: f32,
+    thick: f32,
+}
+
 /// An image's rectangle on the page, in points.
 pub(crate) struct ImageInk {
     pub(crate) id: ImageId,
@@ -65,6 +73,7 @@ pub(crate) struct PageInk {
     pub(crate) images: Vec<ImageInk>,
     glyphs: Vec<Ink>,
     bars: Vec<Bar>,
+    rules: Vec<RuleInk>,
 }
 
 impl PageInk {
@@ -113,6 +122,17 @@ impl PageInk {
         }
     }
 
+    /// A rule across the measure from `x0` to `x1` (from the measure's
+    /// left), its top at `y`.
+    pub(crate) fn add_rule(&mut self, x0: f32, x1: f32, y: f32, thick: f32) {
+        self.rules.push(RuleInk {
+            x0: LEFT + x0,
+            x1: LEFT + x1,
+            y,
+            thick,
+        });
+    }
+
     /// Whether nothing painted on the page reaches between `top` and
     /// `bottom`.
     pub(crate) fn free_between(&self, top: f32, bottom: f32) -> bool {
@@ -131,6 +151,7 @@ impl PageInk {
                 // of it either side of its centre.
                 y - HAIRLINE < bottom && y + HAIRLINE > top
             })
+            && !self.rules.iter().any(|r| overlaps(r.y, r.y + r.thick))
     }
 }
 
@@ -260,6 +281,18 @@ impl Book {
             }
         }
 
+        for rule in &ink.rules {
+            let line = Rect::from_xywh(
+                rule.x0 * scale - dx,
+                rule.y * scale - dy,
+                (rule.x1 - rule.x0) * scale,
+                (rule.thick * scale).max(1.0),
+            );
+            if let Some(line) = line {
+                pixmap.fill_rect(line, &paint, Transform::identity(), None);
+            }
+        }
+
         let row = rect.width as usize * 4;
         let mut pixels = Vec::with_capacity(row * rect.height as usize);
         for y in PAD as usize..(PAD + rect.height) as usize {
@@ -382,6 +415,31 @@ mod tests {
         assert!(inside > 100, "ink inside: {inside}");
         assert!(number > 10, "the number's ink: {number}");
         assert_eq!(outside, 0);
+    }
+
+    #[test]
+    fn a_table_has_three_rules() {
+        let md = "| River | Continent | Length (km) |\n|---|---|---|\n\
+                  | Nile | Africa | 6 650 |\n| Amazon | South America | 6 400 |\n";
+        let scale = 2.0;
+        let image = whole(&typeset(md), scale);
+        let w = image.width() as usize;
+        let px = image.pixels();
+        // Rows holding a dark run longer than any word: rules.
+        let long = (150.0 * scale) as usize;
+        let ruled: Vec<usize> = (0..image.height() as usize)
+            .filter(|&y| {
+                let row = &px[y * w * 4..(y + 1) * w * 4];
+                let mut run = 0;
+                row.chunks(4).any(|p| {
+                    run = if is_white(p) { 0 } else { run + 1 };
+                    run >= long
+                })
+            })
+            .collect();
+        let groups =
+            ruled.windows(2).filter(|p| p[1] > p[0] + 1).count() + usize::from(!ruled.is_empty());
+        assert_eq!(groups, 3, "{ruled:?}");
     }
 
     #[test]

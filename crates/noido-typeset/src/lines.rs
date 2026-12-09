@@ -130,7 +130,6 @@ impl Shaper {
         lines
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // tables plan: used from Task 7
     /// The lines of a table cell `width` wide, from its left.
     pub(crate) fn set_cell(
         &mut self,
@@ -142,7 +141,6 @@ impl Shaper {
         self.set_width(para, notes, lang, width)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // tables plan: used from Task 7
     /// The lines of a paragraph `width` wide, moved `x` to the right: a
     /// caption over a table.
     pub(crate) fn set_within(
@@ -160,7 +158,6 @@ impl Shaper {
         lines
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // tables plan: used from Task 7
     /// How wide a cell would be: its widest word (no hyphenation), its
     /// widest line unwrapped, and whether it has a space to break at.
     pub(crate) fn want(&mut self, para: &Para, notes: &Notes, _lang: hypher::Lang) -> Want {

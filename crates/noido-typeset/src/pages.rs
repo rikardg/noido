@@ -72,6 +72,7 @@ impl Flow {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Placed {
     pub flow: usize,
     pub line: usize,
@@ -80,7 +81,6 @@ pub(crate) struct Placed {
     /// turned flow.
     pub y: f32,
     /// A table's header drawn again on a page it goes on to.
-    #[cfg_attr(not(test), allow(dead_code))] // tables plan: read from Task 7
     pub repeat: bool,
 }
 
