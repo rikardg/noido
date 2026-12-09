@@ -574,7 +574,7 @@ fn figure_line(para: &Para, image: ImageId, width: f32, height: f32, measure: f3
 }
 
 /// Moves a line's content `dx` to the right.
-fn shift(line: &mut SetLine, dx: f32) {
+pub(crate) fn shift(line: &mut SetLine, dx: f32) {
     for g in &mut line.glyphs {
         g.x += dx;
     }
