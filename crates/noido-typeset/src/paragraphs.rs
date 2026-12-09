@@ -96,7 +96,7 @@ struct Figure {
 /// The part of `text` in `range` (bytes of its string, on the edge of
 /// a segment): its styles clipped to it, its segments kept, so that the
 /// source map is the original's.
-fn clip(text: &Text, range: Range<usize>) -> Text {
+pub(crate) fn clip(text: &Text, range: Range<usize>) -> Text {
     let styles = text
         .styles
         .iter()
