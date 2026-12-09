@@ -9,6 +9,7 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider};
 
 use crate::fonts::{FaceId, Family, fonts};
+use crate::hang;
 use crate::house::{BODY, CODE_SCALE, FOLIO, HEADING, INDENT_EM, LEADING, MARKER_GAP, MEASURE};
 use crate::images::{ImageId, fit};
 use crate::kp::{self, INFINITY, Item};
@@ -630,7 +631,34 @@ impl Metrics {
     }
 }
 
-/// The hyphen of a font at a size: its glyph and advance.
+/// The adjustment ratio at which a line's spaces fill `extra` more than
+/// at `ratio`: the width its hung edges gained. `None` when it has no
+/// space that could. Only spaces that are set count, not the slack an
+/// overlong word is judged by.
+fn refill(line: &[Item], ratio: f32, extra: f32) -> Option<f32> {
+    let (mut width, mut stretch, mut shrink) = (0.0, 0.0, 0.0);
+    for item in line {
+        if let Item::Glue {
+            width: w,
+            stretch: st,
+            shrink: sh,
+            cluster: Some(_),
+        } = *item
+        {
+            width += w;
+            stretch += st;
+            shrink += sh;
+        }
+    }
+    let filled = width + ratio * if ratio >= 0.0 { stretch } else { shrink };
+    let gap = filled + extra - width;
+    if gap >= 0.0 {
+        (stretch > 0.0).then(|| gap / stretch)
+    } else {
+        (shrink > 0.0).then(|| gap / shrink)
+    }
+}
+
 /// What a line broken at a penalty ends with.
 #[derive(Clone, Copy)]
 enum LineEnd {
@@ -659,6 +687,7 @@ fn break_mark(atom: &Atom, x: f32) -> Option<SetGlyph> {
     })
 }
 
+/// The hyphen of a font at a size: its glyph and advance.
 fn hyphen_of(atom: &Atom) -> Option<(u16, f32)> {
     let font = FontRef::from_index(fonts().data(atom.face), atom.font_index).ok()?;
     let id = font.charmap().map('-')?;
@@ -793,6 +822,51 @@ impl Ctx<'_> {
             from = end + 1;
         }
         out
+    }
+
+    /// How far an atom hangs past a line's start and its end. A prefix
+    /// (a note's number), an image and a page number (centred, with no
+    /// margin to hang into) don't hang.
+    fn hang_of(&self, atom: &Atom) -> (f32, f32) {
+        if atom.image.is_some()
+            || atom.range.start < self.shape.prefix
+            || self.para.role == Role::Folio
+        {
+            return (0.0, 0.0);
+        }
+        let text = &self.shape.text[atom.range.clone()];
+        let start = text.chars().next().map_or(0.0, |c| hang::shares(c).0);
+        let end = text.chars().next_back().map_or(0.0, |c| hang::shares(c).1);
+        (start * atom.advance, end * atom.advance)
+    }
+
+    /// How far a line's first glyph hangs past its start: not after the
+    /// paragraph's indent or a list item's marker.
+    fn start_hang(&self, atoms: &[Atom], line: &[Item], first_line: bool) -> f32 {
+        if first_line && !self.para.markers.is_empty() {
+            return 0.0;
+        }
+        match line.first() {
+            Some(Item::Box {
+                cluster: Some(n), ..
+            }) => self.hang_of(&atoms[*n]).0,
+            _ => 0.0,
+        }
+    }
+
+    /// How far a line's last glyph hangs past its end: the added hyphen if
+    /// it has one, nothing at a break mark.
+    fn end_hang(&self, atoms: &[Atom], line: &[Item], end: Option<LineEnd>) -> f32 {
+        match end {
+            Some(LineEnd::Hyphen(_, advance, _)) => hang::shares('-').1 * advance,
+            Some(LineEnd::Mark(_)) => 0.0,
+            None => match line.iter().rev().find(|i| matches!(i, Item::Box { .. })) {
+                Some(Item::Box {
+                    cluster: Some(n), ..
+                }) => self.hang_of(&atoms[*n]).1,
+                _ => 0.0,
+            },
+        }
     }
 
     /// Justified (or ragged) Knuth–Plass lines of one run of atoms.
@@ -938,9 +1012,24 @@ impl Ctx<'_> {
             } else {
                 ratio
             };
+            let start = kp::line_start(&items, from).min(to);
+            let line = &items[start..to];
+            // The edge glyphs hang into the margins; a justified line
+            // gains what they hang by, and its spaces fill it again.
+            let mut start_hang = self.start_hang(atoms, line, lines.is_empty());
+            let ratio = if last || ragged {
+                ratio
+            } else {
+                let end_hang = self.end_hang(atoms, line, ends.get(to).copied().flatten());
+                refill(line, ratio, start_hang + end_hang).unwrap_or_else(|| {
+                    // Nothing to stretch: the line stays where it is.
+                    start_hang = 0.0;
+                    ratio
+                })
+            };
             let mut glyphs = Vec::new();
-            let mut x = 0.0;
-            for item in &items[kp::line_start(&items, from).min(to)..to] {
+            let mut x = -start_hang;
+            for item in line {
                 match *item {
                     Item::Box { width, cluster } => {
                         if let Some(n) = cluster {
@@ -1099,19 +1188,232 @@ mod tests {
         g.x + g.advance
     }
 
+    /// A line's glyphs without the spaces a break swallowed (set with no
+    /// width after the last word).
+    fn ink(line: &SetLine) -> Vec<&SetGlyph> {
+        let end = line
+            .glyphs
+            .iter()
+            .rposition(|g| !(g.text == " " && g.advance == 0.0))
+            .map_or(0, |i| i + 1);
+        line.glyphs[..end].iter().collect()
+    }
+
+    /// How far a glyph at a line's start hangs into the margin.
+    fn start_hang(g: &SetGlyph) -> f32 {
+        g.text
+            .chars()
+            .next()
+            .map_or(0.0, |c| crate::hang::shares(c).0 * g.advance)
+    }
+
+    /// How far a glyph at a line's end hangs into the margin; an added
+    /// hyphen is the hyphen it shows.
+    fn end_hang(g: &SetGlyph) -> f32 {
+        let c = if g.text == "\u{ad}" {
+            Some('-')
+        } else {
+            g.text.chars().next_back()
+        };
+        c.map_or(0.0, |c| crate::hang::shares(c).1 * g.advance)
+    }
+
     #[test]
-    fn a_long_paragraph_is_justified_to_the_measure() {
+    fn a_long_paragraph_is_justified_to_the_measure_its_edges_hung() {
         let lines = set_md(LONG);
         assert!(lines.len() > 3);
         for line in &lines[..lines.len() - 1] {
+            let ink = ink(line);
+            let last = ink[ink.len() - 1];
             assert!(
-                (end_of(line) - MEASURE).abs() < 0.5,
+                (last.x + last.advance - end_hang(last) - MEASURE).abs() < 0.05,
                 "{}: {}",
                 text_of(line),
                 end_of(line)
             );
         }
         assert!(end_of(lines.last().unwrap()) < MEASURE);
+    }
+
+    #[test]
+    fn justified_lines_hang_their_edge_glyphs_by_microtypes_shares() {
+        let mut ends = HashSet::new();
+        for width in (150..=330).step_by(15) {
+            let width = width as f32;
+            let lines = set_md_at(LONG, width);
+            for line in &lines[..lines.len() - 1] {
+                let ink = ink(line);
+                let (first, last) = (ink[0], ink[ink.len() - 1]);
+                assert!(
+                    (first.x + start_hang(first)).abs() < 0.05,
+                    "at {width}, {}: starts at {}",
+                    text_of(line),
+                    first.x
+                );
+                let right = last.x + last.advance - end_hang(last);
+                assert!(
+                    (right - width).abs() < 0.05,
+                    "at {width}, {}: ends at {right}",
+                    text_of(line)
+                );
+                ends.insert(last.text.clone());
+            }
+        }
+        // The cases that matter were seen: a comma, a semicolon, an added
+        // hyphen and a plain letter at a line's end (a full stop, in
+        // `edge_glyphs_hang_by_microtypes_amounts`).
+        for want in [",", ";", "\u{ad}"] {
+            assert!(
+                ends.iter().any(|t| t.ends_with(want)),
+                "{want:?} in {ends:?}"
+            );
+        }
+        assert!(ends.iter().any(|t| t.ends_with('e') || t.ends_with('s')));
+    }
+
+    #[test]
+    fn edge_glyphs_hang_by_microtypes_amounts() {
+        // Every line starts and ends with the same characters (the words
+        // are too short to hyphenate): the amounts are checked as numbers,
+        // not only against the table.
+        for (words, first_text, start, last_text, end) in [
+            ("(one. (two. (six. (ten. ", "(", 0.1, ".", 0.7),
+            ("(one, (two, (six, (ten, ", "(", 0.1, ",", 0.5),
+            (
+                "\u{201c}one\u{201d} \u{201c}two\u{201d} \u{201c}six\u{201d} ",
+                "\u{201c}",
+                0.3,
+                "\u{201d}",
+                0.3,
+            ),
+        ] {
+            let lines = set_md_at(&words.repeat(8), 150.0);
+            assert!(lines.len() > 3);
+            for line in &lines[..lines.len() - 1] {
+                let ink = ink(line);
+                let (first, last) = (ink[0], ink[ink.len() - 1]);
+                assert_eq!(first.text, first_text, "{}", text_of(line));
+                assert!(near(first.x, -start * first.advance), "{}", first.x);
+                assert_eq!(last.text, last_text, "{}", text_of(line));
+                assert!(near(last.x + last.advance, 150.0 + end * last.advance));
+            }
+        }
+    }
+
+    #[test]
+    fn an_added_hyphen_hangs_by_half_its_width() {
+        let lines = set_md_at(LONG, 150.0);
+        let mut seen = 0;
+        for line in &lines[..lines.len() - 1] {
+            let last = *ink(line).last().unwrap();
+            if last.text == "\u{ad}" {
+                seen += 1;
+                assert!(near(last.x + last.advance, 150.0 + 0.5 * last.advance));
+            }
+        }
+        assert!(seen > 0, "{lines:#?}");
+    }
+
+    #[test]
+    fn an_image_at_a_lines_edge_does_not_hang() {
+        // Lines of images alone; their stand-in starts and ends with
+        // characters that would hang.
+        let md = "![(a.](i.png) ".repeat(30);
+        let mut resolve =
+            |_: &str, _: Option<u32>, _: Option<u32>| Some((ImageId::test(0), (8.0, 8.0)));
+        let (paras, notes) = paragraphs(&parse(&md), &mut resolve, &mut Shaper::new());
+        let lines = Shaper::new().set_at(&paras[0], &notes, Lang::English, 100.0);
+        assert!(lines.len() > 2, "{lines:#?}");
+        for line in &lines[..lines.len() - 1] {
+            let ink = ink(line);
+            let (first, last) = (ink[0], ink[ink.len() - 1]);
+            assert!(first.image.is_some() && last.image.is_some());
+            assert!(near(first.x, 0.0), "{}", first.x);
+            assert!(near(last.x + last.advance, 100.0));
+        }
+    }
+
+    #[test]
+    fn hanging_moves_no_line_break() {
+        let url = "See https://example.org/a/very/long/path/that/never/ends/and/keeps/going/\
+                   on/and/on/until/it/is/far/wider/than/any/measure (a) \u{201c}b\u{201d}.";
+        let drawn = |lines: &[SetLine]| -> Vec<Vec<Option<Range<usize>>>> {
+            lines
+                .iter()
+                .map(|l| l.glyphs.iter().map(|g| g.drawn.clone()).collect())
+                .collect()
+        };
+        let mut moved = 0;
+        for text in [LONG, url] {
+            for width in (100..=400).step_by(25) {
+                let width = width as f32;
+                let hung = set_md_at(text, width);
+                crate::hang::OFF.set(true);
+                let plain = set_md_at(text, width);
+                crate::hang::OFF.set(false);
+                assert_eq!(drawn(&hung), drawn(&plain), "at {width}");
+                moved += usize::from(hung != plain);
+            }
+        }
+        // The comparison is between two settings, not one twice.
+        assert!(moved > 10, "{moved}");
+    }
+
+    #[test]
+    fn a_last_line_hangs_only_at_its_start_and_keeps_its_spaces() {
+        let lines = set_md("(alpha) beta.");
+        assert_eq!(lines.len(), 1);
+        let g = &lines[0].glyphs;
+        assert!(near(g[0].x, -0.1 * g[0].advance), "{}", g[0].x);
+        let space = |lines: &[SetLine]| {
+            lines[0]
+                .glyphs
+                .iter()
+                .find(|g| g.text == " ")
+                .expect("a space")
+                .advance
+        };
+        assert!(near(space(&lines), space(&set_md("alpha beta"))));
+    }
+
+    #[test]
+    fn an_indented_first_line_does_not_hang() {
+        let (paras, notes) = paragraphs(
+            &parse("One.\n\n(Two) words here.\n"),
+            &mut no_images,
+            &mut Shaper::new(),
+        );
+        let lines = Shaper::new().set(&paras[1], &notes, Lang::English);
+        assert!(
+            near(lines[0].glyphs[0].x, INDENT_EM * BODY),
+            "{}",
+            lines[0].glyphs[0].x
+        );
+    }
+
+    #[test]
+    fn a_note_number_and_the_text_after_a_marker_do_not_hang() {
+        let (paras, notes) = paragraphs(
+            &parse("A[^x].\n\n[^x]: (Note).\n"),
+            &mut no_images,
+            &mut Shaper::new(),
+        );
+        let lines = Shaper::new().set(&paras[1], &notes, Lang::English);
+        assert!(near(lines[0].glyphs[0].x, 0.0), "{}", lines[0].glyphs[0].x);
+
+        let (paras, notes) = paragraphs(
+            &parse("- (Item) here.\n"),
+            &mut no_images,
+            &mut Shaper::new(),
+        );
+        let inset = paras[0].inset;
+        let lines = Shaper::new().set(&paras[0], &notes, Lang::English);
+        let text = lines[0].glyphs.iter().find(|g| g.drawn.is_some()).unwrap();
+        assert_eq!(text.text, "(");
+        assert!(near(text.x, inset), "{} against {inset}", text.x);
+        // Nor does the marker itself.
+        let marker = marker_of(&lines[0]);
+        assert!(near(marker[0].x, 0.0));
     }
 
     #[test]
@@ -1399,8 +1701,15 @@ mod tests {
         assert!(near(right_of(&marker), inset - MARKER_GAP));
         for (n, line) in lines.iter().enumerate() {
             let text: Vec<_> = line.glyphs.iter().filter(|g| g.drawn.is_some()).collect();
-            assert!(near(text[0].x, inset), "line {n}");
-            assert!(end_of(line) <= MEASURE + 1e-3, "line {n}");
+            // At the inset, but for what its edge glyphs hang (none after
+            // the marker).
+            let hang = if n == 0 { 0.0 } else { start_hang(text[0]) };
+            assert!(near(text[0].x + hang, inset), "line {n}");
+            let last = *ink(line).last().unwrap();
+            assert!(
+                last.x + last.advance - end_hang(last) <= MEASURE + 1e-3,
+                "line {n}"
+            );
             for (_, x0, _) in &line.links {
                 assert!(*x0 >= inset);
             }
