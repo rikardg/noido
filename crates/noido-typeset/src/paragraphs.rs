@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use std::ops::Range;
 
-use noido_blocks::{Block, BlockKind, Segment, Style, Styled, Text, Tree};
+use noido_blocks::{Align, Block, BlockKind, Cell, Segment, Style, Styled, Text, Tree};
 
 use crate::house::{LEADING, LINES, MARKER_GAP, MEASURE};
 use crate::images::{ImageId, fit};
@@ -30,6 +30,8 @@ pub(crate) enum Role {
         header: bool,
         size: f32,
     },
+    /// A table: its cells' texts joined in the paragraph's text.
+    Table(Box<TableSpec>),
     /// The page's number at the foot of the page; set in the bottom
     /// margin, never paginated.
     Folio,
@@ -42,6 +44,19 @@ pub(crate) enum Role {
         height: f32,
         heading: Option<u8>,
     },
+}
+
+/// A table's shape: its cells as ranges of its paragraph's text.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TableSpec {
+    /// Per column, padded with `Align::None`.
+    pub align: Vec<Align>,
+    pub columns: usize,
+    /// `rows[0]` is the header.
+    pub head: bool,
+    /// Each cell's drawn range in the paragraph's text, header first,
+    /// row by row; a short row padded with empty ranges.
+    pub rows: Vec<Vec<Range<usize>>>,
 }
 
 /// One paragraph to set.
@@ -381,21 +396,8 @@ impl Out<'_> {
                 self.inset = outer;
                 self.indent = false;
             }
-            BlockKind::Table { head, rows, .. } => {
-                // Joining cells would break the source map: each is its
-                // own paragraph, unindented.
-                for cell in head.iter().chain(rows.iter().flatten()) {
-                    self.paras.push(Para {
-                        role: Role::Body { indent: false },
-                        text: cell.text.clone(),
-                        prefix: None,
-                        markers: Vec::new(),
-                        inset: self.inset,
-                        new_page: false,
-                        note: None,
-                        images: Vec::new(),
-                    });
-                }
+            BlockKind::Table { align, head, rows } => {
+                self.paras.push(table(align, head, rows, self.inset));
                 self.indent = false;
             }
             BlockKind::Rule => {
@@ -418,6 +420,47 @@ impl Out<'_> {
             }
             BlockKind::Html | BlockKind::FrontMatter => {}
         }
+    }
+}
+
+/// A table as one paragraph: its cells' texts joined, header first.
+fn table(align: &[Align], head: &[Cell], rows: &[Vec<Cell>], inset: f32) -> Para {
+    let columns = rows
+        .iter()
+        .map(Vec::len)
+        .chain([head.len(), align.len()])
+        .max()
+        .unwrap_or(0);
+    let mut text = Text::default();
+    let mut ranges = Vec::new();
+    let all = (!head.is_empty()).then_some(head).into_iter();
+    for row in all.chain(rows.iter().map(Vec::as_slice)) {
+        let mut cells = Vec::with_capacity(columns);
+        for cell in row {
+            let from = text.string.len();
+            text.append(&cell.text);
+            cells.push(from..text.string.len());
+        }
+        let end = text.string.len();
+        cells.resize(columns, end..end);
+        ranges.push(cells);
+    }
+    let mut align = align.to_vec();
+    align.resize(columns, Align::None);
+    Para {
+        role: Role::Table(Box::new(TableSpec {
+            align,
+            columns,
+            head: !head.is_empty(),
+            rows: ranges,
+        })),
+        text,
+        prefix: None,
+        markers: Vec::new(),
+        inset,
+        new_page: false,
+        note: None,
+        images: Vec::new(),
     }
 }
 
@@ -542,6 +585,7 @@ fn unquote(value: &str) -> String {
 pub(crate) mod tests {
     use super::*;
     use crate::house::BODY;
+    use noido_blocks::Align;
     use noido_blocks::markdown::parse;
 
     fn paras(md: &str) -> Vec<Para> {
@@ -612,7 +656,7 @@ pub(crate) mod tests {
         assert_eq!(indents("One.\n\n```\nx\n```\n\nTwo.\n"), [false, false]);
         assert_eq!(
             indents("One.\n\n| a |\n|---|\n| b |\n\nTwo.\n"),
-            [false, false, false, false]
+            [false, false]
         );
         assert_eq!(indents("One.\n\n> Q.\n\nTwo.\n"), [false, false, false]);
         assert_eq!(
@@ -760,11 +804,33 @@ pub(crate) mod tests {
         assert_eq!(p[0].text.string, "Text.");
     }
 
+    fn spec(para: &Para) -> &TableSpec {
+        match &para.role {
+            Role::Table(spec) => spec,
+            other => panic!("not a table: {other:?}"),
+        }
+    }
+
     #[test]
-    fn a_table_cell_is_its_own_paragraph() {
-        let p = paras("| a | b |\n|---|---|\n| c | d |\n");
-        let cells: Vec<_> = p.iter().map(|p| p.text.string.as_str()).collect();
-        assert_eq!(cells, ["a", "b", "c", "d"]);
+    fn a_table_is_one_paragraph_of_its_cells() {
+        let md = "| A | B |\n|---|--:|\n| 1 | 2 |\n";
+        let p = paras(md);
+        assert_eq!(p.len(), 1, "{p:#?}");
+        let t = spec(&p[0]);
+        assert_eq!(p[0].text.string, "AB12");
+        assert_eq!(t.rows, vec![vec![0..1, 1..2], vec![2..3, 3..4]]);
+        assert_eq!(t.align, vec![Align::None, Align::Right]);
+        assert_eq!(t.columns, 2);
+        assert!(t.head);
+        assert_eq!(p[0].text.source_of(3), md.find('2').unwrap());
+    }
+
+    #[test]
+    fn a_ragged_row_is_padded() {
+        let p = paras("| A | B |\n|---|---|\n| 1 |\n| 2 | 3 |\n");
+        let t = spec(&p[0]);
+        assert_eq!(t.rows[1], vec![2..3, 3..3]);
+        assert_eq!(t.rows[2], vec![3..4, 4..5]);
     }
 
     #[test]
