@@ -15,6 +15,7 @@ mod links;
 mod pages;
 mod paragraphs;
 mod runs;
+mod tables;
 
 pub use book::{Book, typeset, typeset_epub};
 pub use engine::TypesetEngine;
