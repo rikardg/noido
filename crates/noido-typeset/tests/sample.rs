@@ -383,3 +383,94 @@ fn a_table_in_a_list_is_centred_in_the_inset_measure() {
     assert!(plain > LEFT + 10.0, "{plain}");
     assert!(listed > plain + 1.0, "{listed} vs {plain}");
 }
+
+/// A table of nine one-word columns: too wide upright even at 8 pt, so
+/// set sideways; `rows` body rows, the first cell of the first a link.
+fn sideways_source(rows: usize) -> String {
+    let mut md = String::from("Before the sideways table.\n\n");
+    md.push_str("| Alpha | Bravo | Charlie | Delta | Echo | Foxtrot | Golfing | Hotel | India |\n");
+    md.push_str("|---|---|---|---|---|---|---|---|---|\n");
+    for r in 0..rows {
+        let first = if r == 0 {
+            "[linked](http://x.org)".to_string()
+        } else {
+            format!("row{r}")
+        };
+        md.push_str(&format!(
+            "| {first} | column2 | column3 | column4 | column5 | column6 | column7 | column8 | column9 |\n"
+        ));
+    }
+    md.push_str("\nAfter the sideways table.\n");
+    md
+}
+
+/// The pages whose text holds `word`.
+fn pages_with(book: &noido_typeset::Book, word: &str) -> Vec<usize> {
+    (0..book.page_count())
+        .filter(|&p| window_text(book.glyphs(p)).text().contains(word))
+        .collect()
+}
+
+#[test]
+fn page_text_and_runs_agree_on_sideways_tables() {
+    page_text_and_runs_agree_on(&sideways_source(3), 5);
+    let pages = page_text_and_runs_agree_on(&sideways_source(80), 20);
+    assert!(pages >= 4, "{pages}");
+}
+
+#[test]
+fn a_sideways_table_reads_in_order() {
+    let book = typeset(&sideways_source(3));
+    let page = pages_with(&book, "Charlie")[0];
+    let text = window_text(book.glyphs(page)).text().to_string();
+    let order = [
+        "Alpha", "Bravo", "India", "linked", "column9", "row1", "row2", "column9",
+    ];
+    let mut at = 0;
+    for word in order {
+        let found = text[at..]
+            .find(word)
+            .unwrap_or_else(|| panic!("{word} after {at} in {text:?}"));
+        at += found + word.len();
+    }
+}
+
+#[test]
+fn the_page_before_a_sideways_table_ends_early() {
+    let book = typeset(&sideways_source(80));
+    let before = pages_with(&book, "Before")[0];
+    let table = pages_with(&book, "Charlie");
+    let after = pages_with(&book, "After")[0];
+    assert_eq!(table[0], before + 1);
+    assert!(table.len() >= 2, "{table:?}");
+    assert_eq!(after, table.last().unwrap() + 1);
+    // Sideways: its glyphs run up the page.
+    let glyphs = book.glyphs(table[0]);
+    let g = glyphs.iter().find(|g| g.text == "C").unwrap();
+    let [start, end, ..] = g.quad.corners;
+    assert!(
+        (end.x - start.x).abs() < 0.01 && end.y < start.y,
+        "{:?}",
+        g.quad
+    );
+}
+
+#[test]
+fn a_link_in_a_sideways_table_covers_its_text() {
+    let book = typeset(&sideways_source(3));
+    let page = pages_with(&book, "linked")[0];
+    let links = book.links(page);
+    assert_eq!(links.len(), 1, "{links:?}");
+    let glyphs = book.glyphs(page);
+    let l = glyphs.iter().find(|g| g.text == "k").unwrap(); // only "linked" has one
+    let (min, max) = l.quad.bounds();
+    let (cx, cy) = ((min.x + max.x) / 2.0, (min.y + max.y) / 2.0);
+    assert!(
+        links[0]
+            .areas
+            .iter()
+            .any(|a| a.x <= cx && cx <= a.x + a.width && a.y <= cy && cy <= a.y + a.height),
+        "{:?} misses ({cx}, {cy})",
+        links[0].areas
+    );
+}
