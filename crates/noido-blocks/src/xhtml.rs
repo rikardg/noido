@@ -37,12 +37,173 @@ pub struct Xhtml {
 pub fn parse(bytes: &[u8]) -> Result<Xhtml, ()> {
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let source = std::str::from_utf8(bytes).map_err(|_| ())?;
-    let source = replace_entities(source);
-    let options = ParsingOptions {
+    read_leniently(replace_entities(source), |doc| read(&doc)).ok_or(())
+}
+
+/// Parses `source`, as XML, and hands the document to `f`. A source that
+/// isn't well-formed is tried again with what is commonly wrong with an
+/// EPUB's XHTML put right: a bare `&` escaped, and undeclared prefixes
+/// (`epub:type` without `xmlns:epub`) declared. `None` when it still
+/// isn't. HTML's named entities must be replaced first.
+pub fn read_leniently<R>(
+    source: String,
+    f: impl for<'input> FnOnce(Document<'input>) -> R,
+) -> Option<R> {
+    read_round(source, f, 0, false)
+}
+
+/// Rounds of putting right after the strict parse: one for each
+/// undeclared prefix, and one for the escape, eight in all.
+const ROUNDS: usize = 8;
+
+/// [`read_leniently`]'s parse number `round` (0: the strict one) of
+/// `source`; `escaped` once bare `&`s have been escaped.
+fn read_round<R>(
+    source: String,
+    f: impl for<'input> FnOnce(Document<'input>) -> R,
+    round: usize,
+    escaped: bool,
+) -> Option<R> {
+    let error = match Document::parse_with_options(&source, options()) {
+        Ok(doc) => return Some(f(doc)),
+        Err(error) => error,
+    };
+    if round == ROUNDS {
+        return None;
+    }
+    let (source, escaped) = match error {
+        roxmltree::Error::UnknownNamespace(prefix, _) => (declare(&source, &prefix)?, escaped),
+        _ if !escaped => (escape_bare_ampersands(&source), true),
+        _ => return None,
+    };
+    read_round(source, f, round + 1, escaped)
+}
+
+fn options<'input>() -> ParsingOptions<'input> {
+    ParsingOptions {
         allow_dtd: true,
         ..ParsingOptions::default()
+    }
+}
+
+/// `source` with `prefix` declared on its root element; `None` when it
+/// has none. `epub` is given its own namespace.
+fn declare(source: &str, prefix: &str) -> Option<String> {
+    let at = root_start(source)?;
+    let name_end = source[at + 1..]
+        .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+        .map_or(source.len(), |e| at + 1 + e);
+    let namespace = match prefix {
+        "epub" => "http://www.idpf.org/2007/ops".to_string(),
+        _ => format!("urn:x-undeclared:{prefix}"),
     };
-    let doc = Document::parse_with_options(&source, options).map_err(|_| ())?;
+    Some(format!(
+        "{} xmlns:{prefix}=\"{namespace}\"{}",
+        &source[..name_end],
+        &source[name_end..]
+    ))
+}
+
+/// Where the root element's start tag begins: past the XML declaration,
+/// processing instructions, comments and the doctype, whose internal
+/// subset may hold tags of its own in its quoted values.
+fn root_start(source: &str) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        at += source[at..].find('<')?;
+        let rest = &source[at..];
+        let skip = if rest.starts_with("<?") {
+            rest.find("?>")? + 2
+        } else if rest.starts_with("<!--") {
+            rest.find("-->")? + 3
+        } else if rest.starts_with("<!") {
+            doctype_len(rest)?
+        } else {
+            return Some(at);
+        };
+        at += skip;
+    }
+}
+
+/// How long the `<!…>` at the start of `rest` is: to its `>`, outside
+/// its `[…]` internal subset and quotes.
+fn doctype_len(rest: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote = None;
+    for (i, c) in rest.char_indices().skip(2) {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '[') => depth += 1,
+            (None, ']') => depth = depth.saturating_sub(1),
+            (None, '>') if depth == 0 => return Some(i + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `source` with each `&` that starts no reference XML knows written
+/// `&amp;`, outside comments and CDATA sections, whose `&` is their own.
+fn escape_bare_ampersands(source: &str) -> String {
+    let mut out = String::with_capacity(source.len() + 16);
+    let mut rest = source;
+    loop {
+        let Some(i) = rest.find(['&', '<']) else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let verbatim = [("<!--", "-->"), ("<![CDATA[", "]]>")]
+            .into_iter()
+            .find(|(open, _)| rest.starts_with(open));
+        if let Some((open, close)) = verbatim {
+            let end = rest[open.len()..]
+                .find(close)
+                .map_or(rest.len(), |e| open.len() + e + close.len());
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        } else if rest.starts_with('<') {
+            out.push('<');
+            rest = &rest[1..];
+        } else {
+            if !starts_reference(&rest[1..]) {
+                out.push_str("&amp;");
+            } else {
+                out.push('&');
+            }
+            rest = &rest[1..];
+        }
+    }
+}
+
+/// Whether `rest`, just past a `&`, is a reference XML knows:
+/// `amp;`, `lt;`, `gt;`, `quot;`, `apos;`, `#123;` or `#x7B;`.
+fn starts_reference(rest: &str) -> bool {
+    // Only the run a reference can be made of: past it, nothing can make
+    // this `&` one, so the look stays short and the escape linear.
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '#'))
+        .unwrap_or(rest.len());
+    #[cfg(test)]
+    REFERENCE_STEPS.with(|c| c.set(c.get() + end + 1));
+    if !rest[end..].starts_with(';') {
+        return false;
+    }
+    let name = &rest[..end];
+    match name.strip_prefix('#') {
+        Some(n) => match n.strip_prefix('x') {
+            Some(hex) => !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()),
+            None => !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()),
+        },
+        None => matches!(name, "amp" | "lt" | "gt" | "quot" | "apos"),
+    }
+}
+
+/// A parsed chapter's blocks.
+fn read(doc: &Document) -> Xhtml {
     let mut reader = Reader {
         depth: 0,
         pos: 0,
@@ -66,14 +227,14 @@ pub fn parse(bytes: &[u8]) -> Result<Xhtml, ()> {
         reader.note_id(body);
         reader.container(body, &mut blocks);
     }
-    Ok(Xhtml {
+    Xhtml {
         tree: Tree { blocks },
         ids: reader.ids,
         chars: reader.pos,
         cover,
         has_text: reader.has_text,
         first_image,
-    })
+    }
 }
 
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
@@ -302,6 +463,8 @@ impl Run {
 #[cfg(test)]
 thread_local! {
     static ID_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Bytes looked at past a `&` to tell whether it starts a reference.
+    static REFERENCE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Nodes counting has looked at.
     static COUNT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1279,5 +1442,83 @@ mod tests {
             }
             assert_eq!(text(&blocks[0]).string, "deep", "{open}");
         }
+    }
+
+    #[test]
+    fn a_bare_ampersand_is_read_as_one() {
+        let x = read("<p id=\"a\">Tom & Jerry</p>");
+        assert_eq!(text(&x.tree.blocks[0]).string, "Tom & Jerry");
+        assert_eq!(x.chars, 11);
+        let want: Vec<(String, usize)> = vec![("a".into(), 0)];
+        assert_eq!(x.ids, want);
+    }
+
+    #[test]
+    fn a_bare_ampersand_in_an_href_is_kept_in_the_link() {
+        let x = read("<p><a href=\"x.xhtml?a=1&b=2\">link</a></p>");
+        let t = text(&x.tree.blocks[0]);
+        assert_eq!(t.string, "link");
+        assert!(matches!(
+            &t.styles[0].style,
+            Style::Link { dest } if dest == "x.xhtml?a=1&b=2"
+        ));
+    }
+
+    #[test]
+    fn references_xml_knows_are_kept_beside_a_bare_ampersand() {
+        let x = read("<p>&lt; &amp; &#65;&#x42; & <![CDATA[a&b]]></p>");
+        assert_eq!(text(&x.tree.blocks[0]).string, "< & AB & a&b");
+    }
+
+    #[test]
+    fn an_undeclared_prefix_is_declared() {
+        let x = read("<section epub:type=\"chapter\"><p>One.</p></section><p x:y=\"z\">Two &</p>");
+        let strings: Vec<_> = x
+            .tree
+            .blocks
+            .iter()
+            .map(|b| text(b).string.as_str())
+            .collect();
+        assert_eq!(strings, ["One.", "Two &"]);
+    }
+
+    #[test]
+    fn many_bare_ampersands_are_escaped_in_linear_time() {
+        const N: usize = 20_000;
+        REFERENCE_STEPS.with(|c| c.set(0));
+        let x = read(&format!("<p>{}</p>", "& ".repeat(N)));
+        assert_eq!(x.chars, 2 * N);
+        let steps = REFERENCE_STEPS.with(|c| c.get());
+        assert!(steps <= 4 * N, "{steps} steps");
+    }
+
+    #[test]
+    fn a_cover_marked_with_an_undeclared_epub_prefix_is_a_cover() {
+        let x = parse(
+            b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><body epub:type=\"cover\">\
+              <img src=\"c.jpg\"/></body></html>",
+        )
+        .expect("parses");
+        assert!(x.cover);
+        assert!(!x.has_text);
+        assert_eq!(x.first_image.as_deref(), Some("c.jpg"));
+    }
+
+    #[test]
+    fn a_prefix_is_declared_on_the_root_past_what_comes_before_it() {
+        let x = parse(
+            b"<?xml version=\"1.0\"?><?pi <a?>\
+              <!DOCTYPE html [<!ENTITY e \"<b>x</b>\">]>\
+              <!-- <b>old</b> --><html xmlns=\"http://www.w3.org/1999/xhtml\">\
+              <body epub:type=\"bodymatter\"><p>One.</p></body></html>",
+        )
+        .expect("parses");
+        assert_eq!(text(&x.tree.blocks[0]).string, "One.");
+    }
+
+    #[test]
+    fn a_chapter_broken_otherwise_is_still_unreadable() {
+        assert!(parse(&wrap("<p>x</div>")).is_err());
+        assert!(parse(&wrap("<p>x & y</div>")).is_err());
     }
 }
