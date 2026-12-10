@@ -1,7 +1,7 @@
 //! The table of contents: the EPUB 3 nav document, else the EPUB 2 NCX.
 //! A document that can't be read gives an empty outline, never an error.
 
-use roxmltree::Node;
+use roxmltree::{Document, Node};
 
 use crate::{TocEntry, in_dir};
 
@@ -14,12 +14,14 @@ const MAX_DEPTH: usize = 256;
 /// `doc_path`: where the document sits in the container; its hrefs are
 /// resolved against that directory.
 pub(crate) fn from_nav(text: &str, doc_path: &str) -> Vec<TocEntry> {
-    // A nav document is XHTML: HTML's named entities (`&nbsp;`) are common.
+    // A nav document is XHTML: HTML's named entities (`&nbsp;`) are
+    // common, and it is read as leniently as a chapter.
     let text = noido_blocks::xhtml::replace_entities(text);
-    let Ok(doc) = crate::parse_xml(&text) else {
-        return Vec::new();
-    };
-    let dir = dir_of(doc_path);
+    noido_blocks::xhtml::read_leniently(text, |doc| nav_of(&doc, dir_of(doc_path)))
+        .unwrap_or_default()
+}
+
+fn nav_of(doc: &Document, dir: &str) -> Vec<TocEntry> {
     let navs: Vec<Node> = doc
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "nav")
@@ -35,16 +37,18 @@ pub(crate) fn from_nav(text: &str, doc_path: &str) -> Vec<TocEntry> {
 }
 
 pub(crate) fn from_ncx(text: &str, doc_path: &str) -> Vec<TocEntry> {
-    let Ok(doc) = crate::parse_xml(text) else {
-        return Vec::new();
-    };
+    noido_blocks::xhtml::read_leniently(text.to_owned(), |doc| ncx_of(&doc, dir_of(doc_path)))
+        .unwrap_or_default()
+}
+
+fn ncx_of(doc: &Document, dir: &str) -> Vec<TocEntry> {
     let Some(map) = doc
         .descendants()
         .find(|n| n.is_element() && n.tag_name().name() == "navMap")
     else {
         return Vec::new();
     };
-    ncx_points(map, dir_of(doc_path), 1)
+    ncx_points(map, dir, 1)
 }
 
 /// The entries of `ol`, at `depth` (the top is 1).
@@ -267,5 +271,20 @@ mod tests {
         assert_eq!(shape(&from_ncx(&ncx(20), "toc.ncx")), (20, titles(20)));
         let deepest = &from_nav(&nav(3), "OPS/nav.xhtml")[0].children[0].children[0];
         assert_eq!(deepest.href, "OPS/c.xhtml#e2");
+    }
+
+    #[test]
+    fn a_toc_with_a_bare_ampersand_is_read() {
+        let nav = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><nav epub:type=\"toc\">\
+                   <ol><li><a href=\"c.xhtml?a=1&b=2\">Salt & Pepper</a></li></ol>\
+                   </nav></body></html>";
+        let entries = from_nav(nav, "OPS/nav.xhtml");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "Salt & Pepper");
+        assert_eq!(entries[0].href, "OPS/c.xhtml?a=1&b=2");
+        let ncx = "<ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\"><navMap><navPoint>\
+                   <navLabel><text>Salt & Pepper</text></navLabel><content src=\"c.xhtml\"/>\
+                   </navPoint></navMap></ncx>";
+        assert_eq!(from_ncx(ncx, "OPS/toc.ncx")[0].title, "Salt & Pepper");
     }
 }
