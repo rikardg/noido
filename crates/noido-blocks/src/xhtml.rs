@@ -501,27 +501,34 @@ impl Reader {
 
     fn flow_children(&mut self, node: Node, run: &mut Run, out: &mut Vec<Block>) {
         for child in node.children() {
+            self.flow_node(child, run, out);
+        }
+    }
+
+    /// One node of a flow: its text into `run`, its blocks into `out`.
+    fn flow_node(&mut self, child: Node, run: &mut Run, out: &mut Vec<Block>) {
+        {
             if child.is_text() {
                 self.add_text(run, child.text().unwrap_or_default());
-                continue;
+                return;
             }
             if !child.is_element() {
-                continue;
+                return;
             }
             let name = child.tag_name().name();
             if name == "svg" && svg_image(child).is_some() {
                 self.flush(run, out);
                 self.draw_svg(child, run);
                 self.flush(run, out);
-                continue;
+                return;
             }
             if skipped(name) {
                 self.count_child(child);
-                continue;
+                return;
             }
             if is_inline(name) {
                 self.inline_element(child, run);
-                continue;
+                return;
             }
             self.note_id(child);
             if flattens(name) {
@@ -531,6 +538,15 @@ impl Reader {
                 self.flow(child, run, out);
                 self.flush(run, out);
                 self.caption = outer;
+            } else if name == "table" {
+                self.flush(run, out);
+                let skip = self.leading_captions(child, out);
+                let start = self.pos;
+                let kind = self.table(child, skip);
+                out.push(Block {
+                    kind,
+                    span: start..self.pos,
+                });
             } else if let Some(kind) = self.block_name(name) {
                 self.flush(run, out);
                 let start = self.pos;
@@ -591,7 +607,7 @@ impl Reader {
                 Some(BlockKind::Quote(blocks))
             }
             "ul" | "ol" => Some(self.list(node, name == "ol")),
-            "table" => Some(self.table(node)),
+            "table" => Some(self.table(node, 0)),
             // "hr": nothing in it, but its (empty) text, if any, counts.
             _ => {
                 self.count(node);
@@ -613,8 +629,23 @@ impl Reader {
                 .unwrap_or(1)
         });
         let mut items = Vec::new();
+        // Past the limit, its text is counted: an empty list.
+        if self.descend(node) {
+            self.items(node, &mut items);
+            self.depth -= 1;
+        }
+        BlockKind::List { start, items }
+    }
+
+    fn items(&mut self, node: Node, items: &mut Vec<Item>) {
+        // What sits in the list between its items, read as one flow: where
+        // it starts, once it has.
+        let mut loose: Option<(usize, Run, Vec<Block>)> = None;
         for child in node.children() {
             if child.is_element() && child.tag_name().name() == "li" {
+                if let Some(loose) = loose.take() {
+                    self.close_loose(loose, items);
+                }
                 self.note_id(child);
                 let from = self.pos;
                 let mut blocks = Vec::new();
@@ -624,17 +655,75 @@ impl Reader {
                     task: None,
                     blocks,
                 });
+                continue;
+            }
+            let starts = child.is_element()
+                || (child.is_text() && !child.text().unwrap_or_default().chars().all(is_space));
+            if loose.is_none() && starts {
+                loose = Some((self.pos, Run::default(), Vec::new()));
+            }
+            match &mut loose {
+                // Whitespace between loose content is part of it.
+                Some((_, run, blocks)) if child.is_element() || child.is_text() => {
+                    self.flow_node(child, run, blocks);
+                }
+                _ => self.count_child(child),
+            }
+        }
+        if let Some(loose) = loose {
+            self.close_loose(loose, items);
+        }
+    }
+
+    /// Closes what sat between a list's items: its blocks join the item
+    /// before them, as browsers show it, or are an item of their own.
+    fn close_loose(
+        &mut self,
+        (from, mut run, mut blocks): (usize, Run, Vec<Block>),
+        items: &mut Vec<Item>,
+    ) {
+        self.flush(&mut run, &mut blocks);
+        match items.last_mut() {
+            Some(item) => {
+                item.blocks.extend(blocks);
+                item.span.end = self.pos;
+            }
+            None if !blocks.is_empty() => items.push(Item {
+                span: from..self.pos,
+                task: None,
+                blocks,
+            }),
+            None => {}
+        }
+    }
+
+    /// A table's `caption`s before anything else in it, as captions into
+    /// `out`; how many of its children that took.
+    fn leading_captions(&mut self, table: Node, out: &mut Vec<Block>) -> usize {
+        for (i, child) in table.children().enumerate() {
+            if child.is_element() && child.tag_name().name() == "caption" {
+                self.note_id(child);
+                let start = self.pos;
+                if let Some(text) = self.leaf(child, Run::default()) {
+                    out.push(Block {
+                        kind: BlockKind::Caption(text),
+                        span: start..self.pos,
+                    });
+                }
+            } else if child.is_element() {
+                return i;
             } else {
                 self.count_child(child);
             }
         }
-        BlockKind::List { start, items }
+        table.children().count()
     }
 
-    fn table(&mut self, node: Node) -> BlockKind {
+    /// A table, its first `skip` children already read.
+    fn table(&mut self, node: Node, skip: usize) -> BlockKind {
         // Each row, and whether it has a `th`.
         let mut rows: Vec<(Vec<Cell>, bool)> = Vec::new();
-        self.rows(node, &mut rows);
+        self.rows(node, &mut rows, skip);
         let mut rows = rows.into_iter();
         let mut head = Vec::new();
         let mut body = Vec::new();
@@ -653,16 +742,16 @@ impl Reader {
         }
     }
 
-    fn rows(&mut self, node: Node, rows: &mut Vec<(Vec<Cell>, bool)>) {
+    fn rows(&mut self, node: Node, rows: &mut Vec<(Vec<Cell>, bool)>, skip: usize) {
         if !self.descend(node) {
             return;
         }
-        self.rows_of(node, rows);
+        self.rows_of(node, rows, skip);
         self.depth -= 1;
     }
 
-    fn rows_of(&mut self, node: Node, rows: &mut Vec<(Vec<Cell>, bool)>) {
-        for child in node.children() {
+    fn rows_of(&mut self, node: Node, rows: &mut Vec<(Vec<Cell>, bool)>, skip: usize) {
+        for child in node.children().skip(skip) {
             if !child.is_element() {
                 self.count_child(child);
                 continue;
@@ -690,7 +779,7 @@ impl Reader {
                     }
                     rows.push((cells, has_th));
                 }
-                "thead" | "tbody" | "tfoot" => self.rows(child, rows),
+                "thead" | "tbody" | "tfoot" => self.rows(child, rows, 0),
                 _ => self.count_child(child),
             }
         }
@@ -1377,6 +1466,9 @@ mod tests {
             ("<em>", "</em>"),
             ("<p><em>", "</em></p>"),
             ("<svg><g>", "</g></svg>"),
+            ("<ul>", "</ul>"),
+            ("<ol><ul>", "</ul></ol>"),
+            ("<table><caption>", "</caption></table>"),
         ];
         for (open, close) in cases {
             let body = nested(open, "deep", close, 10_000);
@@ -1520,5 +1612,100 @@ mod tests {
     fn a_chapter_broken_otherwise_is_still_unreadable() {
         assert!(parse(&wrap("<p>x</div>")).is_err());
         assert!(parse(&wrap("<p>x & y</div>")).is_err());
+    }
+
+    /// The items of the list at `blocks[i]`: each item's blocks' texts.
+    fn items(blocks: &[Block], i: usize) -> Vec<Vec<String>> {
+        let BlockKind::List { items, .. } = &blocks[i].kind else {
+            panic!("not a list: {:?}", blocks[i].kind);
+        };
+        items
+            .iter()
+            .map(|item| {
+                item.blocks
+                    .iter()
+                    .map(|b| match &b.kind {
+                        BlockKind::List { items, .. } => format!("list of {}", items.len()),
+                        _ => text(b).string.clone(),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_tables_caption_is_a_caption_before_it() {
+        let x = read(
+            "<table>\n<caption id=\"c\">Table 1: <a href=\"#n\">sizes</a></caption>\
+             <tr><td>a</td></tr></table>",
+        );
+        let b = &x.tree.blocks;
+        assert!(
+            matches!(b[0].kind, BlockKind::Caption(_)),
+            "{:?}",
+            b[0].kind
+        );
+        let caption = text(&b[0]);
+        assert_eq!(caption.string, "Table 1: sizes");
+        assert!(matches!(&caption.styles[0].style, Style::Link { dest } if dest == "#n"));
+        assert_eq!(b[0].span, 1..15);
+        assert!(matches!(b[1].kind, BlockKind::Table { .. }));
+        assert_eq!(b[1].span, 15..16);
+        let ids: Vec<_> = x.ids.iter().map(|(i, p)| (i.as_str(), *p)).collect();
+        assert_eq!(ids, [("c", 1)]);
+        assert_eq!(x.chars, 16);
+    }
+
+    #[test]
+    fn a_list_directly_in_a_list_nests_under_the_item_before_it() {
+        let x = read("<ul><li>a</li><ul><li>b</li></ul><li>c</li></ul>");
+        assert_eq!(
+            items(&x.tree.blocks, 0),
+            [vec!["a", "list of 1"], vec!["c"]]
+        );
+        let BlockKind::List { items, .. } = &x.tree.blocks[0].kind else {
+            unreachable!()
+        };
+        assert_eq!(items[0].span, 0..2);
+        assert_eq!(x.chars, 3);
+    }
+
+    #[test]
+    fn a_paragraph_directly_in_a_list_continues_the_item_before_it() {
+        let x = read("<ol>\n<li>a</li>\n<p>more</p>\n<li>b</li>\n</ol>");
+        assert_eq!(items(&x.tree.blocks, 0), [vec!["a", "more"], vec!["b"]]);
+    }
+
+    #[test]
+    fn loose_inline_content_in_a_list_is_one_paragraph() {
+        let x = read("<ul><li>i</li>a <em>b</em> c<li>j</li></ul>");
+        assert_eq!(items(&x.tree.blocks, 0), [vec!["i", "a b c"], vec!["j"]]);
+    }
+
+    #[test]
+    fn a_tables_caption_alone_is_a_caption_and_an_empty_table() {
+        let x = read("<table><caption>c</caption></table>");
+        let b = &x.tree.blocks;
+        assert!(matches!(b[0].kind, BlockKind::Caption(_)));
+        assert_eq!(b[0].span, 0..1);
+        assert!(
+            matches!(&b[1].kind, BlockKind::Table { head, rows, .. } if head.is_empty() && rows.is_empty())
+        );
+    }
+
+    #[test]
+    fn a_paragraph_before_any_item_is_an_item_of_its_own() {
+        let x = read("<ul><p>first</p><li>a</li></ul>");
+        assert_eq!(items(&x.tree.blocks, 0), [vec!["first"], vec!["a"]]);
+    }
+
+    #[test]
+    fn whitespace_between_items_is_no_item() {
+        let x = read("<ul>\n  <li>a</li>\n  <li>b</li>\n</ul>");
+        let BlockKind::List { items, .. } = &x.tree.blocks[0].kind else {
+            unreachable!()
+        };
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].span, 3..4);
     }
 }
