@@ -129,6 +129,10 @@ struct Builder<'a> {
     chars: Chars,
     blocks: Vec<Block>,
     frames: Vec<Frame>,
+    /// Quotes, lists, items and footnotes past [`crate::MAX_DEPTH`],
+    /// still open, that opened no frame, innermost last: whether each is an
+    /// item. Their blocks go to the innermost frame that did open.
+    flattened: Vec<bool>,
     leaf: Option<Leaf>,
 }
 
@@ -139,6 +143,7 @@ impl<'a> Builder<'a> {
             chars: Chars::new(source, shift),
             blocks: Vec::new(),
             frames: Vec::new(),
+            flattened: Vec::new(),
             leaf: None,
         }
     }
@@ -195,6 +200,12 @@ impl<'a> Builder<'a> {
                 }
             }
             Event::End(
+                TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item | TagEnd::FootnoteDefinition,
+            ) if !self.flattened.is_empty() => {
+                self.close_leaf();
+                self.flattened.pop();
+            }
+            Event::End(
                 TagEnd::BlockQuote(_)
                 | TagEnd::List(_)
                 | TagEnd::Item
@@ -205,7 +216,11 @@ impl<'a> Builder<'a> {
             Event::Start(Tag::HtmlBlock) => self.block(BlockKind::Html, span),
             Event::Start(Tag::MetadataBlock(_)) => self.block(BlockKind::FrontMatter, span),
             Event::TaskListMarker(checked) => {
-                if let Some(Frame::Item { task, .. }) = self.frames.last_mut() {
+                // A flattened item's box is drawn, but is not the open
+                // item's.
+                if self.flattened.is_empty()
+                    && let Some(Frame::Item { task, .. }) = self.frames.last_mut()
+                {
                     *task = Some(checked);
                 }
                 let space = self.source[range.end..]
@@ -269,9 +284,24 @@ impl<'a> Builder<'a> {
         self.block(kind, leaf.span);
     }
 
+    /// Opens `frame`; past [`crate::MAX_DEPTH`], a quote, list, item or
+    /// footnote is flattened instead, once the innermost frame holds
+    /// blocks (an item still opens in its list). A table always opens: it
+    /// holds no frames, so it adds a level at most.
     fn open_frame(&mut self, frame: Frame) {
         self.close_leaf();
-        self.frames.push(frame);
+        let holds_blocks = matches!(
+            self.frames.last(),
+            Some(Frame::Quote { .. } | Frame::Item { .. } | Frame::Footnote { .. })
+        );
+        let flattens = !matches!(frame, Frame::Table { .. })
+            && (!self.flattened.is_empty()
+                || (self.frames.len() >= crate::MAX_DEPTH && holds_blocks));
+        if flattens {
+            self.flattened.push(matches!(frame, Frame::Item { .. }));
+        } else {
+            self.frames.push(frame);
+        }
     }
 
     fn set_in_head(&mut self, value: bool) {
@@ -334,7 +364,10 @@ impl<'a> Builder<'a> {
             event,
             Event::Text(_) | Event::Code(_) | Event::FootnoteReference(_) | Event::Start(_)
         );
-        let in_item = matches!(self.frames.last(), Some(Frame::Item { .. }));
+        let in_item = match self.flattened.last() {
+            Some(&item) => item,
+            None => matches!(self.frames.last(), Some(Frame::Item { .. })),
+        };
         if self.leaf.is_none() && !(draws && in_item) {
             return;
         }
@@ -752,5 +785,76 @@ mod tests {
         };
         assert_eq!(t.string, "q e");
         assert_eq!(t.source_of(2), 13);
+    }
+
+    /// How deep `blocks` nest: a quote, a footnote or a list item is a
+    /// level.
+    fn depth(blocks: &[Block]) -> usize {
+        blocks
+            .iter()
+            .map(|b| match &b.kind {
+                BlockKind::Quote(inner) | BlockKind::Footnote { blocks: inner, .. } => {
+                    1 + depth(inner)
+                }
+                BlockKind::List { items, .. } => {
+                    1 + items.iter().map(|i| depth(&i.blocks)).max().unwrap_or(0)
+                }
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Every paragraph's text, depth first.
+    fn paragraphs(blocks: &[Block], out: &mut Vec<String>) {
+        for b in blocks {
+            match &b.kind {
+                BlockKind::Paragraph(t) => out.push(t.string.clone()),
+                BlockKind::Quote(inner) | BlockKind::Footnote { blocks: inner, .. } => {
+                    paragraphs(inner, out)
+                }
+                BlockKind::List { items, .. } => {
+                    for i in items {
+                        paragraphs(&i.blocks, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Parses on a thread with a 2 MiB stack, the default for threads
+    /// Rust starts; returns the depth and the paragraphs.
+    fn parse_small(source: String) -> (usize, Vec<String>) {
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                let tree = parse(&source);
+                let mut out = Vec::new();
+                paragraphs(&tree.blocks, &mut out);
+                let shape = (depth(&tree.blocks), out);
+                // Dropping a deep tree recurses too.
+                drop(tree);
+                shape
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn nesting_past_the_limit_is_flattened_and_its_text_kept() {
+        // A quote opens one frame, a list and its item two.
+        for (open, deepest) in [("> ", 256), ("- ", 128), ("> - ", 171), ("1. ", 128)] {
+            let (depth, text) = parse_small(format!("{}deep\n", open.repeat(10_000)));
+            assert_eq!(depth, deepest, "{open:?}");
+            assert_eq!(text, ["deep"], "{open:?}");
+        }
+    }
+
+    #[test]
+    fn nesting_as_deep_as_a_document_goes_is_kept() {
+        assert_eq!(parse_small(format!("{}deep\n", "> ".repeat(50))).0, 50);
+        assert_eq!(parse_small(format!("{}deep\n", "- ".repeat(50))).0, 50);
     }
 }
