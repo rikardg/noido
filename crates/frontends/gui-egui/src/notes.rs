@@ -5,7 +5,7 @@ use noido_core::{Annotation, Annotations, HighlightColour, Location, LocationMap
 use noido_text::PageText;
 
 /// A note icon's side, in points: the same at every zoom.
-pub const ICON_SIZE: f32 = 16.0;
+pub const ICON_SIZE: f32 = 22.0;
 /// How much of an icon shows while nothing points at it: enough to see,
 /// little enough to read the text it stands over.
 pub const ICON_ALPHA: f32 = 0.55;
@@ -34,20 +34,26 @@ pub fn icon_rect(anchor: Rect) -> Rect {
     )
 }
 
-/// Draws a note icon in `rect`: a small folded sheet with lines of text,
-/// in `colour`, at `alpha`.
+/// Draws a note icon in `rect`: a small sheet with lines of text, in
+/// `colour`, at `alpha`, outlined in black so it shows on a highlight of
+/// its own colour.
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, colour: Color32, ink: Color32, alpha: f32) {
     let fill = colour.gamma_multiply(alpha);
     let line = ink.gamma_multiply(alpha);
-    let sheet = rect.shrink(1.5);
-    painter.rect_filled(sheet, 2.0, fill);
-    painter.rect_stroke(sheet, 2.0, Stroke::new(1.0, line), egui::StrokeKind::Inside);
-    let left = sheet.min.x + 3.0;
-    let right = sheet.max.x - 3.0;
+    let sheet = rect.shrink(1.0);
+    painter.rect_filled(sheet, 2.5, fill);
+    painter.rect_stroke(
+        sheet,
+        2.5,
+        Stroke::new(1.5, Color32::BLACK),
+        egui::StrokeKind::Inside,
+    );
+    let left = sheet.min.x + 4.5;
+    let right = sheet.max.x - 4.5;
     for (i, share) in [1.0_f32, 1.0, 0.6].into_iter().enumerate() {
-        let y = sheet.min.y + 4.0 + 3.0 * i as f32;
+        let y = sheet.min.y + sheet.height() * (0.3 + 0.2 * i as f32);
         let end = left + (right - left) * share;
-        painter.line_segment([pos2(left, y), pos2(end, y)], Stroke::new(1.0, line));
+        painter.line_segment([pos2(left, y), pos2(end, y)], Stroke::new(1.2, line));
     }
 }
 
@@ -520,7 +526,7 @@ mod tests {
     fn a_card_hangs_below_its_icon() {
         let icon = Rect::from_min_size(pos2(100.0, 100.0), vec2(ICON_SIZE, ICON_SIZE));
         let card = card_rect(icon, CARD_SIZE, None, view());
-        assert_eq!(card.min, pos2(100.0, 116.0 + CARD_GAP));
+        assert_eq!(card.min, pos2(100.0, 100.0 + ICON_SIZE + CARD_GAP));
         assert_eq!(card.size(), CARD_SIZE);
     }
 
