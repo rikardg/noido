@@ -74,7 +74,7 @@ fn text_id_of(key: u64) -> egui::Id {
 pub const PEEK_GRACE: f64 = 0.3;
 /// A card's size before the reader resizes it, in points: its width, and
 /// the most it grows to before its text scrolls.
-pub const CARD_SIZE: Vec2 = vec2(280.0, 200.0);
+pub const CARD_SIZE: Vec2 = vec2(330.0, 200.0);
 /// Between an icon and the card hanging from it, in points.
 pub const CARD_GAP: f32 = 4.0;
 
@@ -135,8 +135,9 @@ pub enum Drag {
     Resize,
 }
 
-/// The smallest a card is resized to, in points.
-pub const CARD_MIN: Vec2 = vec2(160.0, 80.0);
+/// The smallest a card is resized to, in points: wide enough for its
+/// buttons on a row of their own.
+pub const CARD_MIN: Vec2 = vec2(200.0, 80.0);
 /// The side of a card's resize grip, in points.
 pub const GRIP_SIZE: f32 = 12.0;
 
@@ -153,6 +154,11 @@ pub struct Controls {
     /// Whether the text is longer than the card shows, so the wheel over the
     /// card scrolls it; otherwise the wheel scrolls the document.
     pub scrolls: bool,
+    /// The card's layer: the wheel goes to it only where it is on top.
+    pub layer: egui::LayerId,
+    /// The button putting the card back in its automatic place and size,
+    /// and whether it is lit (the card is there); none in a margin.
+    pub auto: Option<(Rect, bool)>,
 }
 
 /// Text being written in a card: what the document gets when writing ends.
@@ -423,7 +429,12 @@ impl Cards {
 /// How tall a card `width` wide is drawn for `text` when it fits its
 /// text: its frame, header and text, at least two rows, at most the
 /// default height. Measured as the window lays the card out.
-pub fn card_height(ctx: &egui::Context, text: &str, width: f32) -> f32 {
+pub fn card_height(ctx: &egui::Context, text: &str, width: f32, with_auto: bool) -> f32 {
+    let rows = if header_fits(ctx, width, with_auto) {
+        1.0
+    } else {
+        2.0
+    };
     // Resolved before the fonts are borrowed: nested locks deadlock.
     let style = ctx.global_style();
     let spacing = &style.spacing;
@@ -442,9 +453,47 @@ pub fn card_height(ctx: &egui::Context, text: &str, width: f32) -> f32 {
     });
     // The header's buttons, sized as egui sizes a button, or its swatches.
     let button = (label + 2.0 * spacing.button_padding.y).max(spacing.interact_size.y);
-    let header = button.max(18.0) + spacing.item_spacing.y;
+    let header = rows * (button.max(18.0) + spacing.item_spacing.y);
     let text = body.max(2.0 * row) + 8.0;
     (frame.y + header + text).clamp(CARD_MIN.y, CARD_SIZE.y)
+}
+
+/// Whether a card `width` wide has room for its colours and its buttons
+/// (×, Delete, and A `with_auto`) on one row; if not, the buttons go on a
+/// second row, so that none lies over a colour.
+pub fn header_fits(ctx: &egui::Context, width: f32, with_auto: bool) -> bool {
+    // Resolved before the fonts are borrowed: nested locks deadlock.
+    let style = ctx.global_style();
+    let spacing = &style.spacing;
+    let font = egui::TextStyle::Button.resolve(&style);
+    let labels: &[&str] = if with_auto {
+        &["×", "Delete", "A"]
+    } else {
+        &["×", "Delete"]
+    };
+    let texts: Vec<f32> = ctx.fonts_mut(|f| {
+        labels
+            .iter()
+            .map(|l| {
+                f.layout_no_wrap((*l).to_owned(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+            })
+            .collect()
+    });
+    let gap = spacing.item_spacing.x;
+    // Sized as egui sizes a button: its text padded, at least the width
+    // of anything one interacts with.
+    let buttons: f32 = texts
+        .iter()
+        .map(|t| (t + 2.0 * spacing.button_padding.x).max(spacing.interact_size.x) + gap)
+        .sum();
+    // The swatches with the gaps between and after them; each button has
+    // a gap before the next.
+    let swatches = 5.0 * 18.0 + 5.0 * gap - gap;
+    // The frame's margin and a coloured stroke, and a little slack.
+    let inner = width - spacing.menu_margin.sum().x - 4.0 - 4.0;
+    swatches + buttons <= inner
 }
 
 /// Where a card of `size` goes for an icon at `icon`: hanging below it,

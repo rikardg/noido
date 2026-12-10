@@ -1890,10 +1890,11 @@ impl NoidoApp {
         // A note's card whose text all shows passes the wheel to the pages
         // under it; one whose text scrolls keeps it, as a popup does.
         let through_card = pointer.is_some_and(|p| {
+            let top = ctx.layer_id_at(p);
             self.cards
                 .controls
                 .iter()
-                .any(|(_, c)| !c.scrolls && c.card.contains(p))
+                .any(|(_, c)| !c.scrolls && c.card.contains(p) && top == Some(c.layer))
         });
         let over_popup = !through_card
             && pointer.is_some_and(|p| {
@@ -3275,7 +3276,7 @@ impl NoidoApp {
         } else {
             Vec::new()
         };
-        let mut shown: Vec<usize> = places.iter().map(|(i, _)| *i).collect();
+        let mut shown: Vec<usize> = places.iter().map(|(i, ..)| *i).collect();
         for index in self.cards.shown() {
             let extra = !self.settings.show_notes
                 || index == notes::NEW
@@ -3286,8 +3287,14 @@ impl NoidoApp {
             }
         }
         for index in shown {
-            let place = places.iter().find(|(i, _)| *i == index).map(|(_, r)| *r);
-            self.note_card(ctx, index, view, place);
+            let place = places.iter().find(|(i, ..)| *i == index);
+            // A peek at a hidden card beside a margin keeps the margin's
+            // rule too: no place of its own, and no A.
+            let in_margin = match place {
+                Some((.., margin)) => *margin,
+                None => self.settings.show_notes && self.beside_a_margin(index, view),
+            };
+            self.note_card(ctx, index, view, place.map(|(_, r, _)| *r), in_margin);
             // The indices after a removed spot have moved: the rest are
             // drawn next frame, where they are then.
             if !self.cards.gone.is_empty() {
@@ -3368,10 +3375,30 @@ impl NoidoApp {
         }
     }
 
+    /// Whether `index`'s icon is on a page drawn with margin room beside it.
+    fn beside_a_margin(&self, index: usize, view: Rect) -> bool {
+        let Some(page) = self
+            .note_icons
+            .iter()
+            .zip(&self.note_icon_pages)
+            .find(|((i, _), _)| *i == index)
+            .map(|(_, &page)| page)
+        else {
+            return false;
+        };
+        self.drawn_pages.iter().any(|&(p, rect, left)| {
+            p == page
+                && noido_core::note_layout::has_margin(
+                    &laid_page(p, rect, left),
+                    (view.min.x, view.max.x),
+                )
+        })
+    }
+
     /// Where every laid-out card goes this frame, from the icons and pages
-    /// just drawn.
-    fn card_places(&self, ctx: &egui::Context, view: Rect) -> Vec<(usize, Rect)> {
-        use noido_core::note_layout::{Area, LaidCard, LaidPage, Side, lay_out};
+    /// just drawn, and whether it is in a margin.
+    fn card_places(&self, ctx: &egui::Context, view: Rect) -> Vec<(usize, Rect, bool)> {
+        use noido_core::note_layout::{Area, LaidCard, LaidPage, has_margin, lay_out};
         let area = |r: Rect| Area {
             x: r.min.x,
             y: r.min.y,
@@ -3381,12 +3408,14 @@ impl NoidoApp {
         let pages: Vec<LaidPage> = self
             .drawn_pages
             .iter()
-            .map(|&(page, rect, left)| LaidPage {
-                page,
-                rect: area(rect),
-                side: if left { Side::Left } else { Side::Right },
-            })
+            .map(|&(page, rect, left)| laid_page(page, rect, left))
             .collect();
+        let view_x = (view.min.x, view.max.x);
+        let margin = |page: usize| {
+            pages
+                .iter()
+                .any(|p| p.page == page && has_margin(p, view_x))
+        };
         let height = |index: usize, width: f32| {
             let note = self.annotations.get(index).and_then(|a| a.note.as_ref());
             if let Some([_, h]) = note.and_then(|n| n.size) {
@@ -3396,10 +3425,18 @@ impl NoidoApp {
                 Some(draft) if self.cards.draft_is(index) => draft.text.as_str(),
                 _ => note.map_or("", |n| n.text.as_str()),
             };
-            notes::card_height(ctx, text, width)
+            // A card in a margin has no A.
+            let page = self
+                .note_icons
+                .iter()
+                .zip(&self.note_icon_pages)
+                .find(|((i, _), _)| *i == index)
+                .map(|(_, &page)| page);
+            notes::card_height(ctx, text, width, !page.is_some_and(margin))
         };
-        // Kept where they are: a card moved by hand, the one being written,
-        // and a note being made, hanging from its icon.
+        // Kept where they are: a card moved by hand on a page without a
+        // margin (in a margin, cards are always placed for it), the one
+        // being written, and a note being made, hanging from its icon.
         let making = self
             .cards
             .draft
@@ -3421,6 +3458,7 @@ impl NoidoApp {
                         let size = vec2(width, height(index, width));
                         Some(notes::card_rect(icon, size, None, view).min - icon.min)
                     }
+                    _ if margin(page) => None,
                     _ => note.and_then(|n| n.offset).map(|[x, y]| vec2(x, y)),
                 };
                 let fixed = from.map(|from| Area {
@@ -3438,26 +3476,26 @@ impl NoidoApp {
                 }
             })
             .collect();
-        lay_out(
-            &pages,
-            &cards,
-            (view.min.x, view.max.x),
-            self.content_x,
-            height,
-        )
-        .into_iter()
-        .map(|(index, a)| {
-            (
-                index,
-                Rect::from_min_size(pos2(a.x, a.y), vec2(a.width, a.height)),
-            )
-        })
-        .collect()
+        let page_of = |index: usize| cards.iter().find(|c| c.key == index).map(|c| c.page);
+        lay_out(&pages, &cards, view_x, self.content_x, height)
+            .into_iter()
+            .map(|(index, a)| {
+                let rect = Rect::from_min_size(pos2(a.x, a.y), vec2(a.width, a.height));
+                (index, rect, page_of(index).is_some_and(margin))
+            })
+            .collect()
     }
 
     /// One note's card, by its icon, inside `view`; at `place` when the
-    /// layout put it there.
-    fn note_card(&mut self, ctx: &egui::Context, index: usize, view: Rect, place: Option<Rect>) {
+    /// layout put it there, which is `in_margin` beside its page.
+    fn note_card(
+        &mut self,
+        ctx: &egui::Context,
+        index: usize,
+        view: Rect,
+        place: Option<Rect>,
+        in_margin: bool,
+    ) {
         let Some(icon) = self
             .note_icons
             .iter()
@@ -3483,9 +3521,11 @@ impl NoidoApp {
             .as_ref()
             .and_then(|n| n.size)
             .map_or(notes::CARD_SIZE, |[w, h]| vec2(w, h));
+        // Beside a margin a card has no place of its own.
         let offset = note
             .as_ref()
             .and_then(|n| n.offset)
+            .filter(|_| !in_margin)
             .map(|[x, y]| vec2(x, y));
         let text_id = self.cards.field_id(index);
         let key = self.cards.key(index);
@@ -3543,7 +3583,15 @@ impl NoidoApp {
                 notes::card_rect(icon, size, Some(placed.min - icon.min + moved), view)
             }
         };
-        let movable = !new && (self.cards.open.contains(&index) || place.is_some());
+        // In a margin the layout places it, wherever it is dragged.
+        let movable = !new && !in_margin && (self.cards.open.contains(&index) || place.is_some());
+        // Lit while the card is where it would go by itself, at its own
+        // size; a click puts it back there.
+        let auto_lit = note
+            .as_ref()
+            .is_some_and(|n| n.offset.is_none() && n.size.is_none());
+        let with_auto = !new && !in_margin;
+        let mut auto = None;
         let mut header = None;
         let mut grip = None;
         let stroke = match colour {
@@ -3551,10 +3599,11 @@ impl NoidoApp {
             None => ctx.global_style().visuals.window_stroke,
         };
         let mut chosen = None;
-        let (mut delete, mut close) = (false, false);
+        let (mut delete, mut close, mut to_auto) = (false, false, false);
         let mut parts = None;
         let mut field = None;
         let mut scrolls = false;
+        let one_row = notes::header_fits(ctx, size.x, with_auto);
         let shown = egui::Area::new(egui::Id::unique("note-card").with(key))
             .order(egui::Order::Foreground)
             .fixed_pos(at.min)
@@ -3585,6 +3634,26 @@ impl NoidoApp {
                         }
                         let mut swatches = [Rect::NOTHING; 5];
                         let (mut delete_rect, mut close_rect) = (Rect::NOTHING, Rect::NOTHING);
+                        let mut buttons = |ui: &mut egui::Ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let response = ui.button("×");
+                                    close = response.clicked();
+                                    close_rect = response.rect;
+                                    let response = ui.button("Delete");
+                                    delete = response.clicked();
+                                    delete_rect = response.rect;
+                                    if with_auto {
+                                        let response = ui
+                                            .add(egui::Button::new("A").selected(auto_lit))
+                                            .on_hover_text("Place automatically");
+                                        to_auto = response.clicked();
+                                        auto = Some((response.rect, auto_lit));
+                                    }
+                                },
+                            );
+                        };
                         ui.horizontal(|ui| {
                             for (i, swatch) in HighlightColour::ALL.into_iter().enumerate() {
                                 let (rect, response) =
@@ -3603,18 +3672,14 @@ impl NoidoApp {
                                 }
                                 swatches[i] = rect;
                             }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let response = ui.button("×");
-                                    close = response.clicked();
-                                    close_rect = response.rect;
-                                    let response = ui.button("Delete");
-                                    delete = response.clicked();
-                                    delete_rect = response.rect;
-                                },
-                            );
+                            if one_row {
+                                buttons(ui);
+                            }
                         });
+                        // Too narrow for both: the buttons below the colours.
+                        if !one_row {
+                            ui.horizontal(|ui| buttons(ui));
+                        }
                         // A laid-out card is exactly its place, so it
                         // overlaps no other: its text gets what is left.
                         let room = if place.is_some() {
@@ -3716,6 +3781,8 @@ impl NoidoApp {
                     swatches,
                     grip: grip_rect,
                     scrolls,
+                    auto,
+                    layer: shown.response.layer_id,
                 },
             ));
         }
@@ -3775,6 +3842,12 @@ impl NoidoApp {
         }
         if let Some(colour) = chosen {
             self.annotations.set_colour(index, colour);
+        }
+        if to_auto {
+            self.annotations.set_card(index, None, None);
+            if self.cards.pinned.is_some_and(|(i, _)| i == index) {
+                self.cards.pinned = None;
+            }
         }
         if delete {
             if self.cards.draft_on() == Some(index) {
@@ -5053,6 +5126,22 @@ fn core_key(key: egui::Key) -> Option<Key> {
         egui::Key::ArrowLeft => Some(Key::ArrowLeft),
         egui::Key::ArrowRight => Some(Key::ArrowRight),
         _ => None,
+    }
+}
+
+/// A page drawn at `rect` on screen, for the notes' layout: the left page
+/// of a spread when `left`.
+fn laid_page(page: usize, rect: Rect, left: bool) -> noido_core::note_layout::LaidPage {
+    use noido_core::note_layout::{Area, LaidPage, Side};
+    LaidPage {
+        page,
+        rect: Area {
+            x: rect.min.x,
+            y: rect.min.y,
+            width: rect.width(),
+            height: rect.height(),
+        },
+        side: if left { Side::Left } else { Side::Right },
     }
 }
 
@@ -24535,8 +24624,9 @@ pub(crate) mod tests {
     /// A point on `index`'s card header between the colours and Delete.
     fn header_of(h: &Harness, index: usize) -> egui::Pos2 {
         let c = controls_of(h, index);
+        let buttons = c.auto.map_or(c.delete.min.x, |(a, _)| a.min.x);
         pos2(
-            (c.swatches[4].max.x + c.delete.min.x) / 2.0,
+            (c.swatches[4].max.x + buttons) / 2.0,
             c.swatches[4].center().y,
         )
     }
@@ -24947,6 +25037,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn scrolling_over_a_card_is_the_reader_moving() {
+        let (mut h, _) = selecting();
+        h.size = vec2(700.0, 500.0);
+        h.press(egui::Key::W, Modifiers::NONE);
+        h.press(egui::Key::Home, Modifiers::NONE);
+        h.frames(2, vec![]);
+        let index = add_spot(&mut h, 0, 2, "short");
+        open_card(&mut h, index);
+        // As after going to a search hit.
+        h.app.searched_away = true;
+        h.app.search_state.at_hit = true;
+        let spread = h.app.view.current_spread();
+        let before = h.app.view.offset().1;
+        let controls = controls_of(&h, index);
+        wheel_at(&mut h, controls.text.intersect(controls.card).center());
+        assert!(h.app.view.offset().1 > before, "no scroll");
+        assert_eq!(h.app.view.current_spread(), spread, "the spread changed");
+        assert!(!h.app.searched_away);
+        assert!(!h.app.search_state.at_hit);
+    }
+
+    #[test]
     fn the_wheel_over_a_long_cards_text_scrolls_the_text() {
         let (mut h, _) = selecting();
         h.size = vec2(700.0, 500.0);
@@ -24959,6 +25071,27 @@ pub(crate) mod tests {
         let before = h.app.view.offset().1;
         let controls = controls_of(&h, index);
         wheel_at(&mut h, controls.text.intersect(controls.card).center());
+        assert_eq!(h.app.view.offset().1, before, "the document scrolled");
+    }
+
+    #[test]
+    fn the_wheel_over_a_long_card_on_top_of_a_short_one_scrolls_only_the_text() {
+        let (mut h, _) = selecting();
+        h.size = vec2(700.0, 500.0);
+        h.press(egui::Key::W, Modifiers::NONE);
+        h.press(egui::Key::Home, Modifiers::NONE);
+        h.frames(2, vec![]);
+        let short = add_spot(&mut h, 0, 2, "short");
+        open_card(&mut h, short);
+        let long = (1..=30).map(|n| format!("line {n}")).collect::<Vec<_>>();
+        let long = add_spot(&mut h, 0, 3, &long.join("\n"));
+        open_card(&mut h, long);
+        let under = controls_of(&h, short).card;
+        let top = controls_of(&h, long);
+        let both = top.text.intersect(top.card).intersect(under);
+        assert!(both.is_positive(), "the cards don't overlap");
+        let before = h.app.view.offset().1;
+        wheel_at(&mut h, both.center());
         assert_eq!(h.app.view.offset().1, before, "the document scrolled");
     }
 
@@ -25135,6 +25268,153 @@ pub(crate) mod tests {
         h.press(egui::Key::Z, Modifiers::COMMAND);
         h.frames(3, vec![]);
         assert_eq!(controls_of(&h, 1).card.min, moved.min, "undo moved it");
+    }
+
+    #[test]
+    fn the_a_button_is_lit_until_a_card_is_moved_and_puts_it_back() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "placed");
+        open_card(&mut h, index);
+        let auto = controls_of(&h, index).card;
+        assert_eq!(controls_of(&h, index).auto.map(|(_, lit)| lit), Some(true));
+        let at = header_of(&h, index);
+        h.drag(at, vec2(60.0, 40.0));
+        h.frames(1, vec![]);
+        assert_eq!(controls_of(&h, index).auto.map(|(_, lit)| lit), Some(false));
+        let (button, _) = controls_of(&h, index).auto.unwrap();
+        h.click(button.center());
+        h.frames(2, vec![]);
+        let note = card_of(&h, index).unwrap();
+        assert_eq!((note.offset, note.size), (None, None));
+        assert_eq!(controls_of(&h, index).card, auto, "not back in place");
+        assert_eq!(controls_of(&h, index).auto.map(|(_, lit)| lit), Some(true));
+    }
+
+    #[test]
+    fn a_default_cards_header_is_one_row() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "default");
+        open_card(&mut h, index);
+        let c = controls_of(&h, index);
+        let (auto, _) = c.auto.expect("no A");
+        assert!(auto.min.x >= c.swatches[4].max.x, "{auto:?} on the colours");
+        assert!(
+            auto.top() < c.swatches[4].bottom(),
+            "the buttons on a second row"
+        );
+    }
+
+    #[test]
+    fn a_narrowest_cards_header_controls_do_not_overlap() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "narrow");
+        open_card(&mut h, index);
+        let grip = controls_of(&h, index).grip.center();
+        h.drag(grip, vec2(-400.0, 0.0));
+        h.frames(2, vec![]);
+        let c = controls_of(&h, index);
+        assert!(
+            (c.card.width() - crate::notes::CARD_MIN.x).abs() < 1.0,
+            "{:?}",
+            c.card
+        );
+        let mut rects: Vec<Rect> = c.swatches.to_vec();
+        rects.extend([c.delete, c.close, c.auto.expect("no A").0]);
+        for (i, a) in rects.iter().enumerate() {
+            assert!(c.card.contains_rect(*a), "{a:?} outside {:?}", c.card);
+            for b in &rects[i + 1..] {
+                assert!(
+                    !a.intersects(*b) || a.intersect(*b).area() < 0.01,
+                    "{a:?} on {b:?}"
+                );
+            }
+        }
+        assert!(!c.text.intersects(c.delete), "the text under the buttons");
+    }
+
+    #[test]
+    fn the_a_button_puts_back_a_resized_card() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "sized");
+        open_card(&mut h, index);
+        let auto = controls_of(&h, index).card;
+        let grip = controls_of(&h, index).grip.center();
+        h.drag(grip, vec2(40.0, 30.0));
+        h.frames(1, vec![]);
+        assert!(card_of(&h, index).unwrap().size.is_some(), "not resized");
+        assert_eq!(controls_of(&h, index).auto.map(|(_, lit)| lit), Some(false));
+        let (button, _) = controls_of(&h, index).auto.unwrap();
+        h.click(button.center());
+        h.frames(2, vec![]);
+        assert_eq!(card_of(&h, index).unwrap().size, None);
+        assert_eq!(controls_of(&h, index).card, auto);
+    }
+
+    #[test]
+    fn a_card_in_the_margin_stays_put_when_dragged_and_has_no_a() {
+        let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+        showing(&mut h);
+        let page = page_on_screen(&h, 0);
+        let laid = controls_of(&h, 1).card;
+        assert!(laid.min.x >= page.max.x, "not in the margin: {laid:?}");
+        assert_eq!(controls_of(&h, 1).auto, None, "an A in the margin");
+        let at = header_of(&h, 1);
+        h.drag(at, vec2(-300.0, 60.0));
+        h.frames(2, vec![]);
+        assert_eq!(card_of(&h, 1).unwrap().offset, None);
+        assert_eq!(controls_of(&h, 1).card, laid, "it moved");
+    }
+
+    #[test]
+    fn a_moved_card_goes_to_the_margin_when_there_is_room_and_back_when_not() {
+        let mut h = three_notes(vec2(700.0, 1000.0), egui::Key::F);
+        showing(&mut h);
+        let at = header_of(&h, 1);
+        h.drag(at, vec2(40.0, 300.0));
+        h.frames(2, vec![]);
+        let offset = card_of(&h, 1).unwrap().offset.expect("not moved");
+        let from_icon = |h: &Harness| controls_of(h, 1).card.min - icon_of(h, 1).min;
+        assert!((from_icon(&h) - vec2(offset[0], offset[1])).length() < 1.0);
+        h.size = vec2(1600.0, 1000.0);
+        h.frames(4, vec![]);
+        let page = page_on_screen(&h, 0);
+        let card = controls_of(&h, 1).card;
+        assert!(card.min.x >= page.max.x, "not in the margin: {card:?}");
+        assert!(none_overlap(&cards_drawn(&h)), "{:?}", cards_drawn(&h));
+        h.size = vec2(700.0, 1000.0);
+        h.frames(4, vec![]);
+        assert!(
+            (from_icon(&h) - vec2(offset[0], offset[1])).length() < 1.0,
+            "not back where it was put"
+        );
+    }
+
+    #[test]
+    fn a_peek_beside_a_margin_hangs_from_its_icon_without_an_a() {
+        let mut h = three_notes(vec2(700.0, 1000.0), egui::Key::F);
+        showing(&mut h);
+        let at = header_of(&h, 1);
+        h.drag(at, vec2(40.0, 300.0));
+        h.frames(2, vec![]);
+        assert!(card_of(&h, 1).unwrap().offset.is_some(), "not moved");
+        h.size = vec2(1600.0, 1000.0);
+        h.frames(4, vec![]);
+        h.click(controls_of(&h, 1).close.center());
+        h.frames(1, vec![]);
+        let icon = icon_of(&h, 1);
+        hover(&mut h, icon.center());
+        h.frames(1, vec![]);
+        assert_eq!(h.app.cards.peek, Some(1), "no peek");
+        let card = controls_of(&h, 1);
+        assert_eq!(card.auto, None, "an A beside a margin");
+        let view = h.app.last_scroll.unwrap().inner;
+        let hanging = crate::notes::card_rect(icon, card.card.size(), None, view);
+        assert!(
+            (card.card.min - hanging.min).length() < 1.0,
+            "{:?} at its moved place, not {:?}",
+            card.card,
+            hanging
+        );
     }
 
     #[test]
@@ -25371,7 +25651,7 @@ pub(crate) mod tests {
         let b = add_spot(&mut h, 0, 15, "B");
         let c = add_spot(&mut h, 0, 18, "C");
         // Apart, so each field can be clicked.
-        h.app.annotations.set_card(b, None, Some([300.0, 20.0]));
+        h.app.annotations.set_card(b, None, Some([360.0, 20.0]));
         h.app.annotations.set_card(c, None, Some([0.0, 260.0]));
         h.app.annotations.set_card(a, None, Some([0.0, 20.0]));
         // Opened as clicks would, without clicking past the cards.
