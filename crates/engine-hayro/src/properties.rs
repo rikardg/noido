@@ -169,8 +169,11 @@ fn xmp_date(text: &str) -> Option<Date> {
     } else if let Some(i) = time.rfind(['+', '-']) {
         let sign = if time[i..].starts_with('-') { -1 } else { 1 };
         let (h, m) = time[i + 1..].split_once(':')?;
-        let minutes = i16::try_from(num(h)? * 60 + num(m)?).ok()?;
-        (&time[..i], Some(sign * minutes))
+        let (h, m) = (num(h)?, num(m)?);
+        if h >= 24 || m >= 60 {
+            return None;
+        }
+        (&time[..i], Some(sign * (h * 60 + m) as i16))
     } else {
         (time, None)
     };
@@ -274,5 +277,19 @@ mod tests {
         assert_eq!(info_date(info(0, 0)).utc_offset, None);
         assert_eq!(info_date(info(1, 0)).utc_offset, Some(60));
         assert_eq!(info_date(info(-4, 30)).utc_offset, Some(-270));
+    }
+
+    #[test]
+    fn xmp_date_drops_an_offset_out_of_range() {
+        let offset = |text: &str| xmp_date(text).map(|d| d.utc_offset);
+        assert_eq!(offset("2024-03-05T10:00+05:30"), Some(Some(330)));
+        assert_eq!(offset("2024-03-05T10:00-04:00"), Some(Some(-240)));
+        assert_eq!(offset("2024-03-05T10:00+23:59"), Some(Some(1439)));
+        assert_eq!(offset("2024-03-05T10:00-00:30"), Some(Some(-30)));
+        assert_eq!(offset("2024-03-05T10:00+24:00"), None);
+        assert_eq!(offset("2024-03-05T10:00+05:60"), None);
+        assert_eq!(offset("2024-03-05T10:00+9999:00"), None);
+        assert_eq!(offset("2024-03-05T10:00+25:00"), None);
+        assert_eq!(offset("2024-03-05T10:00+05:61"), None);
     }
 }
