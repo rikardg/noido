@@ -3,7 +3,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use engine_hayro::HayroEngine;
-use noido_engine::{PdfBytes, Properties};
+use noido_engine::{Document, EngineError, PdfBytes, PdfEngine, Properties};
 use noido_render::read_properties;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
@@ -38,4 +38,30 @@ fn a_document_that_does_not_open_has_no_properties() {
         reply.recv_timeout(Duration::from_secs(30)).unwrap(),
         Properties::default()
     );
+}
+
+/// An engine that panics as it opens a document.
+struct Panics;
+
+impl PdfEngine for Panics {
+    fn open(&self, _bytes: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
+        panic!("the engine fell over");
+    }
+}
+
+#[test]
+fn a_thread_that_panics_hangs_up_and_wakes_the_app() {
+    let (wake, woken) = mpsc::channel();
+    let reply = read_properties(
+        Arc::new(Panics),
+        PdfBytes::from(b"%PDF".to_vec()),
+        Box::new(move || {
+            let _ = wake.send(());
+        }),
+    );
+    woken
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the panic did not wake the app");
+    // Woken, the app looks once: the hang-up must be there already.
+    assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Disconnected));
 }
