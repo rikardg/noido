@@ -292,3 +292,26 @@ fn a_wrapped_code_line_copies_whole() {
     let line = "let x = ".to_string() + &"a_b + ".repeat(30) + "c;";
     assert_eq!(copied(&format!("```\n{line}\n```\n")), line);
 }
+
+#[test]
+fn a_document_nested_too_deep_is_set_without_running_out_of_stack() {
+    let n = 10_000;
+    // Blocks, then styles, which nest by a list of their own.
+    let mut deep: Vec<String> = ["> ", "- ", "> - ", "1. "]
+        .iter()
+        .map(|open| format!("{}deep", open.repeat(n)))
+        .collect();
+    deep.push(format!("{}deep{}", "*".repeat(n), "*".repeat(n)));
+    deep.push(format!("{}deep{}", "[".repeat(n), "](u)".repeat(n)));
+    for body in deep {
+        let what = body[..8].to_string();
+        let source = format!("Before.\n\n{body}\n\nAfter.\n");
+        // The default stack of a thread Rust starts, as the app's threads have.
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || page_text_and_runs_agree_on(&source, 3))
+            .unwrap()
+            .join()
+            .unwrap_or_else(|_| panic!("{what:?}"));
+    }
+}

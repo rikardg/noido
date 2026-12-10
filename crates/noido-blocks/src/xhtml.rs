@@ -306,12 +306,6 @@ thread_local! {
     static COUNT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// How deep the reader descends into elements before it only counts the
-/// text below. Books nest a few dozen levels at most; a chapter nested
-/// thousands deep would otherwise run the reader, and what draws its
-/// blocks, out of stack.
-const MAX_DEPTH: usize = 256;
-
 struct Reader {
     /// How many elements deep `flow`, `inline` and `rows` are.
     depth: usize,
@@ -705,7 +699,7 @@ impl Reader {
     /// `node`'s text is counted, not drawn, and the caller reads no
     /// further. A `true` is paired with `self.depth -= 1` after the read.
     fn descend(&mut self, node: Node) -> bool {
-        if self.depth >= MAX_DEPTH {
+        if self.depth >= crate::MAX_DEPTH {
             // Never drawn, so not text the chapter has either.
             for child in node.children() {
                 self.count_under(child, true);

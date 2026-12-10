@@ -9,5 +9,12 @@ mod text;
 mod tree;
 pub mod xhtml;
 
+/// How deep a reader nests before it nests no further: the XHTML reader
+/// descends into elements, the markdown reader opens containers, no
+/// deeper. Documents nest a few dozen levels at most; one nested
+/// thousands deep would otherwise run the reader, or what draws its
+/// blocks, out of stack.
+pub(crate) const MAX_DEPTH: usize = 256;
+
 pub use text::*;
 pub use tree::*;
