@@ -83,11 +83,14 @@ is the daily driver; macOS and Windows build but are unchecked.
 - Small changes: a short spec, agreed with the user, then the change.
 - Always TDD: the failing test first, watched failing.
 - After a change: a review by a fresh subagent on the most capable model.
-  Critical and Important findings are fixed test-first. Minors are
-  presented to the user in chat, each with a recommendation, and the user
-  picks one of three for each: fix it now (test-first, squashed into the
-  commit it corrects), put it on the backlog (the review-minors issue), or
-  drop it.
+  Critical and Important findings are fixed test-first. Minors the agent
+  would fix are fixed without asking, test-first, squashed into the
+  commit they correct, when the fix is small, within that commit's scope
+  and changes nothing the user sees; the report lists them in a line
+  each. The other minors are presented to the user in chat, each with a
+  recommendation (backlog, drop, or a fix that needs the user's eye), and
+  the user picks one of three for each: fix it now, put it on the backlog
+  (the review-minors issue), or drop it.
 - Rebuild release after anything the user will try, and tell them what to
   check by hand.
 
