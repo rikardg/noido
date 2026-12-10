@@ -3,7 +3,7 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 use eframe::egui;
 use noido_core::{Family, families};
@@ -46,6 +46,9 @@ pub struct Page {
     shown: PathBuf,
     /// Once read: the properties, and their fonts as families.
     read: Option<(Properties, Vec<Family>)>,
+    /// The properties thread hung up without a reply: it panicked or never
+    /// started, and nothing more will come.
+    lost: bool,
 }
 
 impl Page {
@@ -61,15 +64,21 @@ impl Page {
             reply,
             shown: shown_path(&source.path),
             read: None,
+            lost: false,
         }
     }
 
     fn receive(&mut self) {
-        if self.read.is_none()
-            && let Ok(properties) = self.reply.try_recv()
-        {
-            let families = families(&properties.fonts);
-            self.read = Some((properties, families));
+        if self.read.is_some() || self.lost {
+            return;
+        }
+        match self.reply.try_recv() {
+            Ok(properties) => {
+                let families = families(&properties.fonts);
+                self.read = Some((properties, families));
+            }
+            Err(TryRecvError::Disconnected) => self.lost = true,
+            Err(TryRecvError::Empty) => {}
         }
     }
 }
@@ -155,6 +164,12 @@ fn contents(
     counts: Option<Counted>,
 ) -> Option<Asked> {
     let read = page.read.as_ref();
+    // What the rows the properties fill say until they arrive.
+    let waiting = if page.lost {
+        "Couldn't read"
+    } else {
+        "Reading…"
+    };
     let properties = read.map(|(p, _)| p);
     let comic = properties.is_some_and(|p| p.format == Format::Comic);
     let mut asked = None;
@@ -173,7 +188,7 @@ fn contents(
     });
     section(ui, "Document", |ui| {
         let Some(p) = properties else {
-            row(ui, "", Some("Reading…".into()));
+            row(ui, "", Some(waiting.into()));
             return;
         };
         row(ui, "Title", p.title.clone());
@@ -217,7 +232,7 @@ fn contents(
     });
     if !comic {
         section(ui, "Fonts", |ui| match read {
-            None => row(ui, "", Some("Reading…".into())),
+            None => row(ui, "", Some(waiting.into())),
             Some((_, families)) if families.is_empty() => row(ui, "", Some("None".into())),
             Some((_, families)) => {
                 for family in families {

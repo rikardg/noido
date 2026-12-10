@@ -8333,6 +8333,28 @@ pub(crate) mod tests {
         }
     }
 
+    /// An engine whose properties thread panics as it opens the document.
+    struct PanickingProps;
+
+    impl PdfEngine for PanickingProps {
+        fn open(&self, _bytes: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
+            panic!("the properties thread fell over");
+        }
+    }
+
+    #[test]
+    fn document_info_says_so_when_the_properties_thread_dies() {
+        let source = crate::info::Source {
+            engine: Arc::new(PanickingProps),
+            bytes: PdfBytes::from(b"%PDF".to_vec()),
+            path: "/docs/paper.pdf".into(),
+        };
+        let mut h = Harness::build(|app| app.with_source(source));
+        h.press(egui::Key::I, Modifiers::COMMAND);
+        h.until(|h| h.text_rect("Couldn't read").is_some());
+        assert!(h.text_rect("Reading…").is_none(), "still reading");
+    }
+
     /// Like [`PropsEngine`], each open waiting for a go-ahead on `0`.
     struct GatedProps(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
 
