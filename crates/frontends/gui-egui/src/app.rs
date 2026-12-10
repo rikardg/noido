@@ -1105,6 +1105,10 @@ impl NoidoApp {
 
     /// Takes settings saved in another window.
     pub fn set_settings(&mut self, settings: Settings) {
+        // Shift+N in another window: here too, every card shown or none.
+        if settings.show_notes != self.settings.show_notes {
+            self.cards_afresh();
+        }
         self.settings = settings;
         self.settings_unsaved = false;
     }
@@ -3347,15 +3351,21 @@ impl NoidoApp {
         }
     }
 
-    /// Shift+N: every card shown, or none. Either way the cards open by
-    /// hand and hidden one by one start afresh. Remembered in the settings,
-    /// unless the file is a newer noido's.
-    fn toggle_notes(&mut self) {
+    /// The cards opened by hand and hidden one by one, forgotten, what is
+    /// being written written first: Show notes was switched.
+    fn cards_afresh(&mut self) {
         self.cards.commit(&mut self.annotations);
         self.settle_cards();
         self.cards.open.clear();
         self.cards.hidden.clear();
         self.cards.peek = None;
+    }
+
+    /// Shift+N: every card shown, or none. Either way the cards open by
+    /// hand and hidden one by one start afresh. Remembered in the settings,
+    /// unless the file is a newer noido's.
+    fn toggle_notes(&mut self) {
+        self.cards_afresh();
         let on = !self.settings.show_notes;
         self.settings.show_notes = on;
         let Some(file) = &self.settings_file else {
@@ -25198,6 +25208,50 @@ pub(crate) mod tests {
         let drawn: Vec<usize> = cards_drawn(&h).iter().map(|(i, _)| *i).collect();
         assert_eq!(drawn, vec![0, 1]);
         assert!(h.app.cards.hidden.contains(&2));
+    }
+
+    #[test]
+    fn esc_in_a_laid_out_card_hides_it() {
+        let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+        showing(&mut h);
+        type_in(&mut h, 2, "!");
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(2, vec![]);
+        let drawn: Vec<usize> = cards_drawn(&h).iter().map(|(i, _)| *i).collect();
+        assert_eq!(drawn, vec![0, 1]);
+        assert!(h.app.cards.hidden.contains(&2));
+        assert_eq!(card_of(&h, 2).unwrap().text, "three!", "not written");
+    }
+
+    #[test]
+    fn show_notes_switched_in_another_window_starts_the_cards_afresh() {
+        let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+        showing(&mut h);
+        h.click(controls_of(&h, 2).close.center());
+        h.frames(1, vec![]);
+        assert!(h.app.cards.hidden.contains(&2));
+        let mut off = h.app.settings;
+        off.show_notes = false;
+        h.app.set_settings(off);
+        h.frames(1, vec![]);
+        let mut on = off;
+        on.show_notes = true;
+        h.app.set_settings(on);
+        h.frames(2, vec![]);
+        assert!(h.app.cards.hidden.is_empty(), "{:?}", h.app.cards.hidden);
+        assert_eq!(cards_drawn(&h).len(), 3);
+        // Off hides every card, those opened by hand too.
+        let mut off = h.app.settings;
+        off.show_notes = false;
+        h.app.set_settings(off);
+        open_card(&mut h, 0);
+        h.app.set_settings(on);
+        h.frames(1, vec![]);
+        h.app.set_settings(off);
+        let at = away(&h);
+        hover(&mut h, at);
+        h.frames(30, vec![]);
+        assert!(cards_drawn(&h).is_empty(), "{:?}", cards_drawn(&h));
     }
 
     #[test]
