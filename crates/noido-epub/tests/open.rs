@@ -530,3 +530,24 @@ fn a_cover_image_loses_its_fragment() {
 fn the_same_image_is_named_once() {
     assert_eq!(cover_with(r#"<img src="../art/c.png"/>"#), ["art/c.png"]);
 }
+
+#[test]
+fn a_chapter_with_a_bare_ampersand_and_an_undeclared_prefix_is_read() {
+    let opf = r#"<package xmlns="http://www.idpf.org/2007/opf"><metadata/><manifest>
+        <item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
+        <item id="b" href="b.xhtml" media-type="application/xhtml+xml"/>
+        </manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>"#;
+    let a = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>First.</p></body></html>"#;
+    let b = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body epub:type="bodymatter"><p>Tom & Jerry</p></body></html>"#;
+    let bytes = zip_of(&[
+        ("META-INF/container.xml", CONTAINER),
+        ("p.opf", opf),
+        ("a.xhtml", a),
+        ("b.xhtml", b),
+    ]);
+    let book = open(&bytes, 8 << 20).ok().unwrap();
+    match &book.parts[1].kind {
+        PartKind::Text(x) => assert_eq!(x.chars, "Tom & Jerry".len()),
+        other => panic!("{}", kind(other)),
+    }
+}
