@@ -44,6 +44,7 @@ pub fn parse(bytes: &[u8]) -> Result<Xhtml, ()> {
     };
     let doc = Document::parse_with_options(&source, options).map_err(|_| ())?;
     let mut reader = Reader {
+        depth: 0,
         pos: 0,
         ids: Vec::new(),
         seen: HashSet::new(),
@@ -301,9 +302,19 @@ impl Run {
 #[cfg(test)]
 thread_local! {
     static ID_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Nodes counting has looked at.
+    static COUNT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// How deep the reader descends into elements before it only counts the
+/// text below. Books nest a few dozen levels at most; a chapter nested
+/// thousands deep would otherwise run the reader, and what draws its
+/// blocks, out of stack.
+const MAX_DEPTH: usize = 256;
+
 struct Reader {
+    /// How many elements deep `flow`, `inline` and `rows` are.
+    depth: usize,
     /// The part characters read so far.
     pos: usize,
     /// Element ids and where their text begins, first occurrence wins.
@@ -324,6 +335,14 @@ impl Reader {
     }
 
     fn flow(&mut self, node: Node, run: &mut Run, out: &mut Vec<Block>) {
+        if !self.descend(node) {
+            return;
+        }
+        self.flow_children(node, run, out);
+        self.depth -= 1;
+    }
+
+    fn flow_children(&mut self, node: Node, run: &mut Run, out: &mut Vec<Block>) {
         for child in node.children() {
             if child.is_text() {
                 self.add_text(run, child.text().unwrap_or_default());
@@ -478,6 +497,14 @@ impl Reader {
     }
 
     fn rows(&mut self, node: Node, rows: &mut Vec<(Vec<Cell>, bool)>) {
+        if !self.descend(node) {
+            return;
+        }
+        self.rows_of(node, rows);
+        self.depth -= 1;
+    }
+
+    fn rows_of(&mut self, node: Node, rows: &mut Vec<(Vec<Cell>, bool)>) {
         for child in node.children() {
             if !child.is_element() {
                 self.count_child(child);
@@ -538,6 +565,14 @@ impl Reader {
 
     /// `node`'s text, read into `run`.
     fn inline(&mut self, node: Node, run: &mut Run) {
+        if !self.descend(node) {
+            return;
+        }
+        self.inline_children(node, run);
+        self.depth -= 1;
+    }
+
+    fn inline_children(&mut self, node: Node, run: &mut Run) {
         for child in node.children() {
             if child.is_text() {
                 self.add_text(run, child.text().unwrap_or_default());
@@ -666,6 +701,21 @@ impl Reader {
         self.count_child(node);
     }
 
+    /// One level deeper into `node`, if the reader may go there; if not,
+    /// `node`'s text is counted, not drawn, and the caller reads no
+    /// further. A `true` is paired with `self.depth -= 1` after the read.
+    fn descend(&mut self, node: Node) -> bool {
+        if self.depth >= MAX_DEPTH {
+            // Never drawn, so not text the chapter has either.
+            for child in node.children() {
+                self.count_under(child, true);
+            }
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
+
     /// Counts the text under `node`'s children without drawing it.
     fn count(&mut self, node: Node) {
         for child in node.children() {
@@ -673,18 +723,36 @@ impl Reader {
         }
     }
 
+    /// Counts `node`'s text, if it is text, or the text under it, noting
+    /// the ids on the way.
     fn count_child(&mut self, node: Node) {
-        if node.is_text() {
-            let text = node.text().unwrap_or_default();
-            // Text in svg and math is counted, never drawn.
-            let drawn = !node
-                .ancestors()
-                .any(|a| matches!(a.tag_name().name(), "svg" | "math"));
-            self.has_text |= drawn && text.chars().any(|c| !c.is_whitespace());
-            self.pos += text.nfc().count();
-        } else if node.is_element() && !uncounted(node.tag_name().name()) {
-            self.note_id(node);
-            self.count(node);
+        self.count_under(node, false);
+    }
+
+    /// [`Self::count_child`], with the text `hidden` from the start. A
+    /// loop, not a recursion, as it is how the reader gets past nesting too
+    /// deep to descend into. Text in svg and math is hidden too: counted,
+    /// never drawn. The reader never descends into either, so whether
+    /// `node` is inside one is told by `node` and what is below it.
+    fn count_under(&mut self, node: Node, hidden: bool) {
+        // Still to count, the next on top: the order a recursion takes.
+        let mut stack = vec![(node, hidden)];
+        while let Some((node, hidden)) = stack.pop() {
+            #[cfg(test)]
+            COUNT_STEPS.with(|c| c.set(c.get() + 1));
+            if node.is_text() {
+                let text = node.text().unwrap_or_default();
+                self.has_text |= !hidden && text.chars().any(|c| !c.is_whitespace());
+                self.pos += text.nfc().count();
+            } else if node.is_element() {
+                let name = node.tag_name().name();
+                if uncounted(name) {
+                    continue;
+                }
+                self.note_id(node);
+                let hidden = hidden || matches!(name, "svg" | "math");
+                stack.extend(node.children().rev().map(|c| (c, hidden)));
+            }
         }
     }
 }
@@ -1124,5 +1192,98 @@ mod tests {
         ));
         assert!(!cover("><p>x</p>"));
         assert!(!cover(" epub:type=\"bodymatter\"><p>x</p>"));
+    }
+
+    /// Runs `f` on a thread with a 2 MiB stack, the default for threads
+    /// Rust starts, so a test doesn't depend on the runner's stack.
+    fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    /// `open` and `close` `n` times around `inner`.
+    fn nested(open: &str, inner: &str, close: &str, n: usize) -> String {
+        format!("{}{inner}{}", open.repeat(n), close.repeat(n))
+    }
+
+    #[test]
+    fn deep_nesting_is_counted_without_running_out_of_stack() {
+        let cases = [
+            ("<div>", "</div>"),
+            ("<blockquote>", "</blockquote>"),
+            ("<ul><li>", "</li></ul>"),
+            ("<span>", "</span>"),
+            ("<em>", "</em>"),
+            ("<p><em>", "</em></p>"),
+            ("<svg><g>", "</g></svg>"),
+        ];
+        for (open, close) in cases {
+            let body = nested(open, "deep", close, 10_000);
+            let x = on_small_stack(move || read(&body).chars);
+            assert_eq!(x, 4, "{open}");
+        }
+        let rows = nested("<thead>", "<tr><td>deep</td></tr>", "</thead>", 10_000);
+        let body = format!("<table>{rows}</table>");
+        assert_eq!(on_small_stack(move || read(&body).chars), 4, "thead");
+    }
+
+    #[test]
+    fn text_at_every_level_past_the_limit_is_counted_in_linear_time() {
+        const N: usize = 10_000;
+        let body = nested("<div>x", "", "</div>", N);
+        let steps = on_small_stack(move || {
+            COUNT_STEPS.with(|c| c.set(0));
+            let chars = read(&body).chars;
+            (chars, COUNT_STEPS.with(|c| c.get()))
+        });
+        assert_eq!(steps.0, N);
+        assert!(steps.1 <= 4 * N, "{} steps", steps.1);
+    }
+
+    #[test]
+    fn what_lies_past_the_limit_keeps_its_ids_and_places() {
+        let deep = nested("<div>", "ab<span id=\"in\">c</span>", "</div>", 10_000);
+        let body = format!("<p>Before.</p>{deep}<p id=\"after\">After.</p>");
+        let x = on_small_stack(move || read(&body));
+        let ids: Vec<_> = x.ids.iter().map(|(i, p)| (i.as_str(), *p)).collect();
+        assert_eq!(ids, [("in", 9), ("after", 10)]);
+        let last = x.tree.blocks.last().unwrap();
+        assert_eq!(text(last).string, "After.");
+        assert_eq!(last.span, 10..16);
+        assert_eq!(x.chars, 16);
+    }
+
+    #[test]
+    fn text_past_the_limit_is_not_text_the_chapter_has() {
+        let body = nested("<div>", "deep", "</div>", 10_000);
+        assert!(!on_small_stack(move || read(&body).has_text));
+        assert!(read(&nested("<div>", "deep", "</div>", 50)).has_text);
+    }
+
+    #[test]
+    fn text_nested_as_deep_as_a_book_goes_is_drawn() {
+        for (open, close) in [
+            ("<div>", "</div>"),
+            ("<blockquote>", "</blockquote>"),
+            ("<em>", "</em>"),
+        ] {
+            let x = read(&nested(open, "deep", close, 50));
+            assert_eq!(x.chars, 4);
+            let mut blocks = &x.tree.blocks;
+            while let [
+                Block {
+                    kind: BlockKind::Quote(inner),
+                    ..
+                },
+            ] = blocks.as_slice()
+            {
+                blocks = inner;
+            }
+            assert_eq!(text(&blocks[0]).string, "deep", "{open}");
+        }
     }
 }
