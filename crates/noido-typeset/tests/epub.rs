@@ -984,3 +984,62 @@ fn a_chapter_nested_too_deep_is_set_without_running_out_of_stack() {
         .unwrap();
     assert!(first.starts_with("Shallow."), "{first:?}");
 }
+
+#[test]
+fn a_table_of_contents_nested_too_deep_is_an_outline_without_running_out_of_stack() {
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+
+    let container = r#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="p.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+    let opf = r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata/><manifest>
+        <item id="n" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+        <item id="c" href="c.xhtml" media-type="application/xhtml+xml"/>
+        </manifest><spine><itemref idref="c"/></spine></package>"#;
+    let n = 10_000;
+    let mut nav = String::from(
+        "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><nav epub:type=\"toc\" \
+         xmlns:epub=\"http://www.idpf.org/2007/ops\">",
+    );
+    for i in 0..n {
+        nav.push_str(&format!("<ol><li><a href=\"c.xhtml\">E{i}</a>"));
+    }
+    nav.push_str(&"</li></ol>".repeat(n));
+    nav.push_str("</nav></body></html>");
+    let chapter = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Text.</p></body></html>"#;
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, data) in [
+        ("META-INF/container.xml", container),
+        ("p.opf", opf),
+        ("nav.xhtml", nav.as_str()),
+        ("c.xhtml", chapter),
+    ] {
+        w.start_file(name, SimpleFileOptions::default()).unwrap();
+        w.write_all(data.as_bytes()).unwrap();
+    }
+    let bytes = w.finish().unwrap().into_inner();
+    // The default stack of a thread Rust starts, as the app's threads have.
+    let entries = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            let epub = noido_epub::open(&bytes, 8 << 20).unwrap();
+            let book = typeset_epub(&epub, PdfBytes::from(bytes));
+            // Every title in reading order, and how deep, read with a
+            // stack of its own, not by recursion.
+            let mut titles = Vec::new();
+            let mut deepest = 0;
+            let mut stack: Vec<_> = book.outline().into_iter().rev().map(|e| (e, 1)).collect();
+            while let Some((entry, depth)) = stack.pop() {
+                deepest = deepest.max(depth);
+                titles.push(entry.title);
+                stack.extend(entry.children.into_iter().rev().map(|c| (c, depth + 1)));
+            }
+            (deepest, titles)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    let (deepest, titles) = entries;
+    assert!(deepest <= 257, "{deepest} deep");
+    let want: Vec<String> = (0..n).map(|i| format!("E{i}")).collect();
+    assert_eq!(titles, want);
+}
