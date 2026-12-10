@@ -24297,6 +24297,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_note_icon_is_large_and_outlined_in_black() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "a note");
+        let icon = icon_of(&h, index);
+        assert_eq!(icon.size(), vec2(22.0, 22.0));
+        fn outline(shape: &egui::Shape, icon: Rect) -> bool {
+            match shape {
+                egui::Shape::Rect(r) => {
+                    icon.contains_rect(r.rect)
+                        && r.rect.width() > icon.width() - 4.0
+                        && r.stroke.color == egui::Color32::BLACK
+                        && r.stroke.width >= 1.5
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().any(|s| outline(s, icon)),
+                _ => false,
+            }
+        }
+        assert!(
+            h.shapes.iter().any(|c| outline(&c.shape, icon)),
+            "no black outline"
+        );
+    }
+
+    #[test]
     fn a_spot_note_draws_an_icon_above_its_caret() {
         let (mut h, _) = selecting();
         let index = add_spot(&mut h, 0, 7, "a note");
