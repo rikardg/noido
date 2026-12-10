@@ -116,6 +116,11 @@ pub fn lay_out(
         .collect()
 }
 
+/// Whether `page` has room beside it, on its side, for a margin of cards.
+pub fn has_margin(page: &LaidPage, view_x: (f32, f32)) -> bool {
+    room(page, view_x).is_some()
+}
+
 /// The room beside `page` on its side, after the gaps, if enough.
 fn room(page: &LaidPage, view_x: (f32, f32)) -> Option<f32> {
     let room = match page.side {
@@ -464,6 +469,16 @@ mod tests {
             assert_eq!(place(&out, 1), held);
             apart(&out, &cards);
         }
+    }
+
+    #[test]
+    fn a_page_has_a_margin_with_room_beside_it_on_its_side() {
+        assert!(has_margin(&page(0, 0.0, Side::Right), WIDE));
+        assert!(!has_margin(&page(0, 0.0, Side::Right), NARROW));
+        assert!(
+            !has_margin(&page(0, 0.0, Side::Left), WIDE),
+            "100 left of it"
+        );
     }
 
     #[test]
