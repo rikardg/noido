@@ -115,6 +115,12 @@ impl Links {
         }
     }
 
+    /// Stops the flash showing, and forgets one asked for.
+    pub fn stop_flash(&mut self) {
+        self.flash = None;
+        self.pending = None;
+    }
+
     /// The flash showing at `now`: its page, area and opacity (1 fading to 0).
     pub fn flash(&self, now: f64) -> Option<(usize, Rect, f32)> {
         let (page, area, start) = self.flash?;
