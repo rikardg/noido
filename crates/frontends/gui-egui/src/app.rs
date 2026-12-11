@@ -680,9 +680,17 @@ impl NoidoApp {
     /// Remembers the current place before a jump, for Back.
     fn leave_here(&mut self) {
         self.links.cancel_named();
+        self.drop_flashes();
         if let Some(here) = self.here() {
             self.history.leave(here);
         }
+    }
+
+    /// Forgets the screen edge and the link flash, showing or to come:
+    /// after a jump or a reload they would mark a place left behind.
+    fn drop_flashes(&mut self) {
+        self.screen_edge = None;
+        self.links.stop_flash();
     }
 
     /// Where the reader is, for Back and Forward.
@@ -695,6 +703,7 @@ impl NoidoApp {
             && let Some(to) = self.history.back(here)
         {
             self.view.go_to_place(&to, &self.locations);
+            self.drop_flashes();
             self.reader_moved();
         }
     }
@@ -704,6 +713,7 @@ impl NoidoApp {
             && let Some(to) = self.history.forward(here)
         {
             self.view.go_to_place(&to, &self.locations);
+            self.drop_flashes();
             self.reader_moved();
         }
     }
@@ -876,6 +886,7 @@ impl NoidoApp {
             self.history.leave(here);
         }
         self.view.reveal(hit.page, &hit.text.rects);
+        self.drop_flashes();
         self.chosen = None;
         self.search_state.at_hit = true;
     }
@@ -1318,6 +1329,11 @@ impl NoidoApp {
         self.chosen = None;
         self.clicked_entry = None;
         self.browse = None;
+        // A click or a flash from the old version means nothing in this one.
+        self.clicked_link = None;
+        self.clicked_target = None;
+        self.hovered_link = None;
+        self.drop_flashes();
         if let Some(persistence) = &mut self.persistence {
             persistence.store.rekey(&mut persistence.slot, reload.key);
         }
@@ -1945,6 +1961,7 @@ impl NoidoApp {
                     if let Some(here) = before {
                         self.history.leave(here);
                     }
+                    self.drop_flashes();
                     self.reader_moved();
                 }
             }
@@ -1962,8 +1979,11 @@ impl NoidoApp {
                 let place = |view: &View| (view.offset(), view.current_spread(), view.scale());
                 let before = place(&self.view);
                 self.view.apply(action);
-                if matches!(action, Action::ScrollScreenUp | Action::ScrollScreenDown) {
-                    self.screen_edge = self.view.take_screen_edge().map(|edge| (edge, None));
+                // A press that moves nothing leaves the last line fading.
+                if matches!(action, Action::ScrollScreenUp | Action::ScrollScreenDown)
+                    && let Some(edge) = self.view.take_screen_edge()
+                {
+                    self.screen_edge = Some((edge, None));
                 }
                 // An arrow at an edge moves nothing; the place stays.
                 if place(&self.view) != before {
@@ -2503,11 +2523,12 @@ impl NoidoApp {
             ui.ctx().request_repaint();
         }
 
-        if let Some((edge, Some(start))) = self.screen_edge
-            && let Some(r) = layout.page_rect(edge.page)
-        {
+        // Timed out whether or not its page is shown.
+        if let Some((edge, Some(start))) = self.screen_edge {
             let elapsed = ui.input(|i| i.time) - start;
-            if elapsed < FLASH_SECONDS {
+            if elapsed >= FLASH_SECONDS {
+                self.screen_edge = None;
+            } else if let Some(r) = layout.page_rect(edge.page) {
                 let opacity = (1.0 - elapsed / FLASH_SECONDS) as f32;
                 let colour = ui.visuals().hyperlink_color.gamma_multiply(opacity);
                 let y = content.min.y + r.y + edge.y * layout.scale();
@@ -2520,8 +2541,6 @@ impl NoidoApp {
                     );
                 }
                 ui.ctx().request_repaint();
-            } else {
-                self.screen_edge = None;
             }
         }
         if let Some(mode) = view_mode {
@@ -5655,6 +5674,85 @@ pub(crate) mod tests {
         }
         assert_eq!(h.app.view.current_spread(), Some(1));
         assert!(edge_lines(&h).is_empty());
+    }
+
+    /// Taps `key`: down a frame, up the next.
+    fn tap_page_key(h: &mut Harness, key: egui::Key) {
+        h.frames(1, vec![key_event(key, true, false)]);
+        h.frames(1, vec![key_event(key, false, false)]);
+    }
+
+    #[test]
+    fn reload_drops_the_screen_edge() {
+        let mut h = Harness::new();
+        tap_page_key(&mut h, egui::Key::PageDown);
+        assert_eq!(edge_lines(&h).len(), 1);
+        h.reload(
+            Arc::new(TextEngine::new(&[&["text"] as &[&str]; 10])),
+            recompiled_key(),
+        );
+        h.frames(1, vec![]);
+        assert!(edge_lines(&h).is_empty());
+        assert!(h.app.screen_edge.is_none());
+    }
+
+    #[test]
+    fn a_jump_drops_a_showing_screen_edge() {
+        let mut h = Harness::new();
+        tap_page_key(&mut h, egui::Key::PageDown);
+        assert_eq!(edge_lines(&h).len(), 1);
+        h.press(egui::Key::End, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert!(edge_lines(&h).is_empty());
+        assert!(h.app.screen_edge.is_none());
+    }
+
+    #[test]
+    fn a_jump_drops_a_pending_screen_edge() {
+        let mut h = Harness::new();
+        h.frames(1, vec![key_event(egui::Key::PageDown, true, false)]);
+        h.press(egui::Key::Home, Modifiers::NONE);
+        h.frames(1, vec![key_event(egui::Key::PageDown, false, false)]);
+        h.frames(2, vec![]);
+        assert!(edge_lines(&h).is_empty());
+        assert!(h.app.screen_edge.is_none());
+    }
+
+    #[test]
+    fn a_finished_screen_edge_off_the_shown_pages_is_forgotten() {
+        let mut h = Harness::new();
+        h.press(egui::Key::C, Modifiers::NONE);
+        h.frames(2, vec![]);
+        let off = noido_core::DocPoint {
+            page: 9,
+            x: 0.0,
+            y: 0.0,
+        };
+        assert!(h.app.view.layout().page_rect(off.page).is_none());
+        h.app.screen_edge = Some((off, Some(h.time)));
+        h.frames(70, vec![]);
+        assert!(h.app.screen_edge.is_none());
+    }
+
+    #[test]
+    fn a_page_key_that_moves_nothing_keeps_the_fading_line() {
+        let mut h = Harness::new();
+        h.press(egui::Key::End, Modifiers::NONE);
+        h.frames(2, vec![]);
+        tap_page_key(&mut h, egui::Key::PageUp);
+        // Back down until a press moves nothing: the line from the last
+        // press that moved fades on.
+        let mut moved = true;
+        for _ in 0..5 {
+            let before = h.app.view.offset();
+            tap_page_key(&mut h, egui::Key::PageDown);
+            moved = h.app.view.offset() != before;
+            if !moved {
+                break;
+            }
+        }
+        assert!(!moved, "never reached the end");
+        assert_eq!(edge_lines(&h).len(), 1);
     }
 
     #[test]
@@ -15022,6 +15120,93 @@ pub(crate) mod tests {
         assert_eq!(h.cursor, egui::CursorIcon::Grab);
         let fresh = screen_pos(&h, 5, 100.0, 345.0);
         hover_link(&mut h, fresh);
+    }
+
+    #[test]
+    fn reload_drops_a_click_from_the_old_version() {
+        let mut h = linking(&link_engine());
+        let at = screen_pos(&h, 0, 100.0, 206.0);
+        hover_link(&mut h, at);
+        // Clicked in the frame before the reload, followed in the next.
+        h.click(at);
+        assert!(h.app.clicked_link.is_some(), "no click waiting");
+        h.reload(Arc::new(link_engine()), recompiled_key());
+        h.frames(2, vec![]);
+        assert!(h.opened.is_empty(), "{:?}", h.opened);
+    }
+
+    /// A screen edge's line, fading, as a page key leaves it.
+    fn fading_edge(h: &mut Harness) {
+        let edge = noido_core::DocPoint {
+            page: 0,
+            x: 0.0,
+            y: 500.0,
+        };
+        h.app.screen_edge = Some((edge, Some(h.time)));
+    }
+
+    #[test]
+    fn reload_drops_a_pagelet_click_from_the_old_version() {
+        let mut h = pagelet_linking(&[0], 0);
+        let at = pagelet_pos(&h, 100.0, 206.0);
+        h.click(at);
+        assert!(h.app.clicked_target.is_some(), "no click waiting");
+        h.reload(Arc::new(link_engine()), recompiled_key());
+        h.frames(2, vec![]);
+        assert!(h.opened.is_empty(), "{:?}", h.opened);
+    }
+
+    #[test]
+    fn a_link_drops_the_screen_edge() {
+        let mut h = linking(&link_engine());
+        fading_edge(&mut h);
+        click_link(&mut h, 0, 100.0, 96.0);
+        assert_eq!(h.app.chosen, Some(5), "the link wasn't followed");
+        assert!(h.app.screen_edge.is_none());
+    }
+
+    #[test]
+    fn forward_drops_the_screen_edge() {
+        let mut h = linking(&link_engine());
+        click_link(&mut h, 0, 100.0, 96.0);
+        h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+        h.frames(2, vec![]);
+        fading_edge(&mut h);
+        h.press(egui::Key::ArrowRight, Modifiers::ALT);
+        h.frames(1, vec![]);
+        assert_eq!(h.centre().page, 5, "Forward didn't go");
+        assert!(h.app.screen_edge.is_none());
+    }
+
+    #[test]
+    fn a_search_hit_drops_the_screen_edge() {
+        let mut h = searching(&TextEngine::cats());
+        h.frames(2, vec![]);
+        fading_edge(&mut h);
+        search_for(&mut h, "cat");
+        assert!(h.app.search_state.hits.current().is_some(), "no hit");
+        assert!(h.app.screen_edge.is_none());
+    }
+
+    #[test]
+    fn back_before_the_flash_comes_drops_it() {
+        let mut h = linking(&link_engine());
+        click_link(&mut h, 0, 100.0, 96.0);
+        // At once, before the links thread says where the target is.
+        h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+        h.frames(10, vec![]);
+        assert!(h.app.links.flash(h.time).is_none(), "flashed");
+    }
+
+    #[test]
+    fn back_drops_the_link_flash() {
+        let mut h = linking(&link_engine());
+        click_link(&mut h, 0, 100.0, 96.0);
+        h.until(|h| !flash_outlines(h).is_empty());
+        h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+        h.frames(2, vec![]);
+        assert!(flash_outlines(&h).is_empty());
+        assert!(h.app.links.flash(h.time).is_none(), "still running");
     }
 
     #[test]
