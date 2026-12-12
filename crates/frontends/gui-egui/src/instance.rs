@@ -9,6 +9,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -46,15 +47,42 @@ type Address = String;
 pub enum Claim {
     /// It is, and that noido was asked to come forward: this launch is done.
     Running,
-    /// It isn't; this launch listens for later ones.
-    First(Listener),
+    /// It isn't; this launch answers later ones from now on, while it is
+    /// still reading the file, until the claim is dropped.
+    First(Serving),
     /// No socket could be had: open the file without listening.
     Unavailable,
 }
 
-/// The socket of the first noido on a file.
+/// A file claimed by this launch, answered on a thread of its own. What
+/// later launches ask is in the [`Activation`] it derefs to. Dropped, it
+/// answers no more and removes its socket file, so later launches open
+/// their own window.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-pub struct Listener(interprocess::local_socket::Listener);
+pub struct Serving {
+    activation: Activation,
+    closed: Arc<AtomicBool>,
+    /// Read on Unix only, to remove the socket file.
+    #[cfg_attr(windows, allow(dead_code))]
+    address: Address,
+}
+
+impl std::ops::Deref for Serving {
+    type Target = Activation;
+
+    fn deref(&self) -> &Activation {
+        &self.activation
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        // Named pipes go with the process.
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.address);
+    }
+}
 
 /// What a later launch asked of the window.
 #[derive(Debug, PartialEq)]
@@ -86,18 +114,20 @@ impl Activation {
 /// to go to `target`; otherwise claims the file for this launch. Doesn't
 /// read the file. Elsewhere than on macOS, where the app claims one
 /// socket for all its files.
+///
+/// `waker` is called when a later launch asks the window to come forward.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-pub fn claim(path: &Path, target: Option<&Target>) -> Claim {
+pub fn claim(path: &Path, target: Option<&Target>, waker: Waker) -> Claim {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     match address(&canonical) {
-        Some(address) => claim_at(&address, TIMEOUT, target),
+        Some(address) => claim_at(&address, TIMEOUT, target, waker),
         None => Claim::Unavailable,
     }
 }
 
 /// [`claim`] for the socket at `address`, waiting up to `timeout` for an
 /// answer.
-fn claim_at(address: &Address, timeout: Duration, target: Option<&Target>) -> Claim {
+fn claim_at(address: &Address, timeout: Duration, target: Option<&Target>, waker: Waker) -> Claim {
     let Ok(name) = to_name(address) else {
         return Claim::Unavailable;
     };
@@ -109,7 +139,14 @@ fn claim_at(address: &Address, timeout: Duration, target: Option<&Target>) -> Cl
         };
     }
     match bind(address, name, timeout) {
-        Some(listener) => Claim::First(Listener(listener)),
+        Some(listener) => {
+            let closed = Arc::new(AtomicBool::new(false));
+            Claim::First(Serving {
+                activation: serve(listener, waker, closed.clone()),
+                closed,
+                address: address.clone(),
+            })
+        }
         None => Claim::Unavailable,
     }
 }
@@ -216,21 +253,27 @@ fn parse_answer(line: &str) -> Option<()> {
     }
 }
 
+/// Answers later launches at `listener` on a thread of its own, until
+/// `closed` is set; `waker` is called when one asks the window to come
+/// forward.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-impl Listener {
-    /// Answers later launches on a thread of its own; `waker` is called when
-    /// one asks the window to come forward.
-    pub fn serve(self, waker: Waker) -> Activation {
-        let activation = Activation::default();
-        let requested = activation.clone();
-        accept_loop(self.0, "noido-instance", move |stream| {
-            answer(stream, |target| {
-                requested.request(target);
-                waker();
-            });
+fn serve(
+    listener: interprocess::local_socket::Listener,
+    waker: Waker,
+    closed: Arc<AtomicBool>,
+) -> Activation {
+    let activation = Activation::default();
+    let requested = activation.clone();
+    accept_loop(listener, "noido-instance", move |stream| {
+        if closed.load(Ordering::SeqCst) {
+            return;
+        }
+        answer(stream, |target| {
+            requested.request(target);
+            waker();
         });
-        activation
-    }
+    });
+    activation
 }
 
 /// Reads one request from `stream`; on "activate" calls `activate` with
@@ -594,14 +637,52 @@ mod tests {
     fn second_claim_hands_over() {
         let dir = tempfile::TempDir::new().unwrap();
         let address = dir.path().join("a.sock");
-        let Claim::First(listener) = claim_at(&address, TIMEOUT, None) else {
+        let Claim::First(activation) = claim_at(&address, TIMEOUT, None, no_waker()) else {
             panic!("first claim");
         };
-        let activation = listener.serve(no_waker());
         assert!(activation.take().is_none());
-        assert!(matches!(claim_at(&address, TIMEOUT, None), Claim::Running));
+        assert!(matches!(
+            claim_at(&address, TIMEOUT, None, no_waker()),
+            Claim::Running
+        ));
         assert_eq!(activation.take(), Some(Request { target: None }));
         assert!(activation.take().is_none(), "taken twice");
+    }
+
+    #[test]
+    fn a_claim_lets_go_when_dropped() {
+        // A launch that couldn't open its file drops its claim before it
+        // shows the error: a later launch must not be told it was handed
+        // over to a window that isn't there.
+        let dir = tempfile::TempDir::new().unwrap();
+        let address = dir.path().join("a.sock");
+        let Claim::First(serving) = claim_at(&address, TIMEOUT, None, no_waker()) else {
+            panic!("first claim");
+        };
+        drop(serving);
+        assert!(!address.exists(), "socket file left");
+        assert!(matches!(
+            claim_at(&address, TIMEOUT, None, no_waker()),
+            Claim::First(_)
+        ));
+    }
+
+    #[test]
+    fn a_claim_answers_from_the_moment_it_is_made() {
+        // No claim comes without its server, so a launch still reading its
+        // file answers a second one, which would otherwise open a second
+        // window.
+        let dir = tempfile::TempDir::new().unwrap();
+        let address = dir.path().join("a.sock");
+        let Claim::First(activation) = claim_at(&address, TIMEOUT, None, no_waker()) else {
+            panic!("first claim");
+        };
+        let page = Some(Target::Page(4));
+        assert!(matches!(
+            claim_at(&address, TIMEOUT, page.as_ref(), no_waker()),
+            Claim::Running
+        ));
+        assert_eq!(activation.take(), Some(Request { target: page }));
     }
 
     #[test]
@@ -610,10 +691,9 @@ mod tests {
         // else and they open a second window.
         let dir = tempfile::TempDir::new().unwrap();
         let address = dir.path().join("a.sock");
-        let Claim::First(listener) = claim_at(&address, TIMEOUT, None) else {
+        let Claim::First(_activation) = claim_at(&address, TIMEOUT, None, no_waker()) else {
             panic!("first claim");
         };
-        let _activation = listener.serve(no_waker());
         let stream = Stream::connect(to_name(&address).unwrap()).unwrap();
         let mut reader = BufReader::new(stream);
         writeln!(reader.get_mut(), "activate page=3").unwrap();
@@ -635,7 +715,10 @@ mod tests {
             reader.read_line(&mut line).unwrap();
             writeln!(reader.get_mut(), "ok").unwrap();
         });
-        assert!(matches!(claim_at(&address, TIMEOUT, None), Claim::Running));
+        assert!(matches!(
+            claim_at(&address, TIMEOUT, None, no_waker()),
+            Claim::Running
+        ));
         server.join().unwrap();
     }
 
@@ -652,12 +735,12 @@ mod tests {
     #[test]
     fn different_path_is_first() {
         let dir = tempfile::TempDir::new().unwrap();
-        let Claim::First(a) = claim_at(&dir.path().join("a.sock"), TIMEOUT, None) else {
+        let Claim::First(_a) = claim_at(&dir.path().join("a.sock"), TIMEOUT, None, no_waker())
+        else {
             panic!("a");
         };
-        let _a = a.serve(no_waker());
         assert!(matches!(
-            claim_at(&dir.path().join("b.sock"), TIMEOUT, None),
+            claim_at(&dir.path().join("b.sock"), TIMEOUT, None, no_waker()),
             Claim::First(_)
         ));
     }
@@ -667,7 +750,10 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let address = dir.path().join("a.sock");
         std::fs::write(&address, "").unwrap();
-        assert!(matches!(claim_at(&address, TIMEOUT, None), Claim::First(_)));
+        assert!(matches!(
+            claim_at(&address, TIMEOUT, None, no_waker()),
+            Claim::First(_)
+        ));
     }
 
     #[test]
@@ -678,7 +764,7 @@ mod tests {
         // Never accepts, so a connection waits unanswered in its backlog.
         let _silent = ListenerOptions::new().name(name).create_sync().unwrap();
         let start = Instant::now();
-        let claim = claim_at(&address, Duration::from_millis(200), None);
+        let claim = claim_at(&address, Duration::from_millis(200), None, no_waker());
         assert!(matches!(claim, Claim::Unavailable));
         let waited = start.elapsed();
         assert!(
@@ -692,14 +778,13 @@ mod tests {
     fn silent_client_does_not_block_others() {
         let dir = tempfile::TempDir::new().unwrap();
         let address = dir.path().join("a.sock");
-        let Claim::First(listener) = claim_at(&address, TIMEOUT, None) else {
+        let Claim::First(_activation) = claim_at(&address, TIMEOUT, None, no_waker()) else {
             panic!("first claim");
         };
-        let _activation = listener.serve(no_waker());
         let name = address.as_path().to_fs_name::<GenericFilePath>().unwrap();
         let _silent = Stream::connect(name).unwrap();
         assert!(matches!(
-            claim_at(&address, Duration::from_millis(300), None),
+            claim_at(&address, Duration::from_millis(300), None, no_waker()),
             Claim::Running
         ));
     }
@@ -708,10 +793,9 @@ mod tests {
     fn an_overlong_request_is_ignored() {
         let dir = tempfile::TempDir::new().unwrap();
         let address = dir.path().join("a.sock");
-        let Claim::First(listener) = claim_at(&address, TIMEOUT, None) else {
+        let Claim::First(activation) = claim_at(&address, TIMEOUT, None, no_waker()) else {
             panic!("first claim");
         };
-        let activation = listener.serve(no_waker());
         let name = address.as_path().to_fs_name::<GenericFilePath>().unwrap();
         let mut reader = BufReader::new(Stream::connect(name).unwrap());
         let long = "a".repeat(MAX_REQUEST);
@@ -737,13 +821,12 @@ mod tests {
     fn handed(targets: &[Option<Target>]) -> Option<Request> {
         let dir = tempfile::TempDir::new().unwrap();
         let address = dir.path().join("a.sock");
-        let Claim::First(listener) = claim_at(&address, TIMEOUT, None) else {
+        let Claim::First(activation) = claim_at(&address, TIMEOUT, None, no_waker()) else {
             panic!("first claim");
         };
-        let activation = listener.serve(no_waker());
         for target in targets {
             assert!(matches!(
-                claim_at(&address, TIMEOUT, target.as_ref()),
+                claim_at(&address, TIMEOUT, target.as_ref(), no_waker()),
                 Claim::Running
             ));
         }

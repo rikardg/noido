@@ -15569,6 +15569,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_hand_over_while_starting_wins_over_the_launch_s_own_page() {
+        // A second launch can hand over before the first frame.
+        let activation = crate::instance::Activation::default();
+        activation.request(Some(Target::Page(8)));
+        let h = Harness::build(|app| {
+            app.opening_at(Some(Target::Page(2)))
+                .with_activation(activation.clone())
+        });
+        assert_eq!(h.app.current_page(), Some(8));
+        assert!(activation.take().is_none(), "left set");
+    }
+
+    #[test]
     fn hand_over_without_a_page_only_comes_forward() {
         let activation = crate::instance::Activation::default();
         let mut h = Harness::build(|app| app.with_activation(activation.clone()));
