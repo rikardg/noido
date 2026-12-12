@@ -325,6 +325,14 @@ impl Layout {
         self.content_height
     }
 
+    /// The top of the first row of pages and the bottom of the last in the
+    /// scroll content: what is outside is margin. None when no page is
+    /// shown.
+    pub fn pages_span(&self) -> Option<(f32, f32)> {
+        let (first, last) = (self.rows.first()?, self.rows.last()?);
+        Some((first.top, last.top + last.height))
+    }
+
     /// Shown pages in rows intersecting the vertical span `[top, bottom)`.
     pub fn visible_pages(&self, top: f32, bottom: f32) -> Range<usize> {
         let start = self.rows.partition_point(|r| r.top + r.height <= top);
