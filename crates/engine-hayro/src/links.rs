@@ -8,7 +8,6 @@ use hayro::hayro_syntax::Pdf;
 use hayro::hayro_syntax::object::{
     Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, String as PdfString,
 };
-use hayro::hayro_syntax::page::Page;
 use hayro::kurbo::{Affine, Point};
 use noido_engine::{Destination, Link, LinkTarget, Rect};
 
@@ -60,11 +59,10 @@ pub(crate) fn page_links(pdf: &Pdf, index: &PageIndex, page: usize) -> Vec<Link>
 /// The link's areas in PDF space, as (min, max) corners: from
 /// `/QuadPoints` when it has a usable one, else from `/Rect`.
 fn areas(annot: &Dict<'_>) -> Vec<(Point, Point)> {
-    let quads: Vec<f64> = annot
-        .get::<Array>(b"QuadPoints")
-        .map(|a| a.iter::<f64>().collect())
-        .unwrap_or_default();
-    if !quads.is_empty() && quads.len().is_multiple_of(8) {
+    if let Some(quads) = numbers(annot, b"QuadPoints")
+        && !quads.is_empty()
+        && quads.len().is_multiple_of(8)
+    {
         return quads
             .chunks(8)
             .map(|q| {
@@ -76,12 +74,8 @@ fn areas(annot: &Dict<'_>) -> Vec<(Point, Point)> {
             })
             .collect();
     }
-    let rect: Vec<f64> = annot
-        .get::<Array>(b"Rect")
-        .map(|a| a.iter::<f64>().collect())
-        .unwrap_or_default();
-    match rect[..] {
-        [x0, y0, x1, y1] => vec![(
+    match numbers(annot, b"Rect").as_deref() {
+        Some(&[x0, y0, x1, y1]) => vec![(
             Point::new(x0.min(x1), y0.min(y1)),
             Point::new(x0.max(x1), y0.max(y1)),
         )],
@@ -89,8 +83,25 @@ fn areas(annot: &Dict<'_>) -> Vec<(Point, Point)> {
     }
 }
 
+/// The array `key` as numbers; `None` when it is missing or any entry
+/// isn't a finite number, references resolved. hayro's resolving
+/// iterator ends early, silently, at a reference it can't resolve, so
+/// its count is checked against the raw entries'. (An entry hayro can't
+/// read at all ends both iterators alike, and isn't caught.)
+fn numbers(dict: &Dict<'_>, key: &[u8]) -> Option<Vec<f64>> {
+    let array = dict.get::<Array>(key)?;
+    let values: Vec<f64> = array
+        .iter::<Object>()
+        .map(|o| match o {
+            Object::Number(n) => Some(n.as_f64()).filter(|v| v.is_finite()),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    (values.len() == array.raw_iter().count()).then_some(values)
+}
+
 /// A PDF-space box in page points, upright and clipped to the page;
-/// `None` when nothing of it is on the page.
+/// `None` when nothing of it is on the page, or a corner isn't finite.
 fn page_rect(transform: Affine, min: Point, max: Point, width: f32, height: f32) -> Option<Rect> {
     let corners = [
         transform * min,
@@ -98,18 +109,17 @@ fn page_rect(transform: Affine, min: Point, max: Point, width: f32, height: f32)
         transform * max,
         transform * Point::new(min.x, max.y),
     ];
-    let left = corners.iter().map(|p| p.x).fold(f64::INFINITY, f64::min) as f32;
-    let right = corners
-        .iter()
-        .map(|p| p.x)
-        .fold(f64::NEG_INFINITY, f64::max) as f32;
-    let top = corners.iter().map(|p| p.y).fold(f64::INFINITY, f64::min) as f32;
-    let bottom = corners
-        .iter()
-        .map(|p| p.y)
-        .fold(f64::NEG_INFINITY, f64::max) as f32;
-    let (left, right) = (left.max(0.0), right.min(width));
-    let (top, bottom) = (top.max(0.0), bottom.min(height));
+    if !corners.iter().all(|p| p.is_finite()) {
+        return None;
+    }
+    let low = |v: fn(&Point) -> f64| corners.iter().map(v).fold(f64::INFINITY, f64::min);
+    let high = |v: fn(&Point) -> f64| corners.iter().map(v).fold(f64::NEG_INFINITY, f64::max);
+    // Each edge is clipped before the cast, so a huge box can't become
+    // infinite in f32; the clipped edges are then compared and
+    // subtracted in f32 (the page's sides are exact there).
+    let clip = |v: f64, max: f32| v.max(0.0).min(f64::from(max)) as f32;
+    let (left, right) = (clip(low(|p| p.x), width), clip(high(|p| p.x), width));
+    let (top, bottom) = (clip(low(|p| p.y), height), clip(high(|p| p.y), height));
     (left < right && top < bottom).then_some(Rect {
         x: left,
         y: top,
@@ -247,20 +257,184 @@ fn explicit(pdf: &Pdf, index: &PageIndex, array: &Array<'_>) -> Option<Destinati
         },
         _ => (None, None),
     };
-    let (x, y) = to_page(target, x, y);
+    let (x, y) = to_page(target.initial_transform(true).to_kurbo(), x, y);
     Some(Destination { page, x, y })
 }
 
 /// A PDF-space point with coordinates possibly missing, in page points.
 /// An output coordinate is kept only if it doesn't depend on a missing
-/// input (rotated pages swap the axes).
-fn to_page(page: &Page<'_>, x: Option<f64>, y: Option<f64>) -> (Option<f32>, Option<f32>) {
-    let [a, b, c, d, e, f] = page.initial_transform(true).to_kurbo().as_coeffs();
+/// input (rotated pages swap the axes). A coordinate that isn't finite,
+/// in the PDF or once in page points, counts as missing.
+fn to_page(transform: Affine, x: Option<f64>, y: Option<f64>) -> (Option<f32>, Option<f32>) {
+    let [a, b, c, d, e, f] = transform.as_coeffs();
+    let (x, y) = (x.filter(|v| v.is_finite()), y.filter(|v| v.is_finite()));
     let (px, py) = (x.unwrap_or(0.0), y.unwrap_or(0.0));
     let known = |coeff_x: f64, coeff_y: f64| {
         (coeff_x == 0.0 || x.is_some()) && (coeff_y == 0.0 || y.is_some())
     };
-    let out_x = known(a, c).then_some((a * px + c * py + e) as f32);
-    let out_y = known(b, d).then_some((b * px + d * py + f) as f32);
+    let finite = |v: f32| v.is_finite().then_some(v);
+    let out_x = known(a, c)
+        .then_some((a * px + c * py + e) as f32)
+        .and_then(finite);
+    let out_y = known(b, d)
+        .then_some((b * px + d * py + f) as f32)
+        .and_then(finite);
     (out_x, out_y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hayro::hayro_syntax::object::FromBytes;
+
+    /// A 612x792 pt page's transform: PDF space, y up, to page points, y down.
+    const UPRIGHT: Affine = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 792.0]);
+    /// The same page with /Rotate 90 (hayro's transform for it): 792x612
+    /// pt, PDF x down the page, PDF y across it.
+    const ROTATED: Affine = Affine::new([0.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+
+    fn areas_of(dict: &[u8]) -> Vec<(Point, Point)> {
+        areas(&Dict::from_bytes(dict).unwrap())
+    }
+
+    /// A number too large for an f64: it reads as infinity.
+    fn huge() -> String {
+        format!("1{}", "0".repeat(400))
+    }
+
+    #[test]
+    fn quad_points_with_a_non_number_fall_back_to_the_rect() {
+        let a = areas_of(
+            b"<< /QuadPoints [0 0 10 0 10 10 0 10 /x 0 20 0 20 10 0 10] /Rect [72 690 172 710] >>",
+        );
+        assert_eq!(a, vec![(Point::new(72.0, 690.0), Point::new(172.0, 710.0))]);
+    }
+
+    #[test]
+    fn non_finite_quad_points_fall_back_to_the_rect() {
+        let dict = format!(
+            "<< /QuadPoints [0 0 {} 0 10 10 0 10] /Rect [72 690 172 710] >>",
+            huge()
+        );
+        let a = areas_of(dict.as_bytes());
+        assert_eq!(a, vec![(Point::new(72.0, 690.0), Point::new(172.0, 710.0))]);
+    }
+
+    #[test]
+    fn a_rect_with_a_non_number_has_no_area() {
+        assert!(areas_of(b"<< /Rect [72 /x 690 172 710] >>").is_empty());
+    }
+
+    #[test]
+    fn a_non_finite_rect_has_no_area() {
+        let dict = format!("<< /Rect [72 690 {} 710] >>", huge());
+        assert!(areas_of(dict.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn page_rect_of_a_non_finite_box_is_none() {
+        let inf = f64::INFINITY;
+        let rect = |min: Point, max: Point| page_rect(UPRIGHT, min, max, 612.0, 792.0);
+        assert_eq!(rect(Point::new(-inf, 0.0), Point::new(10.0, 10.0)), None);
+        assert_eq!(rect(Point::new(0.0, 0.0), Point::new(10.0, inf)), None);
+        assert_eq!(
+            rect(Point::new(f64::NAN, 0.0), Point::new(10.0, 10.0)),
+            None
+        );
+        // On a /Rotate 90 page an infinite x meets a zero coefficient in
+        // the transform: 0 × inf is NaN.
+        let min = Point::new(-inf, 0.0);
+        assert_eq!(
+            page_rect(ROTATED, min, Point::new(10.0, 10.0), 792.0, 612.0),
+            None
+        );
+    }
+
+    #[test]
+    fn page_rect_compares_and_subtracts_the_edges_in_f32() {
+        // Apart in f64, the same f32: no width, as before the clipping
+        // moved to f64.
+        let r = page_rect(
+            UPRIGHT,
+            Point::new(100.0, 0.0),
+            Point::new(100.0 + 1e-9, 10.0),
+            612.0,
+            792.0,
+        );
+        assert_eq!(r, None);
+        // The width is the difference of the f32 edges, not the f32 of
+        // the difference.
+        let (l, rt) = (0.1_f64, 0.7_f64);
+        let r = page_rect(
+            UPRIGHT,
+            Point::new(l, 0.0),
+            Point::new(rt, 10.0),
+            612.0,
+            792.0,
+        )
+        .unwrap();
+        assert_ne!((rt - l) as f32, rt as f32 - l as f32, "a telling case");
+        assert_eq!(r.width, rt as f32 - l as f32);
+    }
+
+    #[test]
+    fn quad_points_with_a_dangling_reference_fall_back_to_the_rect() {
+        let a = areas_of(
+            b"<< /QuadPoints [0 0 10 0 10 10 0 10 9 0 R 0 20 0 20 10 0 10] /Rect [72 690 172 710] >>",
+        );
+        assert_eq!(a, vec![(Point::new(72.0, 690.0), Point::new(172.0, 710.0))]);
+    }
+
+    #[test]
+    fn page_rect_of_a_huge_finite_box_is_clipped_to_the_page() {
+        let r = page_rect(
+            UPRIGHT,
+            Point::new(0.0, 0.0),
+            Point::new(1e39, 1e39),
+            612.0,
+            792.0,
+        );
+        assert_eq!(
+            r,
+            Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 612.0,
+                height: 792.0
+            })
+        );
+    }
+
+    #[test]
+    fn a_non_finite_destination_coordinate_is_dropped() {
+        let inf = f64::INFINITY;
+        assert_eq!(
+            to_page(UPRIGHT, Some(inf), Some(100.0)),
+            (None, Some(692.0))
+        );
+        assert_eq!(
+            to_page(UPRIGHT, Some(72.0), Some(f64::NAN)),
+            (Some(72.0), None)
+        );
+        // Finite in f64, but past what an f32 holds.
+        assert_eq!(to_page(UPRIGHT, Some(72.0), Some(1e39)), (Some(72.0), None));
+        assert_eq!(
+            to_page(UPRIGHT, Some(1e39), Some(100.0)),
+            (None, Some(692.0))
+        );
+    }
+
+    #[test]
+    fn a_non_finite_destination_coordinate_on_a_rotated_page_drops_the_one_it_feeds() {
+        let inf = f64::INFINITY;
+        // PDF x becomes the page's y, PDF y its x.
+        assert_eq!(
+            to_page(ROTATED, Some(inf), Some(100.0)),
+            (Some(100.0), None)
+        );
+        assert_eq!(
+            to_page(ROTATED, Some(72.0), Some(f64::NAN)),
+            (None, Some(72.0))
+        );
+    }
 }
