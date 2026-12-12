@@ -198,9 +198,8 @@ fn read_request(stream: Stream, max: usize) -> Option<(String, Stream)> {
 }
 
 /// Asks the noido at the other end of `stream` to come forward and go to
-/// `target`; `None` if it doesn't answer within `timeout`, else the pid
-/// it gave, if any.
-fn hand_over(stream: Stream, timeout: Duration, target: Option<&Target>) -> Option<Option<u32>> {
+/// `target`; `None` if it doesn't answer within `timeout`.
+fn hand_over(stream: Stream, timeout: Duration, target: Option<&Target>) -> Option<()> {
     let request = match target {
         Some(target) => format!("{ACTIVATE} {}", to_fragment(target)),
         None => ACTIVATE.to_owned(),
@@ -208,12 +207,12 @@ fn hand_over(stream: Stream, timeout: Duration, target: Option<&Target>) -> Opti
     ask(stream, request, timeout, parse_answer)
 }
 
-/// What an answer says: `None` if it isn't one, else the pid it names
-/// (`ok 123`; a bare `ok` names none).
-fn parse_answer(line: &str) -> Option<Option<u32>> {
+/// Whether `line` is an answer: `ok`, or `ok 123` from the versions that
+/// sent their pid, which nothing reads.
+fn parse_answer(line: &str) -> Option<()> {
     match line.strip_prefix(OK)? {
-        "" => Some(None),
-        rest => rest.strip_prefix(' ')?.parse().ok().map(Some),
+        "" => Some(()),
+        rest => rest.strip_prefix(' ')?.parse::<u32>().ok().map(|_| ()),
     }
 }
 
@@ -248,7 +247,8 @@ fn answer(stream: Stream, activate: impl FnOnce(Option<Target>)) {
         _ => return,
     };
     activate(target);
-    let _ = writeln!(stream, "{OK} {}", std::process::id());
+    // A bare "ok": older senders accept nothing else.
+    let _ = writeln!(stream, "{OK}");
 }
 
 // One socket per executable: the macOS shell listens on it, and launches
@@ -605,7 +605,9 @@ mod tests {
     }
 
     #[test]
-    fn hand_over_reports_the_running_pid() {
+    fn the_answer_is_what_older_senders_expect() {
+        // Senders before the pid was added accept exactly "ok"; anything
+        // else and they open a second window.
         let dir = tempfile::TempDir::new().unwrap();
         let address = dir.path().join("a.sock");
         let Claim::First(listener) = claim_at(&address, TIMEOUT, None) else {
@@ -613,10 +615,11 @@ mod tests {
         };
         let _activation = listener.serve(no_waker());
         let stream = Stream::connect(to_name(&address).unwrap()).unwrap();
-        assert_eq!(
-            hand_over(stream, TIMEOUT, None),
-            Some(Some(std::process::id()))
-        );
+        let mut reader = BufReader::new(stream);
+        writeln!(reader.get_mut(), "activate page=3").unwrap();
+        let mut answer = String::new();
+        reader.read_line(&mut answer).unwrap();
+        assert_eq!(answer, "ok\n");
     }
 
     #[test]
@@ -638,8 +641,8 @@ mod tests {
 
     #[test]
     fn answers_parse_leniently() {
-        assert_eq!(parse_answer("ok"), Some(None));
-        assert_eq!(parse_answer("ok 123"), Some(Some(123)));
+        assert_eq!(parse_answer("ok"), Some(()));
+        assert_eq!(parse_answer("ok 123"), Some(()));
         assert_eq!(parse_answer("ok x"), None);
         assert_eq!(parse_answer("ok 1 2"), None);
         assert_eq!(parse_answer("okay"), None);
