@@ -1,6 +1,7 @@
 //! Follows the document's file: when it changes on disk, the new version is
 //! opened in the background and handed to the app.
 
+use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, Weak};
@@ -182,12 +183,7 @@ impl Watcher {
             .map_err(|e| e.to_string())?;
         let newest = Newest::default();
         let shared = Arc::downgrade(&newest.0);
-        let concerns = move |event: &Event| {
-            event
-                .paths
-                .iter()
-                .any(|p| p.file_name() == Some(name.as_os_str()))
-        };
+        let concerns = move |event: &Event| concerns(event, &name);
         thread::Builder::new()
             .name("noido-watch".into())
             .spawn(move || {
@@ -231,9 +227,7 @@ fn run(
     loop {
         let timeout = debounce.wait(Instant::now()).unwrap_or(IDLE);
         match events.recv_timeout(timeout) {
-            // Reading the file ourselves causes access events; only a write
-            // counts.
-            Ok(Ok(event)) if is_change(&event.kind) && concerns(&event) => {
+            Ok(Ok(event)) if concerns(&event) => {
                 debounce.event(Instant::now());
             }
             Ok(_) | Err(RecvTimeoutError::Timeout) => {}
@@ -251,6 +245,19 @@ fn run(
             waker();
         }
     }
+}
+
+/// Whether `event` may have changed the file named `name`.
+fn concerns(event: &Event, name: &OsStr) -> bool {
+    // On Linux and macOS, the events lost when the watcher's queue
+    // overflowed (notify on Windows reports no rescan): any of them may
+    // have been a write, and the event names no file.
+    if event.need_rescan() {
+        return true;
+    }
+    // Reading the file ourselves causes access events; only a write
+    // counts.
+    is_change(&event.kind) && event.paths.iter().any(|p| p.file_name() == Some(name))
 }
 
 fn is_change(kind: &EventKind) -> bool {
@@ -508,6 +515,31 @@ mod tests {
         assert_ne!(reload.key.hex(), current.hex());
         assert_eq!(reload.key.hex(), DocKey::new(b"seven!!", &path).hex());
         assert_eq!(reload.info.page_sizes.len(), 7);
+    }
+
+    fn event(kind: EventKind, paths: &[&str]) -> Event {
+        paths
+            .iter()
+            .fold(Event::new(kind), |e, p| e.add_path(p.into()))
+    }
+
+    #[test]
+    fn a_write_to_the_file_concerns_it() {
+        use notify::event::{DataChange, ModifyKind};
+        let name = OsStr::new("a.pdf");
+        let write = EventKind::Modify(ModifyKind::Data(DataChange::Any));
+        assert!(concerns(&event(write, &["/d/a.pdf"]), name));
+        assert!(!concerns(&event(write, &["/d/b.pdf"]), name));
+        let read = EventKind::Access(AccessKind::Close(AccessMode::Read));
+        assert!(!concerns(&event(read, &["/d/a.pdf"]), name));
+    }
+
+    /// When the watcher's queue overflows, the events lost are reported as
+    /// one rescan event naming no file: any of them may have been a write.
+    #[test]
+    fn a_rescan_concerns_the_file() {
+        let rescan = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        assert!(concerns(&rescan, OsStr::new("a.pdf")));
     }
 
     /// The next reload from `watcher` within `limit`.
