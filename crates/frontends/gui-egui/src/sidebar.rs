@@ -14,7 +14,7 @@ use noido_core::{
     PageNumber, PageNumbers, PageTextState, Pins, RenderTracker, SIDEBAR_MIN_WIDTH, SidebarState,
     SidebarTab, ViewMode, max_width, render_scale, render_side_limit, reveal_row,
 };
-use noido_engine::LinkTarget;
+use noido_engine::{LinkTarget, Size};
 use noido_render::{RenderRequest, Renderer};
 
 use crate::image::{Fades, PageImage, paint_page};
@@ -409,12 +409,16 @@ impl SidebarView {
     }
 
     /// Renders with `renderer` from now on, for a new version of the
-    /// document with `page_count` pages. Sharp images stay until new ones
-    /// replace them, except past the new page count.
-    pub fn replace(&mut self, renderer: Renderer, page_count: usize) {
+    /// document whose pages were `old` in size and are now `new`. Sharp
+    /// images stay until new ones replace them, except those of pages gone
+    /// or of another size, which would be drawn stretched.
+    pub fn replace(&mut self, renderer: Renderer, old: &[Size], new: &[Size]) {
         self.renderer = Some(renderer);
-        self.tracker = RenderTracker::new(page_count);
-        self.sharp.retain(|&page, _| page < page_count);
+        self.tracker = RenderTracker::new(new.len());
+        self.sharp.retain(|&page, _| {
+            new.get(page)
+                .is_some_and(|size| old.get(page) == Some(size))
+        });
     }
 
     /// The thumbnails are out of sight on another tab: they count as not

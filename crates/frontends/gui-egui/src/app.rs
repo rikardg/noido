@@ -1399,6 +1399,7 @@ impl NoidoApp {
         self.engine_sizes = reload.info.engine_sizes;
         self.locations = reload.info.locations;
         self.layout_key = reload.info.layout_key;
+        let old_sizes = self.view.layout().page_sizes().to_vec();
         let mut view = View::new(page_sizes);
         view.set_viewport_size(width, height);
         match (&state, waiting) {
@@ -1436,9 +1437,17 @@ impl NoidoApp {
         if let Some(thumbnails) = &mut self.thumbnails {
             thumbnails.thumbnailer = reload.thumbnailer;
             thumbnails.sent = None;
-            thumbnails.textures.retain(|&page, _| page < page_count);
+            // A thumbnail of a page whose size changed would be drawn
+            // stretched over its new shape.
+            let new_sizes = self.view.layout().page_sizes();
+            thumbnails.textures.retain(|&page, _| {
+                new_sizes
+                    .get(page)
+                    .is_some_and(|size| old_sizes.get(page) == Some(size))
+            });
         }
-        self.sidebar_view.replace(reload.sidebar, page_count);
+        self.sidebar_view
+            .replace(reload.sidebar, &old_sizes, self.view.layout().page_sizes());
         self.search_state.set_searcher(reload.searcher);
         self.anchoring = Anchoring::default();
         self.anchor(false, true);
@@ -14313,6 +14322,84 @@ pub(crate) mod tests {
         h.frames(1, vec![step]);
         h.frames(5, vec![]);
         assert_eq!(h.app.view.current_spread(), spread);
+    }
+
+    #[test]
+    fn reload_drops_lowres_thumbnails_of_reshaped_pages() {
+        let mut h = Harness::build(|app| {
+            let thumbnailer = Thumbnailer::start(
+                Arc::new(BlankEngine),
+                PdfBytes::default(),
+                noido_render::Transforms::default(),
+                Box::new(|| {}),
+            );
+            app.with_thumbnails(thumbnailer)
+        });
+        let lowres = |h: &Harness| {
+            let textures = &h.app.thumbnails.as_ref().unwrap().textures;
+            let mut ids: Vec<_> = textures
+                .iter()
+                .map(|(&page, image)| (page, image.texture.id()))
+                .collect();
+            ids.sort_by_key(|&(page, _)| page);
+            ids
+        };
+        h.until(|h| !lowres(h).is_empty());
+        let before = lowres(&h);
+        // Pages of the same size keep theirs until new ones arrive.
+        h.reload_with_sidebar(
+            Arc::new(SizedEngine::letter(10)),
+            RecordingEngine::default(),
+            recompiled_key(),
+        );
+        let pages = |ids: &[(usize, egui::TextureId)]| -> Vec<usize> {
+            ids.iter().map(|&(page, _)| page).collect()
+        };
+        assert_eq!(pages(&lowres(&h)), pages(&before));
+        // Turned on their side, they would be stretched. Only a thumbnail
+        // made for the new shape may show.
+        let before = lowres(&h);
+        let landscape = Size {
+            width: 792.0,
+            height: 612.0,
+        };
+        h.reload_with_sidebar(
+            Arc::new(SizedEngine(10, landscape)),
+            RecordingEngine::default(),
+            recompiled_key(),
+        );
+        let stale: Vec<_> = lowres(&h)
+            .into_iter()
+            .filter(|entry| before.contains(entry))
+            .collect();
+        assert_eq!(stale, vec![]);
+    }
+
+    #[test]
+    fn reload_drops_sharp_thumbnails_of_reshaped_pages() {
+        let mut h = with_sidebar(RecordingEngine::default());
+        h.until(|h| !h.app.sidebar_view.sharp_pages().is_empty());
+        // Pages of the same size keep theirs until new ones arrive. The
+        // reload's frame takes in renders before the reload, so none from
+        // the new renderer is in yet.
+        let kept = h.app.sidebar_view.sharp_pages();
+        h.reload_with_sidebar(
+            Arc::new(SizedEngine::letter(10)),
+            RecordingEngine::default(),
+            recompiled_key(),
+        );
+        assert_eq!(h.app.sidebar_view.sharp_pages(), kept);
+        // Turned on their side, they would be stretched.
+        let landscape = Size {
+            width: 792.0,
+            height: 612.0,
+        };
+        h.reload_with_sidebar(
+            Arc::new(SizedEngine(10, landscape)),
+            RecordingEngine::default(),
+            recompiled_key(),
+        );
+        assert_eq!(h.app.sidebar_view.sharp_pages(), Vec::<usize>::new());
     }
 
     #[test]
