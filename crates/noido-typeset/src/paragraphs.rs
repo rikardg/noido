@@ -380,6 +380,11 @@ impl Out<'_> {
                 for (item, marker) in items.iter().zip(markers) {
                     let from = self.paras.len();
                     self.blocks(&item.blocks);
+                    // An empty item gets an empty line, for its marker to
+                    // hang on.
+                    if self.paras.len() == from {
+                        self.body(&Text::default());
+                    }
                     // An item that opens with a list of its own hangs
                     // both markers, this one first.
                     if let Some(first) = self.paras.get_mut(from) {
@@ -683,6 +688,18 @@ pub(crate) mod tests {
         assert_eq!(marker_texts("3. a\n4. b\n"), [["3."], ["4."]]);
         // The marker hangs apart: nothing is drawn before the text.
         assert!(paras("- a\n3. b\n").iter().all(|p| p.prefix.is_none()));
+    }
+
+    #[test]
+    fn an_empty_list_item_has_an_empty_paragraph_for_its_marker() {
+        assert_eq!(marker_texts("- \n- b\n"), [["•"], ["•"]]);
+        assert_eq!(marker_texts("1.\n2. b\n"), [["1."], ["2."]]);
+        let p = paras("- \n- b\n");
+        assert_eq!(p[0].text, Text::default());
+        assert_eq!(p[0].role, Role::Body { indent: false });
+        // An item that opens with a nested list hangs its marker there,
+        // with no empty line of its own.
+        assert_eq!(marker_texts("- \n  - b\n"), [["•", "•"]]);
     }
 
     /// How far a list whose widest marker is `widest` insets its items.
