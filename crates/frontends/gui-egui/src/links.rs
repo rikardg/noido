@@ -243,6 +243,18 @@ pub fn opened(uri: &str) -> Option<&str> {
         .then_some(uri)
 }
 
+/// The most characters of a web link's address its tooltip shows.
+const SHOWN_CHARS: usize = 200;
+
+/// A web link's `uri` as its tooltip shows it: cut after
+/// [`SHOWN_CHARS`] characters, with an ellipsis, if it is longer.
+pub fn shown(uri: &str) -> std::borrow::Cow<'_, str> {
+    match uri.char_indices().nth(SHOWN_CHARS) {
+        Some((cut, _)) => format!("{}…", &uri[..cut]).into(),
+        None => uri.into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
