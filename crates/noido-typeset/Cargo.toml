@@ -17,6 +17,7 @@ image.workspace = true
 noido-text.workspace = true
 unicode-normalization.workspace = true
 unicode-general-category.workspace = true
+percent-encoding.workspace = true
 parley.workspace = true
 hypher.workspace = true
 skrifa.workspace = true
