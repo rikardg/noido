@@ -538,33 +538,36 @@ fn answered(path: &Path, target: Option<&Target>, answer: &instance::Answer) -> 
 /// the file open.
 #[cfg(not(target_os = "macos"))]
 fn run(opening: Opening) -> Result<(), String> {
-    use instance::Claim;
+    use instance::{Activation, Claim};
 
     let path = opening.path.as_path();
     let target = opening.target;
-    // Before reading the file: a launch on an open file only hands over.
-    let listener = match instance::claim(path, target.as_ref()) {
+    // Created up front so the render thread can wake the UI when a page is
+    // ready, and a later launch can while this one is still starting.
+    let ctx = egui::Context::default();
+    let root = egui::ViewportId::ROOT;
+    // Before reading the file: a launch on an open file only hands over,
+    // and one on a file this launch is still reading is answered.
+    // Held until the window closes; a failed open drops it on its way out,
+    // before the error is shown.
+    let serving = match instance::claim(path, target.as_ref(), document::shared_waker(&ctx, root)) {
         Claim::Running => {
             eprintln!("{}", handed_over(path, target.as_ref()));
             return Ok(());
         }
-        Claim::First(listener) => Some(listener),
+        Claim::First(serving) => Some(serving),
         Claim::Unavailable => None,
     };
     // This process shows a window: the scan can start.
     theme::warm_up_fonts();
     let shared = document::Shared::load();
 
-    // Created up front so the render thread can wake the UI when a page is ready.
-    let ctx = egui::Context::default();
     configure(&ctx);
     let theme_live = theme::Live::start(&ctx);
-    let root = egui::ViewportId::ROOT;
     let opened = document::open(path, target, &ctx, root, &shared)?;
     // Only once there is a window to close: a launch that failed shows its
     // own window, and Ctrl-C has one handler per process.
     interrupt::close_on_interrupt(ctx.clone());
-    let activation = listener.map(|listener| listener.serve(document::shared_waker(&ctx, root)));
     let name = &opened.name;
     let options = eframe::NativeOptions {
         viewport: crate::frame::window_builder(
@@ -592,8 +595,8 @@ fn run(opening: Opening) -> Result<(), String> {
         path,
         recents.as_ref(),
     );
-    let app = match activation {
-        Some(activation) => app.with_activation(activation),
+    let app = match &serving {
+        Some(serving) => app.with_activation(Activation::clone(serving)),
         None => app,
     };
     eframe::run_native_ext(
