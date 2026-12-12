@@ -3009,6 +3009,7 @@ dependencies = [
  "noido-image",
  "noido-text",
  "parley",
+ "percent-encoding",
  "skrifa 0.49.0",
  "tiny-skia 0.12.0",
  "unicode-normalization",

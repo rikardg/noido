@@ -333,11 +333,23 @@ fn an_href_resolves_against_the_file_it_is_in() {
     assert_eq!(resolve(base, "ch1.xhtml"), "OEBPS/text/ch1.xhtml");
     assert_eq!(
         resolve(base, "ch%201.xhtml#a%20b"),
-        "OEBPS/text/ch 1.xhtml#a%20b"
+        "OEBPS/text/ch 1.xhtml#a b"
     );
     assert_eq!(resolve(base, "../cover.png"), "OEBPS/cover.png");
     assert_eq!(resolve(base, "#top"), "OEBPS/text/ch 2.xhtml#top");
     assert_eq!(resolve("a.xhtml", "b.xhtml#x"), "b.xhtml#x");
+}
+
+#[test]
+fn a_fragment_is_percent_decoded_like_the_path() {
+    use noido_epub::resolve;
+    assert_eq!(resolve("t/a.xhtml", "#%C3%A5r"), "t/a.xhtml#år");
+    assert_eq!(
+        resolve("t/a.xhtml", "b%C3%A5.xhtml#%C3%A5r"),
+        "t/bå.xhtml#år"
+    );
+    // Not an escape: kept as written.
+    assert_eq!(resolve("a.xhtml", "#50%"), "a.xhtml#50%");
 }
 
 const NAV_DOCTYPE: &str = "<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\">\n<body>\n<nav epub:type=\"toc\">\n<ol>\n<li><a href=\"a.xhtml\">Chapter&nbsp;One&mdash;Start</a></li>\n</ol>\n</nav>\n</body>\n</html>\n";

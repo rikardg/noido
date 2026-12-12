@@ -392,9 +392,9 @@ fn metadata(root: Node) -> Meta {
 }
 
 /// `href`, as written in the file at `base_path`, as a container path
-/// with its fragment kept as written: "path" or "path#fragment". A bare
-/// "#fragment" is `base_path`'s own. The path is percent-decoded and
-/// `..` resolved.
+/// with its fragment: "path" or "path#fragment". A bare "#fragment" is
+/// `base_path`'s own. Path and fragment are percent-decoded, so the
+/// fragment is an id as the file writes it; `..` is resolved.
 pub fn resolve(base_path: &str, href: &str) -> String {
     let (path, fragment) = match href.split_once('#') {
         Some((path, fragment)) => (path, Some(fragment)),
@@ -408,7 +408,7 @@ pub fn resolve(base_path: &str, href: &str) -> String {
     };
     if let Some(fragment) = fragment {
         out.push('#');
-        out.push_str(fragment);
+        out.push_str(&percent_decode_str(fragment).decode_utf8_lossy());
     }
     out
 }

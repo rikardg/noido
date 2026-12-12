@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use noido_blocks::{Style, Text};
 use parley::{FontContext, FontFamily, FontStyle, FontWeight, LayoutContext, StyleProperty};
+use percent_encoding::percent_decode_str;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider};
 
@@ -586,9 +587,14 @@ pub(crate) fn shift(line: &mut SetLine, dx: f32) {
 }
 
 /// Whether `alt` is only the name of the image file `src`, without its
-/// extension, ignoring case: no description at all.
+/// extension, ignoring case: no description at all. `src` is a URL:
+/// its name is compared percent-decoded, cut from its fragment first so
+/// that an escaped `#` (`%23`) stays part of the name.
 fn is_file_stem(alt: &str, src: &str) -> bool {
-    let name = src.rsplit('/').next().unwrap_or(src);
+    let path = src.split('#').next().unwrap_or_default();
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let name = percent_decode_str(name).decode_utf8_lossy();
+    let name = name.as_ref();
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     alt.to_lowercase() == stem.to_lowercase()
 }
@@ -1736,6 +1742,18 @@ mod tests {
         assert_eq!(image_drawn("fig.jpg", "Fig"), "[image]");
         assert_eq!(image_drawn("fig.jpg", "A figure"), "A figure");
         assert_eq!(image_drawn("fig.jpg", "fig two"), "fig two");
+    }
+
+    #[test]
+    fn an_alt_that_is_the_percent_encoded_file_name_is_an_image_marker() {
+        assert_eq!(image_drawn("img/F%C3%A5gel.png", "fågel"), "[image]");
+        assert_eq!(image_drawn("my%20fig.png", "my fig"), "[image]");
+    }
+
+    #[test]
+    fn an_encoded_hash_in_the_file_name_is_part_of_the_name() {
+        assert_eq!(image_drawn("a%23b.png", "a"), "a");
+        assert_eq!(image_drawn("a%23b.png", "a#b"), "[image]");
     }
 
     #[test]
