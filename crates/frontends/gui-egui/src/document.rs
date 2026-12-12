@@ -133,6 +133,8 @@ pub fn open(
     viewport: egui::ViewportId,
     shared: &Shared,
 ) -> Result<Opened, String> {
+    // Before the read: see `FileStamp`.
+    let stamp = watch::FileStamp::of(path);
     let bytes = load_document(path)?;
     let key = crate::load::doc_key(&bytes, path);
     // Read before the app is built: `with_persistence` takes the state.
@@ -195,6 +197,7 @@ pub fn open(
     let watcher = Watcher::start(
         path,
         key,
+        stamp,
         engine.clone(),
         transforms.clone(),
         shared_waker(ctx, viewport),

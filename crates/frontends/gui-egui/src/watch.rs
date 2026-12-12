@@ -1,11 +1,12 @@
 //! Follows the document's file: when it changes on disk, the new version is
 //! opened in the background and handed to the app.
 
+use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use noido_engine::{PdfBytes, PdfEngine};
 use noido_render::{DocumentInfo, Linker, Renderer, TextSearcher, Thumbnailer, Transforms};
@@ -151,20 +152,108 @@ fn open_new(
     })
 }
 
+/// What the document's file looked like just before it was read. After the
+/// watch is set up the file is looked at again, and read once more only if
+/// it may have changed in between: a write in that gap gives no event.
+///
+/// The stamp is taken before the read, not after: a write during the read
+/// then shows as a different stamp, where a stamp taken after it would
+/// already include the write and hide it.
+///
+/// On Windows, with no stable file index here, a file replaced by one of
+/// the same length and the very same modification time would not be
+/// noticed: very unlikely.
+#[derive(Clone, Copy, Debug)]
+pub struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    /// Which file: a new one renamed over the old one may have the same
+    /// length and, on a coarse clock, the same time.
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    /// When the stamp was taken, by this machine's clock: not part of what
+    /// the file looked like, so left out of comparing stamps.
+    taken: SystemTime,
+}
+
+impl PartialEq for FileStamp {
+    fn eq(&self, other: &FileStamp) -> bool {
+        #[cfg(unix)]
+        let same_file = (self.dev, self.ino) == (other.dev, other.ino);
+        #[cfg(not(unix))]
+        let same_file = true;
+        (self.len, self.modified) == (other.len, other.modified) && same_file
+    }
+}
+
+impl Eq for FileStamp {}
+
+impl FileStamp {
+    /// The stamp of the file at `path`, following links; `None` if it
+    /// cannot be looked at.
+    pub fn of(path: &Path) -> Option<FileStamp> {
+        let meta = std::fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(FileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            taken: SystemTime::now(),
+        })
+    }
+}
+
+/// How close to the first stamp a file's modification time must be to
+/// count as just written: file systems with a coarse clock (FAT keeps 2 s,
+/// HFS+ 1 s, some network shares as coarse) can give a write just after
+/// the read the same time.
+const JUST_WRITTEN: Duration = Duration::from_secs(2);
+
+/// Whether the file may have changed between the stamps `before` and
+/// `after`. A file that cannot be looked at may have; so may one written
+/// just before `before` was taken, since its modification time may not
+/// tell that write from a later one. That age is measured at the first
+/// stamp, not the second: reading the document in between can take longer
+/// than a coarse clock's tick.
+fn may_have_changed(before: Option<FileStamp>, after: Option<FileStamp>) -> bool {
+    let (Some(before), Some(after)) = (before, after) else {
+        return true;
+    };
+    let just_written = after.modified.is_none_or(|m| {
+        // A time ahead of the stamp (`Err`) is a clock off: nothing to go
+        // by.
+        before
+            .taken
+            .duration_since(m)
+            .map_or(true, |age| age < JUST_WRITTEN)
+    });
+    before != after || just_written
+}
+
 /// Watches the document's file; dropping it stops watching.
 pub struct Watcher {
     /// `None` for a fake.
     _watcher: Option<RecommendedWatcher>,
     newest: Newest,
+    /// Whether the file was to be read when watching started.
+    #[cfg(test)]
+    changed: bool,
 }
 
 impl Watcher {
-    /// Watches `path`, whose shown version is `current`. New versions are
-    /// opened with `engine`, shown with the reader's `transforms`; `waker`
-    /// is called when one is ready.
+    /// Watches `path`, whose shown version is `current`, read from the file
+    /// as stamped `before`. New versions are opened with `engine`, shown
+    /// with the reader's `transforms`; `waker` is called when one is ready.
     pub fn start(
         path: &Path,
         current: DocKey,
+        before: Option<FileStamp>,
         engine: Arc<dyn PdfEngine>,
         transforms: Transforms,
         waker: Waker,
@@ -180,25 +269,25 @@ impl Watcher {
         // one over it.
         notify::Watcher::watch(&mut watcher, &dir, RecursiveMode::NonRecursive)
             .map_err(|e| e.to_string())?;
+        // Watched from here on: a write since the read either shows in the
+        // stamp now or gives an event.
+        let changed = may_have_changed(before, FileStamp::of(&path));
         let newest = Newest::default();
         let shared = Arc::downgrade(&newest.0);
-        let concerns = move |event: &Event| {
-            event
-                .paths
-                .iter()
-                .any(|p| p.file_name() == Some(name.as_os_str()))
-        };
+        let concerns = move |event: &Event| concerns(event, &name);
         thread::Builder::new()
             .name("noido-watch".into())
             .spawn(move || {
                 let open =
                     |current: &DocKey| open_new(&engine, &transforms, &path, current, &waker);
-                run(current, open, &waker, &events, &shared, concerns);
+                run(current, changed, open, &waker, &events, &shared, concerns);
             })
             .map_err(|e| e.to_string())?;
         Ok(Watcher {
             _watcher: Some(watcher),
             newest,
+            #[cfg(test)]
+            changed,
         })
     }
 
@@ -213,14 +302,18 @@ impl Watcher {
         let watcher = Watcher {
             _watcher: None,
             newest: newest.clone(),
+            changed: false,
         };
         (newest, watcher)
     }
 }
 
-/// The watching thread: ends when the watcher or the app goes away.
+/// The watching thread: ends when the watcher or the app goes away. With
+/// `changed`, the file may have changed before it was watched, and is read
+/// once to begin with.
 fn run(
     mut current: DocKey,
+    changed: bool,
     open: impl Fn(&DocKey) -> Option<Reload>,
     waker: &Waker,
     events: &Receiver<notify::Result<Event>>,
@@ -228,12 +321,14 @@ fn run(
     concerns: impl Fn(&Event) -> bool,
 ) {
     let mut debounce = Debounce::new(QUIET);
+    // An unchanged hash is no reload, as for any event.
+    if changed {
+        debounce.event(Instant::now());
+    }
     loop {
         let timeout = debounce.wait(Instant::now()).unwrap_or(IDLE);
         match events.recv_timeout(timeout) {
-            // Reading the file ourselves causes access events; only a write
-            // counts.
-            Ok(Ok(event)) if is_change(&event.kind) && concerns(&event) => {
+            Ok(Ok(event)) if concerns(&event) => {
                 debounce.event(Instant::now());
             }
             Ok(_) | Err(RecvTimeoutError::Timeout) => {}
@@ -251,6 +346,19 @@ fn run(
             waker();
         }
     }
+}
+
+/// Whether `event` may have changed the file named `name`.
+fn concerns(event: &Event, name: &OsStr) -> bool {
+    // On Linux and macOS, the events lost when the watcher's queue
+    // overflowed (notify on Windows reports no rescan): any of them may
+    // have been a write, and the event names no file.
+    if event.need_rescan() {
+        return true;
+    }
+    // Reading the file ourselves causes access events; only a write
+    // counts.
+    is_change(&event.kind) && event.paths.iter().any(|p| p.file_name() == Some(name))
 }
 
 fn is_change(kind: &EventKind) -> bool {
@@ -510,6 +618,156 @@ mod tests {
         assert_eq!(reload.info.page_sizes.len(), 7);
     }
 
+    fn event(kind: EventKind, paths: &[&str]) -> Event {
+        paths
+            .iter()
+            .fold(Event::new(kind), |e, p| e.add_path(p.into()))
+    }
+
+    #[test]
+    fn a_write_to_the_file_concerns_it() {
+        use notify::event::{DataChange, ModifyKind};
+        let name = OsStr::new("a.pdf");
+        let write = EventKind::Modify(ModifyKind::Data(DataChange::Any));
+        assert!(concerns(&event(write, &["/d/a.pdf"]), name));
+        assert!(!concerns(&event(write, &["/d/b.pdf"]), name));
+        let read = EventKind::Access(AccessKind::Close(AccessMode::Read));
+        assert!(!concerns(&event(read, &["/d/a.pdf"]), name));
+    }
+
+    /// When the watcher's queue overflows, the events lost are reported as
+    /// one rescan event naming no file: any of them may have been a write.
+    #[test]
+    fn a_rescan_concerns_the_file() {
+        let rescan = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        assert!(concerns(&rescan, OsStr::new("a.pdf")));
+    }
+
+    /// Sets the file's time to long ago, as for a document not just
+    /// written, and gives its stamp.
+    fn aged(path: &Path) -> FileStamp {
+        let long_ago = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        FileStamp::of(path).unwrap()
+    }
+
+    /// A stamp of a file `len` long, written at `modified`, taken at
+    /// `taken`.
+    fn stamp(len: u64, modified: SystemTime, taken: SystemTime) -> FileStamp {
+        FileStamp {
+            len,
+            modified: Some(modified),
+            #[cfg(unix)]
+            dev: 1,
+            #[cfg(unix)]
+            ino: 2,
+            taken,
+        }
+    }
+
+    /// Reading the document and setting up the watch can take longer than
+    /// the coarse clock's tick: a file written just before the first
+    /// stamp may have been written again unseen, however long ago the
+    /// second stamp is.
+    #[test]
+    fn a_file_written_just_before_the_first_stamp_may_have_changed() {
+        let written = SystemTime::now() - Duration::from_secs(60);
+        let first = stamp(4, written, written + Duration::from_secs(1));
+        let now = written + Duration::from_secs(11);
+        let second = stamp(4, written, now);
+        assert!(may_have_changed(Some(first), Some(second)));
+    }
+
+    #[test]
+    fn an_unchanged_old_file_may_not_have_changed() {
+        let now = SystemTime::now();
+        let old = stamp(4, now - Duration::from_secs(60), now);
+        assert!(!may_have_changed(Some(old), Some(old)));
+    }
+
+    #[test]
+    fn a_changed_stamp_may_have_changed() {
+        let now = SystemTime::now();
+        let old = stamp(4, now - Duration::from_secs(60), now);
+        let longer = stamp(5, now - Duration::from_secs(60), now);
+        assert!(may_have_changed(Some(old), Some(longer)));
+        let newer = stamp(4, now - Duration::from_secs(30), now);
+        assert!(may_have_changed(Some(old), Some(newer)));
+        #[cfg(unix)]
+        assert!(may_have_changed(
+            Some(old),
+            Some(FileStamp { ino: 3, ..old })
+        ));
+    }
+
+    /// A file system with a coarse clock (FAT keeps 2 s) may give a write
+    /// just after the read the same time: a file written just now is read.
+    #[test]
+    fn a_file_written_just_now_may_have_changed() {
+        let now = SystemTime::now();
+        let recent = stamp(4, now - Duration::from_millis(1500), now);
+        assert!(may_have_changed(Some(recent), Some(recent)));
+        let ahead = stamp(4, now + Duration::from_secs(60), now);
+        assert!(may_have_changed(Some(ahead), Some(ahead)));
+    }
+
+    #[test]
+    fn a_file_not_looked_at_may_have_changed() {
+        let now = SystemTime::now();
+        let old = stamp(4, now - Duration::from_secs(60), now);
+        assert!(may_have_changed(None, Some(old)));
+        assert!(may_have_changed(Some(old), None));
+    }
+
+    /// An unchanged file, written long ago, is not read when watching
+    /// starts: a document is read once on opening, not twice.
+    #[test]
+    fn watcher_does_not_read_an_unchanged_old_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.pdf");
+        fs::write(&path, b"one").unwrap();
+        let before = aged(&path);
+        let watcher = Watcher::start(
+            &path,
+            DocKey::new(b"one", &path),
+            Some(before),
+            engine(),
+            Transforms::default(),
+            no_waker(),
+        )
+        .unwrap();
+        assert!(!watcher.changed);
+    }
+
+    /// A write after the document was read but before the watcher started
+    /// gives no event: a changed stamp has the file read when watching
+    /// starts.
+    #[test]
+    fn watcher_reloads_a_change_made_before_it_started() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.pdf");
+        fs::write(&path, b"one").unwrap();
+        let before = aged(&path);
+        fs::write(&path, b"two!").unwrap();
+        aged(&path);
+        let watcher = Watcher::start(
+            &path,
+            DocKey::new(b"one", &path),
+            Some(before),
+            engine(),
+            Transforms::default(),
+            no_waker(),
+        )
+        .unwrap();
+        let reload = next_reload(&watcher, Duration::from_secs(30)).expect("missed change");
+        assert_eq!(reload.info.page_sizes.len(), 4);
+    }
+
     /// The next reload from `watcher` within `limit`.
     fn next_reload(watcher: &Watcher, limit: Duration) -> Option<Reload> {
         let deadline = Instant::now() + limit;
@@ -533,14 +791,18 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("a.pdf");
         fs::write(&path, b"one").unwrap();
+        let before = aged(&path);
         let watcher = Watcher::start(
             &path,
             DocKey::new(b"one", &path),
+            Some(before),
             engine(),
             Transforms::default(),
             no_waker(),
         )
         .unwrap();
+        // The unchanged file is not read when watching starts.
+        assert!(!watcher.changed);
 
         write_by_rename(&path, b"two!");
         let reload = next_reload(&watcher, Duration::from_secs(30)).expect("rename over");
