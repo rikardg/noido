@@ -1085,8 +1085,12 @@ impl NoidoApp {
         self.frame = Some(frame);
     }
 
-    /// Saves the document's state now, unsettled or not.
+    /// Saves the document's state now, unsettled or not, and a settings
+    /// change still being typed.
     pub fn save_now(&mut self) {
+        if self.settings_page.as_ref().is_some_and(|page| page.unsaved) {
+            self.save_settings(false);
+        }
         if let Some(persistence) = &mut self.persistence
             && persistence.store.take_failure(&persistence.slot)
         {
@@ -1992,6 +1996,18 @@ impl NoidoApp {
                 (self.pick)(parent, directory, self.open.clone());
             }
             Action::OpenSettings => {
+                // With the page already open (Cmd+, from the macOS menu),
+                // it closes as Esc closes it: a change still being typed
+                // is saved, and kept for this run if that fails.
+                if let Some(page) = &self.settings_page {
+                    if page.unsaved {
+                        self.save_settings(false);
+                    }
+                    self.settings_page = None;
+                    // As the page's own close: the reader has moved on.
+                    self.sidebar_opened_by_search = false;
+                    return;
+                }
                 // Another noido may have saved changes since: start from
                 // them, so saving here doesn't undo them. A file from a
                 // newer noido is not ours to drop: its fields are unknown,
@@ -3493,7 +3509,8 @@ impl NoidoApp {
     /// window may have saved a change since. Once per gain, not every
     /// pass. A file that can't be read leaves the settings as they are,
     /// without a word: it is said when the settings page opens. A change
-    /// that failed to save is kept for this run, so no reread undoes it.
+    /// that failed to save is kept for this run, so no reread undoes it,
+    /// and so is one still being typed on the settings page.
     fn reread_settings_on_focus(&mut self, ctx: &egui::Context) {
         // The raw input: egui's `logic` hook brings it up to date, but not
         // the rest until the ui pass. eframe merges the input of passes
@@ -3506,7 +3523,8 @@ impl NoidoApp {
         });
         let gained = focused && (!self.window_focused || regained);
         self.window_focused = focused;
-        if !gained || self.settings_unsaved {
+        let pending = self.settings_page.as_ref().is_some_and(|p| p.unsaved);
+        if !gained || self.settings_unsaved || pending {
             return;
         }
         let Some(Ok(settings)) = self.settings_file.as_ref().map(SettingsFile::load) else {
@@ -3946,7 +3964,8 @@ impl NoidoApp {
         Color32::from_rgb(channel(0, r), channel(1, g), channel(2, b))
     }
 
-    /// Shows the settings page while it is open, saving each change.
+    /// Shows the settings page while it is open, saving each change: the
+    /// fixed zoom's once its drag or typing ends, or the page closes.
     fn settings_page(&mut self, ctx: &egui::Context) {
         let Some(page) = &mut self.settings_page else {
             return;
@@ -3958,26 +3977,35 @@ impl NoidoApp {
             .state()
             .map(|state| Defaults::from_view(&state, sidebar));
         let output = settings::show(page, ctx, &mut self.settings, current);
-        if (output.replace || (output.changed && !page.blocked))
-            && let Some(file) = &self.settings_file
-        {
-            let saved = file.save(&self.settings);
-            self.settings_unsaved = saved.is_err();
-            if saved.is_ok() {
-                if output.replace {
-                    page.blocked = false;
-                }
-                if let Some(requests) = &self.requests {
-                    requests.send(crate::shell::Request::SettingsSaved(self.settings));
-                }
-            }
-            page.error = saved.err().map(|e| format!("Couldn't save settings: {e}"));
+        page.unsaved |= output.changed && !page.blocked;
+        if output.replace || (page.unsaved && (!output.editing || output.close)) {
+            self.save_settings(output.replace);
         }
         if output.close {
             self.settings_page = None;
             // Set from current view has read the flag; the reader has moved on.
             self.sidebar_opened_by_search = false;
         }
+    }
+
+    /// Saves the settings from the open page, and tells the other windows;
+    /// `replace` saves over another version's file.
+    fn save_settings(&mut self, replace: bool) {
+        let (Some(page), Some(file)) = (&mut self.settings_page, &self.settings_file) else {
+            return;
+        };
+        page.unsaved = false;
+        let saved = file.save(&self.settings);
+        self.settings_unsaved = saved.is_err();
+        if saved.is_ok() {
+            if replace {
+                page.blocked = false;
+            }
+            if let Some(requests) = &self.requests {
+                requests.send(crate::shell::Request::SettingsSaved(self.settings));
+            }
+        }
+        page.error = saved.err().map(|e| format!("Couldn't save settings: {e}"));
     }
 }
 
@@ -8258,6 +8286,168 @@ pub(crate) mod tests {
         assert_eq!(saved.new_documents.zoom, noido_core::StartZoom::Fixed);
     }
 
+    /// A harness whose settings are saved in `dir` and announced on the
+    /// returned channel, one message a save, with the settings page open
+    /// and Fixed zoom chosen (saved, and drained from the channel).
+    fn fixed_zoom_page(
+        dir: &std::path::Path,
+    ) -> (Harness, std::sync::mpsc::Receiver<crate::shell::Request>) {
+        let file = SettingsFile::at(dir);
+        let (requests, rx, _) = shell_end();
+        let mut h = Harness::build(|app| {
+            app.with_requests(requests)
+                .with_settings(Some(file), Settings::default())
+        });
+        open_settings(&mut h);
+        h.click_text("Fixed");
+        h.frames(2, vec![]);
+        assert_eq!(saves(&rx), 1, "choosing Fixed saves once");
+        (h, rx)
+    }
+
+    /// How many saves were announced since the last call.
+    fn saves(rx: &std::sync::mpsc::Receiver<crate::shell::Request>) -> usize {
+        rx.try_iter()
+            .filter(|r| matches!(r, crate::shell::Request::SettingsSaved(_)))
+            .count()
+    }
+
+    /// Clicks the fixed zoom field into editing and types `digits` one
+    /// key a frame.
+    fn type_zoom(h: &mut Harness, digits: &str) {
+        h.click_text("100");
+        h.frames(1, vec![]);
+        for digit in digits.chars() {
+            h.typed(&digit.to_string());
+        }
+        h.frames(1, vec![]);
+    }
+
+    #[test]
+    fn typing_a_fixed_zoom_saves_once_on_enter() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, rx) = fixed_zoom_page(dir.path());
+        type_zoom(&mut h, "150");
+        assert_eq!(h.app.settings.new_documents.zoom_percent, 150);
+        assert_eq!(saves(&rx), 0, "saved while typing");
+        h.press(egui::Key::Enter, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert_eq!(saves(&rx), 1);
+        let saved = SettingsFile::at(dir.path()).load().unwrap();
+        assert_eq!(saved.new_documents.zoom_percent, 150);
+    }
+
+    #[test]
+    fn dragging_a_fixed_zoom_saves_once_when_let_go() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, rx) = fixed_zoom_page(dir.path());
+        let at = h.text_rect("100").unwrap().center();
+        h.drag(at, Vec2::new(40.0, 0.0));
+        h.frames(2, vec![]);
+        let percent = h.app.settings.new_documents.zoom_percent;
+        assert!(percent > 100, "the drag didn't change the zoom");
+        assert_eq!(saves(&rx), 1);
+        let saved = SettingsFile::at(dir.path()).load().unwrap();
+        assert_eq!(saved.new_documents.zoom_percent, percent);
+    }
+
+    #[test]
+    fn a_typed_fixed_zoom_is_saved_when_escape_closes_the_page() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, rx) = fixed_zoom_page(dir.path());
+        type_zoom(&mut h, "150");
+        // One Esc both leaves the field and closes the page.
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert!(h.app.settings_page.is_none());
+        assert_eq!(saves(&rx), 1);
+        let saved = SettingsFile::at(dir.path()).load().unwrap();
+        assert_eq!(saved.new_documents.zoom_percent, 150);
+    }
+
+    #[test]
+    fn a_typed_fixed_zoom_is_saved_on_quit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, rx) = fixed_zoom_page(dir.path());
+        type_zoom(&mut h, "150");
+        assert_eq!(saves(&rx), 0, "saved while typing");
+        h.app.save_now();
+        assert_eq!(saves(&rx), 1);
+        let saved = SettingsFile::at(dir.path()).load().unwrap();
+        assert_eq!(saved.new_documents.zoom_percent, 150);
+    }
+
+    #[test]
+    fn a_typed_fixed_zoom_is_saved_when_the_close_button_closes_the_page() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, rx) = fixed_zoom_page(dir.path());
+        type_zoom(&mut h, "150");
+        h.click_text("Close");
+        h.frames(2, vec![]);
+        assert!(h.app.settings_page.is_none());
+        assert_eq!(saves(&rx), 1);
+        let saved = SettingsFile::at(dir.path()).load().unwrap();
+        assert_eq!(saved.new_documents.zoom_percent, 150);
+    }
+
+    #[test]
+    fn a_typed_fixed_zoom_is_saved_when_settings_is_chosen_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, rx) = fixed_zoom_page(dir.path());
+        type_zoom(&mut h, "150");
+        // As Cmd+, (the macOS menu's Settings item) does with the page
+        // open: it closes the page, as Esc does.
+        h.app.queue(Action::OpenSettings);
+        h.frames(2, vec![]);
+        assert!(h.app.settings_page.is_none());
+        assert_eq!(h.app.settings.new_documents.zoom_percent, 150);
+        assert_eq!(saves(&rx), 1);
+        let saved = SettingsFile::at(dir.path()).load().unwrap();
+        assert_eq!(saved.new_documents.zoom_percent, 150);
+    }
+
+    #[test]
+    fn a_typed_fixed_zoom_that_fails_to_save_is_kept_when_settings_is_chosen_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, _rx) = fixed_zoom_page(dir.path());
+        let _read_only = ReadOnly::new(dir.path());
+        type_zoom(&mut h, "150");
+        h.app.queue(Action::OpenSettings);
+        h.frames(2, vec![]);
+        assert!(h.app.settings_page.is_none(), "kept open on a failed save");
+        assert_eq!(
+            h.app.settings.new_documents.zoom_percent, 150,
+            "kept for this run"
+        );
+        assert!(h.app.settings_unsaved, "the save did not fail");
+    }
+
+    #[test]
+    fn a_typed_fixed_zoom_is_saved_when_the_window_loses_focus() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, rx) = fixed_zoom_page(dir.path());
+        type_zoom(&mut h, "150");
+        h.focus(false);
+        assert_eq!(saves(&rx), 1);
+        let saved = SettingsFile::at(dir.path()).load().unwrap();
+        assert_eq!(saved.new_documents.zoom_percent, 150);
+    }
+
+    #[test]
+    fn a_typed_fixed_zoom_is_kept_over_a_focus_lost_and_regained_between_passes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, _rx) = fixed_zoom_page(dir.path());
+        type_zoom(&mut h, "150");
+        // No pass ran while the window was away, so the field never lost
+        // its focus and the change was not saved: no reread undoes it.
+        h.frames(
+            1,
+            vec![Event::WindowFocused(false), Event::WindowFocused(true)],
+        );
+        h.frames(1, vec![]);
+        assert_eq!(h.app.settings.new_documents.zoom_percent, 150);
+    }
+
     #[test]
     fn set_from_current_view_copies_view() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -8303,6 +8493,26 @@ pub(crate) mod tests {
         assert!(h.app.sidebar.open, "search did not open the sidebar");
         open_settings(&mut h);
         h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert!(h.app.settings_page.is_none(), "settings not closed");
+        focus_search(&mut h);
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(2, vec![]);
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert!(h.app.sidebar.open, "the sidebar closed with the search");
+    }
+
+    #[test]
+    fn closing_settings_by_settings_again_makes_a_sidebar_search_opened_the_readers() {
+        let mut h = Harness::new();
+        focus_search(&mut h);
+        h.typed("pond");
+        h.frames(2, vec![]);
+        assert!(h.app.sidebar.open, "search did not open the sidebar");
+        open_settings(&mut h);
+        // Cmd+, on macOS, with the page open: it closes, as Esc closes it.
+        h.app.queue(Action::OpenSettings);
         h.frames(2, vec![]);
         assert!(h.app.settings_page.is_none(), "settings not closed");
         focus_search(&mut h);

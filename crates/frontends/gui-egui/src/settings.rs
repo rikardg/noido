@@ -29,6 +29,9 @@ pub struct Page {
     /// The paper whose square the pointer was over last frame: the document
     /// is shown on it, not yet chosen.
     preview: Option<Paper>,
+    /// A change not yet saved: the fixed zoom while it is dragged or typed,
+    /// saved when let go, on leaving the field, or on closing.
+    pub unsaved: bool,
 }
 
 impl Page {
@@ -39,8 +42,12 @@ impl Page {
 }
 
 pub struct Output {
-    /// The settings changed: save them.
+    /// The settings changed: save them, now or, while `editing`, once
+    /// the editing ends.
     pub changed: bool,
+    /// The fixed zoom is being dragged or typed: a change waits for the
+    /// end of it to be saved. Losing the window's focus ends it.
+    pub editing: bool,
     pub close: bool,
     /// The reader asked for the file on disk to be replaced with these
     /// settings, though it is another version's: save, and unblock.
@@ -75,6 +82,7 @@ pub fn show(
     let mut paper_focused = false;
     let mut paper_hovered = false;
     let mut preview = None;
+    let mut editing = false;
     let response = modal.show(ctx, |ui| {
         crate::theme::scope(ui, crate::theme::Role::Dialog, |ui| {
             ui.set_width(320.0);
@@ -108,12 +116,13 @@ pub fn show(
                 ui.radio_value(&mut new.zoom, StartZoom::FitPage, "Fit page");
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut new.zoom, StartZoom::Fixed, "Fixed");
-                    ui.add_enabled(
+                    let field = ui.add_enabled(
                         new.zoom == StartZoom::Fixed,
                         egui::DragValue::new(&mut new.zoom_percent)
                             .range(MIN_ZOOM_PERCENT..=MAX_ZOOM_PERCENT)
                             .suffix(" %"),
                     );
+                    editing = field.dragged() || field.has_focus();
                 });
             });
             ui.add_space(4.0);
@@ -152,6 +161,7 @@ pub fn show(
     page.preview = preview;
     Output {
         changed: *settings != before,
+        editing,
         close: close || response.should_close(),
         replace,
     }
