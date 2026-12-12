@@ -2860,6 +2860,12 @@ impl NoidoApp {
     /// Starts the screen edge's flash once PageUp and PageDown are let go,
     /// unless one was held down long enough to repeat.
     fn start_screen_edge(&mut self, ctx: &egui::Context) {
+        // A settings or info page covers the view and takes its keys, so a
+        // page key's repeats behind it go unseen, and its edge would flash
+        // under the page: drop it there.
+        if self.page_open() {
+            self.screen_edge = None;
+        }
         let (held, now) = ctx.input(|i| {
             let held = i.key_down(egui::Key::PageUp) || i.key_down(egui::Key::PageDown);
             (held, i.time)
@@ -5960,6 +5966,23 @@ pub(crate) mod tests {
         h.frames(1, vec![key_event(egui::Key::PageDown, true, false)]);
         h.press(egui::Key::Home, Modifiers::NONE);
         h.frames(1, vec![key_event(egui::Key::PageDown, false, false)]);
+        h.frames(2, vec![]);
+        assert!(edge_lines(&h).is_empty());
+        assert!(h.app.screen_edge.is_none());
+    }
+
+    #[test]
+    fn a_page_opened_while_page_down_repeats_flashes_nothing() {
+        let mut h = Harness::new();
+        // Opened before the key starts repeating, as a click on the
+        // menu's Settings does: the repeats all come behind the page.
+        h.frames(1, vec![key_event(egui::Key::PageDown, true, false)]);
+        h.app.queue(Action::OpenSettings);
+        h.frames(1, vec![]);
+        assert!(h.app.settings_page.is_some());
+        h.frames(2, vec![key_event(egui::Key::PageDown, true, true)]);
+        h.frames(1, vec![key_event(egui::Key::PageDown, false, false)]);
+        h.app.settings_page = None;
         h.frames(2, vec![]);
         assert!(edge_lines(&h).is_empty());
         assert!(h.app.screen_edge.is_none());
