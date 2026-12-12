@@ -25,11 +25,24 @@ fn nav_of(doc: &Document, doc_path: &str) -> Vec<TocEntry> {
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "nav")
         .collect();
-    let is_toc = |n: &Node| {
+    // Whether `n`'s `attr` (`epub:type` or `role`) names any of `values`.
+    let names = |n: &Node, attr: &str, values: &[&str]| {
         n.attributes()
-            .any(|a| a.name() == "type" && a.value().split_whitespace().any(|t| t == "toc"))
+            .any(|a| a.name() == attr && a.value().split_whitespace().any(|t| values.contains(&t)))
     };
-    let Some(nav) = navs.iter().find(|n| is_toc(n)).or(navs.first()) else {
+    // The nav marked as the table of contents, by `epub:type`, else by
+    // its ARIA role; else the first nav not marked as another list (the
+    // landmarks or the page list). With none, the outline is empty and
+    // the NCX, if there is one, is read instead.
+    let is_other = |n: &Node| {
+        names(n, "type", &["landmarks", "page-list"]) || names(n, "role", &["doc-pagelist"])
+    };
+    let Some(nav) = navs
+        .iter()
+        .find(|n| names(n, "type", &["toc"]))
+        .or_else(|| navs.iter().find(|n| names(n, "role", &["doc-toc"])))
+        .or_else(|| navs.iter().find(|n| !is_other(n)))
+    else {
         return Vec::new();
     };
     child(*nav, "ol").map_or_else(Vec::new, |ol| nav_list(ol, doc_path, 1))
@@ -287,5 +300,54 @@ mod tests {
                    <navLabel><text>Intro</text></navLabel><content src=\"#intro\"/>\
                    </navPoint></navMap></ncx>";
         assert_eq!(from_ncx(ncx, "OPS/toc.ncx")[0].href, "OPS/toc.ncx#intro");
+    }
+}
+
+#[cfg(test)]
+mod which_nav {
+    use super::*;
+
+    fn titles(nav_xml: &str) -> Vec<String> {
+        let doc = format!(
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\" \
+             xmlns:epub=\"http://www.idpf.org/2007/ops\"><body>{nav_xml}</body></html>"
+        );
+        from_nav(&doc, "OPS/nav.xhtml")
+            .into_iter()
+            .map(|e| e.title)
+            .collect()
+    }
+
+    fn nav(attrs: &str, title: &str) -> String {
+        format!("<nav {attrs}><ol><li><a href=\"c.xhtml\">{title}</a></li></ol></nav>")
+    }
+
+    #[test]
+    fn without_a_toc_nav_landmarks_and_page_list_are_passed_over() {
+        let landmarks = nav("epub:type=\"landmarks\"", "Landmarks");
+        let pages = nav("epub:type=\"page-list\"", "Pages");
+        let plain = nav("", "Contents");
+        assert_eq!(titles(&format!("{landmarks}{pages}{plain}")), ["Contents"]);
+    }
+
+    #[test]
+    fn a_nav_with_role_doc_toc_is_the_toc() {
+        let plain = nav("", "Other");
+        let toc = nav("role=\"doc-toc\"", "Contents");
+        assert_eq!(titles(&format!("{plain}{toc}")), ["Contents"]);
+    }
+
+    #[test]
+    fn an_epub_type_toc_goes_before_role_doc_toc() {
+        let role = nav("role=\"doc-toc\"", "Role");
+        let typed = nav("epub:type=\"toc\"", "Typed");
+        assert_eq!(titles(&format!("{role}{typed}")), ["Typed"]);
+    }
+
+    #[test]
+    fn only_landmarks_and_page_list_give_no_toc() {
+        let landmarks = nav("epub:type=\"landmarks\"", "Landmarks");
+        let pages = nav("role=\"doc-pagelist\"", "Pages");
+        assert!(titles(&format!("{landmarks}{pages}")).is_empty());
     }
 }

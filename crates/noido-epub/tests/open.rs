@@ -456,7 +456,17 @@ fn a_ncx_with_a_doctype_gives_its_toc() {
 #[test]
 fn the_ncx_is_the_fallback_when_the_nav_has_no_entries() {
     let opf = opf_with(true, true);
-    for nav in [Some("<nav><ol><li>"), Some("<html><body/></html>"), None] {
+    // A nav document whose only nav lists landmarks has no table of
+    // contents either.
+    let landmarks = "<html xmlns:epub=\"http://www.idpf.org/2007/ops\"><body>\
+                     <nav epub:type=\"landmarks\"><ol><li><a href=\"a.xhtml\">Start</a>\
+                     </li></ol></nav></body></html>";
+    for nav in [
+        Some("<nav><ol><li>"),
+        Some("<html><body/></html>"),
+        Some(landmarks),
+        None,
+    ] {
         let mut files = vec![
             ("META-INF/container.xml", CONTAINER),
             ("p.opf", opf.as_str()),
