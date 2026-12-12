@@ -242,6 +242,12 @@ pub struct NoidoApp {
     /// Whether the window was fullscreen when `escape_down` was last
     /// looked at.
     escape_fullscreen: Option<bool>,
+    /// Whether the window had the desktop's focus last pass; see
+    /// `reread_settings_on_focus`.
+    window_focused: bool,
+    /// Whether this run holds a settings change the file lacks, a save
+    /// having failed: coming back to the window doesn't reread over it.
+    settings_unsaved: bool,
     /// Brings new versions of the document when its file changes.
     watcher: Option<Watcher>,
     /// Re-reads the OS theme while the app runs.
@@ -439,6 +445,8 @@ impl NoidoApp {
             bar: titlebar::Rects::default(),
             escape_down: false,
             escape_fullscreen: None,
+            window_focused: true,
+            settings_unsaved: false,
             watcher: None,
             theme_live: None,
             activation: None,
@@ -970,6 +978,7 @@ impl NoidoApp {
     /// Takes settings saved in another window.
     pub fn set_settings(&mut self, settings: Settings) {
         self.settings = settings;
+        self.settings_unsaved = false;
     }
 
     /// The recently opened files the menu offers, newest first.
@@ -1935,7 +1944,10 @@ impl NoidoApp {
                 let mut page = settings::Page::default();
                 if let Some(file) = &self.settings_file {
                     match file.load() {
-                        Ok(settings) => self.settings = settings,
+                        Ok(settings) => {
+                            self.settings = settings;
+                            self.settings_unsaved = false;
+                        }
                         Err(error @ LoadError::Version(_)) => {
                             page.blocked = true;
                             page.error = Some(format!(
@@ -3404,6 +3416,42 @@ impl NoidoApp {
     pub(crate) fn logic_pass(&mut self, ctx: &egui::Context) {
         // Here, not in `show`: a minimized window must still un-minimize.
         self.come_forward(ctx);
+        self.reread_settings_on_focus(ctx);
+    }
+
+    /// Takes the settings as saved when the window gains the desktop's
+    /// focus: off macOS each document is its own process, and another
+    /// window may have saved a change since. Once per gain, not every
+    /// pass. A file that can't be read leaves the settings as they are,
+    /// without a word: it is said when the settings page opens. A change
+    /// that failed to save is kept for this run, so no reread undoes it.
+    fn reread_settings_on_focus(&mut self, ctx: &egui::Context) {
+        // The raw input: egui's `logic` hook brings it up to date, but not
+        // the rest until the ui pass. eframe merges the input of passes
+        // not run, keeping the latest flag: a focus lost and regained in
+        // between shows only in the events.
+        let (focused, regained) = ctx.input(|i| {
+            let regained =
+                (i.raw.events.iter()).any(|e| matches!(e, egui::Event::WindowFocused(true)));
+            (i.raw.focused, regained)
+        });
+        let gained = focused && (!self.window_focused || regained);
+        self.window_focused = focused;
+        if !gained || self.settings_unsaved {
+            return;
+        }
+        let Some(Ok(settings)) = self.settings_file.as_ref().map(SettingsFile::load) else {
+            return;
+        };
+        self.settings = settings;
+        // The file reads as this version's now: a page blocked from
+        // saving over another version's is free to save again.
+        if let Some(page) = &mut self.settings_page
+            && page.blocked
+        {
+            page.blocked = false;
+            page.error = None;
+        }
     }
 
     /// One frame of the viewer.
@@ -3830,6 +3878,7 @@ impl NoidoApp {
             && let Some(file) = &self.settings_file
         {
             let saved = file.save(&self.settings);
+            self.settings_unsaved = saved.is_err();
             if saved.is_ok() {
                 if output.replace {
                     page.blocked = false;
@@ -4291,6 +4340,8 @@ pub(crate) mod tests {
         /// for 8192 and wgpu reports the limits the device was created
         /// with, which is what the real window sees today.
         max_texture_side: usize,
+        /// Whether the window has the desktop's focus.
+        focused: bool,
     }
 
     impl Harness {
@@ -4410,6 +4461,7 @@ pub(crate) mod tests {
                 modifiers: Modifiers::NONE,
                 sent_modifiers: Modifiers::NONE,
                 max_texture_side,
+                focused: true,
             };
             harness.frames(3, vec![]);
             harness
@@ -4431,6 +4483,13 @@ pub(crate) mod tests {
             (*theme).clone().with_reduce_motion(true).install(&self.ctx);
             self.frames(3, vec![]);
             self
+        }
+
+        /// The window gains or loses the desktop's focus, as when the
+        /// reader switches windows, and a frame runs.
+        fn focus(&mut self, focused: bool) {
+            self.focused = focused;
+            self.frames(1, vec![Event::WindowFocused(focused)]);
         }
 
         fn frames(&mut self, count: usize, mut events: Vec<Event>) {
@@ -4464,6 +4523,7 @@ pub(crate) mod tests {
                     time: Some(self.time),
                     predicted_dt: 1.0 / 60.0,
                     events: std::mem::take(&mut events),
+                    focused: self.focused,
                     ..Default::default()
                 };
                 self.time += 1.0 / 60.0;
@@ -7823,6 +7883,93 @@ pub(crate) mod tests {
         assert!(!saved.continuous, "the other window's change was lost");
     }
 
+    /// Another noido saves `paper` in `dir`, as the reader would there.
+    fn save_paper_elsewhere(dir: &std::path::Path, paper: noido_core::Paper) {
+        let file = SettingsFile::at(dir);
+        let mut other = file.load().unwrap_or_default();
+        other.paper = paper;
+        file.save(&other).unwrap();
+    }
+
+    /// The reader goes to another window and comes back.
+    fn switch_away_and_back(h: &mut Harness) {
+        h.focus(false);
+        h.focus(true);
+    }
+
+    #[test]
+    fn coming_back_to_the_window_takes_settings_saved_elsewhere() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = settings_in(dir.path());
+        assert_eq!(h.app.settings.paper, noido_core::Paper::White);
+        h.focus(false);
+        save_paper_elsewhere(dir.path(), noido_core::Paper::Sepia);
+        h.focus(true);
+        assert_eq!(h.app.settings.paper, noido_core::Paper::Sepia);
+        assert_eq!(h.app.paper(), noido_core::Paper::Sepia);
+    }
+
+    #[test]
+    fn settings_are_reread_only_when_the_window_comes_forward() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = settings_in(dir.path());
+        switch_away_and_back(&mut h);
+        // Saved while this window had the focus all along.
+        save_paper_elsewhere(dir.path(), noido_core::Paper::Sepia);
+        h.frames(5, vec![]);
+        assert_eq!(
+            h.app.settings.paper,
+            noido_core::Paper::White,
+            "reread without the window coming forward"
+        );
+        switch_away_and_back(&mut h);
+        assert_eq!(h.app.settings.paper, noido_core::Paper::Sepia);
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_on_coming_back_keeps_the_settings() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("settings.toml");
+        let mut h = settings_in(dir.path());
+        save_paper_elsewhere(dir.path(), noido_core::Paper::Sepia);
+        switch_away_and_back(&mut h);
+        open_settings(&mut h);
+        for broken in ["not toml [", "version = 2\n"] {
+            std::fs::write(&path, broken).unwrap();
+            switch_away_and_back(&mut h);
+            assert_eq!(h.app.settings.paper, noido_core::Paper::Sepia, "{broken:?}");
+            let page = h.app.settings_page.as_ref().unwrap();
+            assert!(page.error.is_none(), "{broken:?}: {:?}", page.error);
+            assert!(!page.blocked, "{broken:?}");
+        }
+    }
+
+    #[test]
+    fn coming_back_to_a_blocked_page_after_the_file_is_mended_unblocks_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "version = 2\n").unwrap();
+        let mut h = settings_in(dir.path());
+        open_settings(&mut h);
+        assert!(h.app.settings_page.as_ref().unwrap().blocked);
+        h.focus(false);
+        save_paper_elsewhere(dir.path(), noido_core::Paper::Sepia);
+        h.focus(true);
+        let page = h.app.settings_page.as_ref().unwrap();
+        assert!(!page.blocked, "still blocked");
+        assert!(page.error.is_none(), "{:?}", page.error);
+        assert_eq!(h.app.settings.paper, noido_core::Paper::Sepia);
+        h.click_text("Gapless mode (default: off)");
+        h.frames(2, vec![]);
+        let saved = SettingsFile::at(dir.path()).load().unwrap();
+        assert!(saved.new_documents.gapless, "the change was not saved");
+        assert_eq!(
+            saved.paper,
+            noido_core::Paper::Sepia,
+            "the other change was lost"
+        );
+    }
+
     #[test]
     fn failed_save_shows_error() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -7835,6 +7982,116 @@ pub(crate) mod tests {
         let error = h.app.settings_page.as_ref().unwrap().error.clone();
         assert!(error.is_some_and(|e| e.starts_with("Couldn't save settings")));
         assert!(h.app.settings.new_documents.dual, "kept for this run");
+    }
+
+    /// Makes `dir` take no new file until dropped, even on a panic, so
+    /// the `TempDir` can still be deleted.
+    struct ReadOnly<'a>(&'a std::path::Path);
+
+    impl<'a> ReadOnly<'a> {
+        fn new(dir: &'a std::path::Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for ReadOnly<'_> {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    /// A settings page open on `dir` with a change ("Dual page") that
+    /// failed to save: the file reads, but its folder takes no new file.
+    fn failed_save_in(dir: &std::path::Path) -> Harness {
+        save_paper_elsewhere(dir, noido_core::Paper::White);
+        let mut h = settings_in(dir);
+        open_settings(&mut h);
+        let _read_only = ReadOnly::new(dir);
+        h.click_text("Dual page (default: off)");
+        h.frames(2, vec![]);
+        assert!(
+            h.app.settings_page.as_ref().unwrap().error.is_some(),
+            "the save did not fail"
+        );
+        h
+    }
+
+    #[test]
+    fn coming_back_keeps_a_change_that_failed_to_save() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = failed_save_in(dir.path());
+        switch_away_and_back(&mut h);
+        assert!(
+            h.app.settings.new_documents.dual,
+            "the unsaved change was undone"
+        );
+    }
+
+    #[test]
+    fn coming_back_after_a_failed_save_then_opening_settings_rereads_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = failed_save_in(dir.path());
+        // Opening the page again rereads the file: the failed change is
+        // gone.
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert!(h.app.settings_page.is_none());
+        open_settings(&mut h);
+        assert!(!h.app.settings.new_documents.dual, "not reread");
+        h.focus(false);
+        save_paper_elsewhere(dir.path(), noido_core::Paper::Sepia);
+        h.focus(true);
+        assert_eq!(h.app.settings.paper, noido_core::Paper::Sepia);
+    }
+
+    #[test]
+    fn coming_back_after_a_failed_save_then_settings_from_elsewhere_rereads_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = failed_save_in(dir.path());
+        // As the macOS shell hands over another window's save.
+        h.app
+            .set_settings(SettingsFile::at(dir.path()).load().unwrap());
+        h.focus(false);
+        save_paper_elsewhere(dir.path(), noido_core::Paper::Sepia);
+        h.focus(true);
+        assert_eq!(h.app.settings.paper, noido_core::Paper::Sepia);
+    }
+
+    #[test]
+    fn coming_back_after_a_failed_save_then_a_good_one_rereads_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "").unwrap();
+        let mut h = settings_in(&blocker.join("noido"));
+        open_settings(&mut h);
+        h.click_text("Dual page (default: off)");
+        h.frames(2, vec![]);
+        // The way is clear again: the next change saves.
+        std::fs::remove_file(&blocker).unwrap();
+        h.click_text("Gapless mode (default: off)");
+        h.frames(2, vec![]);
+        assert!(h.app.settings_page.as_ref().unwrap().error.is_none());
+        h.focus(false);
+        save_paper_elsewhere(&blocker.join("noido"), noido_core::Paper::Sepia);
+        h.focus(true);
+        assert_eq!(h.app.settings.paper, noido_core::Paper::Sepia);
+    }
+
+    #[test]
+    fn a_focus_lost_and_regained_between_passes_rereads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = settings_in(dir.path());
+        save_paper_elsewhere(dir.path(), noido_core::Paper::Sepia);
+        // eframe merges the input of frames not run: the flag says
+        // focused throughout, the events say otherwise.
+        h.frames(
+            1,
+            vec![Event::WindowFocused(false), Event::WindowFocused(true)],
+        );
+        assert_eq!(h.app.settings.paper, noido_core::Paper::Sepia);
     }
 
     #[test]
