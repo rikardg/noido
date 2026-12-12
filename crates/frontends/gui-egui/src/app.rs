@@ -10084,6 +10084,61 @@ pub(crate) mod tests {
         assert!(h.started_move(), "{:?}", h.commands);
     }
 
+    /// The band along the top belongs to the window's edge, as a title
+    /// bar's does under mutter: a double-click there resizes on each press
+    /// and doesn't maximise. Just below it, the bar maximises and nothing
+    /// resizes. Maximised, the top is bar again.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn double_click_in_top_band_resizes_without_maximising() {
+        let mut h = Harness::new();
+        let x = empty_bar_point(&h).x;
+        h.click(pos2(x, 2.0));
+        h.click(pos2(x, 2.0));
+        assert!(
+            h.commands.contains(&egui::ViewportCommand::BeginResize(
+                egui::ResizeDirection::North
+            )),
+            "{:?}",
+            h.commands
+        );
+        assert!(
+            !h.commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::Maximized(_))),
+            "{:?}",
+            h.commands
+        );
+
+        // Maximised, there is no edge: the top restores.
+        let mut h = Harness::new();
+        h.maximized = true;
+        h.click(pos2(x, 2.0));
+        h.click(pos2(x, 2.0));
+        assert!(
+            h.commands
+                .contains(&egui::ViewportCommand::Maximized(false)),
+            "{:?}",
+            h.commands
+        );
+
+        let mut h = Harness::new();
+        h.click(pos2(x, 7.0));
+        h.click(pos2(x, 7.0));
+        assert!(
+            h.commands.contains(&egui::ViewportCommand::Maximized(true)),
+            "{:?}",
+            h.commands
+        );
+        assert!(
+            !h.commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::BeginResize(_))),
+            "{:?}",
+            h.commands
+        );
+    }
+
     #[test]
     fn no_resize_band_when_maximised() {
         let mut h = Harness::new();

@@ -151,7 +151,12 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
     if background.drag_started() && !pressed_on_edge {
         ui.send_viewport_cmd(ViewportCommand::StartDrag);
     }
-    if background.double_clicked() {
+    // A double-click on the window's edge, along the bar's top, resizes
+    // twice, as under mutter: the edge isn't title bar.
+    let on_edge = background
+        .interact_pointer_pos()
+        .is_some_and(|at| frame::in_resize_band(ui.ctx(), at));
+    if background.double_clicked() && !on_edge {
         ui.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
     }
 
