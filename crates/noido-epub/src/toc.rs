@@ -3,7 +3,7 @@
 
 use roxmltree::{Document, Node};
 
-use crate::{TocEntry, in_dir};
+use crate::{TocEntry, resolve};
 
 /// How deep the table of contents nests; entries below are kept, flat,
 /// as children of the deepest entry. Books nest a handful of levels; one
@@ -12,16 +12,15 @@ use crate::{TocEntry, in_dir};
 const MAX_DEPTH: usize = 256;
 
 /// `doc_path`: where the document sits in the container; its hrefs are
-/// resolved against that directory.
+/// resolved against it, a bare `#fragment` being a place in it.
 pub(crate) fn from_nav(text: &str, doc_path: &str) -> Vec<TocEntry> {
     // A nav document is XHTML: HTML's named entities (`&nbsp;`) are
     // common, and it is read as leniently as a chapter.
     let text = noido_blocks::xhtml::replace_entities(text);
-    noido_blocks::xhtml::read_leniently(text, |doc| nav_of(&doc, dir_of(doc_path)))
-        .unwrap_or_default()
+    noido_blocks::xhtml::read_leniently(text, |doc| nav_of(&doc, doc_path)).unwrap_or_default()
 }
 
-fn nav_of(doc: &Document, dir: &str) -> Vec<TocEntry> {
+fn nav_of(doc: &Document, doc_path: &str) -> Vec<TocEntry> {
     let navs: Vec<Node> = doc
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "nav")
@@ -33,40 +32,40 @@ fn nav_of(doc: &Document, dir: &str) -> Vec<TocEntry> {
     let Some(nav) = navs.iter().find(|n| is_toc(n)).or(navs.first()) else {
         return Vec::new();
     };
-    child(*nav, "ol").map_or_else(Vec::new, |ol| nav_list(ol, dir, 1))
+    child(*nav, "ol").map_or_else(Vec::new, |ol| nav_list(ol, doc_path, 1))
 }
 
 pub(crate) fn from_ncx(text: &str, doc_path: &str) -> Vec<TocEntry> {
-    noido_blocks::xhtml::read_leniently(text.to_owned(), |doc| ncx_of(&doc, dir_of(doc_path)))
+    noido_blocks::xhtml::read_leniently(text.to_owned(), |doc| ncx_of(&doc, doc_path))
         .unwrap_or_default()
 }
 
-fn ncx_of(doc: &Document, dir: &str) -> Vec<TocEntry> {
+fn ncx_of(doc: &Document, doc_path: &str) -> Vec<TocEntry> {
     let Some(map) = doc
         .descendants()
         .find(|n| n.is_element() && n.tag_name().name() == "navMap")
     else {
         return Vec::new();
     };
-    ncx_points(map, dir, 1)
+    ncx_points(map, doc_path, 1)
 }
 
 /// The entries of `ol`, at `depth` (the top is 1).
-fn nav_list(ol: Node, dir: &str, depth: usize) -> Vec<TocEntry> {
+fn nav_list(ol: Node, doc_path: &str, depth: usize) -> Vec<TocEntry> {
     let mut out = Vec::new();
     for li in children(ol, "li") {
-        let Some(mut entry) = nav_entry(li, dir) else {
+        let Some(mut entry) = nav_entry(li, doc_path) else {
             continue;
         };
         if let Some(ol) = child(li, "ol") {
             entry.children = if depth < MAX_DEPTH {
-                nav_list(ol, dir, depth + 1)
+                nav_list(ol, doc_path, depth + 1)
             } else {
                 flat(
                     ol,
                     |ol| children(ol, "li").collect(),
                     |li| {
-                        let entry = nav_entry(li, dir)?;
+                        let entry = nav_entry(li, doc_path)?;
                         Some((entry, child(li, "ol")))
                     },
                 )
@@ -78,14 +77,14 @@ fn nav_list(ol: Node, dir: &str, depth: usize) -> Vec<TocEntry> {
 }
 
 /// `li`'s entry, without its children; `None` when it has no label.
-fn nav_entry(li: Node, dir: &str) -> Option<TocEntry> {
+fn nav_entry(li: Node, doc_path: &str) -> Option<TocEntry> {
     let label = li
         .children()
         .find(|n| n.is_element() && matches!(n.tag_name().name(), "a" | "span"))?;
     let href = label
         .attribute("href")
         .filter(|_| label.tag_name().name() == "a")
-        .map(|h| href_of(dir, h))
+        .map(|h| resolve(doc_path, h))
         .unwrap_or_default();
     Some(TocEntry {
         title: collapse(&label),
@@ -95,17 +94,17 @@ fn nav_entry(li: Node, dir: &str) -> Option<TocEntry> {
 }
 
 /// The entries of `parent`'s navPoints, at `depth` (the top is 1).
-fn ncx_points(parent: Node, dir: &str, depth: usize) -> Vec<TocEntry> {
+fn ncx_points(parent: Node, doc_path: &str, depth: usize) -> Vec<TocEntry> {
     children(parent, "navPoint")
         .map(|point| {
-            let mut entry = ncx_entry(point, dir);
+            let mut entry = ncx_entry(point, doc_path);
             entry.children = if depth < MAX_DEPTH {
-                ncx_points(point, dir, depth + 1)
+                ncx_points(point, doc_path, depth + 1)
             } else {
                 flat(
                     point,
                     |p| children(p, "navPoint").collect(),
-                    |point| Some((ncx_entry(point, dir), Some(point))),
+                    |point| Some((ncx_entry(point, doc_path), Some(point))),
                 )
             };
             entry
@@ -114,14 +113,14 @@ fn ncx_points(parent: Node, dir: &str, depth: usize) -> Vec<TocEntry> {
 }
 
 /// `point`'s entry, without its children.
-fn ncx_entry(point: Node, dir: &str) -> TocEntry {
+fn ncx_entry(point: Node, doc_path: &str) -> TocEntry {
     let title = child(point, "navLabel")
         .and_then(|l| child(l, "text"))
         .map(|t| collapse(&t))
         .unwrap_or_default();
     let href = child(point, "content")
         .and_then(|c| c.attribute("src"))
-        .map(|s| href_of(dir, s))
+        .map(|s| resolve(doc_path, s))
         .unwrap_or_default();
     TocEntry {
         title,
@@ -152,18 +151,6 @@ fn flat<'a, 'i>(
         }
     }
     out
-}
-
-fn dir_of(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(d, _)| d)
-}
-
-/// The container path of `href`, with its `#fragment` kept as written.
-fn href_of(dir: &str, href: &str) -> String {
-    match href.split_once('#') {
-        Some((_, frag)) => format!("{}#{frag}", in_dir(dir, href)),
-        None => in_dir(dir, href),
-    }
 }
 
 fn collapse(node: &Node) -> String {
@@ -286,5 +273,19 @@ mod tests {
                    <navLabel><text>Salt & Pepper</text></navLabel><content src=\"c.xhtml\"/>\
                    </navPoint></navMap></ncx>";
         assert_eq!(from_ncx(ncx, "OPS/toc.ncx")[0].title, "Salt & Pepper");
+    }
+
+    #[test]
+    fn a_fragment_only_href_is_a_place_in_the_toc_document_itself() {
+        let nav = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><nav epub:type=\"toc\">\
+                   <ol><li><a href=\"#intro\">Intro</a></li></ol></nav></body></html>";
+        assert_eq!(
+            from_nav(nav, "OPS/nav.xhtml")[0].href,
+            "OPS/nav.xhtml#intro"
+        );
+        let ncx = "<ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\"><navMap><navPoint>\
+                   <navLabel><text>Intro</text></navLabel><content src=\"#intro\"/>\
+                   </navPoint></navMap></ncx>";
+        assert_eq!(from_ncx(ncx, "OPS/toc.ncx")[0].href, "OPS/toc.ncx#intro");
     }
 }
