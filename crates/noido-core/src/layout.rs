@@ -221,7 +221,10 @@ impl Layout {
     }
 
     pub fn spread_count(&self) -> usize {
-        if self.mode.dual {
+        // No pages, no spreads: the shift alone is no page to show.
+        if self.page_sizes.is_empty() {
+            0
+        } else if self.mode.dual {
             (self.page_sizes.len() + self.shift()).div_ceil(2)
         } else {
             self.page_sizes.len()
@@ -712,6 +715,27 @@ mod tests {
         let single = arranged(letters(4), LayoutMode::default(), 636.0);
         assert_eq!(single.spread_of(3), 3);
         assert_eq!(Layout::new(vec![]).spread_count(), 0);
+    }
+
+    #[test]
+    fn no_pages_make_no_spreads_with_page_one_alone() {
+        let layout = arranged(vec![], BOOK, 1260.0);
+        assert_eq!(layout.spread_count(), 0);
+        assert_eq!(layout.content_height(), 0.0);
+    }
+
+    #[test]
+    fn a_reload_to_no_pages_leaves_no_spreads_with_page_one_alone() {
+        let paged = LayoutMode {
+            paged: Some(2),
+            ..BOOK
+        };
+        let mut layout = arranged(letters(6), paged, 1260.0);
+        layout.replace_pages(vec![]);
+        layout.arrange(1.0, 1260.0, 0.0);
+        assert_eq!(layout.spread_count(), 0);
+        assert_eq!(layout.content_height(), 0.0);
+        assert_eq!(layout.mode().paged, Some(0));
     }
 
     #[test]
