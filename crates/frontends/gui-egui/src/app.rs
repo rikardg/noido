@@ -1803,7 +1803,9 @@ impl NoidoApp {
                 self.search_focus_requested = true;
             }
         }
-        if output.left {
+        // Opening the settings page takes the cursor out of the field; that
+        // is not moving on.
+        if output.left && self.settings_page.is_none() {
             // The reader moved on; the sidebar is theirs now.
             self.sidebar_opened_by_search = false;
         }
@@ -3821,10 +3823,12 @@ impl NoidoApp {
         let Some(page) = &mut self.settings_page else {
             return;
         };
+        // A sidebar search opened by itself is not one the reader chose.
+        let sidebar = self.sidebar.open && !self.sidebar_opened_by_search;
         let current = self
             .view
             .state()
-            .map(|state| Defaults::from_view(&state, self.sidebar.open));
+            .map(|state| Defaults::from_view(&state, sidebar));
         let output = settings::show(page, ctx, &mut self.settings, current);
         if (output.replace || (output.changed && !page.blocked))
             && let Some(file) = &self.settings_file
@@ -3842,6 +3846,8 @@ impl NoidoApp {
         }
         if output.close {
             self.settings_page = None;
+            // Set from current view has read the flag; the reader has moved on.
+            self.sidebar_opened_by_search = false;
         }
     }
 }
@@ -7765,6 +7771,40 @@ pub(crate) mod tests {
         assert!(!saved.continuous);
         assert!(saved.gapless);
         assert!(saved.sidebar);
+    }
+
+    #[test]
+    fn set_from_current_view_leaves_out_a_sidebar_search_opened() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = settings_in(dir.path());
+        focus_search(&mut h);
+        h.typed("pond");
+        h.frames(2, vec![]);
+        assert!(h.app.sidebar.open, "search did not open the sidebar");
+        open_settings(&mut h);
+        h.click_text("Set from current view");
+        h.frames(2, vec![]);
+        let saved = SettingsFile::at(dir.path()).load().unwrap().new_documents;
+        assert!(!saved.sidebar, "a sidebar search opened was saved");
+    }
+
+    #[test]
+    fn closing_settings_makes_a_sidebar_search_opened_the_readers() {
+        let mut h = Harness::new();
+        focus_search(&mut h);
+        h.typed("pond");
+        h.frames(2, vec![]);
+        assert!(h.app.sidebar.open, "search did not open the sidebar");
+        open_settings(&mut h);
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert!(h.app.settings_page.is_none(), "settings not closed");
+        focus_search(&mut h);
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(2, vec![]);
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert!(h.app.sidebar.open, "the sidebar closed with the search");
     }
 
     #[test]
