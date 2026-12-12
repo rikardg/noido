@@ -2871,7 +2871,7 @@ impl NoidoApp {
                 self.links.start_flash(target);
             }
             noido_engine::LinkTarget::Web(uri) => {
-                if crate::links::opens(&uri) {
+                if let Some(uri) = crate::links::opened(&uri) {
                     ctx.open_url(egui::OpenUrl::new_tab(uri));
                 }
             }
@@ -15712,6 +15712,27 @@ pub(crate) mod tests {
                 "mailto:someone@example.org".to_owned()
             ]
         );
+    }
+
+    #[test]
+    fn web_links_with_spaces_around_open_without_them() {
+        let engine = TextEngine::new(&[&["text"] as &[&str]; 3]).with_links(
+            0,
+            vec![
+                web(
+                    " \thttps://example.org/\n",
+                    vec![area(72.0, 100.0, 100.0, 20.0)],
+                ),
+                web(
+                    "\u{0}\u{1f} javascript:alert(1) ",
+                    vec![area(72.0, 200.0, 100.0, 20.0)],
+                ),
+            ],
+        );
+        let mut h = linking(&engine);
+        click_link(&mut h, 0, 100.0, 110.0);
+        click_link(&mut h, 0, 100.0, 210.0);
+        assert_eq!(h.opened, vec!["https://example.org/".to_owned()]);
     }
 
     #[test]

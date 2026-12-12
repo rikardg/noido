@@ -228,11 +228,19 @@ fn unasked(page_count: usize) -> Vec<PageLinks> {
 
 /// Whether a web link's `uri` may be opened: web and mail addresses only.
 pub fn opens(uri: &str) -> bool {
-    uri.split_once(':').is_some_and(|(scheme, _)| {
-        ["http", "https", "mailto"]
-            .iter()
-            .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
-    })
+    opened(uri).is_some()
+}
+
+/// The address a web link's `uri` opens, if it may: `uri` without the
+/// spaces and control characters around it (as browsers drop them), for
+/// web and mail addresses only.
+pub fn opened(uri: &str) -> Option<&str> {
+    let uri = uri.trim_matches(|c: char| c <= ' ');
+    let (scheme, _) = uri.split_once(':')?;
+    ["http", "https", "mailto"]
+        .iter()
+        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+        .then_some(uri)
 }
 
 #[cfg(test)]
