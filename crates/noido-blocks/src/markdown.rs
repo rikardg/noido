@@ -223,8 +223,9 @@ impl<'a> Builder<'a> {
                 {
                     *task = Some(checked);
                 }
+                // The space or tab after the box, drawn as a space.
                 let space = self.source[range.end..]
-                    .starts_with(' ')
+                    .starts_with([' ', '\t'])
                     .then(|| span.end..span.end + 1);
                 let leaf = bare_leaf(&mut self.leaf, span.clone());
                 leaf.push_styled("\u{FFFC}", span.clone(), Style::TaskBox { checked }, span);
@@ -711,6 +712,21 @@ mod tests {
         };
         assert_eq!(t.string, "\u{FFFC} done");
         assert_eq!(t.source_of(0), 2);
+    }
+
+    #[test]
+    fn a_tab_after_a_task_box_is_drawn_as_a_space() {
+        let tree = parse("- [x]\ta\n");
+        let BlockKind::List { items, .. } = &tree.blocks[0].kind else {
+            panic!("{tree:?}")
+        };
+        let BlockKind::Paragraph(t) = &items[0].blocks[0].kind else {
+            panic!("{tree:?}")
+        };
+        assert_eq!(t.string, "\u{FFFC} a");
+        assert_eq!(t.drawn_of(5), Some(3)); // the tab: the space
+        assert_eq!(t.source_of(3), 5);
+        assert_eq!(t.source_of(4), 6);
     }
 
     #[test]
