@@ -108,20 +108,15 @@ fn claim_at(address: &Address, timeout: Duration, target: Option<&Target>) -> Cl
             None => Claim::Unavailable,
         };
     }
-    match bind(address, name, timeout) {
+    match bind(name, timeout) {
         Some(listener) => Claim::First(Listener(listener)),
         None => Claim::Unavailable,
     }
 }
 
-/// Listens at `address`, replacing a socket file left by a crash: callers
+/// Listens at `name`, replacing a socket file left by a crash: callers
 /// have found nobody answering there.
-fn bind(
-    address: &Address,
-    name: Name<'_>,
-    timeout: Duration,
-) -> Option<interprocess::local_socket::Listener> {
-    make_room(address);
+fn bind(name: Name<'_>, timeout: Duration) -> Option<interprocess::local_socket::Listener> {
     ListenerOptions::new()
         .name(name)
         .try_overwrite(true)
@@ -380,11 +375,19 @@ fn parse_app_answer(line: &str) -> Option<Answer> {
     }
 }
 
-/// The socket of the app of `exe`: next to the per-file ones.
+/// The socket of the app of `exe`: next to the per-file ones. Its name is
+/// short: macOS allows socket paths of only 104 bytes, and the temporary
+/// directory takes half of that.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn app_address(exe: &Path) -> Option<Address> {
+    named_address(&app_name(exe))
+}
+
+/// The name of the app socket of `exe`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn app_name(exe: &Path) -> String {
     let canonical = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
-    named_address(&format!("noido-app-{}", path_hash(&canonical)))
+    format!("app-{}", path_hash(&canonical))
 }
 
 /// Hands `request` to the app of `exe` if one runs, and waits for its
@@ -418,7 +421,7 @@ fn claim_app_at(
         let Some(_lock) = claim_lock(address, timeout) else {
             return AppClaim::Unavailable;
         };
-        Stream::connect(name.clone()).map_err(|_| bind(address, name, timeout))
+        Stream::connect(name.clone()).map_err(|_| bind(name, timeout))
     };
     match claimed {
         Ok(stream) => AppClaim::Running(request.and_then(|r| exchange(stream, r, answer_timeout))),
@@ -432,7 +435,6 @@ fn claim_app_at(
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn claim_lock(address: &Address, timeout: Duration) -> Option<std::fs::File> {
-    make_room(address);
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -514,29 +516,56 @@ fn path_hash(canonical: &Path) -> String {
     hash.to_hex()[..32].to_owned()
 }
 
-/// The socket file for `canonical`: in the user's runtime directory where
-/// there is one, else in the temporary directory.
+/// The socket file for `canonical`.
 #[cfg(unix)]
 fn address(canonical: &Path) -> Option<Address> {
-    let hash = path_hash(canonical);
-    Some(match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(runtime) => PathBuf::from(runtime)
-            .join("noido")
-            .join(format!("{hash}.sock")),
-        None => std::env::temp_dir().join(format!("noido-{hash}.sock")),
-    })
+    named_address(&path_hash(canonical))
 }
 
-/// The socket called `name`, in the directory of the per-file ones.
+/// The socket called `name`, in [`socket_dir`].
 #[cfg(unix)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn named_address(name: &str) -> Option<Address> {
-    Some(match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(runtime) => PathBuf::from(runtime)
-            .join("noido")
-            .join(format!("{name}.sock")),
-        None => std::env::temp_dir().join(format!("{name}.sock")),
-    })
+    Some(socket_dir()?.join(format!("{name}.sock")))
+}
+
+/// The directory the sockets are in, made if need be.
+#[cfg(unix)]
+fn socket_dir() -> Option<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    socket_dir_in(runtime.as_deref(), &std::env::temp_dir())
+}
+
+/// `noido` in the user's runtime directory `runtime` where there is one
+/// (a relative one is invalid, and not taken), else `noido-<uid>` in the
+/// temporary directory `temp`, made private to the user. `None` if it is
+/// someone else's or others can write to it: another user could have
+/// made it to squat on the sockets.
+#[cfg(unix)]
+fn socket_dir_in(runtime: Option<&Path>, temp: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let runtime = runtime.filter(|runtime| runtime.is_absolute());
+    let parent = runtime.unwrap_or(temp);
+    // The user's id, as the owner of a file just made.
+    let uid = tempfile::tempfile_in(parent).ok()?.metadata().ok()?.uid();
+    let dir = match runtime {
+        Some(runtime) => runtime.join("noido"),
+        None => temp.join(format!("noido-{uid}")),
+    };
+    if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&dir)
+        && e.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    let mode = meta.permissions().mode();
+    if !meta.is_dir() || meta.uid() != uid || mode & 0o022 != 0 {
+        return None;
+    }
+    // Older noidos made it readable by others.
+    if mode & 0o077 != 0 {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+    }
+    Some(dir)
 }
 
 /// A named pipe for `canonical`, per user: pipe names are machine-wide.
@@ -550,7 +579,7 @@ fn address(canonical: &Path) -> Option<Address> {
 #[cfg(windows)]
 fn named_address(name: &str) -> Option<Address> {
     let user = std::env::var("USERNAME").unwrap_or_default();
-    Some(format!("{name}-{user}"))
+    Some(format!("noido-{name}-{user}"))
 }
 
 #[cfg(unix)]
@@ -562,17 +591,6 @@ fn to_name(address: &Address) -> std::io::Result<Name<'_>> {
 fn to_name(address: &Address) -> std::io::Result<Name<'_>> {
     address.as_str().to_ns_name::<GenericNamespaced>()
 }
-
-/// Creates the socket file's directory.
-#[cfg(unix)]
-fn make_room(address: &Address) {
-    if let Some(dir) = address.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-}
-
-#[cfg(windows)]
-fn make_room(_address: &Address) {}
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -721,12 +739,19 @@ mod tests {
 
     #[test]
     fn address_is_short_and_per_path() {
-        let a = address(Path::new("/papers/a.pdf")).unwrap();
-        let b = address(Path::new("/papers/b.pdf")).unwrap();
-        assert_ne!(a, b);
-        assert_eq!(a, address(Path::new("/papers/a.pdf")).unwrap());
-        // Unix socket paths are limited to about 100 bytes.
-        assert!(a.as_os_str().len() < 100, "{a:?}");
+        let a = path_hash(Path::new("/papers/a.pdf"));
+        assert_ne!(a, path_hash(Path::new("/papers/b.pdf")));
+        assert_eq!(a, path_hash(Path::new("/papers/a.pdf")));
+        assert_fits(&a);
+    }
+
+    /// Unix socket paths are limited to 104 bytes on macOS (108 on
+    /// Linux): the socket called `name` must fit in a typical macOS
+    /// temporary directory's socket dir.
+    fn assert_fits(name: &str) {
+        let dir = Path::new("/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/noido-501");
+        let path = dir.join(format!("{name}.sock"));
+        assert!(path.as_os_str().len() < 104, "{path:?}");
     }
 
     /// What the noido on a fresh socket is asked after the launches with
@@ -949,19 +974,13 @@ mod tests {
 
     #[test]
     fn another_executable_is_another_app() {
-        let a = app_address(Path::new("/Applications/Noido.app/Contents/MacOS/noido")).unwrap();
-        let b = app_address(Path::new("/tmp/build/noido")).unwrap();
-        assert_ne!(a, b);
-        assert_eq!(
-            a,
-            app_address(Path::new("/Applications/Noido.app/Contents/MacOS/noido")).unwrap()
-        );
-        assert!(a.as_os_str().len() < 100, "{a:?}");
+        let exe = Path::new("/Applications/Noido.app/Contents/MacOS/noido");
+        let a = app_name(exe);
+        assert_ne!(a, app_name(Path::new("/tmp/build/noido")));
+        assert_eq!(a, app_name(exe));
+        assert_fits(&a);
         // Not the socket of a file of the same name.
-        assert_ne!(
-            a,
-            address(Path::new("/Applications/Noido.app/Contents/MacOS/noido")).unwrap()
-        );
+        assert_ne!(a, path_hash(exe));
     }
 
     #[test]
@@ -1035,5 +1054,89 @@ mod tests {
         );
         assert!(parse_app_answer("openedx").is_none());
         assert!(parse_app_answer("").is_none());
+    }
+
+    fn mode(dir: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(dir).unwrap().permissions().mode() & 0o777
+    }
+
+    fn set_mode(dir: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn socket_dir_is_private_in_the_runtime_dir() {
+        let runtime = tempfile::TempDir::new().unwrap();
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = socket_dir_in(Some(runtime.path()), temp.path()).unwrap();
+        assert_eq!(dir, runtime.path().join("noido"));
+        assert_eq!(mode(&dir), 0o700);
+    }
+
+    #[test]
+    fn socket_dir_without_a_runtime_dir_is_private_and_per_user() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = socket_dir_in(None, temp.path()).unwrap();
+        let uid = std::fs::metadata(temp.path()).unwrap().uid();
+        assert_eq!(dir, temp.path().join(format!("noido-{uid}")));
+        assert_eq!(mode(&dir), 0o700);
+        // Found again on the next launch.
+        assert_eq!(socket_dir_in(None, temp.path()), Some(dir));
+    }
+
+    #[test]
+    fn socket_dir_others_can_write_to_is_not_used() {
+        let runtime = tempfile::TempDir::new().unwrap();
+        let dir = runtime.path().join("noido");
+        std::fs::create_dir(&dir).unwrap();
+        set_mode(&dir, 0o777);
+        assert_eq!(socket_dir_in(Some(runtime.path()), runtime.path()), None);
+        set_mode(&dir, 0o730);
+        assert_eq!(socket_dir_in(Some(runtime.path()), runtime.path()), None);
+    }
+
+    #[test]
+    fn socket_dir_others_can_only_read_is_made_private() {
+        // As older noidos made it.
+        let runtime = tempfile::TempDir::new().unwrap();
+        let dir = runtime.path().join("noido");
+        std::fs::create_dir(&dir).unwrap();
+        set_mode(&dir, 0o755);
+        assert_eq!(
+            socket_dir_in(Some(runtime.path()), runtime.path()),
+            Some(dir.clone())
+        );
+        assert_eq!(mode(&dir), 0o700);
+    }
+
+    #[test]
+    fn socket_dir_that_is_a_link_is_not_used() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        set_mode(&elsewhere, 0o700);
+        std::os::unix::fs::symlink(&elsewhere, temp.path().join("noido")).unwrap();
+        assert_eq!(socket_dir_in(Some(temp.path()), temp.path()), None);
+    }
+
+    #[test]
+    fn socket_dir_that_is_a_file_is_not_used() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::write(temp.path().join("noido"), "").unwrap();
+        assert_eq!(socket_dir_in(Some(temp.path()), temp.path()), None);
+    }
+
+    #[test]
+    fn a_relative_runtime_dir_is_no_runtime_dir() {
+        // The XDG spec: a relative path is invalid. Taken, the sockets
+        // would go wherever noido was started.
+        let temp = tempfile::TempDir::new().unwrap();
+        let fallback = socket_dir_in(None, temp.path());
+        assert!(fallback.is_some());
+        assert_eq!(socket_dir_in(Some(Path::new("")), temp.path()), fallback);
+        assert_eq!(socket_dir_in(Some(Path::new("run")), temp.path()), fallback);
     }
 }
