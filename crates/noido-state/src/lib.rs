@@ -538,21 +538,36 @@ fn read_entry(path: &Path) -> Option<Entry> {
 }
 
 /// The entry `text` holds: the entry as it stands, or else the entry with
-/// the page rows that can't be read dropped. One hand edit gone wrong then
-/// costs a page's turn, not the document's highlights and place.
+/// the page rows and history entries that can't be read dropped. One hand
+/// edit gone wrong then costs a page's turn or a step of Back, not the
+/// document's highlights and place.
 fn parse_entry(text: &str) -> Option<Entry> {
     if let Ok(entry) = toml::from_str::<Entry>(text) {
         return Some(entry);
     }
     let mut value: toml::Value = toml::from_str(text).ok()?;
-    let pages = value.get_mut("pages")?.as_array_mut()?;
-    let rows = pages.len();
-    pages.retain(|row| row.clone().try_into::<StoredPage>().is_ok());
-    // The pages table is not what the entry tripped on.
-    if pages.len() == rows {
+    // Not `||`: every list is mended, not just the first that needs it.
+    let dropped = [
+        drop_unreadable::<StoredPage>(&mut value, "pages"),
+        drop_unreadable::<StoredPlace>(&mut value, "back"),
+        drop_unreadable::<StoredPlace>(&mut value, "forward"),
+    ];
+    // The lists are not what the entry tripped on.
+    if !dropped.contains(&true) {
         return None;
     }
     value.try_into().ok()
+}
+
+/// Drops the rows of the list `key` in `value` that don't read as a `T`;
+/// whether any were dropped.
+fn drop_unreadable<T: serde::de::DeserializeOwned>(value: &mut toml::Value, key: &str) -> bool {
+    let Some(rows) = value.get_mut(key).and_then(toml::Value::as_array_mut) else {
+        return false;
+    };
+    let count = rows.len();
+    rows.retain(|row| row.clone().try_into::<T>().is_ok());
+    rows.len() != count
 }
 
 /// The TOML form of a list of paths: the open documents, or the recent

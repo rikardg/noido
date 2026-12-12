@@ -1667,3 +1667,66 @@ fn a_pin_list_of_pages_and_text_round_trips() {
     store.save(&slot(&store, &key), &saved).unwrap();
     assert_eq!(loaded(&store, &key), Some(saved));
 }
+
+#[test]
+fn a_damaged_history_entry_drops_only_itself() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    fs::create_dir_all(docs(&dir)).unwrap();
+    // One `[[back]]` and one `[[forward]]` table a hand edit broke, beside
+    // good ones; a page row is broken too.
+    fs::write(
+        docs(&dir).join(format!("{}.toml", key.hex())),
+        "version = 1\npath = \"/papers/a.pdf\"\nsaved = 0\nzoom = \"custom\"\n\
+         scale = 1.5\ncontinuous = false\ndual = true\nodd_left = true\npage = 3\n\
+         x = 10.0\ny = 20.5\nsidebar_open = true\nsidebar_width = 300.0\n\
+         sidebar_tab = \"pins\"\npins = [2, 7]\n\
+         [[back]]\npage = 1\nx = 10.0\ny = 20.5\n\
+         [[back]]\npage = \"two\"\nx = 10.0\ny = 20.5\n\
+         [[back]]\npage = 7\nx = 10.0\ny = 20.5\n\
+         [[forward]]\npage = 9\nx = 10.0\ny = 20.5\n\
+         [[forward]]\nx = 10.0\n\
+         [[pages]]\npage = 4\nrotation = 270\n\
+         [[pages]]\npage = \"x\"\nrotation = 90\n",
+    )
+    .unwrap();
+    let expected = DocState {
+        sidebar: SidebarState {
+            open: true,
+            width: 300.0,
+            tab: SidebarTab::Pins,
+            last: SidebarTab::Pins,
+        },
+        pins: Pins::from_sorted([2, 7]),
+        history: History::from_parts(vec![point(1), point(7)], vec![point(9)]),
+        transforms: PageTransforms::from_records([(4, turned(Rotation::R270))]),
+        ..state(3)
+    };
+    assert_eq!(loaded(&store, &key), Some(expected));
+}
+
+#[test]
+fn an_entry_whose_history_entries_all_fail_still_loads() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    fs::create_dir_all(docs(&dir)).unwrap();
+    fs::write(
+        docs(&dir).join(format!("{}.toml", key.hex())),
+        "version = 1\npath = \"/papers/a.pdf\"\nsaved = 0\nzoom = \"custom\"\n\
+         scale = 1.5\ncontinuous = false\ndual = true\nodd_left = true\npage = 3\n\
+         x = 10.0\ny = 20.5\nsidebar_open = true\nsidebar_width = 300.0\n\
+         [[back]]\npage = -1\nx = 10.0\ny = 20.5\n",
+    )
+    .unwrap();
+    let expected = DocState {
+        sidebar: SidebarState {
+            open: true,
+            width: 300.0,
+            ..Default::default()
+        },
+        ..state(3)
+    };
+    assert_eq!(loaded(&store, &key), Some(expected));
+}
