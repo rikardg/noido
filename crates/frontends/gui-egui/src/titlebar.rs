@@ -148,7 +148,7 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
     let pressed_on_edge = ui
         .input(|i| i.pointer.press_origin())
         .is_some_and(|at| frame::in_resize_band(ui.ctx(), at));
-    if background.drag_started() && !pressed_on_edge {
+    if background.drag_started_by(egui::PointerButton::Primary) && !pressed_on_edge {
         ui.send_viewport_cmd(ViewportCommand::StartDrag);
     }
     // A double-click on the window's edge, along the bar's top, resizes
