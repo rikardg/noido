@@ -283,6 +283,11 @@ pub struct NoidoApp {
     /// The link clicked last frame, followed at the start of the next:
     /// the view takes egui's offset first.
     clicked_link: Option<noido_engine::Link>,
+    /// The last primary press came while a menu was open: the click it
+    /// ends closes the menu and follows no link. Taken at the start of
+    /// the frame, before any popup is shown: a popup that sees the press
+    /// and the release in one frame closes before the pages are drawn.
+    press_in_menu: bool,
     /// Picks a PDF when asked, in the desktop's own dialog, handing it to
     /// [`NoidoApp::open`] with the window as the dialog's parent and the
     /// open document's directory as the dialog's starting point: the real
@@ -457,6 +462,7 @@ impl NoidoApp {
             select: select::State::default(),
             hovered_link: None,
             clicked_link: None,
+            press_in_menu: false,
             pick: Box::new(open::pick_document),
             requests: None,
             open: Arc::new(open::open),
@@ -2375,8 +2381,13 @@ impl NoidoApp {
         self.select.place(&shown);
         let visible_pages = visible.clone();
         // Not over a scroll bar, the sidebar or a popup: the response
-        // isn't hovered there.
-        let hovered = response.hover_pos().and_then(|pos| {
+        // isn't hovered there. Nor while a menu is open, or during the
+        // click that closes one: the hand and the outline would promise a
+        // click the menu takes.
+        let closing = self.press_in_menu
+            && ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released());
+        let in_menu = closing || egui::Popup::is_any_open(ui.ctx());
+        let hovered = response.hover_pos().filter(|_| !in_menu).and_then(|pos| {
             let p = layout.doc_point(pos.x - content.min.x, pos.y - content.min.y)?;
             visible.contains(&p.page).then_some(())?;
             Some((p.page, self.links.at(p.page, p.x, p.y)?.clone()))
@@ -3409,6 +3420,11 @@ impl NoidoApp {
     /// One frame of the viewer.
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, parent: Option<&eframe::Frame>) {
         let ctx = ui.ctx().clone();
+        // Before any popup is shown, while last frame's menus still count
+        // as open: one that sees a tap closes in the same frame.
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            self.press_in_menu = egui::Popup::is_any_open(&ctx);
+        }
         let restoring = std::mem::take(&mut self.maximized_pending);
         if restoring {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
@@ -4660,6 +4676,20 @@ pub(crate) mod tests {
 
         fn click(&mut self, at: egui::Pos2) {
             self.drag(at, Vec2::ZERO);
+        }
+
+        /// Presses and releases the primary button at `at` in one frame,
+        /// as a tap on a touchpad does.
+        fn tap(&mut self, at: egui::Pos2) {
+            let modifiers = self.modifiers;
+            let button = |pressed| Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers,
+            };
+            self.frames(1, vec![Event::PointerMoved(at)]);
+            self.frames(1, vec![button(true), button(false)]);
         }
 
         fn started_move(&self) -> bool {
@@ -14969,6 +14999,73 @@ pub(crate) mod tests {
         let mut h = linking(&link_engine());
         click_link(&mut h, 0, 100.0, 96.0);
         assert_eq!(h.app.chosen, Some(5));
+    }
+
+    /// A harness on the link engine with the main menu open.
+    fn linking_with_menu_open() -> Harness {
+        let mut h = linking(&link_engine());
+        h.until(|h| h.app.links.at(0, 100.0, 96.0).is_some());
+        h.click(h.app.bar.menu.center());
+        h.frames(2, vec![]);
+        assert!(egui::Popup::is_any_open(&h.ctx), "menu not open");
+        h
+    }
+
+    #[test]
+    fn no_hand_or_outline_over_a_link_while_a_menu_is_open() {
+        let mut h = linking_with_menu_open();
+        let at = screen_pos(&h, 0, 100.0, 96.0);
+        h.frames(3, vec![Event::PointerMoved(at)]);
+        assert!(egui::Popup::is_any_open(&h.ctx), "menu closed");
+        assert_ne!(h.cursor, egui::CursorIcon::PointingHand);
+        assert!(link_outlines(&h).is_empty(), "{:?}", link_outlines(&h));
+    }
+
+    #[test]
+    fn a_click_that_closes_a_menu_follows_no_link() {
+        let mut h = linking_with_menu_open();
+        let at = screen_pos(&h, 0, 100.0, 96.0);
+        h.click(at);
+        h.frames(2, vec![]);
+        assert!(!egui::Popup::is_any_open(&h.ctx), "menu still open");
+        assert_eq!(h.app.chosen, None);
+        assert_eq!(h.app.view.offset(), (0.0, 0.0));
+        // With the menu gone, the next click follows the link.
+        h.click(at);
+        h.frames(2, vec![]);
+        assert_eq!(h.app.chosen, Some(5));
+    }
+
+    #[test]
+    fn a_tap_that_closes_a_menu_follows_no_link() {
+        let mut h = linking_with_menu_open();
+        let at = screen_pos(&h, 0, 100.0, 96.0);
+        h.tap(at);
+        assert!(!egui::Popup::is_any_open(&h.ctx), "menu still open");
+        assert_ne!(h.cursor, egui::CursorIcon::PointingHand);
+        assert!(link_outlines(&h).is_empty(), "{:?}", link_outlines(&h));
+        h.frames(2, vec![]);
+        assert_eq!(h.app.chosen, None);
+        assert_eq!(h.app.view.offset(), (0.0, 0.0));
+        h.tap(at);
+        h.frames(2, vec![]);
+        assert_eq!(h.app.chosen, Some(5));
+    }
+
+    #[test]
+    fn a_tap_that_closes_the_page_menu_follows_no_link() {
+        let mut h = linking(&link_engine());
+        h.until(|h| h.app.links.at(0, 100.0, 96.0).is_some());
+        h.right_click(screen_pos(&h, 0, 450.0, 600.0));
+        assert!(egui::Popup::is_any_open(&h.ctx), "menu not open");
+        let at = screen_pos(&h, 0, 100.0, 96.0);
+        h.tap(at);
+        assert!(!egui::Popup::is_any_open(&h.ctx), "menu still open");
+        assert_ne!(h.cursor, egui::CursorIcon::PointingHand);
+        assert!(link_outlines(&h).is_empty(), "{:?}", link_outlines(&h));
+        h.frames(2, vec![]);
+        assert_eq!(h.app.chosen, None);
+        assert_eq!(h.app.view.offset(), (0.0, 0.0));
     }
 
     #[test]
