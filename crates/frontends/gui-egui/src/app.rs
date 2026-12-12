@@ -1534,9 +1534,9 @@ impl NoidoApp {
 
     /// Whether the settings or document info page is open: it covers the
     /// document, so the document's highlights must not change behind it.
-    /// Presses and the selection's bar wait for it to close, and Undo, Redo
-    /// and the delete keys are held back; view actions still reach the
-    /// document, from the menu and the title bar.
+    /// Presses (all but Quit) and the selection's bar wait for it to close,
+    /// and Undo, Redo and the delete keys are held back; view actions still
+    /// reach the document, from the menu and the title bar.
     fn page_open(&self) -> bool {
         self.settings_page.is_some() || self.info_page.is_some()
     }
@@ -1575,37 +1575,21 @@ impl NoidoApp {
     fn handle_input(&mut self, ctx: &egui::Context, parent: Option<&eframe::Frame>) {
         // Counted whatever has the keys, so no release goes unseen.
         let fresh = self.fresh_escape(ctx);
+        let editing = ctx.text_edit_focused();
+        let presses = key_presses(ctx);
         // The settings and info pages are modal: the document doesn't move
-        // behind them.
+        // behind them. Quit still quits, as closing the window does; the
+        // settings page has saved each change as it was made.
         if self.page_open() {
+            let quit = presses
+                .iter()
+                .any(|(press, _)| self.keymap.action(*press, editing) == Some(Action::Quit));
+            if quit {
+                self.apply(ctx, parent, Action::Quit);
+            }
             return;
         }
-        let editing = ctx.text_edit_focused();
-        let (presses, wheel, zoom, pointer, repeated) = ctx.input(|i| {
-            let presses: Vec<(KeyPress, bool)> = i
-                .events
-                .iter()
-                .filter_map(|event| match event {
-                    egui::Event::Key {
-                        key,
-                        pressed: true,
-                        repeat,
-                        modifiers,
-                        ..
-                    } => core_key(*key).map(|key| {
-                        (
-                            KeyPress {
-                                key,
-                                command: modifiers.command,
-                                shift: modifiers.shift,
-                                alt: modifiers.alt,
-                            },
-                            *repeat,
-                        )
-                    }),
-                    _ => None,
-                })
-                .collect();
+        let (wheel, zoom, pointer, repeated) = ctx.input(|i| {
             let wheel: Vec<WheelStep> = i
                 .events
                 .iter()
@@ -1637,13 +1621,7 @@ impl NoidoApp {
                     }
                 )
             });
-            (
-                presses,
-                wheel,
-                i.zoom_delta(),
-                i.pointer.hover_pos(),
-                repeated,
-            )
+            (wheel, i.zoom_delta(), i.pointer.hover_pos(), repeated)
         });
         self.page_key_repeated |= repeated;
 
@@ -3867,6 +3845,35 @@ struct WheelStep {
     phase: egui::TouchPhase,
     source: egui::MouseWheelSource,
     modifiers: egui::Modifiers,
+}
+
+/// The keys pressed this frame, each with whether it is a repeat.
+fn key_presses(ctx: &egui::Context) -> Vec<(KeyPress, bool)> {
+    ctx.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } => core_key(*key).map(|key| {
+                    (
+                        KeyPress {
+                            key,
+                            command: modifiers.command,
+                            shift: modifiers.shift,
+                            alt: modifiers.alt,
+                        },
+                        *repeat,
+                    )
+                }),
+                _ => None,
+            })
+            .collect()
+    })
 }
 
 fn core_key(key: egui::Key) -> Option<Key> {
@@ -7302,6 +7309,54 @@ pub(crate) mod tests {
         h.press(egui::Key::W, Modifiers::COMMAND);
         assert!(h.commands.contains(&egui::ViewportCommand::Close));
         assert!(rx.try_recv().is_err());
+    }
+
+    /// The press the keymap binds to Quit, on every platform Mod+Q.
+    fn press_quit(h: &mut Harness) {
+        let quit = KeyPress {
+            key: Key::Q,
+            command: true,
+            shift: false,
+            alt: false,
+        };
+        assert_eq!(h.app.keymap.key_for(Action::Quit), Some(quit));
+        h.press(egui::Key::Q, Modifiers::COMMAND);
+    }
+
+    #[test]
+    fn quit_closes_the_window_while_settings_are_open() {
+        let mut h = Harness::new();
+        open_settings(&mut h);
+        press_quit(&mut h);
+        assert!(h.commands.contains(&egui::ViewportCommand::Close));
+    }
+
+    #[test]
+    fn with_requests_quit_asks_the_shell_while_settings_are_open() {
+        let (requests, rx, _) = shell_end();
+        let mut h = Harness::build(|app| app.with_requests(requests));
+        open_settings(&mut h);
+        press_quit(&mut h);
+        assert!(matches!(rx.try_recv(), Ok(crate::shell::Request::Quit)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn quit_closes_the_window_while_document_info_is_open() {
+        let mut h = with_info_source(b"Info Title");
+        show_info(&mut h);
+        press_quit(&mut h);
+        assert!(h.commands.contains(&egui::ViewportCommand::Close));
+    }
+
+    #[test]
+    fn other_keys_still_wait_behind_the_settings_page() {
+        let mut h = Harness::new();
+        open_settings(&mut h);
+        h.press(egui::Key::W, Modifiers::COMMAND);
+        h.press(egui::Key::F9, Modifiers::NONE);
+        assert!(!h.commands.contains(&egui::ViewportCommand::Close));
+        assert!(!h.app.sidebar.open);
     }
 
     #[test]
