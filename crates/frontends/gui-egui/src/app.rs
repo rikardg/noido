@@ -1672,9 +1672,15 @@ impl NoidoApp {
         });
         self.page_key_repeated |= repeated;
 
-        // egui moves focus with the arrows, and menus take them too.
-        let egui_arrows = ctx.memory(|m| m.focused().is_some()) || egui::Popup::is_any_open(ctx);
+        // egui moves focus with the arrows, and menus take them too. A
+        // focused button or checkbox uses only plain arrows (a Slider
+        // would take modified ones too): Alt+arrows go back and forward
+        // there. A text field keeps them all, Cmd/Ctrl+arrows included.
+        let focused = ctx.memory(|m| m.focused().is_some());
+        let popup = egui::Popup::is_any_open(ctx);
         for (press, repeat) in presses {
+            let plain = !press.command && !press.shift && !press.alt;
+            let egui_arrows = popup || (focused && (editing || plain));
             if egui_arrows && press.key.is_arrow() {
                 continue;
             }
@@ -5984,6 +5990,38 @@ pub(crate) mod tests {
         h.press(egui::Key::ArrowDown, Modifiers::NONE);
         h.frames(2, vec![]);
         assert_eq!(h.app.view.offset(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn alt_arrows_go_back_and_forward_while_a_widget_has_focus() {
+        // egui moves focus with plain arrows only: Alt+arrows are Back and
+        // Forward still.
+        let mut h = Harness::new();
+        h.press(egui::Key::End, Modifiers::NONE);
+        let last = h.centre().page;
+        assert_ne!(last, 0);
+        h.press(egui::Key::Tab, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert!(h.ctx.memory(|m| m.focused().is_some()), "nothing focused");
+        assert!(!h.ctx.text_edit_focused());
+        h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+        assert_eq!(h.centre().page, 0);
+        h.press(egui::Key::ArrowRight, Modifiers::ALT);
+        assert_eq!(h.centre().page, last);
+    }
+
+    #[test]
+    fn alt_arrows_stay_in_a_text_field() {
+        // A text field moves by word with them.
+        let mut h = Harness::new();
+        h.press(egui::Key::End, Modifiers::NONE);
+        let last = h.centre().page;
+        assert_ne!(last, 0);
+        focus_search(&mut h);
+        h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+        h.frames(2, vec![]);
+        assert_eq!(h.centre().page, last);
+        assert!(h.ctx.text_edit_focused());
     }
 
     #[test]
