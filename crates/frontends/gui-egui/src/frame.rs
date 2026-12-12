@@ -107,8 +107,12 @@ fn edge_at(ctx: &egui::Context, pointer: Pos2) -> Option<ResizeDirection> {
 }
 
 /// Whether `pointer` is on the window's edge, where a press is a resize
-/// ([`resize_edges`]): nothing under it, such as the title bar, should
-/// act on that press too.
+/// ([`resize_edges`]): nothing under it, such as the title bar, should act
+/// on that press too. The title bar asks twice: a drag is judged by where
+/// it was pressed, a double-click by where it was released, so one whose
+/// press and release straddle the band's inner line (within egui's 6 pt
+/// click slop) goes by the release; in practice the compositor grabs the
+/// pointer once `BeginResize` is sent.
 pub fn in_resize_band(ctx: &egui::Context, pointer: Pos2) -> bool {
     edge_at(ctx, pointer).is_some()
 }
