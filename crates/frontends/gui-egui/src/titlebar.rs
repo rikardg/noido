@@ -138,7 +138,7 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
         ui.scope_id().with("background"),
         Sense::click_and_drag(),
     );
-    if background.drag_started() {
+    if background.drag_started_by(egui::PointerButton::Primary) {
         ui.send_viewport_cmd(ViewportCommand::StartDrag);
     }
     if background.double_clicked() {
