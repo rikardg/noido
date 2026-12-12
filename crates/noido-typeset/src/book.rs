@@ -708,6 +708,9 @@ struct Tie {
     captioned: Option<usize>,
     /// A caption's figure or table.
     owner: Option<usize>,
+    /// The first of the captions over a figure or table: the space that
+    /// parts them from the text above is before it.
+    opens: bool,
 }
 
 /// Ties each figure to its caption: a run of captions directly after it,
@@ -751,6 +754,8 @@ fn ties(paras: &[Para], set: &[Vec<SetLine>]) -> Vec<Tie> {
         if after {
             ties[owner].keep = true;
             ties[i - 1].keep = false;
+        } else {
+            ties[start].opens = true;
         }
         *ties[owner].captioned.get_or_insert(0) += lines;
     }
@@ -759,7 +764,8 @@ fn ties(paras: &[Para], set: &[Vec<SetLine>]) -> Vec<Tie> {
 
 /// The height of the headings that keep figure `i` and its caption with
 /// them: their lines and the space after each, and before each but the
-/// first (dropped at the page's top).
+/// first (dropped at the page's top); with the space over the captions
+/// under them.
 fn headings_before(paras: &[Para], set: &[Vec<SetLine>], ties: &[Tie], i: usize) -> f32 {
     let mut j = i;
     while j > 0 && matches!(paras[j - 1].role, Role::Caption) && ties[j - 1].keep {
@@ -770,13 +776,23 @@ fn headings_before(paras: &[Para], set: &[Vec<SetLine>], ties: &[Tie], i: usize)
         .take_while(|&k| matches!(paras[k].role, Role::Heading(_)))
         .last()
         .unwrap_or(j);
+    if first == j {
+        return 0.0;
+    }
+    // Under headings, the space over the captions is not dropped.
+    let opening = if j < i {
+        flow(&paras[j], &set[j], ties[j], None).before
+    } else {
+        0.0
+    };
     (first..j)
         .map(|k| {
             let f = flow(&paras[k], &set[k], ties[k], None);
             let before = if k == first { 0.0 } else { f.before };
             before + f.lines.iter().sum::<f32>() + f.after
         })
-        .sum()
+        .sum::<f32>()
+        + opening
 }
 
 /// How a paragraph's lines flow: body and code lines are one leading
@@ -804,7 +820,7 @@ fn flow(para: &Para, lines: &[SetLine], tie: Tie, table: Option<&OnPage>) -> Flo
         }
         Role::Body { .. } | Role::Code | Role::Caption => Flow {
             lines: vec![LEADING; lines.len()],
-            before: 0.0,
+            before: if tie.opens { LEADING / 2.0 } else { 0.0 },
             after: 0.0,
             split: !tie.whole,
             keep: tie.keep,
@@ -1037,6 +1053,36 @@ mod tests {
                 !rows.contains(&1),
                 "{fill} paragraphs: rows by page {rows:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_caption_over_a_table_has_room_above_it() {
+        // A <caption>, and caption paragraphs before the table, as some
+        // books write them.
+        for captions in [
+            "<table><caption>Rivers</caption>",
+            "<p class=\"caption1\">Rivers</p><p class=\"captiona\">Wet</p><table>",
+        ] {
+            let html = format!(
+                "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>t</title></head><body>\
+                 <p>Text.</p>{captions}\
+                 <tr><th>Qq</th><th>Continent</th></tr>\
+                 <tr><td>Nile</td><td>Africa</td></tr>\
+                 </table></body></html>"
+            );
+            let x = noido_blocks::xhtml::parse(html.as_bytes()).unwrap();
+            let set = set_parts(
+                &[Content::Blocks(&x.tree, None)],
+                Lang::English,
+                &mut Images::none(),
+            );
+            let glyphs = &set.pages[0];
+            let y = |text: &str| glyphs.iter().find(|g| g.text == text).unwrap().origin.y;
+            let gap = y("R") - y("T");
+            assert!(gap >= 1.5 * LEADING - 0.01, "{captions}: {gap}");
+            // And as before between the caption and its table.
+            assert!(y("Q") - y("R") >= LEADING, "{captions}");
         }
     }
 

@@ -884,6 +884,16 @@ fn a_heading_stays_with_a_tall_figure_and_its_caption() {
 }
 
 #[test]
+fn a_heading_stays_with_a_tall_figure_and_its_captions_on_both_sides() {
+    let body = r#"<p>x</p><h2>Head</h2><p class="caption">Over.</p><p><img src="i.png" alt="Map"/></p><p class="caption">Under.</p>"#;
+    let book = book_of_image(&[body], (200, 800));
+    let page = line_of(&book, "Head").0;
+    assert_eq!(line_of(&book, "Over.").0, page);
+    assert_eq!(figure_page(&book, "Map"), page);
+    assert_eq!(line_of(&book, "Under.").0, page);
+}
+
+#[test]
 fn a_caption_of_half_a_page_is_one_and_a_line_more_is_not() {
     // Tied, 15 lines leave the figure (31 − 15 − 1) lines; untied, it
     // fills the text block.
