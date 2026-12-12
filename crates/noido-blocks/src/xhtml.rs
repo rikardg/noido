@@ -547,6 +547,9 @@ impl Reader {
                     kind,
                     span: start..self.pos,
                 });
+            } else if name == "ul" || name == "ol" {
+                self.flush(run, out);
+                self.list(child, name == "ol", out);
             } else if let Some(kind) = self.block_name(name) {
                 self.flush(run, out);
                 let start = self.pos;
@@ -566,18 +569,7 @@ impl Reader {
     fn block_name<'a>(&self, name: &'a str) -> Option<&'a str> {
         matches!(
             name,
-            "h1" | "h2"
-                | "h3"
-                | "h4"
-                | "h5"
-                | "h6"
-                | "p"
-                | "blockquote"
-                | "ul"
-                | "ol"
-                | "pre"
-                | "table"
-                | "hr"
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "blockquote" | "pre" | "table" | "hr"
         )
         .then_some(name)
     }
@@ -606,7 +598,6 @@ impl Reader {
                 self.container(node, &mut blocks);
                 Some(BlockKind::Quote(blocks))
             }
-            "ul" | "ol" => Some(self.list(node, name == "ol")),
             "table" => Some(self.table(node, 0)),
             // "hr": nothing in it, but its (empty) text, if any, counts.
             _ => {
@@ -622,32 +613,41 @@ impl Reader {
         (!run.text.string.is_empty()).then_some(run.text)
     }
 
-    fn list(&mut self, node: Node, ordered: bool) -> BlockKind {
+    /// A list into `out`, after what sits in it before its first item.
+    fn list(&mut self, node: Node, ordered: bool, out: &mut Vec<Block>) {
         let start = ordered.then(|| {
             node.attribute("start")
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(1)
         });
         let mut items = Vec::new();
+        let mut from = self.pos;
         // Past the limit, its text is counted: an empty list.
         if self.descend(node) {
-            self.items(node, &mut items);
+            from = self.items(node, &mut items, out);
             self.depth -= 1;
         }
-        BlockKind::List { start, items }
+        out.push(Block {
+            kind: BlockKind::List { start, items },
+            span: from..self.pos,
+        });
     }
 
-    fn items(&mut self, node: Node, items: &mut Vec<Item>) {
-        // What sits in the list between its items, read as one flow: where
-        // it starts, once it has.
-        let mut loose: Option<(usize, Run, Vec<Block>)> = None;
+    /// A list's items; what comes before the first goes into `out`, as
+    /// browsers show it: unmarked and unnumbered. Where the items start.
+    fn items(&mut self, node: Node, items: &mut Vec<Item>, out: &mut Vec<Block>) -> usize {
+        let mut first = None;
+        // What sits in the list between its items, read as one flow, once
+        // it has started.
+        let mut loose: Option<(Run, Vec<Block>)> = None;
         for child in node.children() {
             if child.is_element() && child.tag_name().name() == "li" {
                 if let Some(loose) = loose.take() {
-                    self.close_loose(loose, items);
+                    self.close_loose(loose, items, out);
                 }
                 self.note_id(child);
                 let from = self.pos;
+                first.get_or_insert(from);
                 let mut blocks = Vec::new();
                 self.container(child, &mut blocks);
                 items.push(Item {
@@ -660,27 +660,30 @@ impl Reader {
             let starts = child.is_element()
                 || (child.is_text() && !child.text().unwrap_or_default().chars().all(is_space));
             if loose.is_none() && starts {
-                loose = Some((self.pos, Run::default(), Vec::new()));
+                loose = Some((Run::default(), Vec::new()));
             }
             match &mut loose {
                 // Whitespace between loose content is part of it.
-                Some((_, run, blocks)) if child.is_element() || child.is_text() => {
+                Some((run, blocks)) if child.is_element() || child.is_text() => {
                     self.flow_node(child, run, blocks);
                 }
                 _ => self.count_child(child),
             }
         }
         if let Some(loose) = loose {
-            self.close_loose(loose, items);
+            self.close_loose(loose, items, out);
         }
+        first.unwrap_or(self.pos)
     }
 
     /// Closes what sat between a list's items: its blocks join the item
-    /// before them, as browsers show it, or are an item of their own.
+    /// before them, as browsers show it, or, before any item, go into
+    /// `out`.
     fn close_loose(
         &mut self,
-        (from, mut run, mut blocks): (usize, Run, Vec<Block>),
-        items: &mut Vec<Item>,
+        (mut run, mut blocks): (Run, Vec<Block>),
+        items: &mut [Item],
+        out: &mut Vec<Block>,
     ) {
         self.flush(&mut run, &mut blocks);
         match items.last_mut() {
@@ -688,12 +691,7 @@ impl Reader {
                 item.blocks.extend(blocks);
                 item.span.end = self.pos;
             }
-            None if !blocks.is_empty() => items.push(Item {
-                span: from..self.pos,
-                task: None,
-                blocks,
-            }),
-            None => {}
+            None => out.extend(blocks),
         }
     }
 
@@ -1694,9 +1692,47 @@ mod tests {
     }
 
     #[test]
-    fn a_paragraph_before_any_item_is_an_item_of_its_own() {
+    fn content_before_a_lists_first_item_comes_before_the_list() {
         let x = read("<ul><p>first</p><li>a</li></ul>");
-        assert_eq!(items(&x.tree.blocks, 0), [vec!["first"], vec!["a"]]);
+        let b = &x.tree.blocks;
+        assert_eq!(text(&b[0]).string, "first");
+        assert_eq!(b[0].span, 0..5);
+        assert_eq!(items(b, 1), [vec!["a"]]);
+        assert_eq!(b[1].span, 5..6);
+    }
+
+    #[test]
+    fn content_before_an_ols_first_item_takes_no_number() {
+        let x = read("<ol>\n<p>Note</p> and <i>more</i>\n<li>a</li>\n<p>b</p></ol>");
+        let b = &x.tree.blocks;
+        assert_eq!(text(&b[0]).string, "Note");
+        assert_eq!(text(&b[1]).string, "and more");
+        let BlockKind::List { start, .. } = &b[2].kind else {
+            panic!("not a list: {:?}", b[2].kind);
+        };
+        assert_eq!(*start, Some(1));
+        assert_eq!(items(b, 2), [vec!["a", "b"]]);
+        assert_eq!(b.len(), 3);
+    }
+
+    #[test]
+    fn content_before_the_first_item_leaves_the_start_number_to_the_items() {
+        let x = read("<ol start=\"5\"><p>Note</p><li>a</li></ol>");
+        let b = &x.tree.blocks;
+        assert_eq!(text(&b[0]).string, "Note");
+        let BlockKind::List { start, .. } = &b[1].kind else {
+            panic!("not a list: {:?}", b[1].kind);
+        };
+        assert_eq!(*start, Some(5));
+        assert_eq!(items(b, 1), [vec!["a"]]);
+    }
+
+    #[test]
+    fn a_list_of_only_loose_content_is_that_content_and_an_empty_list() {
+        let x = read("<ol><p>x</p></ol>");
+        let b = &x.tree.blocks;
+        assert_eq!(text(&b[0]).string, "x");
+        assert!(matches!(&b[1].kind, BlockKind::List { items, .. } if items.is_empty()));
     }
 
     #[test]
@@ -1707,5 +1743,6 @@ mod tests {
         };
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].span, 3..4);
+        assert_eq!(items[1].span, 7..8);
     }
 }
