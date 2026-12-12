@@ -3,7 +3,9 @@
 
 use std::ops::Range;
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    Alignment, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
+};
 
 use crate::{Align, Block, BlockKind, Cell, Item, Style, Styled, Text, Tree};
 
@@ -434,6 +436,14 @@ impl<'a> Builder<'a> {
                     Tag::Emphasis => Style::Emphasis,
                     Tag::Strong => Style::Strong,
                     Tag::Strikethrough => Style::Strikethrough,
+                    // `<a@b.c>`: pulldown-cmark gives the bare address.
+                    Tag::Link {
+                        link_type: LinkType::Email,
+                        dest_url,
+                        ..
+                    } => Style::Link {
+                        dest: format!("mailto:{dest_url}"),
+                    },
                     Tag::Link { dest_url, .. } => Style::Link {
                         dest: dest_url.to_string(),
                     },
@@ -634,6 +644,20 @@ mod tests {
     #[test]
     fn inline_html_is_not_drawn() {
         assert_eq!(para("a<br>b").string, "ab");
+    }
+
+    #[test]
+    fn an_email_autolink_goes_to_a_mailto_address() {
+        let t = para("<a@b.c> <http://x> [r](a@b.c)");
+        let dests: Vec<_> = t
+            .styles
+            .iter()
+            .map(|s| match &s.style {
+                Style::Link { dest } => dest.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(dests, ["mailto:a@b.c", "http://x", "a@b.c"]);
     }
 
     #[test]
