@@ -456,21 +456,24 @@ pub(crate) fn number(n: usize) -> String {
     grouped
 }
 
-/// "2.4 MB", "830 kB", "512 bytes".
+/// "2.4 MB", "830 kB", "512 bytes". The unit and the number of decimals
+/// are picked after rounding, so 999 999 bytes is "1.0 MB", not "1000 kB".
 fn file_size_text(bytes: u64) -> String {
-    let scaled = |unit: f64, name: &str| {
-        let value = bytes as f64 / unit;
-        if value < 10.0 {
-            format!("{value:.1} {name}")
-        } else {
-            format!("{value:.0} {name}")
-        }
-    };
-    match bytes {
-        0..1_000 => format!("{bytes} bytes"),
-        1_000..1_000_000 => scaled(1e3, "kB"),
-        _ => scaled(1e6, "MB"),
+    if bytes < 1_000 {
+        return format!("{bytes} bytes");
     }
+    const UNITS: [&str; 2] = ["kB", "MB"];
+    let mut value = bytes as f64 / 1e3;
+    for (i, name) in UNITS.iter().enumerate() {
+        if (value * 10.0).round() < 100.0 {
+            return format!("{value:.1} {name}");
+        }
+        if value.round() < 1_000.0 || i + 1 == UNITS.len() {
+            return format!("{value:.0} {name}");
+        }
+        value /= 1e3;
+    }
+    unreachable!("the last unit always returns")
 }
 
 #[cfg(test)]
@@ -616,5 +619,18 @@ mod tests {
         assert_eq!(file_size_text(830_000), "830 kB");
         assert_eq!(file_size_text(2_400_000), "2.4 MB");
         assert_eq!(file_size_text(24_000_000), "24 MB");
+    }
+
+    #[test]
+    fn file_sizes_pick_the_unit_and_precision_after_rounding() {
+        assert_eq!(file_size_text(999), "999 bytes");
+        assert_eq!(file_size_text(1_000), "1.0 kB");
+        assert_eq!(file_size_text(9_949), "9.9 kB");
+        assert_eq!(file_size_text(9_950), "10 kB");
+        assert_eq!(file_size_text(9_960), "10 kB");
+        assert_eq!(file_size_text(999_499), "999 kB");
+        assert_eq!(file_size_text(999_500), "1.0 MB");
+        assert_eq!(file_size_text(999_999), "1.0 MB");
+        assert_eq!(file_size_text(9_960_000), "10 MB");
     }
 }
