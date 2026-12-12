@@ -246,7 +246,10 @@ an index built over the source.
   shows it as source anyway.
 - A code block's text is its content lines as written, so it is
   one-to-one (indentation removed by the container is a gap between
-  segments, not drawn).
+  segments, not drawn). A CRLF line end is drawn as `\n` (pulldown-cmark
+  leaves the `\r` out), in one segment over both characters, not
+  one-to-one, as a soft break's `\r\n` is: so the `\r` is reached, not
+  orphaned, and no `\r` is drawn.
 - Characters counted are those of the file as read (decoded as UTF-8),
   not normalised, as the locations spec says for markdown.
 

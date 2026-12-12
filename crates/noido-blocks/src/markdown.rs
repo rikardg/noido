@@ -398,6 +398,18 @@ impl<'a> Builder<'a> {
             return;
         }
         match event {
+            // pulldown-cmark leaves a code block's `\r` out: a line's text
+            // starts at the `\n` after it. That newline is drawn over both.
+            Event::Text(s)
+                if matches!(leaf.kind, LeafKind::Code(_))
+                    && s.starts_with('\n')
+                    && self.source[..range.start].ends_with('\r') =>
+            {
+                leaf.text
+                    .push("\n", chars.range(range.start - 1..range.start + 1));
+                leaf.text
+                    .push(&s[1..], chars.range(range.start + 1..range.end));
+            }
             Event::Text(s) => leaf.text.push(&s, chars.range(range)),
             Event::SoftBreak => leaf.text.push(" ", chars.range(range)),
             Event::HardBreak => leaf.text.push("\n", chars.range(range)),
@@ -733,6 +745,43 @@ mod tests {
         assert_eq!(info.as_deref(), Some("rust"));
         assert_eq!(text.string, "fn x() {}\n");
         assert_eq!(text.source_of(0), 8);
+    }
+
+    #[test]
+    fn a_code_blocks_crlf_line_ends_are_drawn_as_newlines_over_both() {
+        for (source, at) in [
+            ("```\r\nx\r\n\r\ny\r\n```\r\n", 5),
+            ("    x\r\n\r\n    y\r\n", 4),
+            ("> ```\r\n> x\r\n>\r\n> y\r\n> ```\r\n", 9),
+            ("- ```\r\n  x\r\n\r\n  y\r\n  ```\r\n", 9),
+            ("-     x\r\n\r\n      y\r\n", 6),
+        ] {
+            let tree = parse(source);
+            let block = match &tree.blocks[0].kind {
+                BlockKind::Quote(inner) => &inner[0].kind,
+                BlockKind::List { items, .. } => &items[0].blocks[0].kind,
+                kind => kind,
+            };
+            let BlockKind::Code { text, .. } = block else {
+                panic!("{tree:?}")
+            };
+            assert_eq!(text.string, "x\n\ny\n", "{source:?}");
+            // Each `\r` is reached: the newline drawn for `\r\n` maps to
+            // both.
+            let end = source.find('y').unwrap() + 2;
+            for (i, c) in source.chars().enumerate() {
+                if c == '\r' && at < i && i < end {
+                    let drawn = text.drawn_of(i);
+                    assert_eq!(drawn, text.drawn_of(i + 1), "{source:?} at {i}");
+                    let drawn = drawn.unwrap();
+                    assert_eq!(&text.string[drawn..drawn + 1], "\n", "{source:?} at {i}");
+                    assert_eq!(text.source_of(drawn), i, "{source:?} at {i}");
+                }
+            }
+            // The first line still starts at its first character.
+            assert_eq!(text.source_of(0), at, "{source:?}");
+            assert_eq!(text.drawn_of(at), Some(0), "{source:?}");
+        }
     }
 
     #[test]
