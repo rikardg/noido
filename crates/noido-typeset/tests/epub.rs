@@ -643,6 +643,18 @@ fn an_id_on_a_heading_image_lands_on_the_figure() {
 }
 
 #[test]
+fn a_link_to_an_empty_block_lands_on_the_text_after_it() {
+    let book = book_of(&[
+        r##"<p><a href="#q">q</a> <a href="#t">t</a></p><blockquote id="q"></blockquote><table id="t"></table><p>After.</p>"##,
+    ]);
+    let links = book.links(0);
+    assert_eq!(links.len(), 2);
+    for link in &links {
+        lands(internal(link), line_of(&book, "After."));
+    }
+}
+
+#[test]
 fn a_part_holding_only_a_figure_has_a_place() {
     let book = book_of(&[
         r#"<p><a href="p1.xhtml">go</a></p>"#,

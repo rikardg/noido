@@ -689,6 +689,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_paragraph_after_an_empty_quote_is_indented_as_after_a_paragraph() {
+        // The empty quote is left out, so it does not unindent "b".
+        let indents: Vec<_> = xhtml_paras("<p>a</p><blockquote></blockquote><p>b</p>", 10.0)
+            .iter()
+            .filter_map(|p| match p.role {
+                Role::Body { indent } => Some(indent),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(indents, [false, true]);
+    }
+
+    #[test]
     fn paragraphs_inside_a_quote_follow_the_rule_among_themselves() {
         assert_eq!(indents("> A.\n>\n> B.\n"), [false, true]);
     }
