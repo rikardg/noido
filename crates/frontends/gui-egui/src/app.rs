@@ -283,6 +283,9 @@ pub struct NoidoApp {
     /// The link clicked last frame, followed at the start of the next:
     /// the view takes egui's offset first.
     clicked_link: Option<noido_engine::Link>,
+    /// Whether the last press on the pages landed while they glided: it
+    /// stops the glide and clicks nothing.
+    press_stopped_glide: bool,
     /// Picks a PDF when asked, in the desktop's own dialog, handing it to
     /// [`NoidoApp::open`] with the window as the dialog's parent and the
     /// open document's directory as the dialog's starting point: the real
@@ -457,6 +460,7 @@ impl NoidoApp {
             select: select::State::default(),
             hovered_link: None,
             clicked_link: None,
+            press_stopped_glide: false,
             pick: Box::new(open::pick_document),
             requests: None,
             open: Arc::new(open::open),
@@ -2497,7 +2501,7 @@ impl NoidoApp {
             }
             // Shift+click with a selection extends it instead.
             let extends = ui.input(|i| i.modifiers.shift) && self.select.selection.is_some();
-            if response.clicked() && !extends && !on_handle {
+            if response.clicked() && !extends && !on_handle && !self.press_stopped_glide {
                 self.clicked_link = Some(link.clone());
             }
             if let noido_engine::LinkTarget::Web(uri) = &link.target {
@@ -3671,6 +3675,30 @@ impl NoidoApp {
             // No overscroll at the ends; it makes zoomed-in pages harder to
             // position. (It also keeps offsets noido sets from springing back.)
             ui.spacing_mut().scroll.kinetic.rubber_band = false;
+            // A glide stops where noido moves the pages itself (a key, a
+            // jump, a zoom), and where a press lands on them, by any
+            // button; a primary press that stops one clicks nothing. No
+            // decay time drops egui's speed.
+            let gliding = self
+                .last_scroll
+                .and_then(|last| egui::scroll_area::State::load(ui.ctx(), last.id))
+                .is_some_and(|state| state.velocity() != Vec2::ZERO);
+            let (pressed_at, primary) = ui.input(|i| {
+                let at = i.pointer.press_origin().filter(|_| i.pointer.any_pressed());
+                (at, i.pointer.primary_pressed())
+            });
+            // Not a press on a window or popup over them. (Outside
+            // `input`: egui's locks don't nest.)
+            let pressed_on_pages = pressed_at.is_some_and(|at| {
+                self.last_scroll.is_some_and(|last| last.inner.contains(at))
+                    && ui.ctx().layer_id_at(at) == Some(ui.layer_id())
+            });
+            if pressed_on_pages && primary {
+                self.press_stopped_glide = gliding;
+            }
+            if move_scroll || (pressed_on_pages && gliding) {
+                ui.spacing_mut().scroll.kinetic.decay_time = 0.0;
+            }
             let mut scroll_area = ScrollArea::both().auto_shrink(false).scroll_source(source);
             if let Some((bars, _)) = solid {
                 let last = self.last_scroll.map(|last| last.id);
@@ -4642,10 +4670,15 @@ pub(crate) mod tests {
 
         /// Presses the primary button at `at`, moves it by `by`, releases.
         fn drag(&mut self, at: egui::Pos2, by: Vec2) {
+            self.drag_with(egui::PointerButton::Primary, at, by);
+        }
+
+        /// Drags with `button` held, from `at` by `by`.
+        fn drag_with(&mut self, button: egui::PointerButton, at: egui::Pos2, by: Vec2) {
             let modifiers = self.modifiers;
             let button = |pos, pressed| Event::PointerButton {
                 pos,
-                button: egui::PointerButton::Primary,
+                button,
                 pressed,
                 modifiers,
             };
@@ -5753,6 +5786,89 @@ pub(crate) mod tests {
         }
         assert!(!moved, "never reached the end");
         assert_eq!(edge_lines(&h).len(), 1);
+    }
+
+    /// The page view's kinetic scrolling speed, as egui keeps it.
+    fn glide(h: &Harness) -> Vec2 {
+        let id = h.app.last_scroll.unwrap().id;
+        egui::scroll_area::State::load(&h.ctx, id).map_or(Vec2::ZERO, |s| s.velocity())
+    }
+
+    /// Flings the page view upwards from the window's centre, so it glides
+    /// on down the document.
+    fn fling(h: &mut Harness) {
+        let at = h.app.last_scroll.unwrap().inner.center();
+        let modifiers = h.modifiers;
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        h.frames(1, vec![Event::PointerMoved(at)]);
+        h.frames(1, vec![button(at, true)]);
+        let mut pos = at;
+        for _ in 0..4 {
+            pos.y -= 40.0;
+            h.frames(1, vec![Event::PointerMoved(pos)]);
+        }
+        h.frames(1, vec![button(pos, false)]);
+        assert!(glide(h).y > 100.0, "no glide: {:?}", glide(h));
+    }
+
+    #[test]
+    fn a_fling_glides_on() {
+        let mut h = Harness::new();
+        h.frames(2, vec![]);
+        fling(&mut h);
+        let before = h.app.view.offset().1;
+        h.frames(5, vec![]);
+        assert!(h.app.view.offset().1 > before);
+    }
+
+    #[test]
+    fn a_zoom_stops_a_glide() {
+        let mut h = Harness::new();
+        h.frames(2, vec![]);
+        fling(&mut h);
+        h.press(egui::Key::Plus, Modifiers::COMMAND);
+        h.frames(1, vec![]);
+        assert_eq!(glide(&h), Vec2::ZERO);
+        // The zoom settles; a glide would still be running.
+        h.frames(10, vec![]);
+        let after = h.app.view.offset();
+        h.frames(5, vec![]);
+        assert_eq!(h.app.view.offset(), after, "glided on");
+    }
+
+    #[test]
+    fn a_key_stops_a_glide() {
+        let mut h = Harness::new();
+        h.frames(2, vec![]);
+        fling(&mut h);
+        h.press(egui::Key::ArrowDown, Modifiers::NONE);
+        h.frames(1, vec![]);
+        let after = h.app.view.offset();
+        h.frames(5, vec![]);
+        assert_eq!(h.app.view.offset(), after, "glided on");
+    }
+
+    #[test]
+    fn a_thumbnail_click_stops_a_glide() {
+        let mut h = with_sidebar(RecordingEngine::default());
+        h.frames(3, vec![]);
+        fling(&mut h);
+        let page = *drawn_pages(&h).last().unwrap();
+        click_thumbnail(&mut h, page);
+        h.frames(1, vec![]);
+        assert_eq!(
+            h.app.chosen,
+            Some(page),
+            "the glide cleared the clicked page"
+        );
+        let after = h.app.view.offset();
+        h.frames(5, vec![]);
+        assert_eq!(h.app.view.offset(), after, "glided on");
     }
 
     #[test]
@@ -15120,6 +15236,71 @@ pub(crate) mod tests {
         assert_eq!(h.cursor, egui::CursorIcon::Grab);
         let fresh = screen_pos(&h, 5, 100.0, 345.0);
         hover_link(&mut h, fresh);
+    }
+
+    /// Ten pages, each one link to the same address over the whole page,
+    /// so one is under the pointer wherever a glide stops.
+    fn linked_everywhere() -> TextEngine {
+        let mut engine = TextEngine::new(&[&["text"] as &[&str]; 10]);
+        for page in 0..10 {
+            engine = engine.with_links(
+                page,
+                vec![web(
+                    "https://example.org/",
+                    vec![area(0.0, 0.0, 612.0, 792.0)],
+                )],
+            );
+        }
+        engine
+    }
+
+    #[test]
+    fn a_click_that_stops_a_glide_with_the_select_tool_follows_no_link() {
+        let mut h = linking(&linked_everywhere());
+        h.press(egui::Key::S, Modifiers::NONE);
+        h.frames(2, vec![]);
+        // With the tool on, Shift pans.
+        h.modifiers = Modifiers::SHIFT;
+        fling(&mut h);
+        h.modifiers = Modifiers::NONE;
+        let at = h.app.last_scroll.unwrap().inner.center();
+        h.click(at);
+        h.frames(2, vec![]);
+        assert!(h.opened.is_empty(), "{:?}", h.opened);
+        let after = h.app.view.offset();
+        h.frames(5, vec![]);
+        assert_eq!(h.app.view.offset(), after, "glided on");
+    }
+
+    #[test]
+    fn a_right_click_stops_a_glide() {
+        let mut h = linking(&linked_everywhere());
+        h.frames(2, vec![]);
+        fling(&mut h);
+        let at = h.app.last_scroll.unwrap().inner.center();
+        h.drag_with(egui::PointerButton::Secondary, at, Vec2::ZERO);
+        h.frames(2, vec![]);
+        let after = h.app.view.offset();
+        h.frames(5, vec![]);
+        assert_eq!(h.app.view.offset(), after, "glided on");
+    }
+
+    #[test]
+    fn a_click_that_stops_a_glide_follows_no_link() {
+        let mut h = linking(&linked_everywhere());
+        h.frames(2, vec![]);
+        fling(&mut h);
+        let at = h.app.last_scroll.unwrap().inner.center();
+        h.click(at);
+        h.frames(2, vec![]);
+        assert!(h.opened.is_empty(), "{:?}", h.opened);
+        let after = h.app.view.offset();
+        h.frames(5, vec![]);
+        assert_eq!(h.app.view.offset(), after, "glided on");
+        // The next click is a click again.
+        h.click(at);
+        h.frames(2, vec![]);
+        assert_eq!(h.opened, vec!["https://example.org/".to_owned()]);
     }
 
     #[test]
