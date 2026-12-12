@@ -200,9 +200,17 @@ impl Search {
     }
 
     /// Re-runs the search, if any, with the text thread of a new version.
+    /// The view stays, unless the text was edited during the typing delay
+    /// or the search was still on its way to its first jump: then it jumps
+    /// to its first hit, as the delay would have.
     pub fn rerun(&mut self, from_page: usize) {
-        if self.searched.is_some() {
-            self.start(from_page, First::Select);
+        if let Some(searched) = &self.searched {
+            let first = if *searched != self.text || self.first == First::Jump {
+                First::Jump
+            } else {
+                First::Select
+            };
+            self.start(from_page, first);
         }
     }
 

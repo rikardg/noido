@@ -14680,6 +14680,50 @@ pub(crate) mod tests {
         assert_eq!(h.app.view.offset(), offset);
     }
 
+    /// A reload during the typing delay searches the new text, which has
+    /// never jumped, so it jumps to its first hit as the delay would have.
+    #[test]
+    fn reload_while_typing_jumps_to_new_text() {
+        let mut h = searching(&TextEngine::cats());
+        search_for(&mut h, "cat");
+        assert_eq!(h.app.view.centre_page(), Some(2));
+        h.typed(" sat");
+        let mut pages: Vec<&[&str]> = vec![&["a dog"]; 10];
+        pages[2] = &["a cat"];
+        pages[6] = &["the cat sat"];
+        h.reload(Arc::new(TextEngine::new(&pages)), recompiled_key());
+        assert_eq!(h.app.search_state.searched(), Some("cat sat"));
+        h.until(|h| h.app.search_state.finished() && !h.app.search_state.hits.is_empty());
+        h.frames(3, vec![]);
+        assert_eq!(current(&h), Some(0));
+        assert_eq!(h.app.view.centre_page(), Some(6));
+    }
+
+    /// A reload while the query's search is still on its way to the first
+    /// hit keeps that search's jump: the hit, when it comes, is gone to.
+    #[test]
+    fn reload_before_first_hit_keeps_the_jump() {
+        let engine = TextEngine::cats().gated();
+        let mut h = searching(&engine);
+        focus_search(&mut h);
+        h.typed("cat");
+        h.frames(20, vec![]);
+        assert_eq!(h.app.search_state.searched(), Some("cat"));
+        assert_eq!(h.app.search_state.hits.current(), None);
+        let offset = h.app.view.offset();
+        let mut pages: Vec<&[&str]> = vec![&["a dog"]; 10];
+        pages[6] = &["the cat sat"];
+        let reloaded = TextEngine::new(&pages).gated();
+        h.reload(Arc::new(reloaded.clone()), recompiled_key());
+        h.frames(3, vec![]);
+        assert_eq!(h.app.view.offset(), offset);
+        reloaded.open_gate();
+        h.until(|h| h.app.search_state.finished() && !h.app.search_state.hits.is_empty());
+        h.frames(3, vec![]);
+        assert_eq!(current(&h), Some(0));
+        assert_eq!(h.app.view.centre_page(), Some(6));
+    }
+
     /// Ten pages, "cat" on pages 2 (twice), 5 and 7.
     fn more_cats() -> TextEngine {
         let mut pages: Vec<&[&str]> = vec![&["a dog"]; 10];
