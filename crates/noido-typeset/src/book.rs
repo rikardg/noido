@@ -1011,6 +1011,24 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_list_item_hangs_its_marker_on_a_line_of_its_own() {
+        for (empty, drawn, full) in [
+            ("- \n- b\n", "\u{2022}\u{2022}b", "- a\n- b\n"),
+            ("1.\n2. b\n", "1.2.b", "1. a\n2. b\n"),
+        ] {
+            let glyphs = typeset(empty).glyphs(0);
+            // Both markers and the text: no stray character between.
+            let text: String = glyphs.iter().map(|g| g.text.as_str()).collect();
+            assert_eq!(text, drawn, "{empty:?}");
+            // The empty item takes a line, as one with text does.
+            let y = |glyphs: &[Glyph]| glyphs.iter().find(|g| g.text == "b").unwrap().origin.y;
+            let first = glyphs[0].origin.y;
+            let full = typeset(full).glyphs(0);
+            assert!((y(&glyphs) - first - (y(&full) - full[0].origin.y)).abs() < 1e-3);
+        }
+    }
+
+    #[test]
     fn one_size_for_all_tables_in_a_book() {
         // Five wrapping columns need 9 pt to fit; the small table follows.
         let cell = "alpha beta gamma delta epsilon zeta eta theta";
