@@ -32,6 +32,13 @@ pub fn button_with_glyph(
     // Senses drags too, so a drag that starts on the button isn't passed on
     // to what is underneath, like the title bar's.
     let response = ui.interact(rect, id, egui::Sense::click_and_drag());
+    // A click doesn't give focus, but egui lets go of it only for a click
+    // elsewhere: a button that had it from Tab would keep it, and Space or
+    // Enter would press it again. Space and Enter themselves don't count:
+    // they click without the pointer.
+    if response.clicked_by(egui::PointerButton::Primary) {
+        response.surrender_focus();
+    }
     let visuals = ui.style().interact_selectable(&response, selected);
     if selected || response.hovered() || response.has_focus() {
         ui.painter()
