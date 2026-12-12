@@ -227,6 +227,7 @@ fn read(doc: &Document) -> Xhtml {
         reader.note_id(body);
         reader.container(body, &mut blocks);
     }
+    drop_empty(&mut blocks);
     Xhtml {
         tree: Tree { blocks },
         ids: reader.ids,
@@ -235,6 +236,33 @@ fn read(doc: &Document) -> Xhtml {
         has_text: reader.has_text,
         first_image,
     }
+}
+
+/// Leaves out the quotes, lists and tables in `blocks` that draw
+/// nothing, inner ones first: a `<blockquote>`, `<ul>`, `<ol>` or
+/// `<table>` with nothing in it, or only whitespace or what is left out
+/// itself. The ids in them keep their places, which are in the text, not
+/// the blocks.
+/// Blocks nest no deeper than the reader descends.
+fn drop_empty(blocks: &mut Vec<Block>) {
+    blocks.retain_mut(|block| match &mut block.kind {
+        BlockKind::Quote(inner) => {
+            drop_empty(inner);
+            !inner.is_empty()
+        }
+        BlockKind::List { items, .. } => {
+            for item in items.iter_mut() {
+                drop_empty(&mut item.blocks);
+            }
+            // An item without blocks has no marker either.
+            items.iter().any(|i| !i.blocks.is_empty())
+        }
+        BlockKind::Table { head, rows, .. } => head
+            .iter()
+            .chain(rows.iter().flatten())
+            .any(|c| !c.text.string.is_empty()),
+        _ => true,
+    });
 }
 
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
@@ -1792,13 +1820,70 @@ mod tests {
     }
 
     #[test]
-    fn a_tables_caption_alone_is_a_caption_and_an_empty_table() {
+    fn a_tables_caption_alone_is_a_caption_and_no_table() {
         let x = read("<table><caption>c</caption></table>");
         let b = &x.tree.blocks;
         assert!(matches!(b[0].kind, BlockKind::Caption(_)));
         assert_eq!(b[0].span, 0..1);
-        assert!(
-            matches!(&b[1].kind, BlockKind::Table { head, rows, .. } if head.is_empty() && rows.is_empty())
+        assert_eq!(b.len(), 1);
+    }
+
+    /// The kinds of `blocks`, by name, nested ones in brackets.
+    fn kinds(blocks: &[Block]) -> Vec<String> {
+        blocks
+            .iter()
+            .map(|b| match &b.kind {
+                BlockKind::Paragraph(t) => t.string.clone(),
+                BlockKind::Quote(inner) => format!("quote{:?}", kinds(inner)),
+                BlockKind::List { items, .. } => format!(
+                    "list{:?}",
+                    items.iter().map(|i| kinds(&i.blocks)).collect::<Vec<_>>()
+                ),
+                BlockKind::Table { .. } => "table".to_string(),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn quotes_lists_and_tables_with_nothing_drawn_are_left_out() {
+        let x = read(
+            "<p>a</p>\
+             <blockquote> </blockquote>\
+             <ul>\n</ul><ol><li></li><li> </li></ol>\
+             <table></table><table><tr><td> </td><td></td></tr></table>\
+             <blockquote><ul><li><blockquote></blockquote></li></ul></blockquote>\
+             <ul><li>b</li><li></li><blockquote></blockquote></ul>\
+             <blockquote><p>c</p><ul></ul></blockquote>\
+             <table><tr><td></td><td>d</td></tr></table>",
+        );
+        assert_eq!(
+            kinds(&x.tree.blocks),
+            ["a", r#"list[["b"], []]"#, r#"quote["c"]"#, "table",]
+        );
+    }
+
+    #[test]
+    fn a_table_or_list_holding_only_an_image_is_kept() {
+        // The image is an object character, not nothing.
+        let x = read(
+            "<table><tr><td><img src=\"i.png\"/></td></tr></table>\
+             <ul><li><img src=\"i.png\"/></li></ul>",
+        );
+        assert_eq!(kinds(&x.tree.blocks), ["table", "list[[\"\u{fffc}\"]]"]);
+    }
+
+    #[test]
+    fn an_id_on_a_block_left_out_is_still_a_place() {
+        let x = read(
+            "<p>a</p><blockquote id=\"q\"></blockquote><ul id=\"u\"><li id=\"i\"></li></ul>\
+             <table id=\"t\"><tr id=\"r\"><td id=\"c\"></td></tr></table><p>b</p>",
+        );
+        assert_eq!(x.tree.blocks.len(), 2);
+        let ids: Vec<_> = x.ids.iter().map(|(i, p)| (i.as_str(), *p)).collect();
+        assert_eq!(
+            ids,
+            [("q", 1), ("u", 1), ("i", 1), ("t", 1), ("r", 1), ("c", 1)]
         );
     }
 
@@ -1839,11 +1924,12 @@ mod tests {
     }
 
     #[test]
-    fn a_list_of_only_loose_content_is_that_content_and_an_empty_list() {
+    fn a_list_of_only_loose_content_is_that_content_alone() {
+        // The list left with no items draws nothing, so it is left out.
         let x = read("<ol><p>x</p></ol>");
         let b = &x.tree.blocks;
+        assert_eq!(b.len(), 1);
         assert_eq!(text(&b[0]).string, "x");
-        assert!(matches!(&b[1].kind, BlockKind::List { items, .. } if items.is_empty()));
     }
 
     #[test]
