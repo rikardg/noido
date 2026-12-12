@@ -14253,6 +14253,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_taller_window_doesnt_count_as_browsing() {
+        let mut h = sidebar_on(Arc::new(BlankEngine30));
+        h.press(egui::Key::End, Modifiers::NONE);
+        h.frames(10, vec![]);
+        assert!(drawn_pages(&h).contains(&29), "{:?}", drawn_pages(&h));
+        assert_eq!(h.app.browse, None);
+        // The sidebar's offset is clamped to its new, smaller range.
+        h.size += vec2(0.0, 300.0);
+        h.frames(5, vec![]);
+        assert_eq!(h.app.browse, None);
+    }
+
+    #[test]
+    fn a_reload_to_fewer_pages_doesnt_count_as_browsing() {
+        let mut h = sidebar_on(Arc::new(BlankEngine30));
+        wheel_sidebar(&mut h, -100_000.0);
+        assert!(drawn_pages(&h).contains(&29), "{:?}", drawn_pages(&h));
+        assert_eq!(h.app.current_page(), Some(0));
+        // The sidebar's offset is clamped to the shorter column.
+        h.reload(Arc::new(SizedEngine::letter(10)), recompiled_key());
+        h.frames(5, vec![]);
+        assert_eq!(h.app.current_page(), Some(0));
+        assert_eq!(h.app.browse, None);
+    }
+
+    #[test]
     fn browsing_sidebar_moves_thumbnailer_focus() {
         let engine = Arc::new(SizedEngine::letter(200));
         let mut h = Harness::build_with(engine.clone(), |app| {
