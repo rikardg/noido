@@ -740,24 +740,12 @@ impl NoidoApp {
     /// Searches the field's text once it has rested, and takes in hits.
     fn update_search(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
-        let was_empty = self.search_state.text().is_empty();
-        if let Some(left) = self.search_state.edited(&self.search, now) {
+        if let Some(left) = self.search_edited(now) {
             if left <= 0.0 {
-                let from = self.current_page().unwrap_or(0);
-                self.search_state.start(from, search::First::Jump);
-                if self.search_state.searched().is_some() {
-                    self.sidebar.search_started();
-                } else {
-                    self.sidebar.search_cleared();
-                }
+                self.search_typed();
             } else {
                 ctx.request_repaint_after(Duration::from_secs_f64(left));
             }
-        }
-        // The first letter typed opens the sidebar; later ones leave it be.
-        if was_empty && !self.search.is_empty() && !self.sidebar.open {
-            self.sidebar.open = true;
-            self.sidebar_opened_by_search = true;
         }
         if self.search_state.receive() == Some(search::Arrived::Jump)
             && let Some(current) = self.search_state.hits.current()
@@ -830,8 +818,44 @@ impl NoidoApp {
         }
     }
 
-    /// Goes to the next hit (`forward`) or the previous one.
-    fn step_hit(&mut self, forward: bool) {
+    /// Takes in the field's text at time `now`, as
+    /// [`search::Search::edited`] does, and returns the seconds until it
+    /// is due to be searched. The first letter typed opens the sidebar;
+    /// later ones leave it be. Deciding that here, where the text is
+    /// taken in, keeps it right whichever comes first in a frame: a step
+    /// or [`Self::update_search`].
+    fn search_edited(&mut self, now: f64) -> Option<f64> {
+        let was_empty = self.search_state.text().is_empty();
+        let left = self.search_state.edited(&self.search, now);
+        if was_empty && !self.search.is_empty() && !self.sidebar.open {
+            self.sidebar.open = true;
+            self.sidebar_opened_by_search = true;
+        }
+        left
+    }
+
+    /// Searches the field's text from the current page, jumping to the
+    /// first hit, or clears the search if the field is empty.
+    fn search_typed(&mut self) {
+        let from = self.current_page().unwrap_or(0);
+        self.search_state.start(from, search::First::Jump);
+        if self.search_state.searched().is_some() {
+            self.sidebar.search_started();
+        } else {
+            self.sidebar.search_cleared();
+        }
+    }
+
+    /// Goes to the next hit (`forward`) or the previous one. Text typed
+    /// but not yet searched, `now` being within the typing delay, is
+    /// searched at once instead: the step goes to its first hit, where
+    /// the search would have jumped, not through the old query's hits.
+    fn step_hit(&mut self, forward: bool, now: f64) {
+        // Also takes in the field's text, which `search_typed` searches.
+        if self.search_edited(now).is_some() {
+            self.search_typed();
+            return;
+        }
         if let Some(index) = self.hit_target(forward) {
             self.go_to_hit(index);
         }
@@ -1788,7 +1812,7 @@ impl NoidoApp {
             .inner;
         self.bar = output.rects;
         if let Some(forward) = output.step {
-            self.step_hit(forward);
+            self.step_hit(forward, ui.ctx().input(|i| i.time));
         }
         if output.cancelled {
             if self.search.is_empty() {
@@ -1884,8 +1908,8 @@ impl NoidoApp {
             }
             Action::Copy => self.copy_selection(ctx),
             // Not view moves: going to a hit isn't the reader moving away.
-            Action::NextHit => self.step_hit(true),
-            Action::PreviousHit => self.step_hit(false),
+            Action::NextHit => self.step_hit(true, ctx.input(|i| i.time)),
+            Action::PreviousHit => self.step_hit(false, ctx.input(|i| i.time)),
             Action::Back => self.go_back(),
             Action::Forward => self.go_forward(),
             Action::CopyLink => self.copy_link(ctx, false),
@@ -8074,6 +8098,28 @@ pub(crate) mod tests {
         assert!(!h.app.sidebar.open);
     }
 
+    /// Text and Enter in one frame, as a paste or an IME commit followed
+    /// by Enter can come: the first text still opens the sidebar.
+    #[test]
+    fn text_and_enter_in_one_frame_open_sidebar() {
+        let mut h = Harness::new();
+        focus_search(&mut h);
+        let enter = |pressed| Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        h.frames(
+            1,
+            vec![Event::Text("pond".into()), enter(true), enter(false)],
+        );
+        h.frames(2, vec![]);
+        assert_eq!(h.app.search, "pond");
+        assert!(h.app.sidebar.open);
+    }
+
     #[test]
     fn esc_keeps_sidebar_opened_by_toggle() {
         let mut h = Harness::new();
@@ -14084,6 +14130,71 @@ pub(crate) mod tests {
         assert_eq!(current(&h), Some(1));
         h.press(egui::Key::F3, Modifiers::SHIFT);
         assert_eq!(current(&h), Some(0));
+    }
+
+    /// A step during the typing delay searches the new text at once and
+    /// goes to its first hit, not to the old query's next one.
+    fn step_while_typing_searches_new_text(key: egui::Key, modifiers: Modifiers) {
+        let mut h = searching(&TextEngine::cats());
+        search_for(&mut h, "cat");
+        assert_eq!(h.app.view.centre_page(), Some(2));
+        // "cat sat" is only on page 2; the old query's next hit, and its
+        // previous one wrapping round, are on 7.
+        h.typed(" sat");
+        h.press(key, modifiers);
+        assert_eq!(h.app.view.centre_page(), Some(2), "went to an old hit");
+        assert_eq!(h.app.search_state.searched(), Some("cat sat"));
+        h.until(|h| h.app.search_state.finished());
+        h.frames(3, vec![]);
+        assert_eq!(h.app.search_state.hits.len(), 1);
+        assert_eq!(current(&h), Some(0));
+        assert_eq!(h.app.view.centre_page(), Some(2));
+    }
+
+    #[test]
+    fn enter_while_typing_searches_new_text() {
+        step_while_typing_searches_new_text(egui::Key::Enter, Modifiers::NONE);
+    }
+
+    #[test]
+    fn f3_while_typing_searches_new_text() {
+        step_while_typing_searches_new_text(egui::Key::F3, Modifiers::NONE);
+    }
+
+    /// Back, too, goes to the new text's first hit from the current page,
+    /// as the delay would have, not to the old query's previous hit.
+    #[test]
+    fn shift_enter_while_typing_searches_new_text() {
+        step_while_typing_searches_new_text(egui::Key::Enter, Modifiers::SHIFT);
+    }
+
+    /// A step on a field emptied in the same frame clears the search
+    /// rather than stepping through the old hits.
+    #[test]
+    fn step_on_emptied_field_clears_search() {
+        let mut h = searching(&TextEngine::cats());
+        search_for(&mut h, "cat");
+        assert_eq!(h.app.view.centre_page(), Some(2));
+        let key = |key, pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let mut events = Vec::new();
+        for _ in 0.."cat".len() {
+            events.extend([
+                key(egui::Key::Backspace, true),
+                key(egui::Key::Backspace, false),
+            ]);
+        }
+        events.extend([key(egui::Key::Enter, true), key(egui::Key::Enter, false)]);
+        h.frames(1, events);
+        assert_eq!(h.app.search, "");
+        assert_eq!(h.app.view.centre_page(), Some(2), "went to an old hit");
+        assert_eq!(h.app.search_state.searched(), None);
+        assert!(h.app.search_state.hits.is_empty());
     }
 
     #[test]
