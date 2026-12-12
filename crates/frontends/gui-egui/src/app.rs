@@ -3662,8 +3662,17 @@ impl NoidoApp {
         frame.show(ui, |ui| {
             // egui fades the edges of scroll areas; on pages it reads as a shadow.
             ui.spacing_mut().scroll.fade.strength = 0.0;
-            // Left drag pans the document, unless it selects.
-            let panning = self.select.drag.is_none_or(|d| d.kind == DragKind::Pan);
+            // A drag by the primary button pans the document, unless it
+            // selects. egui's drag-to-scroll takes any button, so it is
+            // off while another is down and as it is let go (it would
+            // fling then).
+            let other_button = ui.input(|i| {
+                use egui::PointerButton::{Extra1, Extra2, Middle, Secondary};
+                [Secondary, Middle, Extra1, Extra2]
+                    .into_iter()
+                    .any(|b| i.pointer.button_down(b) || i.pointer.button_released(b))
+            });
+            let panning = !other_button && self.select.drag.is_none_or(|d| d.kind == DragKind::Pan);
             let source = ScrollSource {
                 drag: if panning {
                     DragScroll::Always
@@ -5869,6 +5878,26 @@ pub(crate) mod tests {
         let after = h.app.view.offset();
         h.frames(5, vec![]);
         assert_eq!(h.app.view.offset(), after, "glided on");
+    }
+
+    #[test]
+    fn only_the_primary_button_pans() {
+        let mut h = Harness::new();
+        h.frames(2, vec![]);
+        let at = h.app.last_scroll.unwrap().inner.center();
+        for button in [
+            egui::PointerButton::Secondary,
+            egui::PointerButton::Middle,
+            egui::PointerButton::Extra1,
+            egui::PointerButton::Extra2,
+        ] {
+            let before = h.app.view.offset();
+            h.drag_with(button, at, vec2(0.0, -120.0));
+            h.frames(5, vec![]);
+            assert_eq!(h.app.view.offset(), before, "{button:?} panned");
+        }
+        h.drag(at, vec2(0.0, -120.0));
+        assert!(h.app.view.offset().1 > 0.0, "the primary button didn't pan");
     }
 
     #[test]
@@ -9078,6 +9107,20 @@ pub(crate) mod tests {
         let mut h = Harness::new();
         h.drag(empty_bar_point(&h), vec2(30.0, 10.0));
         assert!(h.started_move());
+    }
+
+    #[test]
+    fn only_the_primary_button_moves_the_window() {
+        let mut h = Harness::new();
+        for button in [
+            egui::PointerButton::Secondary,
+            egui::PointerButton::Middle,
+            egui::PointerButton::Extra1,
+            egui::PointerButton::Extra2,
+        ] {
+            h.drag_with(button, empty_bar_point(&h), vec2(30.0, 10.0));
+            assert!(!h.started_move(), "{button:?} moved the window");
+        }
     }
 
     #[test]
