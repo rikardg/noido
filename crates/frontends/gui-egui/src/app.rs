@@ -5992,6 +5992,61 @@ pub(crate) mod tests {
         assert_eq!(h.app.view.offset(), (0.0, 0.0));
     }
 
+    /// Tabs to the title bar's sidebar toggle.
+    fn tab_to_the_sidebar_toggle(h: &mut Harness) {
+        let toggle = h.app.bar.sidebar;
+        for _ in 0..20 {
+            h.press(egui::Key::Tab, Modifiers::NONE);
+            let focused = h.ctx.memory(|m| m.focused());
+            if focused
+                .and_then(|id| h.ctx.read_response(id))
+                .map(|r| r.rect)
+                == Some(toggle)
+            {
+                h.frames(1, vec![]);
+                return;
+            }
+        }
+        panic!("Tab never reached the sidebar toggle");
+    }
+
+    /// A click leaves an icon button without the keys, even one that had
+    /// them from Tab: egui lets go of focus only for a click elsewhere,
+    /// and Space or Enter would press the button again. Neither is one
+    /// of the app's keys, so nothing else should happen.
+    #[test]
+    fn a_clicked_icon_button_does_not_take_space_or_enter() {
+        for key in [egui::Key::Space, egui::Key::Enter] {
+            for tab_first in [false, true] {
+                let mut h = Harness::new();
+                if tab_first {
+                    tab_to_the_sidebar_toggle(&mut h);
+                }
+                h.click(h.app.bar.sidebar.center());
+                h.frames(2, vec![]);
+                assert!(h.app.sidebar.open, "the click did not open the sidebar");
+                h.press(key, Modifiers::NONE);
+                h.frames(2, vec![]);
+                assert!(
+                    h.app.sidebar.open,
+                    "{key:?} pressed the button again (tab first: {tab_first})"
+                );
+            }
+        }
+    }
+
+    /// A button reached with Tab still presses with Space or Enter.
+    #[test]
+    fn an_icon_button_reached_with_tab_presses_with_space_or_enter() {
+        for key in [egui::Key::Space, egui::Key::Enter] {
+            let mut h = Harness::new();
+            tab_to_the_sidebar_toggle(&mut h);
+            h.press(key, Modifiers::NONE);
+            h.frames(2, vec![]);
+            assert!(h.app.sidebar.open, "{key:?} did not press the button");
+        }
+    }
+
     #[test]
     fn alt_arrows_go_back_and_forward_while_a_widget_has_focus() {
         // egui moves focus with plain arrows only: Alt+arrows are Back and
