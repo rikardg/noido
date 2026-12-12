@@ -865,7 +865,8 @@ impl View {
     }
 
     /// Scrolls a screenful, keeping the old edge facing the new view if
-    /// anything moved.
+    /// anything moved and the edge is not in the margin above or below
+    /// the pages.
     fn scroll_screen(&mut self, action: Action) {
         let (x, top) = self.offset;
         let y = scroll_target(action, top, self.viewport.1, self.layout.content_height());
@@ -876,7 +877,15 @@ impl View {
             } else {
                 top
             };
-            self.screen_edge = self.layout.doc_point(0.0, edge);
+            let in_margin = self
+                .layout
+                .pages_span()
+                .is_none_or(|(top, bottom)| edge < top || edge > bottom);
+            self.screen_edge = if in_margin {
+                None
+            } else {
+                self.layout.doc_point(0.0, edge)
+            };
         }
     }
 
@@ -1760,6 +1769,77 @@ mod tests {
             y: 772.0,
         };
         assert_eq!(view.take_screen_edge(), Some(top));
+    }
+
+    /// Paging up from inside the margin above page 0 moves the view, but
+    /// the old edge is above the first page: there is no line to draw.
+    #[test]
+    fn no_edge_above_the_first_page() {
+        let mut view = letter_view();
+        view.scrolled_to(0.0, 5.0);
+        view.apply(Action::ScrollScreenUp);
+        assert_eq!(view.offset(), (0.0, 0.0));
+        assert_eq!(view.take_screen_edge(), None);
+    }
+
+    /// In a spread, a short left page sits centred beside a tall right one;
+    /// an edge above the short page is still on the tall one and is kept.
+    #[test]
+    fn edge_beside_a_short_page_in_a_spread() {
+        let mut sizes = vec![size(612.0, 792.0); 10];
+        sizes[2] = size(612.0, 396.0);
+        let mut view = View::new(sizes);
+        view.set_viewport_size(636.0, 800.0);
+        view.apply(Action::ToggleDual);
+        assert_eq!(view.layout().spread_pages(1), 2..4);
+        let short = view.layout().page_rect(2).unwrap();
+        let tall = view.layout().page_rect(3).unwrap();
+        assert!(tall.y < short.y, "page 3 is the tall one");
+        let top = tall.y + 1.0;
+        view.scrolled_to(0.0, top);
+        assert_eq!(view.offset().1, top);
+        view.apply(Action::ScrollScreenUp);
+        assert_eq!(
+            view.take_screen_edge()
+                .and_then(|p| view.layout().content_point(p)),
+            Some((0.0, top))
+        );
+    }
+
+    /// Paging down to the end from within a margin's height of it moves
+    /// the view, but the old edge is below the last page.
+    #[test]
+    fn no_edge_below_the_last_page() {
+        let mut view = letter_view();
+        let end = view.layout().content_height() - 800.0;
+        view.scrolled_to(0.0, end - 6.0);
+        view.apply(Action::ScrollScreenDown);
+        assert_eq!(view.offset(), (0.0, end));
+        assert_eq!(view.take_screen_edge(), None);
+    }
+
+    /// The same in the first row, where the short page's top is below the
+    /// first row's: the edge is on the tall page and is kept.
+    #[test]
+    fn edge_beside_a_short_first_page_in_a_spread() {
+        let mut sizes = vec![size(612.0, 792.0); 10];
+        sizes[0] = size(612.0, 396.0);
+        let mut view = View::new(sizes);
+        view.set_viewport_size(636.0, 800.0);
+        view.apply(Action::ToggleDual);
+        assert_eq!(view.layout().spread_pages(0), 0..2);
+        let short = view.layout().page_rect(0).unwrap();
+        let tall = view.layout().page_rect(1).unwrap();
+        assert!(tall.y + 1.0 < short.y, "page 1 is the tall one");
+        let top = tall.y + 1.0;
+        view.scrolled_to(0.0, top);
+        view.apply(Action::ScrollScreenUp);
+        assert_eq!(view.offset().1, 0.0);
+        assert_eq!(
+            view.take_screen_edge()
+                .and_then(|p| view.layout().content_point(p)),
+            Some((0.0, top))
+        );
     }
 
     #[test]
