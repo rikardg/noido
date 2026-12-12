@@ -210,6 +210,8 @@ pub struct SidebarView {
     thumb: Eased,
     /// The column's width last frame.
     width: f32,
+    /// The column's visible height and its content's height last frame.
+    heights: (f32, f32),
     /// The thumbnails' scroll area's id, once shown.
     scroll_id: Option<egui::Id>,
     /// Whether the thumbnails were shown last frame: not while the sidebar
@@ -286,6 +288,7 @@ impl SidebarView {
             offset: 0.0,
             thumb: Eased::default(),
             width: 0.0,
+            heights: (0.0, 0.0),
             scroll_id: None,
             shown: false,
             highlighted: 0..0,
@@ -889,7 +892,14 @@ impl SidebarView {
         });
         self.scroll_id = Some(shown.id);
         let offset = shown.state.clamped_offset().y;
-        let scrolled = target.is_none() && !resized && (offset - self.offset).abs() > 0.5;
+        // A taller window or fewer pages re-clamp the offset: that is no
+        // scrolling by the reader.
+        let heights = (height, column.content_height());
+        let reclamped =
+            (heights.0 - self.heights.0).abs() > 0.5 || (heights.1 - self.heights.1).abs() > 0.5;
+        self.heights = heights;
+        let scrolled =
+            target.is_none() && !resized && !reclamped && (offset - self.offset).abs() > 0.5;
         self.offset = offset;
         let mut output = shown.inner;
         if scrolled {
