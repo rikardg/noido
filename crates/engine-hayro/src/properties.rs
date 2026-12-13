@@ -156,8 +156,8 @@ fn xmp_value(doc: &roxmltree::Document<'_>, ns: &str, name: &str) -> Option<Stri
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-/// An XMP date: `YYYY[-MM[-DD[Thh:mm[:ss[.s+]][Z|±hh:mm]]]]`. A zero
-/// offset is left unsaid, as in [`info_date`].
+/// An XMP date: `YYYY[-MM[-DD[Thh:mm[:ss[.s+]][Z|±hh:mm|±hhmm|±hh]]]]`.
+/// A zero offset is left unsaid, as in [`info_date`].
 fn xmp_date(text: &str) -> Option<Date> {
     let num = |s: &str| s.parse::<u16>().ok();
     let (date, time) = text.split_once('T').unwrap_or((text, ""));
@@ -169,7 +169,13 @@ fn xmp_date(text: &str) -> Option<Date> {
         (clock, Some(0))
     } else if let Some(i) = time.rfind(['+', '-']) {
         let sign = if time[i..].starts_with('-') { -1 } else { 1 };
-        let (h, m) = time[i + 1..].split_once(':')?;
+        let offset = &time[i + 1..];
+        let (h, m) = match offset.split_once(':') {
+            Some(hm) => hm,
+            None if offset.len() == 4 && offset.is_ascii() => offset.split_at(2),
+            None if offset.len() == 2 => (offset, "0"),
+            None => return None,
+        };
         let (h, m) = (num(h)?, num(m)?);
         if h >= 24 || m >= 60 {
             return None;
@@ -292,6 +298,28 @@ mod tests {
         assert_eq!(offset("2024-03-05T10:00+9999:00"), None);
         assert_eq!(offset("2024-03-05T10:00+25:00"), None);
         assert_eq!(offset("2024-03-05T10:00+05:61"), None);
+    }
+
+    #[test]
+    fn xmp_date_takes_an_offset_without_a_colon() {
+        let offset = |text: &str| xmp_date(text).map(|d| d.utc_offset);
+        assert_eq!(offset("2024-03-05T10:00+0100"), Some(Some(60)));
+        assert_eq!(offset("2024-03-05T10:00:30-0430"), Some(Some(-270)));
+        assert_eq!(offset("2024-03-05T10:00+0000"), Some(None));
+        assert_eq!(offset("2024-03-05T10:00+2400"), None);
+        assert_eq!(offset("2024-03-05T10:00+01000"), None);
+        assert_eq!(offset("2024-03-05T10:00+010"), None);
+    }
+
+    #[test]
+    fn xmp_date_takes_an_offset_of_hours_alone() {
+        let offset = |text: &str| xmp_date(text).map(|d| d.utc_offset);
+        assert_eq!(offset("2024-03-05T10:00+01"), Some(Some(60)));
+        assert_eq!(offset("2024-03-05T10:00-05"), Some(Some(-300)));
+        assert_eq!(offset("2024-03-05T10:00+00"), Some(None));
+        assert_eq!(offset("2024-03-05T10:00-00"), Some(None));
+        assert_eq!(offset("2024-03-05T10:00+24"), None);
+        assert_eq!(offset("2024-03-05T10:00+1"), None);
     }
 
     #[test]
