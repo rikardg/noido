@@ -936,6 +936,20 @@ mod tests {
     }
 
     #[test]
+    fn a_highlight_on_a_broken_words_second_fragment_holds_in_place() {
+        let pages = [text(&["the magis-", "trates ruled"]), text(&["other"])];
+        let start = pages[0].text().find("trates").unwrap();
+        let h = made(&pages, (0, start), (0, start + 6));
+        let window = Joined::new(0, &refs(&pages));
+        assert!(matches!(check(&h, &window, false), Check::Keep(_)));
+        WALKED.with(|c| c.set(0));
+        let out = anchor(std::slice::from_ref(&h), &refs(&pages), false, true);
+        assert_eq!(out.items, [h]);
+        assert!(!out.relocated);
+        assert_eq!(WALKED.with(|c| c.get()), 0, "it searched");
+    }
+
+    #[test]
     fn short_quote_many_times() {
         let line = "a a a a a a a a a a";
         let mut pages: Vec<PageText> = (0..300).map(|_| text(&[line; 5])).collect();
