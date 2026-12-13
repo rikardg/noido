@@ -543,11 +543,17 @@ impl Reader {
                 self.flush(run, out);
                 let skip = self.leading_captions(child, out);
                 let start = self.pos;
-                let kind = self.table(child, skip);
+                let mut late = Vec::new();
+                let kind = self.table(child, skip, &mut late);
                 out.push(Block {
                     kind,
                     span: start..self.pos,
                 });
+                // A caption out of place, after the rows: drawn after the
+                // table, its text counted there.
+                for caption in late {
+                    self.caption_block(caption, out);
+                }
             } else if name == "ul" || name == "ol" {
                 self.flush(run, out);
                 self.list(child, name == "ol", out);
@@ -570,7 +576,7 @@ impl Reader {
     fn block_name<'a>(&self, name: &'a str) -> Option<&'a str> {
         matches!(
             name,
-            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "blockquote" | "pre" | "table" | "hr"
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "blockquote" | "pre" | "hr"
         )
         .then_some(name)
     }
@@ -599,7 +605,6 @@ impl Reader {
                 self.container(node, &mut blocks);
                 Some(BlockKind::Quote(blocks))
             }
-            "table" => Some(self.table(node, 0)),
             // "hr": nothing in it, but its (empty) text, if any, counts.
             _ => {
                 self.count(node);
@@ -701,14 +706,7 @@ impl Reader {
     fn leading_captions(&mut self, table: Node, out: &mut Vec<Block>) -> usize {
         for (i, child) in table.children().enumerate() {
             if child.is_element() && child.tag_name().name() == "caption" {
-                self.note_id(child);
-                let start = self.pos;
-                if let Some(text) = self.leaf(child, Run::default()) {
-                    out.push(Block {
-                        kind: BlockKind::Caption(text),
-                        span: start..self.pos,
-                    });
-                }
+                self.caption_block(child, out);
             } else if child.is_element() {
                 return i;
             } else {
@@ -718,11 +716,29 @@ impl Reader {
         table.children().count()
     }
 
-    /// A table, its first `skip` children already read.
-    fn table(&mut self, node: Node, skip: usize) -> BlockKind {
+    /// A `caption` as a caption into `out`, its id noted.
+    fn caption_block(&mut self, caption: Node, out: &mut Vec<Block>) {
+        self.note_id(caption);
+        let start = self.pos;
+        if let Some(text) = self.leaf(caption, Run::default()) {
+            out.push(Block {
+                kind: BlockKind::Caption(text),
+                span: start..self.pos,
+            });
+        }
+    }
+
+    /// A table, its first `skip` children already read; the `caption`s
+    /// met among its rows go, unread, into `late`.
+    fn table<'a, 'i>(
+        &mut self,
+        node: Node<'a, 'i>,
+        skip: usize,
+        late: &mut Vec<Node<'a, 'i>>,
+    ) -> BlockKind {
         // Each row, and whether it has a `th`.
         let mut rows: Vec<(Vec<Cell>, bool)> = Vec::new();
-        self.rows(node, &mut rows, skip);
+        self.rows(node, &mut rows, skip, late);
         let mut rows = rows.into_iter();
         let mut head = Vec::new();
         let mut body = Vec::new();
@@ -741,18 +757,34 @@ impl Reader {
         }
     }
 
-    fn rows(&mut self, node: Node, rows: &mut Vec<(Vec<Cell>, bool)>, skip: usize) {
+    fn rows<'a, 'i>(
+        &mut self,
+        node: Node<'a, 'i>,
+        rows: &mut Vec<(Vec<Cell>, bool)>,
+        skip: usize,
+        late: &mut Vec<Node<'a, 'i>>,
+    ) {
         if !self.descend(node) {
             return;
         }
-        self.rows_of(node, rows, skip);
+        self.rows_of(node, rows, skip, late);
         self.depth -= 1;
     }
 
-    fn rows_of(&mut self, node: Node, rows: &mut Vec<(Vec<Cell>, bool)>, skip: usize) {
+    fn rows_of<'a, 'i>(
+        &mut self,
+        node: Node<'a, 'i>,
+        rows: &mut Vec<(Vec<Cell>, bool)>,
+        skip: usize,
+        late: &mut Vec<Node<'a, 'i>>,
+    ) {
         for child in node.children().skip(skip) {
             if !child.is_element() {
                 self.count_child(child);
+                continue;
+            }
+            if child.tag_name().name() == "caption" {
+                late.push(child);
                 continue;
             }
             self.note_id(child);
@@ -778,7 +810,7 @@ impl Reader {
                     }
                     rows.push((cells, has_th));
                 }
-                "thead" | "tbody" | "tfoot" => self.rows(child, rows, 0),
+                "thead" | "tbody" | "tfoot" => self.rows(child, rows, 0, late),
                 _ => self.count_child(child),
             }
         }
@@ -1683,6 +1715,54 @@ mod tests {
         let ids: Vec<_> = x.ids.iter().map(|(i, p)| (i.as_str(), *p)).collect();
         assert_eq!(ids, [("c", 1)]);
         assert_eq!(x.chars, 16);
+    }
+
+    #[test]
+    fn a_caption_after_a_tables_rows_is_a_caption_after_it() {
+        let x = read(
+            "<table><tr><td>a</td></tr><caption id=\"c\">late</caption>\
+             <tr><td>b</td></tr></table>",
+        );
+        let b = &x.tree.blocks;
+        let BlockKind::Table { rows, .. } = &b[0].kind else {
+            panic!("{:?}", b[0].kind)
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(b[0].span, 0..2);
+        assert!(
+            matches!(b[1].kind, BlockKind::Caption(_)),
+            "{:?}",
+            b.get(1).map(|b| &b.kind)
+        );
+        assert_eq!(text(&b[1]).string, "late");
+        assert_eq!(b[1].span, 2..6);
+        let ids: Vec<_> = x.ids.iter().map(|(i, p)| (i.as_str(), *p)).collect();
+        assert_eq!(ids, [("c", 2)]);
+        assert_eq!(x.chars, 6);
+    }
+
+    #[test]
+    fn late_captions_in_a_row_group_and_after_it_follow_the_table_in_order() {
+        let x = read(
+            "<table><tbody><tr><td>a</td></tr><caption>x</caption></tbody>\
+             <caption>y</caption></table>",
+        );
+        let b = &x.tree.blocks;
+        assert!(
+            matches!(b[0].kind, BlockKind::Table { .. }),
+            "{:?}",
+            b[0].kind
+        );
+        assert_eq!(b[0].span, 0..1);
+        let captions: Vec<_> = b[1..]
+            .iter()
+            .map(|b| match &b.kind {
+                BlockKind::Caption(t) => (t.string.as_str(), b.span.clone()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(captions, [("x", 1..2), ("y", 2..3)]);
+        assert_eq!(x.chars, 3);
     }
 
     #[test]
