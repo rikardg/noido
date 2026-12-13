@@ -807,13 +807,18 @@ impl Metrics {
     }
 }
 
-/// The adjustment ratio at which a line's spaces fill `extra` more than
-/// at `ratio`: the width its hung edges gained. `None` when it has no
-/// space that could. Only spaces that are set count, not the slack an
-/// overlong word is judged by.
-fn refill(line: &[Item], ratio: f32, extra: f32) -> Option<f32> {
-    let (mut width, mut stretch, mut shrink) = (0.0, 0.0, 0.0);
-    for item in line {
+/// The adjustment ratios, for prose spaces and for `fixed` ones (in
+/// inline code), at which a line's spaces fill `extra` more than at
+/// `ratio`: the width its hung edges gained. The prose spaces stretch or
+/// shrink first, up to their full stretch or shrink; the code spaces take
+/// what is left, and beyond that all spaces alike, so that a prose space
+/// never gets more than when code spaces were as any other. A line with
+/// only code spaces to stretch is `None`, as is one with no space that
+/// could. Only spaces that are set count, not the slack an overlong word
+/// is judged by.
+fn refill(line: &[Item], fixed: &[bool], ratio: f32, extra: f32) -> Option<(f32, f32)> {
+    let (mut width, mut stretch, mut shrink) = (0.0, [0.0; 2], [0.0; 2]);
+    for (item, &fixed) in line.iter().zip(fixed) {
         if let Item::Glue {
             width: w,
             stretch: st,
@@ -822,16 +827,40 @@ fn refill(line: &[Item], ratio: f32, extra: f32) -> Option<f32> {
         } = *item
         {
             width += w;
-            stretch += st;
-            shrink += sh;
+            stretch[usize::from(fixed)] += st;
+            shrink[usize::from(fixed)] += sh;
         }
     }
-    let filled = width + ratio * if ratio >= 0.0 { stretch } else { shrink };
+    let [prose_stretch, code_stretch] = stretch;
+    let [prose_shrink, code_shrink] = shrink;
+    let filled = width
+        + ratio
+            * if ratio >= 0.0 {
+                prose_stretch + code_stretch
+            } else {
+                prose_shrink + code_shrink
+            };
     let gap = filled + extra - width;
     if gap >= 0.0 {
-        (stretch > 0.0).then(|| gap / stretch)
+        (prose_stretch > 0.0).then(|| share(gap, prose_stretch, code_stretch))
     } else {
-        (shrink > 0.0).then(|| gap / shrink)
+        (prose_shrink + code_shrink > 0.0)
+            .then(|| share(-gap, prose_shrink, code_shrink))
+            .map(|(p, c)| (-p, -c))
+    }
+}
+
+/// How a gap is shared by prose spaces that can take `prose` of it at
+/// ratio 1 and code spaces that can take `code`: the prose ones first,
+/// up to ratio 1, the code ones next, then all alike.
+fn share(gap: f32, prose: f32, code: f32) -> (f32, f32) {
+    if gap <= prose {
+        (gap / prose, 0.0)
+    } else if gap <= prose + code {
+        (1.0, (gap - prose) / code)
+    } else {
+        let r = gap / (prose + code);
+        (r, r)
     }
 }
 
@@ -936,19 +965,23 @@ impl Ctx<'_> {
         }
     }
 
-    /// Where a hyphen may go: inside words by hypher's patterns, except
-    /// in code; none in a heading.
-    fn soft_points(&self) -> HashSet<usize> {
-        let mut points = HashSet::new();
-        let text = &self.shape.text;
-        let code: Vec<Range<usize>> = self
-            .para
+    /// The inline code spans, as ranges of the shaped string.
+    fn code_ranges(&self) -> Vec<Range<usize>> {
+        self.para
             .text
             .styles
             .iter()
             .filter(|s| s.style == Style::Code)
             .map(|s| self.shape.pos(s.drawn.start)..self.shape.pos(s.drawn.end))
-            .collect();
+            .collect()
+    }
+
+    /// Where a hyphen may go: inside words by hypher's patterns, except
+    /// in code; none in a heading.
+    fn soft_points(&self) -> HashSet<usize> {
+        let mut points = HashSet::new();
+        let text = &self.shape.text;
+        let code = self.code_ranges();
         let mut word_start = None;
         for (i, ch) in text
             .char_indices()
@@ -1215,6 +1248,21 @@ impl Ctx<'_> {
         );
 
         let breaks = kp::breaks(&items, self.width, &kp::Params::default());
+        // The spaces in inline code: the breaker counts them as any
+        // space, but they are set at their own width.
+        let code = self.code_ranges();
+        let fixed: Vec<bool> = items
+            .iter()
+            .map(|item| match *item {
+                Item::Glue {
+                    cluster: Some(n), ..
+                } => {
+                    let r = &atoms[n].range;
+                    code.iter().any(|c| c.start <= r.start && r.end <= c.end)
+                }
+                _ => false,
+            })
+            .collect();
         let mut from = 0;
         for (k, &(to, ratio)) in breaks.iter().enumerate() {
             let last = k + 1 == breaks.len();
@@ -1230,19 +1278,26 @@ impl Ctx<'_> {
             // The edge glyphs hang into the margins; a justified line
             // gains what they hang by, and its spaces fill it again.
             let mut start_hang = self.start_hang(atoms, line, lines.is_empty());
-            let ratio = if last || ragged {
-                ratio
+            let line_fixed = &fixed[start..to];
+            // The ratio for the line's prose spaces and for its code ones.
+            let (ratio, code_ratio) = if last || ragged {
+                (ratio, ratio)
             } else {
                 let end_hang = self.end_hang(atoms, line, ends.get(to).copied().flatten());
-                refill(line, ratio, start_hang + end_hang).unwrap_or_else(|| {
-                    // Nothing to stretch: the line stays where it is.
-                    start_hang = 0.0;
-                    ratio
+                refill(line, line_fixed, ratio, start_hang + end_hang).unwrap_or_else(|| {
+                    // Nothing to stretch: the line stays where it is, or
+                    // short of the measure when only code could have
+                    // stretched, its start still hung.
+                    if !line_fixed.contains(&true) {
+                        start_hang = 0.0;
+                    }
+                    refill(line, line_fixed, ratio, 0.0).unwrap_or((0.0, 0.0))
                 })
             };
             let mut glyphs = Vec::new();
             let mut x = -start_hang;
-            for item in line {
+            for (item, &fixed) in line.iter().zip(line_fixed) {
+                let ratio = if fixed { code_ratio } else { ratio };
                 match *item {
                     Item::Box { width, cluster } => {
                         if let Some(n) = cluster {
@@ -1429,6 +1484,14 @@ mod tests {
             .rposition(|g| !(g.text == " " && g.advance == 0.0))
             .map_or(0, |i| i + 1);
         line.glyphs[..end].iter().collect()
+    }
+
+    /// Where a line's ink ends, less what its last glyph hangs by: even
+    /// where it was not hung, so the bound is looser by up to one hang.
+    fn edge_of(line: &SetLine) -> f32 {
+        let ink = ink(line);
+        let last = ink[ink.len() - 1];
+        last.x + last.advance - end_hang(last)
     }
 
     /// How far a glyph at a line's start hangs into the margin: a raised
@@ -1805,6 +1868,172 @@ mod tests {
                 .flat_map(|l| &l.glyphs)
                 .any(|g| g.text == "\u{ad}")
         );
+    }
+
+    #[test]
+    fn spaces_in_inline_code_keep_their_width_when_justified() {
+        let code_size = 11.0 * CODE_SCALE;
+        let is_code_space = |g: &&SetGlyph| g.text == " " && (g.size - code_size).abs() < 1e-3;
+        let natural = set_md("`a b`")[0]
+            .glyphs
+            .iter()
+            .find(is_code_space)
+            .unwrap()
+            .advance;
+        let md = "Every line of this paragraph is justified, so `let x = a + b;` \
+                  and `if a { b } else { c }` sit among words whose spaces \
+                  stretch, while `for x in y { z }` keeps the spaces it has \
+                  in code, and the prose around it goes on for a while more.";
+        let lines = set_md(md);
+        let justified = &lines[..lines.len() - 1];
+        let code: Vec<_> = justified
+            .iter()
+            .flat_map(|l| &l.glyphs)
+            .filter(is_code_space)
+            .filter(|g| g.advance > 0.0)
+            .collect();
+        assert!(code.len() > 4, "{lines:#?}");
+        for g in code {
+            assert!(
+                (g.advance - natural).abs() < 1e-3,
+                "{} vs {natural}",
+                g.advance
+            );
+        }
+        // A code span may still break at its spaces.
+        let narrow = set_md_at("`aaaa bbbb cccc dddd eeee ffff`", 60.0);
+        assert!(narrow.len() > 1, "{narrow:#?}");
+        assert!(
+            narrow.iter().all(|l| edge_of(l) <= 60.0 + 0.01),
+            "{narrow:#?}"
+        );
+        assert!(
+            narrow
+                .iter()
+                .flat_map(|l| &l.glyphs)
+                .all(|g| g.text != "\u{ad}")
+        );
+    }
+
+    #[test]
+    fn a_paragraph_of_inline_code_stays_within_the_measure() {
+        let lines = set_md_at(
+            "`aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk`",
+            60.0,
+        );
+        assert!(lines.len() > 2, "{lines:#?}");
+        for line in &lines {
+            assert!(
+                edge_of(line) <= 60.0 + 0.01,
+                "{}: {}",
+                text_of(line),
+                edge_of(line)
+            );
+        }
+    }
+
+    #[test]
+    fn prose_with_inline_code_longer_than_a_line_stays_within_the_measure() {
+        let md = "Install it with `cargo install --path frontends/gui-egui --locked \
+                  --force --root some/where/else --features all of them` and then \
+                  run it on a document of your choice to see what it does.";
+        let lines = set_md_at(md, 150.0);
+        assert!(lines.len() > 2, "{lines:#?}");
+        for line in &lines {
+            assert!(
+                edge_of(line) <= 150.0 + 0.01,
+                "{}: {}",
+                text_of(line),
+                edge_of(line)
+            );
+        }
+    }
+
+    #[test]
+    fn refill_takes_prose_spaces_to_their_limit_before_code_ones() {
+        // A prose space, then two code spaces, each of 4: stretch 2,
+        // shrink 4/3 apiece.
+        let space = Item::Glue {
+            width: 4.0,
+            stretch: 2.0,
+            shrink: 4.0 / 3.0,
+            cluster: Some(0),
+        };
+        let line = [space, space, space];
+        let fixed = [false, true, true];
+        let near =
+            |(a, b): (f32, f32), (c, d): (f32, f32)| (a - c).abs() < 1e-4 && (b - d).abs() < 1e-4;
+        let r = |ratio| refill(&line, &fixed, ratio, 0.0).unwrap();
+        // The prose space alone fills a gap of 1.2.
+        assert!(near(r(0.2), (0.6, 0.0)), "{:?}", r(0.2));
+        // A gap of 3: the prose space stretches fully, the code ones
+        // take the rest.
+        assert!(near(r(0.5), (1.0, 0.25)), "{:?}", r(0.5));
+        // Beyond every space's full stretch, all stretch alike.
+        assert!(near(r(1.5), (1.5, 1.5)), "{:?}", r(1.5));
+        // Shrinking mirrors it: the prose space alone, then the code
+        // ones for the rest.
+        assert!(near(r(-0.2), (-0.6, 0.0)), "{:?}", r(-0.2));
+        assert!(near(r(-0.8), (-1.0, -0.7)), "{:?}", r(-0.8));
+    }
+
+    #[test]
+    fn a_prose_space_among_code_spaces_is_not_left_alone_to_fill_a_line() {
+        let code_size = 11.0 * CODE_SCALE;
+        let natural = |size: f32| {
+            let md = if size == 11.0 { "a b" } else { "`a b`" };
+            set_md(md)[0]
+                .glyphs
+                .iter()
+                .find(|g| g.text == " ")
+                .unwrap()
+                .advance
+        };
+        let (prose, code) = (natural(11.0), natural(code_size));
+        // How far a space stretched: 1 is its full stretch, half its width.
+        let ratio = |g: &SetGlyph, natural: f32| (g.advance / natural - 1.0) * 2.0;
+        let md = "Run `cargo install --path frontends/gui-egui --locked --force \
+                  --root some/where/else` then `noido --install --yes` and \
+                  `noido book.md` to read a book in the new window.";
+        for width in (250..=420).step_by(2) {
+            let lines = set_md_at(md, width as f32);
+            for line in &lines[..lines.len() - 1] {
+                let spaces = line
+                    .glyphs
+                    .iter()
+                    .filter(|g| g.text == " " && g.advance > 0.0);
+                let code_ratio = spaces
+                    .clone()
+                    .filter(|g| (g.size - code_size).abs() < 1e-3)
+                    .map(|g| ratio(g, code))
+                    .fold(0.0, f32::max);
+                // A prose space goes past its full stretch only as far
+                // as the code spaces beside it do.
+                for g in spaces.filter(|g| g.size == 11.0) {
+                    assert!(
+                        ratio(g, prose) <= code_ratio.max(1.0) + 0.02,
+                        "at {width}: {} ({code_ratio}) in {}",
+                        ratio(g, prose),
+                        text_of(line)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_of_inline_code_still_hangs_its_start() {
+        let lines = set_md_at("`aaaa (bbbb (cccc (dddd (eeee (ffff (gggg (hhhh`", 70.0);
+        let opening: Vec<_> = lines[1..]
+            .iter()
+            .map(|l| &l.glyphs[0])
+            .filter(|g| g.text.starts_with('('))
+            .collect();
+        assert!(!opening.is_empty(), "{lines:#?}");
+        for g in opening {
+            assert!(start_hang(g) > 0.0);
+            assert!((g.x + start_hang(g)).abs() < 0.05, "{g:?}");
+        }
     }
 
     #[test]
