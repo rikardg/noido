@@ -1243,6 +1243,41 @@ mod writer_tests {
     }
 
     #[test]
+    fn a_failed_write_racing_a_rekey_is_told_under_the_new_key() {
+        let dir = TempDir::new().unwrap();
+        // A file where the `docs` directory belongs.
+        fs::write(dir.path().join("docs"), "not a directory").unwrap();
+        let store = Store::at(dir.path());
+        let (mut slot, _) = store.load(key("a"));
+        store.hold();
+        let _ = store.save(&slot, &state(1));
+        store.rekey(&mut slot, key("b"));
+        store.release();
+        store.flush();
+        assert!(
+            store.take_failure(&slot),
+            "the failure stayed with the old key"
+        );
+        assert!(!store.take_failure(&slot));
+    }
+
+    #[test]
+    fn a_failure_told_before_a_rekey_follows_it() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("docs"), "not a directory").unwrap();
+        let store = Store::at(dir.path());
+        let (mut slot, _) = store.load(key("a"));
+        let _ = store.save(&slot, &state(1));
+        store.flush();
+        store.rekey(&mut slot, key("b"));
+        store.flush();
+        assert!(
+            store.take_failure(&slot),
+            "the failure stayed with the old key"
+        );
+    }
+
+    #[test]
     fn a_write_still_queued_is_pending() {
         let dir = TempDir::new().unwrap();
         let store = Store::at(dir.path());

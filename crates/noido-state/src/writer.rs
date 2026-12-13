@@ -238,14 +238,27 @@ fn work(shared: &Shared) {
 }
 
 /// Records how `job` went: a failed write is printed once and kept for
-/// [`Writer::take_failure`]; one that lands clears both.
+/// [`Writer::take_failure`]; one that lands clears both. A move takes
+/// both along, so a failed write of a file that was then moved is told,
+/// and saved again, under its new name.
 fn finish(queue: &mut Queue, job: &Job, result: io::Result<()>) {
     #[cfg(test)]
     {
         queue.finished += 1;
     }
-    let Job::Write { target, .. } = job else {
-        return;
+    let target = match job {
+        Job::Write { target, .. } => target,
+        Job::Rename { from, to } => {
+            if queue.failed.remove(from) {
+                queue.failed.insert(to.clone());
+            }
+            if queue.warned.remove(from) {
+                queue.warned.insert(to.clone());
+            }
+            return;
+        }
+        #[cfg(test)]
+        Job::Panic => return,
     };
     match result {
         Ok(()) => {
