@@ -13,10 +13,9 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::draw::{Outlines, PageInk};
 use crate::folio;
-use crate::fonts::FaceId;
 use crate::house::{LEADING, LEFT, LINES, MEASURE, PAPER, TOP, TURNED_WIDTH, turn};
 use crate::images::{ImageId, Images, fit, natural};
-use crate::lines::{SetGlyph, SetLine, Shaper, shift};
+use crate::lines::{IMAGE_TEXT, SetGlyph, SetLine, Shaper, image_line, shift};
 use crate::links::{Marks, epub_marks, marks};
 use crate::pages::{Flow, Placed, paginate};
 use crate::paragraphs::{Notes, Para, Role, front_matter, no_images, paragraphs};
@@ -272,26 +271,10 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
                 (PAPER.height - height) / 2.0,
                 (PAPER.width - width) / 2.0 - LEFT,
             );
-            let line = SetLine {
-                glyphs: vec![SetGlyph {
-                    face: FaceId(0),
-                    id: 0,
-                    size: *height,
-                    x,
-                    advance: *width,
-                    rise: 0.0,
-                    text: "[image]".to_string(),
-                    drawn: None,
-                    image: Some((*id, *height)),
-                }],
-                decorations: Vec::new(),
-                links: Vec::new(),
-                height: *height,
-                ascent: *height,
-            };
+            let line = image_line(*id, x, (*width, *height), IMAGE_TEXT.to_string(), None);
             let mut page = Page::default();
             page.glyphs.extend(glyphs_of(&line, top, 0));
-            page.sources.push(vec![None; "[image]".len()]);
+            page.sources.extend(line.glyphs.iter().map(unsourced));
             page.spans.push((top, top + height));
             page.points.push(None);
             page.lines = 1;
@@ -424,7 +407,7 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
                     Vec::new()
                 } else if drawn || at.repeat {
                     // Drawn text has no source, nor has a repeated header.
-                    vec![None; g.text.nfc().count()]
+                    unsourced(g)
                 } else {
                     glyph_chars(text, g)
                 });
@@ -919,6 +902,12 @@ fn glyphs_of(line: &SetLine, top: f32, run: u32) -> Vec<Glyph> {
         .collect()
 }
 
+/// The sources of a glyph whose characters have none: one `None` per
+/// page character (its text after NFC, as `PageText` counts it).
+fn unsourced(glyph: &SetGlyph) -> Vec<Option<usize>> {
+    vec![None; glyph.text.nfc().count()]
+}
+
 /// The page characters a glyph gives (its text after NFC, as
 /// `PageText` counts it), each with its source character.
 fn glyph_chars(text: &Text, glyph: &SetGlyph) -> Vec<Option<usize>> {
@@ -989,7 +978,26 @@ fn one_to_one(text: &Text, i: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fonts::FaceId;
     use noido_text::copy_text;
+
+    #[test]
+    fn a_glyph_without_source_has_one_none_per_page_character() {
+        // "ä" composed: two bytes, one character; "e" and a combining
+        // acute: three bytes, two characters, one after NFC.
+        let glyph = SetGlyph {
+            face: FaceId(0),
+            id: 0,
+            size: 10.0,
+            x: 0.0,
+            advance: 10.0,
+            rise: 0.0,
+            text: "\u{e4}e\u{301}".to_string(),
+            drawn: None,
+            image: None,
+        };
+        assert_eq!(unsourced(&glyph), vec![None, None]);
+    }
 
     fn glyph_at(text: &str, x: f32) -> Glyph {
         let (x0, x1, y0, y1) = (x, x + 6.0, 100.0, 110.0);
