@@ -11109,6 +11109,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn paper_label_is_one_gap_from_the_first_square() {
+        let mut h = Harness::new();
+        open_settings(&mut h);
+        h.frames(30, vec![]);
+        let label = h.text_rect("Paper").unwrap();
+        let white = filled_with(&h, Color32::WHITE)
+            .into_iter()
+            .find(|rect| rect.width() == 20.0 && rect.height() == 20.0)
+            .unwrap();
+        let sepia = filled_with(&h, sepia())[0];
+        // One item spacing, as between the squares.
+        let gap = h.ctx.global_style().spacing.item_spacing.x;
+        let between_squares = sepia.min.x - white.max.x;
+        assert_eq!(between_squares, gap, "between the squares");
+        let after_label = white.min.x - label.max.x;
+        assert!(
+            (after_label - gap).abs() < 0.5,
+            "{after_label} after the label, {gap} an item spacing"
+        );
+        // The focus ring round the first square still clears the label.
+        h.press(egui::Key::Tab, Modifiers::NONE);
+        h.frames(2, vec![]);
+        let left = h
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(r)
+                    if r.stroke.width > 0.0
+                        && r.rect.contains_rect(white)
+                        && r.rect.width() > white.width()
+                        && r.rect.width() < 2.0 * white.width() =>
+                {
+                    Some(r.rect.min.x - r.stroke.width)
+                }
+                _ => None,
+            })
+            .reduce(f32::min)
+            .expect("no focus ring");
+        assert!(
+            left > label.max.x,
+            "ring at {left}, label to {}",
+            label.max.x
+        );
+    }
+
+    #[test]
     fn paper_fades_to_the_hovered_one() {
         let mut h = Harness::new();
         h.until(|h| !images(h).is_empty());

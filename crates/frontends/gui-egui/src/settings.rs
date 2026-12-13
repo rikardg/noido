@@ -81,11 +81,13 @@ pub fn show(
             ui.heading("Settings");
             ui.add_space(4.0);
             let row = ui.horizontal(|ui| {
+                // Each square has half a gap on either side, so the label is
+                // followed by the other half: one gap in all.
+                let gap = ui.spacing().item_spacing.x;
+                ui.spacing_mut().item_spacing.x = gap / 2.0;
                 ui.label("Paper");
                 // The squares' hover areas touch: none between them, where
                 // the preview would drop back to the chosen paper.
-                let gap = ui.spacing().item_spacing.x;
-                ui.add_space(gap / 2.0);
                 ui.spacing_mut().item_spacing.x = 0.0;
                 for choice in Paper::ALL {
                     let square = swatch(ui, paper, choice, gap);
