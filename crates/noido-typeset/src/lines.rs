@@ -158,8 +158,10 @@ impl Shaper {
         lines
     }
 
-    /// How wide a cell would be: its widest word (no hyphenation), its
-    /// widest line unwrapped, and whether it has a space to break at.
+    /// How wide a cell would be: its widest word (no hyphenation; a
+    /// word ends at a space and after a hyphen or a dash, where the line
+    /// breaker may break), its widest line unwrapped, and whether it has
+    /// such a place to break at.
     pub(crate) fn want(&mut self, para: &Para, notes: &Notes, _lang: hypher::Lang) -> Want {
         let shape = Shape::new(para, notes);
         let layout = self.shape(&shape, para, Face::of(&para.role));
@@ -177,10 +179,22 @@ impl Shaper {
                 .unwrap_or(end);
             let atoms = &atoms[start..end];
             max = max.max(atoms.iter().map(|a| a.advance).sum());
-            for word in atoms.split(|a| a.kind == Kind::Space) {
-                min = min.max(word.iter().map(|a| a.advance).sum());
+            // A word: from one place the line breaker may break to the
+            // next (a space, or after a hyphen or a dash).
+            let mut word = 0.0f32;
+            for (n, atom) in atoms.iter().enumerate() {
+                if atom.kind == Kind::Space {
+                    word = 0.0;
+                    wraps = true;
+                    continue;
+                }
+                if breaks_after_dash(&shape.text, atoms, n) {
+                    word = 0.0;
+                    wraps = true;
+                }
+                word += atom.advance;
+                min = min.max(word);
             }
-            wraps |= atoms.iter().any(|a| a.kind == Kind::Space);
         }
         Want { min, max, wraps }
     }
@@ -676,6 +690,24 @@ fn atoms_of(layout: &parley::Layout<()>, text: &str) -> Vec<Atom> {
     atoms
 }
 
+/// Whether a line may break before `atoms[n]` because it follows a hard
+/// hyphen or an en or em dash, or a run of them, that does not start a
+/// word: not after one that follows a space or the start of the text, as
+/// in `--uninstall` or `-5` (UAX #14, LB20a). The line breaker and
+/// `Shaper::want` both ask this, so a cell's narrowest width is what its
+/// lines can be.
+fn breaks_after_dash(text: &str, atoms: &[Atom], n: usize) -> bool {
+    let is_dash = |c: char| matches!(c, '-' | '\u{2013}' | '\u{2014}');
+    if n == 0 || atoms[n].kind == Kind::Space || atoms[n - 1].kind == Kind::Space {
+        return false;
+    }
+    let mut before = text[..atoms[n].range.start].chars().rev();
+    before.next().is_some_and(is_dash)
+        && before
+            .find(|&c| !is_dash(c))
+            .is_some_and(|c| !c.is_whitespace())
+}
+
 /// The runs of atoms between hard line breaks. A final break ends the
 /// last line, it does not start another.
 fn segments(atoms: &[Atom]) -> Vec<Range<usize>> {
@@ -935,19 +967,26 @@ impl Ctx<'_> {
     }
 
     /// The atoms (by index) that continue a word wider than the measure:
-    /// the places an emergency break may go.
-    fn overlong_boundaries(&self, atoms: &[Atom]) -> HashSet<usize> {
+    /// the places an emergency break may go. With `at_dashes`, a word
+    /// also ends where it may break after a dash, so a hyphenated word
+    /// breaks anywhere only within a piece wider than the measure. The
+    /// first word or piece starts `lead` in (the paragraph's indent).
+    fn overlong_boundaries(&self, atoms: &[Atom], lead: f32, at_dashes: bool) -> HashSet<usize> {
+        let text = &self.shape.text;
         let mut out = HashSet::new();
         let mut from = 0;
         for end in 0..=atoms.len() {
-            if end < atoms.len() && atoms[end].kind != Kind::Space {
+            let space = end < atoms.len() && atoms[end].kind == Kind::Space;
+            let dash = at_dashes && end < atoms.len() && breaks_after_dash(text, atoms, end);
+            if end < atoms.len() && !space && !dash {
                 continue;
             }
             let width: f32 = atoms[from..end].iter().map(|a| a.advance).sum();
-            if width > self.width {
+            let lead = if from == 0 { lead } else { 0.0 };
+            if lead + width > self.width {
                 out.extend(from + 1..end);
             }
-            from = end + 1;
+            from = if space { end + 1 } else { end };
         }
         out
     }
@@ -1039,22 +1078,26 @@ impl Ctx<'_> {
             items.push(item);
             ends.push(end);
         };
+        let lead = if indent { INDENT_EM * self.size } else { 0.0 };
         if indent {
             push(
                 Item::Box {
-                    width: INDENT_EM * self.size,
+                    width: lead,
                     cluster: None,
                 },
                 None,
             );
         }
-        let overlong = self.overlong_boundaries(&atoms[..end]);
+        // A word wider than the measure gets slack throughout, so that a
+        // line ending after one of its dashes can be short; it breaks
+        // anywhere only within a piece between dashes that is too wide.
+        let overlong = self.overlong_boundaries(&atoms[..end], lead, false);
+        let emergency = self.overlong_boundaries(&atoms[..end], lead, true);
         let mut hyphen_cache: HashMap<(u16, u32, u32), Option<(u16, f32)>> = HashMap::new();
         for (n, atom) in atoms[..end].iter().enumerate() {
             if n > 0 && atoms[n - 1].kind != Kind::Space && atom.kind != Kind::Space {
                 let previous = &atoms[n - 1];
                 let start = atom.range.start;
-                let before = text[..start].chars().next_back();
                 if soft.contains(&start) {
                     let key = (
                         previous.face.0,
@@ -1074,7 +1117,7 @@ impl Ctx<'_> {
                             Some(LineEnd::Hyphen(id, advance, n - 1)),
                         );
                     }
-                } else if matches!(before, Some('-' | '\u{2013}' | '\u{2014}')) {
+                } else if breaks_after_dash(text, atoms, n) {
                     push(
                         Item::Penalty {
                             width: 0.0,
@@ -1083,7 +1126,7 @@ impl Ctx<'_> {
                         },
                         None,
                     );
-                } else if overlong.contains(&n) {
+                } else if emergency.contains(&n) {
                     // Inside a word wider than the measure: break at any
                     // cluster, at a price no ordinary break comes near.
                     push(
@@ -1097,7 +1140,16 @@ impl Ctx<'_> {
                 }
                 if overlong.contains(&n) {
                     // Slack for the breaker to judge such a line by; it is
-                    // not set (a glue with no cluster adds no space).
+                    // not set (a glue with no cluster adds no space). Not
+                    // a break of its own, as a glue right after a box is.
+                    push(
+                        Item::Penalty {
+                            width: 0.0,
+                            penalty: INFINITY,
+                            flagged: false,
+                        },
+                        None,
+                    );
                     push(
                         Item::Glue {
                             width: 0.0,
@@ -2188,6 +2240,137 @@ mod tests {
         assert!(w.wraps);
         let w = Shaper::new().want(&cell("6650", false, 11.0), &notes, Lang::English);
         assert!((w.min - w.max).abs() < 1e-3 && !w.wraps, "{w:?}");
+    }
+
+    #[test]
+    fn want_breaks_words_after_a_hyphen_or_a_dash() {
+        let notes = Notes(HashMap::new());
+        let width = |text: &str| end_of(&set_cell(&cell(text, false, 11.0), 10_000.0)[0]);
+        // The widest piece keeps the dash it breaks after (set alone, it
+        // may kern a little differently from in the word).
+        for (text, piece) in [
+            ("aa-bbbb-c", "bbbb-"),
+            ("aa\u{2013}bbbb\u{2014}c", "bbbb\u{2014}"),
+            ("x--yyyyyy", "yyyyyy"),
+            // After punctuation, a dash still ends a word.
+            ("word.)\u{2014}next", "word.)\u{2014}"),
+            (
+                "\u{201c}quoted\u{201d}\u{2014}next",
+                "\u{201c}quoted\u{201d}\u{2014}",
+            ),
+        ] {
+            let w = Shaper::new().want(&cell(text, false, 11.0), &notes, Lang::English);
+            let piece = width(piece);
+            assert!((w.min - piece).abs() < 0.5, "{text}: {w:?}, {piece}");
+            assert!((w.max - width(text)).abs() < 1e-3, "{text}: {w:?}");
+            assert!(w.wraps, "{text}");
+        }
+    }
+
+    #[test]
+    fn want_keeps_a_word_whole_after_its_leading_dashes() {
+        let notes = Notes(HashMap::new());
+        for text in ["--uninstall", "-123456789", "\u{2014}aside"] {
+            let w = Shaper::new().want(&cell(text, false, 11.0), &notes, Lang::English);
+            assert!((w.min - w.max).abs() < 1e-3, "{text}: {w:?}");
+            assert!(!w.wraps, "{text}: {w:?}");
+        }
+    }
+
+    #[test]
+    fn no_break_after_the_dashes_that_start_a_word() {
+        let width = |text: &str| end_of(&set_cell(&cell(text, false, 11.0), 10_000.0)[0]);
+        for (text, word) in [
+            ("a --uninstall", "--uninstall"),
+            ("a -123456789", "-123456789"),
+        ] {
+            // Room for the word alone, not for "a" before it.
+            let lines = set_cell(&cell(text, false, 11.0), width(word) + 1.0);
+            let texts: Vec<String> = lines
+                .iter()
+                .map(|l| text_of(l).trim().to_string())
+                .collect();
+            assert!(texts.iter().all(|l| !l.ends_with('-')), "{text}: {texts:?}");
+        }
+        // After punctuation, the break stays.
+        for (text, first) in [
+            ("word.)\u{2014}next", "word.)\u{2014}"),
+            (
+                "\u{201c}quoted\u{201d}\u{2014}next",
+                "\u{201c}quoted\u{201d}\u{2014}",
+            ),
+        ] {
+            let lines = set_cell(&cell(text, false, 11.0), width(first) + 1.0);
+            assert_eq!(text_of(&lines[0]).trim(), first, "{text}");
+        }
+        // Inside a word, the break stays.
+        let lines = set_cell(&cell("aaaa x--yyyy", false, 11.0), width("aaaa x--") + 1.0);
+        let texts: Vec<String> = lines
+            .iter()
+            .map(|l| text_of(l).trim().to_string())
+            .collect();
+        assert_eq!(texts, ["aaaa x--", "yyyy"]);
+    }
+
+    /// The lines of a markdown document's `n`th paragraph, `width` wide.
+    fn set_nth_at(md: &str, n: usize, width: f32) -> Vec<SetLine> {
+        let (paras, notes) = paragraphs(&parse(md), &mut no_images, &mut Shaper::new());
+        Shaper::new().set_at(&paras[n], &notes, Lang::English, width)
+    }
+
+    /// Where a line's ink ends, but for what its last glyph hangs by.
+    fn ink_end(line: &SetLine) -> f32 {
+        let last = line.glyphs.iter().rfind(|g| g.text != " ").unwrap();
+        last.x + last.advance - end_hang(last)
+    }
+
+    #[test]
+    fn an_indented_first_line_with_a_long_word_stays_within_the_measure() {
+        // The first piece fits the measure, not the measure less the
+        // indent: it breaks within itself, not past the measure.
+        let piece = end_of(&set_md_at("1234567890123-", 10_000.0)[0]);
+        let width = piece + 2.0;
+        let lines = set_nth_at(
+            "First.\n\n1234567890123-4567890123456-7890123456789 more text here",
+            1,
+            width,
+        );
+        assert!(lines[0].glyphs[0].x > 1.0, "the first line is indented");
+        for line in &lines {
+            assert!(
+                ink_end(line) <= width + 0.01,
+                "{}: {}",
+                text_of(line),
+                ink_end(line)
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_hyphenated_word_in_body_text_breaks_at_its_dashes() {
+        let word = "glide-stop-keeps-the-selection-across-pages-and-chapters";
+        // In code, so that it is not hyphenated: every break in it is at
+        // a dash or an emergency one.
+        let md = format!("The test called `{word}` passes on every page we tried today.");
+        let lines = set_md_at(&md, 120.0);
+        assert!(lines.len() > 2);
+        for line in &lines {
+            assert!(
+                ink_end(line) <= 120.0 + 0.01,
+                "{}: {}",
+                text_of(line),
+                ink_end(line)
+            );
+            let text = text_of(line);
+            let last = text.split_whitespace().last().unwrap_or("");
+            assert!(
+                last.ends_with('-')
+                    || md
+                        .split(|c: char| c.is_whitespace() || c == '`')
+                        .any(|w| w.ends_with(last)),
+                "{text:?}"
+            );
+        }
     }
 
     #[test]

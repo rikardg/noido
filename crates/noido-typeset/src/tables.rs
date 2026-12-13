@@ -923,6 +923,64 @@ mod tests {
         assert_eq!(f.upright, Some(10.0));
     }
 
+    /// A todo list of long hyphenated words, code and plain, with `sep`
+    /// after each hyphen.
+    fn todo(sep: &str) -> String {
+        let w = |s: &str| s.replace('-', sep);
+        format!(
+            "| # | Test | Notes |\n|---|---|---|\n\
+             | 1 | `{}` | {} |\n\
+             | 2 | `{}` | {} |\n",
+            w("glide-stop-keeps-the-selection-across-pages"),
+            w("a-scroll-with-ctrl\u{2013}held-zooms\u{2014}in-and-out"),
+            w("arrow-keys-move-the-caret-by-one-glyph"),
+            w("page-down-past-the-last-page-stays-on-it"),
+        )
+    }
+
+    #[test]
+    fn hyphenated_words_fit_as_if_they_were_short() {
+        // The line breaker breaks after a hyphen or a dash, in code too;
+        // the columns' floors must count the pieces, not the whole word.
+        let fit_of = |md: &str| {
+            let (para, notes) = table_of(md);
+            fit(
+                &wants(&mut Shaper::new(), &para, &notes, Lang::English),
+                270.0,
+                434.0,
+            )
+        };
+        let hyphenated = fit_of(&todo("-"));
+        assert_eq!(hyphenated.upright, Some(11.0), "{hyphenated:?}");
+        assert_eq!(hyphenated, fit_of(&todo("- ")));
+    }
+
+    #[test]
+    fn hyphenated_words_break_only_after_their_dashes() {
+        // Set at its floors, the pieces fit: every line ends after a
+        // dash or at a word's end, never inside a piece.
+        let md = todo("-");
+        let (para, notes) = table_of(&md);
+        let want = wants(&mut Shaper::new(), &para, &notes, Lang::English);
+        let tight = want.iter().map(|w| w.floor(11.0)).sum::<f32>() + gaps(want.len(), 11.0);
+        assert!(tight <= 270.0, "{tight}");
+        let t = set(&md, Placement::Upright(11.0), tight + 0.01, 434.0);
+        let dashes = ['-', '\u{2013}', '\u{2014}'];
+        let words: Vec<&str> = md
+            .split(|c: char| c.is_whitespace() || matches!(c, '|' | '`'))
+            .filter(|w| !w.is_empty())
+            .collect();
+        assert!(t.lines.len() > 6, "it wraps");
+        for line in &t.lines {
+            let text = text_of(line);
+            let last = text.split_whitespace().last().unwrap_or("");
+            assert!(
+                last.ends_with(dashes) || words.iter().any(|w| w.ends_with(last)),
+                "{text:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_book_size_is_the_smallest_upright_size_at_or_above_the_floor() {
         let fit = |upright| Fit {
