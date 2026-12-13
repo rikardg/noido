@@ -953,14 +953,15 @@ impl Ctx<'_> {
     }
 
     /// How far an atom hangs past a line's start and its end. A prefix
-    /// (a note's number), an image, a raised mark (a note reference or
-    /// superscript, which LaTeX sets in a box), a page number (centred,
-    /// with no margin to hang into) and a table cell (its column's edge
-    /// is no margin) don't hang.
+    /// (a note's number), an image, a raised or lowered mark (a note
+    /// reference, superscript or subscript, which LaTeX sets in a box), a
+    /// page number (centred, with no margin to hang into) and a table cell
+    /// (its column's edge is no margin) don't hang.
     fn hang_of(&self, atom: &Atom) -> (f32, f32) {
         if atom.image.is_some()
             || atom.range.start < self.shape.prefix
             || self.raised.iter().any(|r| r.contains(&atom.range.start))
+            || self.lowered.iter().any(|r| r.contains(&atom.range.start))
             || matches!(self.para.role, Role::Folio | Role::Cell { .. })
         {
             return (0.0, 0.0);
@@ -1367,9 +1368,9 @@ mod tests {
     }
 
     /// How far a glyph at a line's start hangs into the margin: a raised
-    /// mark doesn't hang.
+    /// or lowered mark doesn't hang.
     fn start_hang(g: &SetGlyph) -> f32 {
-        if g.rise > 0.0 {
+        if g.rise != 0.0 {
             return 0.0;
         }
         g.text
@@ -1379,9 +1380,10 @@ mod tests {
     }
 
     /// How far a glyph at a line's end hangs into the margin; an added
-    /// hyphen is the hyphen it shows; a raised mark doesn't hang.
+    /// hyphen is the hyphen it shows; a raised or lowered mark doesn't
+    /// hang.
     fn end_hang(g: &SetGlyph) -> f32 {
-        if g.rise > 0.0 {
+        if g.rise != 0.0 {
             return 0.0;
         }
         let c = if g.text == "\u{ad}" {
@@ -1590,40 +1592,43 @@ mod tests {
         assert!(near(marker[0].x, 0.0));
     }
 
+    /// Thirty words set to a measure of 100, each with one-character
+    /// marks in the given style at the given offsets.
+    fn set_scripted(word: &str, at: &[usize], style: Style) -> Vec<SetLine> {
+        use noido_blocks::{Styled, Text};
+        let mut text = Text::default();
+        let mut styles = Vec::new();
+        for n in 0..30 {
+            let start = n * word.len();
+            text.push(word, start..start + word.len());
+            for i in at.iter().map(|i| start + i) {
+                styles.push(Styled {
+                    style: style.clone(),
+                    drawn: i..i + 1,
+                    span: i..i + 1,
+                });
+            }
+        }
+        text.styles = styles;
+        let para = Para {
+            role: Role::Body { indent: false },
+            text,
+            prefix: None,
+            markers: Vec::new(),
+            inset: 0.0,
+            new_page: false,
+            note: None,
+            images: Vec::new(),
+        };
+        let notes = Notes(std::collections::HashMap::new());
+        let lines = Shaper::new().set_at(&para, &notes, Lang::English, 100.0);
+        assert!(lines.len() > 2, "{lines:#?}");
+        lines
+    }
+
     #[test]
     fn a_raised_mark_at_a_lines_edge_does_not_hang() {
-        use noido_blocks::{Styled, Text};
-        // Thirty words, each with superscripts at the given offsets.
-        let set = |word: &str, raised: &[usize]| {
-            let mut text = Text::default();
-            let mut styles = Vec::new();
-            for n in 0..30 {
-                let at = n * word.len();
-                text.push(word, at..at + word.len());
-                for i in raised.iter().map(|i| at + i) {
-                    styles.push(Styled {
-                        style: Style::Superscript,
-                        drawn: i..i + 1,
-                        span: i..i + 1,
-                    });
-                }
-            }
-            text.styles = styles;
-            let para = Para {
-                role: Role::Body { indent: false },
-                text,
-                prefix: None,
-                markers: Vec::new(),
-                inset: 0.0,
-                new_page: false,
-                note: None,
-                images: Vec::new(),
-            };
-            let notes = Notes(std::collections::HashMap::new());
-            let lines = Shaper::new().set_at(&para, &notes, Lang::English, 100.0);
-            assert!(lines.len() > 2, "{lines:#?}");
-            lines
-        };
+        let set = |word: &str, raised: &[usize]| set_scripted(word, raised, Style::Superscript);
 
         // Words that start and end with a superscript 7, a character that
         // hangs on both sides when it is not raised.
@@ -1661,6 +1666,28 @@ mod tests {
                 stop.x + stop.advance,
                 last.x
             );
+        }
+    }
+
+    #[test]
+    fn a_subscript_at_a_lines_edge_does_not_hang() {
+        // Words that start and end with a subscript 7, a character that
+        // hangs on both sides when it is not lowered: LaTeX boxes a
+        // subscript as it does a superscript.
+        let lines = set_scripted("7ab7 ", &[0, 3], Style::Subscript);
+        for line in &lines[..lines.len() - 1] {
+            let ink = ink(line);
+            let (first, last) = (ink[0], ink[ink.len() - 1]);
+            assert!(first.text == "7" && first.rise < 0.0, "{}", text_of(line));
+            assert!(last.text == "7" && last.rise < 0.0, "{}", text_of(line));
+            assert!(
+                near(first.x, 0.0),
+                "{}: starts at {}",
+                text_of(line),
+                first.x
+            );
+            let right = last.x + last.advance;
+            assert!(near(right, 100.0), "{}: ends at {right}", text_of(line));
         }
     }
 
