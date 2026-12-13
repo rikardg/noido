@@ -719,6 +719,13 @@ fn assemble(glyphs: &[Glyph]) -> Vec<Cluster> {
                     .is_some_and(|c| c.text.ends_with(char::is_whitespace))
                 && !glyph.text.starts_with(char::is_whitespace)
             {
+                // A mark that won't join this glyph reads with the word
+                // before the gap, not after its space.
+                if let Some((_, mark_index)) = pending
+                    && !baseline.covers(&glyphs[mark_index])
+                {
+                    unjoined(pending.take(), glyphs, &mut clusters, line);
+                }
                 clusters.push(Cluster {
                     text: " ".into(),
                     glyph: None,
@@ -1308,6 +1315,32 @@ mod tests {
         let mut glyphs = line("a ", 72.0, 100.0, 10.0);
         glyphs.push(glyph("¨", 90.0, 100.0, 10.0));
         assert_eq!(text(glyphs), "a ¨");
+    }
+
+    #[test]
+    fn an_unjoined_mark_stays_before_an_inserted_space() {
+        // The mark is past the a and well short of the b: it joins
+        // neither, and reads with the a, before the gap's space.
+        let mut glyphs = line("a", 72.0, 100.0, 10.0);
+        glyphs.push(glyph("¨", 77.0, 100.0, 10.0));
+        glyphs.push(glyph("b", 90.0, 100.0, 10.0));
+        let page = PageText::new(glyphs);
+        assert_eq!(page.text(), "a¨ b");
+        let sources: Vec<_> = (0..4).map(|c| page.glyph_of(c)).collect();
+        assert_eq!(sources, vec![Some(0), Some(1), None, Some(2)]);
+    }
+
+    #[test]
+    fn a_mark_over_the_glyph_after_a_gap_joins_it() {
+        // Drawn before its base, past the gap: the mark joins the b, after
+        // the space.
+        let mut glyphs = line("a", 72.0, 100.0, 10.0);
+        glyphs.push(glyph_along("¨", 91.0, 100.0, 10.0, 0.3, (1.0, 0.0)));
+        glyphs.push(glyph("b", 90.0, 100.0, 10.0));
+        let page = PageText::new(glyphs);
+        assert_eq!(page.text(), "a b\u{308}");
+        let sources: Vec<_> = (0..4).map(|c| page.glyph_of(c)).collect();
+        assert_eq!(sources, vec![Some(0), None, Some(2), Some(2)]);
     }
 
     #[test]
