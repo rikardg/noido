@@ -679,6 +679,37 @@ fn a_list_item_that_is_a_figure_keeps_its_marker() {
 }
 
 #[test]
+fn a_link_to_an_empty_list_item_lands_on_its_own_line() {
+    let book = book_of(&[
+        r##"<p><a href="#x">go</a></p><ul><li>alpha</li><li id="x"></li><li>beta</li></ul>"##,
+    ]);
+    let links = book.links(0);
+    assert_eq!(links.len(), 1);
+    // The empty item's line is the one between alpha's and beta's. With
+    // no source between the two items, beta's start is the empty item's
+    // place too, so beta's line is read off its glyphs.
+    let (page, alpha) = line_of(&book, "alpha");
+    let baseline = |text: &str| {
+        let glyphs = book.glyphs(page);
+        glyphs.iter().find(|g| g.text == text).unwrap().origin.y
+    };
+    let beta = alpha + baseline("b") - baseline("l");
+    lands(internal(&links[0]), (page, (alpha + beta) / 2.0));
+}
+
+#[test]
+fn an_id_inside_a_pretty_printed_empty_list_item_lands_on_its_line() {
+    let book = book_of(&[
+        "<p><a href=\"#x\">go</a></p>\n<ul>\n<li>alpha</li>\n<li>\n<span id=\"x\"></span>\n</li>\n<li>beta</li>\n</ul>\n",
+    ]);
+    let links = book.links(0);
+    assert_eq!(links.len(), 1);
+    let (page, alpha) = line_of(&book, "alpha");
+    let (_, beta) = line_of(&book, "beta");
+    lands(internal(&links[0]), (page, (alpha + beta) / 2.0));
+}
+
+#[test]
 fn an_id_on_a_heading_image_lands_on_the_figure_with_newlines_between_blocks() {
     let book = book_of(&[
         "<p><a href=\"#x\">go</a></p>\n<h1 id=\"x\"><img src=\"i.png\" alt=\"Art\"/></h1>\n<p>Text.</p>\n",

@@ -381,9 +381,10 @@ impl Out<'_> {
                     let from = self.paras.len();
                     self.blocks(&item.blocks);
                     // An empty item gets an empty line, for its marker to
-                    // hang on.
+                    // hang on, placed where the item ends, so that an id
+                    // on it or in it lands there.
                     if self.paras.len() == from {
-                        self.body(&Text::default());
+                        self.body(&place(item.span.end));
                     }
                     // An item that opens with a list of its own hangs
                     // both markers, this one first.
@@ -425,6 +426,24 @@ impl Out<'_> {
             BlockKind::Html | BlockKind::FrontMatter => {}
         }
     }
+}
+
+/// A text that draws nothing but has a place in the source, `at`: an
+/// empty list item's, the only text of this shape. Its line is a run of
+/// no characters there.
+fn place(at: usize) -> Text {
+    Text {
+        segments: vec![Segment {
+            drawn: 0,
+            source: at..at,
+        }],
+        ..Text::default()
+    }
+}
+
+/// The place of a text made by [`place`]; None for any other text.
+pub(crate) fn place_only(text: &Text) -> Option<usize> {
+    (text.string.is_empty() && !text.segments.is_empty()).then(|| text.source_of(0))
 }
 
 /// A table as one paragraph: its cells' texts joined, header first.
@@ -691,12 +710,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_place_only_text_is_told_from_other_texts() {
+        assert_eq!(place_only(&place(5)), Some(5));
+        assert_eq!(place_only(&Text::default()), None);
+        let mut a = Text::default();
+        a.push("a", 0..1);
+        assert_eq!(place_only(&a), None);
+    }
+
+    #[test]
     fn an_empty_list_item_has_an_empty_paragraph_for_its_marker() {
         assert_eq!(marker_texts("- \n- b\n"), [["•"], ["•"]]);
         assert_eq!(marker_texts("1.\n2. b\n"), [["1."], ["2."]]);
         let p = paras("- \n- b\n");
-        assert_eq!(p[0].text, Text::default());
+        assert_eq!(p[0].text.string, "");
         assert_eq!(p[0].role, Role::Body { indent: false });
+        // Its place is where the item ends, after every id on or in it,
+        // before the next item's text.
+        let md = "- a\n- \n- b\n";
+        let p = paras(md);
+        assert_eq!(p[1].text.source_of(0), md.find("- b").unwrap());
+        assert!(p[1].text.source_of(0) < p[2].text.source_of(0));
         // An item that opens with a nested list hangs its marker there,
         // with no empty line of its own.
         assert_eq!(marker_texts("- \n  - b\n"), [["•", "•"]]);

@@ -18,7 +18,7 @@ use crate::images::{ImageId, Images, fit, natural};
 use crate::lines::{IMAGE_TEXT, SetGlyph, SetLine, Shaper, image_line, shift};
 use crate::links::{Marks, epub_marks, marks};
 use crate::pages::{Flow, Placed, paginate};
-use crate::paragraphs::{Notes, Para, Role, front_matter, no_images, paragraphs};
+use crate::paragraphs::{Notes, Para, Role, front_matter, no_images, paragraphs, place_only};
 use crate::runs::runs;
 use crate::tables::{
     self, Fit, Placement, SetTable, book_size, placement, set_table, spacing, wants,
@@ -402,7 +402,14 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
             }
             page.glyphs.extend(glyphs);
             page.lines += 1;
-            for g in &line.glyphs {
+            // An empty paragraph with a place in the source (an empty
+            // list item's) is a run of no characters there, at its first
+            // glyph: its marker.
+            let empty = place_only(text).filter(|_| at.line == 0).and_then(|place| {
+                let first = line.glyphs.iter().position(|g| !g.text.is_empty())?;
+                Some((first, place))
+            });
+            for (i, g) in line.glyphs.iter().enumerate() {
                 page.sources.push(if g.text.is_empty() {
                     Vec::new()
                 } else if drawn || at.repeat {
@@ -423,6 +430,9 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
                 page.points.push(match (&g.image, &g.drawn) {
                     (Some(_), Some(range)) if !drawn && !at.repeat && figure => {
                         Some(text.source_of(range.start))
+                    }
+                    _ if !drawn && !at.repeat => {
+                        empty.filter(|(first, _)| *first == i).map(|(_, p)| p)
                     }
                     _ => None,
                 });
