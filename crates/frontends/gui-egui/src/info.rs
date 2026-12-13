@@ -173,6 +173,8 @@ fn contents(
     let properties = read.map(|(p, _)| p);
     let comic = properties.is_some_and(|p| p.format == Format::Comic);
     let mut asked = None;
+    // Set once, before the first heading, so every section is spaced alike.
+    ui.spacing_mut().item_spacing.y = 4.0;
     section(ui, "File", |ui| {
         let name = page
             .shown
@@ -310,7 +312,6 @@ fn section<R>(ui: &mut egui::Ui, title: &str, rows: impl FnOnce(&mut egui::Ui) -
     ui.add_space(8.0);
     ui.label(egui::RichText::new(title).strong());
     ui.add_space(2.0);
-    ui.spacing_mut().item_spacing.y = 4.0;
     rows(ui)
 }
 

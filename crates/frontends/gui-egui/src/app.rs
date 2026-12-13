@@ -8838,6 +8838,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn info_headings_are_spaced_alike() {
+        let engine = TextEngine::new(&[&["the cat sat"]]);
+        let mut h = info_with_text(&engine);
+        h.press(egui::Key::I, Modifiers::COMMAND);
+        h.until(|h| h.text_rect("Words").is_some());
+        h.frames(3, vec![]);
+        fn rects(shape: &egui::Shape, out: &mut Vec<Rect>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(Rect::from_min_size(t.pos, t.galley.size())),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| rects(s, out)),
+                _ => {}
+            }
+        }
+        let mut texts = vec![];
+        h.shapes.iter().for_each(|c| rects(&c.shape, &mut texts));
+        // From the heading to the first row under it: the nearest text
+        // below that starts at the heading's left edge. Rows are found by
+        // place, not by name: a "Pages" tab elsewhere would match too.
+        let gap = |heading: &str| {
+            let heading = h.text_rect(heading).unwrap();
+            let row = texts
+                .iter()
+                .filter(|r| r.left() == heading.left() && r.top() > heading.bottom())
+                .map(|r| r.top())
+                .fold(f32::INFINITY, f32::min);
+            row - heading.bottom()
+        };
+        assert_eq!(gap("File"), gap("Statistics"));
+    }
+
+    #[test]
     fn document_info_counts_until_the_pages_are_read() {
         let engine = TextEngine::new(&[&["the cat sat"]]).gated();
         let mut h = info_with_text(&engine);
