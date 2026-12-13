@@ -241,8 +241,10 @@ fn read(doc: &Document) -> Xhtml {
 /// Leaves out the quotes, lists and tables in `blocks` that draw
 /// nothing, inner ones first: a `<blockquote>`, `<ul>`, `<ol>` or
 /// `<table>` with nothing in it, or only whitespace or what is left out
-/// itself. The ids in them keep their places, which are in the text, not
-/// the blocks.
+/// itself. A table's cells count as empty when they hold only
+/// whitespace, no-break spaces and line breaks included; an image's
+/// object character is not whitespace. The ids in them keep their
+/// places, which are in the text, not the blocks.
 /// Blocks nest no deeper than the reader descends.
 fn drop_empty(blocks: &mut Vec<Block>) {
     blocks.retain_mut(|block| match &mut block.kind {
@@ -260,7 +262,7 @@ fn drop_empty(blocks: &mut Vec<Block>) {
         BlockKind::Table { head, rows, .. } => head
             .iter()
             .chain(rows.iter().flatten())
-            .any(|c| !c.text.string.is_empty()),
+            .any(|c| !c.text.string.trim().is_empty()),
         _ => true,
     });
 }
@@ -1861,6 +1863,18 @@ mod tests {
             kinds(&x.tree.blocks),
             ["a", r#"list[["b"], []]"#, r#"quote["c"]"#, "table",]
         );
+    }
+
+    #[test]
+    fn a_table_of_only_blank_cells_is_left_out() {
+        // As Word-converted books fill their empty cells.
+        let x = read(
+            "<p>a</p>\
+             <table><tr><td>&#160;</td><td><br/></td></tr>\
+             <tr><td> <br/>&#160;\n</td><td><p>&#160;</p></td></tr></table>\
+             <p>b</p>",
+        );
+        assert_eq!(kinds(&x.tree.blocks), ["a", "b"]);
     }
 
     #[test]
