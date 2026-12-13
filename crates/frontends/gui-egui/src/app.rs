@@ -122,6 +122,25 @@ pub struct Incoming {
     pub take: Box<dyn FnMut() -> Vec<std::ffi::OsString> + Send>,
 }
 
+/// The speed, in points a second, below which a scroll area counts as
+/// still, though egui still moves it: a press there is a plain click,
+/// not one that stops a glide. egui's glide decays by e every half
+/// second and ends at 1 pt/s, so it creeps on for about 1.5 s more under
+/// this: at 20 pt/s it has 10 points left to go and moves a third of a
+/// point a frame at 60 Hz, which reads as still. A first guess, to tune
+/// by hand.
+pub(crate) const GLIDE_CUTOFF: f32 = 20.0;
+
+/// How the scroll area `id` stands to a glide: whether it moves at all,
+/// and whether it glides fast enough that a press on it only stops it
+/// (see [`GLIDE_CUTOFF`]).
+pub(crate) fn glide_of(ctx: &egui::Context, id: Option<egui::Id>) -> (bool, bool) {
+    let speed = id
+        .and_then(|id| egui::scroll_area::State::load(ctx, id))
+        .map_or(0.0, |state| state.velocity().length());
+    (speed > 0.0, speed >= GLIDE_CUTOFF)
+}
+
 /// Asking the text thread to find the highlights again, and what is
 /// owed from it.
 #[derive(Default)]
@@ -3843,12 +3862,10 @@ impl NoidoApp {
             ui.spacing_mut().scroll.kinetic.rubber_band = false;
             // A glide stops where noido moves the pages itself (a key, a
             // jump, a zoom), and where a press lands on them, by any
-            // button; a primary press that stops one clicks nothing. No
-            // decay time drops egui's speed.
-            let gliding = self
-                .last_scroll
-                .and_then(|last| egui::scroll_area::State::load(ui.ctx(), last.id))
-                .is_some_and(|state| state.velocity() != Vec2::ZERO);
+            // button; a primary press that stops one clicks nothing,
+            // unless it had slowed to a creep. No decay time drops egui's
+            // speed.
+            let (moving, gliding) = glide_of(ui.ctx(), self.last_scroll.map(|last| last.id));
             let (pressed_at, primary) = ui.input(|i| {
                 let at = i.pointer.press_origin().filter(|_| i.pointer.any_pressed());
                 (at, i.pointer.primary_pressed())
@@ -3876,7 +3893,7 @@ impl NoidoApp {
                 self.clicks_after_glide =
                     self.press_stopped_glide || (clicks > 1 && self.clicks_after_glide);
             }
-            if move_scroll || (pressed_on_pages && gliding) {
+            if move_scroll || (pressed_on_pages && moving) {
                 ui.spacing_mut().scroll.kinetic.decay_time = 0.0;
             }
             let mut scroll_area = ScrollArea::both().auto_shrink(false).scroll_source(source);
@@ -14708,6 +14725,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_click_on_a_thumbnails_glide_slower_than_the_cut_off_jumps() {
+        let mut h = sidebar_on(Arc::new(BlankEngine30));
+        fling_sidebar(&mut h, pos2(100.0, 500.0), thumbnails_offset);
+        glide_until_slow(&mut h, |h| h.app.sidebar_view.thumbnails_id().unwrap());
+        let page = drawn_pages(&h)[1];
+        click_thumbnail(&mut h, page);
+        assert_eq!(h.app.chosen, Some(page));
+        // The click ends the creep.
+        let id = h.app.sidebar_view.thumbnails_id().unwrap();
+        assert_eq!(glide_speed(&h, id), 0.0, "still gliding");
+        let after = thumbnails_offset(&h);
+        h.frames(5, vec![]);
+        assert_eq!(thumbnails_offset(&h), after, "crept on");
+    }
+
+    #[test]
     fn a_click_that_stops_an_outline_glide_jumps_nowhere() {
         let mut h = outline_ready(&long_outline(80));
         let at = outline_rows(&h)[10].row.center();
@@ -17288,6 +17321,45 @@ pub(crate) mod tests {
         let after = h.app.view.offset();
         h.frames(5, vec![]);
         assert_eq!(h.app.view.offset(), after, "glided on");
+    }
+
+    /// The speed, in points a second, egui keeps for the scroll area `id`.
+    fn glide_speed(h: &Harness, id: egui::Id) -> f32 {
+        egui::scroll_area::State::load(&h.ctx, id).map_or(0.0, |s| s.velocity().length())
+    }
+
+    /// Lets the glide of the scroll area `id` slow until egui still keeps
+    /// a speed, but below [`GLIDE_CUTOFF`].
+    fn glide_until_slow(h: &mut Harness, id: impl Fn(&Harness) -> egui::Id) {
+        let speed = |h: &Harness| glide_speed(h, id(h));
+        for _ in 0..600 {
+            if speed(h) < GLIDE_CUTOFF {
+                break;
+            }
+            h.frames(1, vec![]);
+        }
+        let speed = speed(h);
+        assert!(
+            speed > 0.0 && speed < GLIDE_CUTOFF,
+            "the glide is at {speed} pt/s"
+        );
+    }
+
+    #[test]
+    fn a_click_on_a_glide_slower_than_the_cut_off_follows_a_link() {
+        let mut h = linking(&linked_everywhere());
+        h.frames(2, vec![]);
+        fling(&mut h);
+        glide_until_slow(&mut h, |h| h.app.last_scroll.unwrap().id);
+        let at = h.app.last_scroll.unwrap().inner.center();
+        h.click(at);
+        h.frames(2, vec![]);
+        assert_eq!(h.opened, vec!["https://example.org/".to_owned()]);
+        // The click ends the creep.
+        assert_eq!(glide(&h), Vec2::ZERO, "still gliding");
+        let after = h.app.view.offset();
+        h.frames(5, vec![]);
+        assert_eq!(h.app.view.offset(), after, "crept on");
     }
 
     #[test]

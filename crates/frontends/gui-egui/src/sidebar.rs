@@ -1142,12 +1142,12 @@ impl SidebarView {
     /// drag-to-scroll takes any button, so it is off while another is down
     /// and as it is let go (it would fling then). A press on it while it
     /// glides, by any button, stops the glide; a primary one clicks
-    /// nothing, as on the pages. `id` is the list's scroll area, once shown.
+    /// nothing, as on the pages, unless the glide had slowed to a creep
+    /// (see [`crate::app::GLIDE_CUTOFF`]). `id` is the list's scroll area,
+    /// once shown.
     fn kinetic(&mut self, ui: &mut egui::Ui, id: Option<egui::Id>) -> ScrollSource {
         let rect = ui.available_rect_before_wrap();
-        let gliding = id
-            .and_then(|id| egui::scroll_area::State::load(ui.ctx(), id))
-            .is_some_and(|state| state.velocity() != egui::Vec2::ZERO);
+        let (moving, gliding) = crate::app::glide_of(ui.ctx(), id);
         let (pressed_at, primary, held, other_button) = ui.input(|i| {
             use egui::PointerButton::{Extra1, Extra2, Middle, Secondary};
             let at = i.pointer.press_origin().filter(|_| i.pointer.any_pressed());
@@ -1179,7 +1179,7 @@ impl SidebarView {
             self.clicks_after_glide =
                 self.press_stopped_glide || (clicks > 1 && self.clicks_after_glide);
         }
-        if pressed_here && gliding {
+        if pressed_here && moving {
             ui.spacing_mut().scroll.kinetic.decay_time = 0.0;
         }
         ScrollSource {
@@ -1595,6 +1595,12 @@ impl SidebarView {
     #[cfg(test)]
     pub fn outline_offset(&self) -> f32 {
         self.outline_offset
+    }
+
+    /// The thumbnails' scroll area's id, once shown.
+    #[cfg(test)]
+    pub fn thumbnails_id(&self) -> Option<egui::Id> {
+        self.scroll_id
     }
 
     #[cfg(test)]
