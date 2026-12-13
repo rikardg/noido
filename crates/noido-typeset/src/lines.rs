@@ -953,12 +953,14 @@ impl Ctx<'_> {
     }
 
     /// How far an atom hangs past a line's start and its end. A prefix
-    /// (a note's number), an image, a page number (centred, with no
-    /// margin to hang into) and a table cell (its column's edge is no
-    /// margin) don't hang.
+    /// (a note's number), an image, a raised mark (a note reference or
+    /// superscript, which LaTeX sets in a box), a page number (centred,
+    /// with no margin to hang into) and a table cell (its column's edge
+    /// is no margin) don't hang.
     fn hang_of(&self, atom: &Atom) -> (f32, f32) {
         if atom.image.is_some()
             || atom.range.start < self.shape.prefix
+            || self.raised.iter().any(|r| r.contains(&atom.range.start))
             || matches!(self.para.role, Role::Folio | Role::Cell { .. })
         {
             return (0.0, 0.0);
@@ -1364,8 +1366,12 @@ mod tests {
         line.glyphs[..end].iter().collect()
     }
 
-    /// How far a glyph at a line's start hangs into the margin.
+    /// How far a glyph at a line's start hangs into the margin: a raised
+    /// mark doesn't hang.
     fn start_hang(g: &SetGlyph) -> f32 {
+        if g.rise > 0.0 {
+            return 0.0;
+        }
         g.text
             .chars()
             .next()
@@ -1373,8 +1379,11 @@ mod tests {
     }
 
     /// How far a glyph at a line's end hangs into the margin; an added
-    /// hyphen is the hyphen it shows.
+    /// hyphen is the hyphen it shows; a raised mark doesn't hang.
     fn end_hang(g: &SetGlyph) -> f32 {
+        if g.rise > 0.0 {
+            return 0.0;
+        }
         let c = if g.text == "\u{ad}" {
             Some('-')
         } else {
@@ -1579,6 +1588,80 @@ mod tests {
         // Nor does the marker itself.
         let marker = marker_of(&lines[0]);
         assert!(near(marker[0].x, 0.0));
+    }
+
+    #[test]
+    fn a_raised_mark_at_a_lines_edge_does_not_hang() {
+        use noido_blocks::{Styled, Text};
+        // Thirty words, each with superscripts at the given offsets.
+        let set = |word: &str, raised: &[usize]| {
+            let mut text = Text::default();
+            let mut styles = Vec::new();
+            for n in 0..30 {
+                let at = n * word.len();
+                text.push(word, at..at + word.len());
+                for i in raised.iter().map(|i| at + i) {
+                    styles.push(Styled {
+                        style: Style::Superscript,
+                        drawn: i..i + 1,
+                        span: i..i + 1,
+                    });
+                }
+            }
+            text.styles = styles;
+            let para = Para {
+                role: Role::Body { indent: false },
+                text,
+                prefix: None,
+                markers: Vec::new(),
+                inset: 0.0,
+                new_page: false,
+                note: None,
+                images: Vec::new(),
+            };
+            let notes = Notes(std::collections::HashMap::new());
+            let lines = Shaper::new().set_at(&para, &notes, Lang::English, 100.0);
+            assert!(lines.len() > 2, "{lines:#?}");
+            lines
+        };
+
+        // Words that start and end with a superscript 7, a character that
+        // hangs on both sides when it is not raised.
+        let lines = set("7ab7 ", &[0, 3]);
+        for line in &lines[..lines.len() - 1] {
+            let ink = ink(line);
+            let (first, last) = (ink[0], ink[ink.len() - 1]);
+            assert!(first.text == "7" && first.rise > 0.0, "{}", text_of(line));
+            assert!(last.text == "7" && last.rise > 0.0, "{}", text_of(line));
+            assert!(
+                near(first.x, 0.0),
+                "{}: starts at {}",
+                text_of(line),
+                first.x
+            );
+            let right = last.x + last.advance;
+            assert!(near(right, 100.0), "{}: ends at {right}", text_of(line));
+        }
+
+        // A full stop before a raised mark at a line's end doesn't hang
+        // either (as with microtype, where the mark is a box): the mark
+        // ends at the measure and the stop stays before it.
+        let lines = set("ab.7 ", &[3]);
+        for line in &lines[..lines.len() - 1] {
+            let ink = ink(line);
+            let (stop, last) = (ink[ink.len() - 2], ink[ink.len() - 1]);
+            assert!(last.text == "7" && last.rise > 0.0, "{}", text_of(line));
+            assert_eq!(stop.text, ".", "{}", text_of(line));
+            let right = last.x + last.advance;
+            assert!(near(right, 100.0), "{}: ends at {right}", text_of(line));
+            assert!(
+                stop.x + stop.advance <= last.x + 1e-3,
+                "{}: the stop ends at {}, the mark starts at {}",
+                text_of(line),
+                stop.x + stop.advance,
+                last.x
+            );
+        }
     }
 
     #[test]
