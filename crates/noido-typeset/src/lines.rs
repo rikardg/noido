@@ -1398,9 +1398,25 @@ impl Ctx<'_> {
                 _ => continue,
             };
             let mut extent: Option<(f32, f32)> = None;
+            // The source end of the last glyph with a source.
+            let mut before: Option<usize> = None;
             for g in &line.glyphs {
-                let Some(d) = &g.drawn else { continue };
-                if d.start >= styled.drawn.start && d.end <= styled.drawn.end {
+                // An added hyphen (no source) belongs to the style when an
+                // earlier glyph on the line is in it (sources run forward,
+                // so the glyph before the hyphen is too) and the style goes
+                // on past the break.
+                let inside = match &g.drawn {
+                    Some(d) => {
+                        before = Some(d.end);
+                        d.start >= styled.drawn.start && d.end <= styled.drawn.end
+                    }
+                    None => {
+                        g.text == "\u{ad}"
+                            && extent.is_some()
+                            && before.is_some_and(|b| b < styled.drawn.end)
+                    }
+                };
+                if inside {
                     let (x0, x1) = extent.unwrap_or((g.x, g.x + g.advance));
                     extent = Some((x0.min(g.x), x1.max(g.x + g.advance)));
                 }
@@ -2754,6 +2770,64 @@ mod tests {
         assert_eq!(line.links[0].0, "http://x.org");
         let l = line.glyphs.iter().find(|g| g.text == "l").unwrap();
         assert!((line.links[0].1 - l.x).abs() < 1e-3);
+    }
+
+    /// The lines of `md` at `width` that end in an added hyphen.
+    fn hyphenated_lines(md: &str, width: f32) -> Vec<SetLine> {
+        let lines = set_md_at(md, width);
+        let hyphenated: Vec<_> = lines
+            .into_iter()
+            .filter(|l| {
+                l.glyphs
+                    .last()
+                    .is_some_and(|g| g.text == "\u{ad}" && g.advance > 0.0)
+            })
+            .collect();
+        assert!(!hyphenated.is_empty(), "no hyphen in {md:?}");
+        hyphenated
+    }
+
+    #[test]
+    fn a_link_underline_covers_the_hyphen_added_inside_it() {
+        let md = "[Internationalization representation extraordinarily documentation \
+                  typographers wonderfully](http://x.org)";
+        for line in hyphenated_lines(md, 60.0) {
+            let h = line.glyphs.last().unwrap();
+            let end = h.x + h.advance;
+            assert_eq!(line.decorations.len(), 1, "{line:#?}");
+            let (kind, _, x1) = line.decorations[0];
+            assert_eq!(kind, Decoration::Underline);
+            assert!((x1 - end).abs() < 1e-3, "{x1} short of {end}");
+            assert_eq!(line.links.len(), 1);
+            assert!((line.links[0].2 - end).abs() < 1e-3, "{line:#?}");
+        }
+    }
+
+    #[test]
+    fn a_hyphen_outside_a_link_or_after_its_end_is_not_underlined() {
+        // No link: no decoration at all.
+        for line in hyphenated_lines(
+            "Internationalization representation extraordinarily documentation",
+            60.0,
+        ) {
+            assert!(line.decorations.is_empty() && line.links.is_empty());
+        }
+        // The link ends where the word breaks: "Representa-tion".
+        let md = "[Representa](http://x.org)tion extra";
+        let lines = hyphenated_lines(md, 70.0);
+        let first = &lines[0];
+        assert_eq!(text_of(first), "Representa\u{ad}", "{first:#?}");
+        let h = first.glyphs.last().unwrap();
+        assert_eq!(first.decorations.len(), 1, "{first:#?}");
+        assert!(first.decorations[0].2 <= h.x + 1e-3, "{first:#?}");
+        assert!(first.links[0].2 <= h.x + 1e-3, "{first:#?}");
+        // The link starts right after the break: "Represen-tation".
+        let md = "Represen[tation](http://x.org) extra";
+        let lines = hyphenated_lines(md, 60.0);
+        let first = &lines[0];
+        assert_eq!(text_of(first), "Represen\u{ad}", "{first:#?}");
+        assert!(first.decorations.is_empty(), "{first:#?}");
+        assert!(first.links.is_empty(), "{first:#?}");
     }
 
     #[test]
