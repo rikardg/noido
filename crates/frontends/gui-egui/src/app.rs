@@ -3062,10 +3062,13 @@ impl NoidoApp {
                 for (index, (direction, hit, cursor)) in
                     resize_handles(page_rect).into_iter().enumerate()
                 {
+                    // Not focusable (`Sense::drag()` is): a focused,
+                    // invisible handle would take the arrow keys from
+                    // scrolling.
                     let response = ui.interact(
                         hit,
                         ui.scope_id().with(("pagelet-resize", index)),
-                        Sense::drag(),
+                        Sense::DRAG,
                     );
                     if response.hovered() || response.dragged() {
                         ui.set_cursor_icon(cursor);
@@ -12350,6 +12353,30 @@ pub(crate) mod tests {
             (moved.min - panel.min).length() < 1.0,
             "it moved: {panel:?} -> {moved:?}"
         );
+    }
+
+    /// The pagelet's resize handles take drags, not focus: they are
+    /// invisible, and a focused one would take the arrow keys from
+    /// scrolling.
+    #[test]
+    fn tab_never_focuses_a_pagelet_resize_handle() {
+        let mut h = pinned_on(&[0]);
+        open_pagelet(&mut h, 0);
+        let handles: Vec<Rect> = resize_handles(h.app.pagelet_page_rect().unwrap())
+            .into_iter()
+            .map(|(_, hit, _)| hit)
+            .collect();
+        for _ in 0..40 {
+            h.press(egui::Key::Tab, Modifiers::NONE);
+            let focused = h.ctx.memory(|m| m.focused());
+            if let Some(response) = focused.and_then(|id| h.ctx.read_response(id)) {
+                assert!(
+                    !handles.contains(&response.rect),
+                    "a resize handle took focus: {:?}",
+                    response.rect
+                );
+            }
+        }
     }
 
     /// Opens the pagelet on page 0 and returns its page rect.
