@@ -322,6 +322,25 @@ fn restore_uses_the_anchor_when_the_page_is_gone() {
 }
 
 #[test]
+fn a_restored_place_waiting_for_a_viewport_is_saved_as_it_was() {
+    let (sizes, map) = wide();
+    for layout in ["a", "b"] {
+        let mut v = View::new(sizes.clone());
+        let (state, anchor) = saved_at(&v, 3, 300.0);
+        v.restore_in(&state, Some(&anchor), Some(layout), &map);
+        assert_eq!(v.state().unwrap().centre, state.centre, "in {layout}");
+        assert_eq!(v.anchor(&map, Some(layout)), Some(anchor), "in {layout}");
+        // Once placed, the view reports its own place again: the first
+        // line in view, in the layout it is laid out in now.
+        v.set_viewport_size(800.0, 600.0);
+        let (first, _) = v.first_in_view(&map).unwrap();
+        let now = v.anchor(&map, Some(layout)).unwrap();
+        assert_eq!(now.at, first, "in {layout}");
+        assert_eq!(now.layout.as_deref(), Some(layout));
+    }
+}
+
+#[test]
 fn restore_without_an_anchor_is_the_point() {
     let mut v = view(vec![
         Size {

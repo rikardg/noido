@@ -4169,6 +4169,42 @@ pub(crate) mod tests {
         assert_eq!(h.app.view.centre_page(), Some(7));
     }
 
+    /// The place a view of `key`'s layout, `chars` characters a page,
+    /// comes to when opened in a window with a size at `state`.
+    fn keyed_flow_place(key: &'static str, chars: usize, state: DocState) -> ViewState {
+        let dir = tempfile::TempDir::new().unwrap();
+        let h = Harness::build_with(Arc::new(KeyedFlowEngine { key, chars }), |app| {
+            app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), Some(state))
+        });
+        h.app.view.state().unwrap()
+    }
+
+    #[test]
+    fn a_place_waiting_for_a_window_size_is_saved_as_it_is() {
+        // Saved under another layout key, the place waits to put the
+        // anchor's line at the top: saved as the centre, that line came
+        // back half a screen off. Under the same key it waits to centre
+        // the saved point, which was saved right before too: that pass
+        // only guards it.
+        for (key, chars) in [("paper-b", 50), ("paper-a", 100)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let unshown = Harness::build_unshown(Arc::new(KeyedFlowEngine { key, chars }), |app| {
+                app.with_persistence(
+                    Store::at(dir.path()),
+                    test_slot(dir.path()),
+                    Some(keyed_flow_state()),
+                )
+            });
+            assert_eq!(unshown.app.view.viewport_size(), (0.0, 0.0));
+            let saved = unshown.app.doc_state().unwrap();
+            assert_eq!(
+                keyed_flow_place(key, chars, saved),
+                keyed_flow_place(key, chars, keyed_flow_state()),
+                "under {key}"
+            );
+        }
+    }
+
     #[test]
     fn the_window_keeps_the_documents_location_map() {
         let h = Harness::build_with(Arc::new(FlowEngine), |app| app);
@@ -4379,9 +4415,40 @@ pub(crate) mod tests {
             max_texture_side: usize,
             setup: impl FnOnce(NoidoApp) -> NoidoApp,
         ) -> Self {
+            let mut harness =
+                Self::unshown_over(engine, bytes, preset, transforms, max_texture_side, setup);
+            harness.frames(3, vec![]);
+            harness
+        }
+
+        /// A harness whose app has run no frame yet, as one closed at
+        /// once: its view has no size.
+        fn build_unshown(
+            engine: Arc<dyn PdfEngine>,
+            setup: impl FnOnce(NoidoApp) -> NoidoApp,
+        ) -> Self {
+            Self::unshown_over(
+                engine,
+                PdfBytes::default(),
+                "adwaita",
+                noido_render::Transforms::default(),
+                MAX_RENDER_SIDE as usize,
+                setup,
+            )
+        }
+
+        /// As [`Harness::build_over`], with no frame run yet.
+        fn unshown_over(
+            engine: Arc<dyn PdfEngine>,
+            bytes: PdfBytes,
+            preset: &str,
+            transforms: noido_render::Transforms,
+            max_texture_side: usize,
+            setup: impl FnOnce(NoidoApp) -> NoidoApp,
+        ) -> Self {
             let (renderer, info) =
                 Renderer::start(engine, bytes, transforms.clone(), Box::new(|| {})).unwrap();
-            Self::build_opened(renderer, info, preset, transforms, max_texture_side, setup)
+            Self::unshown(renderer, info, preset, transforms, max_texture_side, setup)
         }
 
         /// A harness on `info`'s pages, with `renderer`'s threads. Not always
@@ -4389,6 +4456,21 @@ pub(crate) mod tests {
         /// [`harness_with_no_pages`] hands the app such a page list all the
         /// same.
         fn build_opened(
+            renderer: Renderer,
+            info: noido_render::DocumentInfo,
+            preset: &str,
+            transforms: noido_render::Transforms,
+            max_texture_side: usize,
+            setup: impl FnOnce(NoidoApp) -> NoidoApp,
+        ) -> Self {
+            let mut harness =
+                Self::unshown(renderer, info, preset, transforms, max_texture_side, setup);
+            harness.frames(3, vec![]);
+            harness
+        }
+
+        /// As [`Harness::build_opened`], with no frame run yet.
+        fn unshown(
             renderer: Renderer,
             info: noido_render::DocumentInfo,
             preset: &str,
@@ -4404,7 +4486,7 @@ pub(crate) mod tests {
             ctx.options_mut(|o| o.quit_shortcuts.clear());
             crate::configure_wheel_zoom(&ctx);
             let (reloads, watcher) = crate::watch::Watcher::fake();
-            let mut harness = Self {
+            Self {
                 ctx,
                 app: setup(NoidoApp::new(renderer, info).with_transforms(transforms))
                     .with_watcher(watcher),
@@ -4424,9 +4506,7 @@ pub(crate) mod tests {
                 modifiers: Modifiers::NONE,
                 sent_modifiers: Modifiers::NONE,
                 max_texture_side,
-            };
-            harness.frames(3, vec![]);
-            harness
+            }
         }
 
         /// The harness with a theme whose scroll bars are solid
