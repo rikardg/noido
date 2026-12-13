@@ -479,7 +479,8 @@ struct Reader {
     /// The ids in `ids`, for the repeat check.
     seen: HashSet<String>,
     has_text: bool,
-    /// Inside a `<figcaption>`: its paragraphs are captions.
+    /// Inside a `<figcaption>` or a flattened element with a caption
+    /// class: its paragraphs and loose text are captions.
     caption: bool,
 }
 
@@ -534,7 +535,7 @@ impl Reader {
             if flattens(name) {
                 self.flush(run, out);
                 let outer = self.caption;
-                self.caption |= name == "figcaption";
+                self.caption |= name == "figcaption" || names_caption(child);
                 self.flow(child, run, out);
                 self.flush(run, out);
                 self.caption = outer;
@@ -1124,6 +1125,36 @@ mod tests {
             panic!("{:?}", x.tree.blocks[0])
         };
         assert_eq!(t.source_of(0), 0);
+    }
+
+    #[test]
+    fn a_caption_class_on_a_container_marks_its_loose_text_and_ps() {
+        let x = read(
+            "<div class=\"caption\">Loose</div>\
+             <div class=\"Caption1\"><p>Wrapped</p>Trailing</div>\
+             <div class=\"nocaption\">Not one</div>\
+             <p>After</p>",
+        );
+        let kinds: Vec<_> = x
+            .tree
+            .blocks
+            .iter()
+            .map(|b| match &b.kind {
+                BlockKind::Caption(t) => ("caption", t.string.as_str()),
+                BlockKind::Paragraph(t) => ("para", t.string.as_str()),
+                k => panic!("{k:?}"),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("caption", "Loose"),
+                ("caption", "Wrapped"),
+                ("caption", "Trailing"),
+                ("para", "Not one"),
+                ("para", "After"),
+            ]
+        );
     }
 
     #[test]
