@@ -34,9 +34,16 @@ jobs:
                 # All are pinned by name: 22.04 is the image the snapshot
                 # releases are built on, so what is checked here is what
                 # ships, and its glibc is the oldest the binary can need.
-                # macos-26 is pinned so the leg stays Apple Silicon, and
-                # macos-26-intel is the Intel image of the same OS.
-                os: [ubuntu-22.04, macos-26, macos-26-intel]
+                # macos-26 is pinned so the leg stays Apple Silicon.
+                os: [ubuntu-22.04, macos-26]
+                # macos-26-intel, the Intel image of the same OS, is added
+                # by the include below. It takes four times as long as the
+                # others and adds only the Mac-and-x86 pairing (nasm SIMD,
+                # linking for x86_64-apple-darwin), so it runs on main and
+                # by hand only: a merge is still checked, where nobody
+                # waits for it.
+                # docs/superpowers/specs/2026-12-13-ci-intel-on-main-design.md
+                include: ${{ fromJSON((github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && '[{"os":"macos-26-intel"}]' || '[]') }}
         steps:
             - uses: actions/checkout@v7
             # setup-rust-toolchain caches via Swatinem/rust-cache by default.
@@ -63,10 +70,15 @@ jobs:
                       brew install nasm
                   fi
                   nasm -v
+            # On Intel only the tests run: fmt and clippy answer as on
+            # Apple Silicon, and the release build is the snapshot's.
             - run: just fmt-check
+              if: matrix.os != 'macos-26-intel'
             - run: just lint
+              if: matrix.os != 'macos-26-intel'
             - run: just test
             - run: just build
+              if: matrix.os != 'macos-26-intel'
             # The release notes are part of what ships: the body the tap's
             # updater greps, and the recipe that renders it, have a test.
             # It needs minijinja-cli, and this action builds for the Linux
