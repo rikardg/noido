@@ -412,6 +412,13 @@ impl View {
         }
     }
 
+    /// Whether a place restored by [`View::restore_in`] still waits for a
+    /// viewport: [`View::state`] and [`View::anchor`] then give what it
+    /// was restored from, to restore again in another layout.
+    pub fn waits_to_restore(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.saved.is_some())
+    }
+
     /// The anchor to save beside [`View::state`] in text that reflows,
     /// laid out as `layout`; `None` on fixed pages. A place restored by
     /// [`View::restore_in`] and still waiting for a viewport gives the

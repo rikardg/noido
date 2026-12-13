@@ -341,6 +341,20 @@ fn a_restored_place_waiting_for_a_viewport_is_saved_as_it_was() {
 }
 
 #[test]
+fn a_restored_place_waits_to_be_restored_until_a_viewport() {
+    let (sizes, map) = wide();
+    let mut v = View::new(sizes.clone());
+    let (state, anchor) = saved_at(&v, 3, 300.0);
+    assert!(!v.waits_to_restore());
+    v.restore(&state);
+    assert!(!v.waits_to_restore(), "only a restore with its layout");
+    v.restore_in(&state, Some(&anchor), Some("b"), &map);
+    assert!(v.waits_to_restore());
+    v.set_viewport_size(800.0, 600.0);
+    assert!(!v.waits_to_restore());
+}
+
+#[test]
 fn restore_without_an_anchor_is_the_point() {
     let mut v = view(vec![
         Size {
