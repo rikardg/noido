@@ -1730,3 +1730,85 @@ fn an_entry_whose_history_entries_all_fail_still_loads() {
     };
     assert_eq!(loaded(&store, &key), Some(expected));
 }
+
+/// A store holding state `page_x` under `x` and `page_y` under `y`, two
+/// keys for the same path, saved within the same second, `x`'s file
+/// modified `x_age` and `y`'s `y_age` seconds before that second.
+fn tied_entries(
+    x: &DocKey,
+    page_x: usize,
+    x_age: u64,
+    y: &DocKey,
+    page_y: usize,
+    y_age: u64,
+) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let x_file = docs(&dir).join(format!("{}.toml", x.hex()));
+    let aside = dir.path().join("aside");
+    store.save(&slot(&store, x), &state(page_x)).unwrap();
+    store.flush();
+    // Set aside, or loading `y` would find it by path and re-file it.
+    fs::rename(&x_file, &aside).unwrap();
+    store.save(&slot(&store, y), &state(page_y)).unwrap();
+    store.flush();
+    fs::rename(&aside, &x_file).unwrap();
+    for (key, age) in [(x, x_age), (y, y_age)] {
+        let file = docs(&dir).join(format!("{}.toml", key.hex()));
+        let text: String = fs::read_to_string(&file)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                if line.starts_with("saved = ") {
+                    "saved = 1000000000\n".to_owned()
+                } else {
+                    format!("{line}\n")
+                }
+            })
+            .collect();
+        fs::write(&file, text).unwrap();
+        // A fixed instant, so equal ages give equal times to the nanosecond.
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000 - age);
+        let handle = fs::File::options().write(true).open(&file).unwrap();
+        handle.set_modified(modified).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn a_path_fallback_tie_in_seconds_goes_to_the_newer_file() {
+    let x = DocKey::new(b"pdf a, first", Path::new("/papers/a.pdf"));
+    let y = DocKey::new(b"pdf a, second", Path::new("/papers/a.pdf"));
+    let edited = DocKey::new(b"pdf a, edited", Path::new("/papers/a.pdf"));
+    // Each way round, so the directory's order can't decide it.
+    for (x_age, y_age, page) in [(200, 100, 2), (100, 200, 1)] {
+        let dir = tied_entries(&x, 1, x_age, &y, 2, y_age);
+        let store = Store::at(dir.path());
+        let restored = loaded(&store, &edited).unwrap();
+        assert_eq!(restored.view.centre.page, page, "ages {x_age}, {y_age}");
+    }
+}
+
+#[test]
+fn a_path_fallback_tie_in_time_goes_to_the_greater_hash() {
+    let keys: Vec<DocKey> = (0..5)
+        .map(|n| DocKey::new(format!("pdf a, {n}").as_bytes(), Path::new("/papers/a.pdf")))
+        .collect();
+    let edited = DocKey::new(b"pdf a, edited", Path::new("/papers/a.pdf"));
+    // Every pair, written each way round. A directory listed in the order
+    // written fails the listing's pick either way round; one listed by a
+    // hash of the name fails it unless that order matches the hashes' own
+    // on all five keys. Only a listing sorted by name can't tell.
+    for (i, x) in keys.iter().enumerate() {
+        for (j, y) in keys.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let page = if x.hex() > y.hex() { i } else { j };
+            let dir = tied_entries(x, i, 100, y, j, 100);
+            let store = Store::at(dir.path());
+            let restored = loaded(&store, &edited).unwrap();
+            assert_eq!(restored.view.centre.page, page, "keys {i} then {j}");
+        }
+    }
+}

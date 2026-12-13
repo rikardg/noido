@@ -482,16 +482,21 @@ impl Store {
         self.docs.join(format!("{}{STATE_SUFFIX}", key.hex()))
     }
 
-    /// The newest readable entry for `path`, with its hash.
+    /// The newest readable entry for `path`, with its hash. Entries saved
+    /// within the same second go by the file's finer modification time,
+    /// then by the greater hash, so the directory's order never decides.
     fn find_by_path(&self, path: &Path) -> Option<(String, Entry)> {
         let path = path.to_string_lossy();
         self.files_with(STATE_SUFFIX)
             .into_iter()
-            .filter_map(|(hex, _)| {
+            .filter_map(|(hex, modified)| {
                 let entry = read_entry(&self.docs.join(format!("{hex}{STATE_SUFFIX}")))?;
-                (entry.path == path).then_some((hex, entry))
+                (entry.path == path).then_some((hex, modified, entry))
             })
-            .max_by_key(|(_, entry)| entry.saved)
+            .max_by(|(a_hex, a_modified, a), (b_hex, b_modified, b)| {
+                (a.saved, a_modified, a_hex).cmp(&(b.saved, b_modified, b_hex))
+            })
+            .map(|(hex, _, entry)| (hex, entry))
     }
 
     /// Hashes and modification times of the files in `docs/` ending in `suffix`.
