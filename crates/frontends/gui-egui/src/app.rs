@@ -15531,6 +15531,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_web_link_with_spaces_around_shows_its_address_as_it_opens() {
+        let uri = " \thttps://example.org/\n";
+        let engine = TextEngine::new(&[&["text"] as &[&str]; 3])
+            .with_links(0, vec![web(uri, vec![area(72.0, 100.0, 100.0, 20.0)])]);
+        let mut h = linking(&engine);
+        let at = screen_pos(&h, 0, 100.0, 110.0);
+        hover_link(&mut h, at);
+        h.until(|h| h.text_rect("https://example.org/").is_some());
+        assert!(h.text_rect("https://example.org/").is_some());
+        assert!(h.text_rect(uri).is_none());
+        h.click(at);
+        h.frames(1, vec![]);
+        assert_eq!(h.opened, vec!["https://example.org/".to_owned()]);
+    }
+
+    #[test]
     fn a_long_web_link_shows_the_start_of_its_address_and_opens_it_whole() {
         // Two bytes a letter, so a cut by bytes would split one.
         let uri = format!("https://example.org/{}", "å".repeat(500));

@@ -235,7 +235,7 @@ pub fn opens(uri: &str) -> bool {
 /// spaces and control characters around it (as browsers drop them), for
 /// web and mail addresses only.
 pub fn opened(uri: &str) -> Option<&str> {
-    let uri = uri.trim_matches(|c: char| c <= ' ');
+    let uri = trimmed(uri);
     let (scheme, _) = uri.split_once(':')?;
     ["http", "https", "mailto"]
         .iter()
@@ -243,12 +243,18 @@ pub fn opened(uri: &str) -> Option<&str> {
         .then_some(uri)
 }
 
+/// `uri` without the spaces and control characters around it.
+fn trimmed(uri: &str) -> &str {
+    uri.trim_matches(|c: char| c <= ' ')
+}
+
 /// The most characters of a web link's address its tooltip shows.
 const SHOWN_CHARS: usize = 200;
 
-/// A web link's `uri` as its tooltip shows it: cut after
-/// [`SHOWN_CHARS`] characters, with an ellipsis, if it is longer.
+/// A web link's `uri` as its tooltip shows it: trimmed as it opens, then
+/// cut after [`SHOWN_CHARS`] characters, with an ellipsis, if it is longer.
 pub fn shown(uri: &str) -> std::borrow::Cow<'_, str> {
+    let uri = trimmed(uri);
     match uri.char_indices().nth(SHOWN_CHARS) {
         Some((cut, _)) => format!("{}…", &uri[..cut]).into(),
         None => uri.into(),
