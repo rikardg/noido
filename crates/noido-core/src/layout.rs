@@ -163,7 +163,7 @@ impl Layout {
                 let (w, h) = (size.width * scale, size.height * scale);
                 // Alone in its spread, a right-hand page keeps its side.
                 if self.mode.dual && pages.len() == 1 && self.on_right(page) {
-                    x += w + self.spread_gap(spread);
+                    x += self.empty_half(page) * scale + self.spread_gap(spread);
                 }
                 self.rects[page] = Some(PageRect {
                     x,
@@ -261,8 +261,10 @@ impl Layout {
         (page + self.shift()) % 2 == 1
     }
 
-    /// The spread's size in PDF points without the gap between its pages. An
-    /// odd last page in dual mode counts as a full spread of that page's width.
+    /// The spread's size in PDF points without the gap between its pages. A
+    /// page alone in its spread in dual mode keeps the other half empty, as
+    /// wide as the page beside it in the document (its own width when it is
+    /// the only page).
     pub fn spread_size(&self, spread: usize) -> Option<Size> {
         let pages = self.spread_pages(spread);
         if pages.is_empty() {
@@ -271,10 +273,26 @@ impl Layout {
         let sizes = &self.page_sizes[pages.clone()];
         let mut width: f32 = sizes.iter().map(|s| s.width).sum();
         if self.mode.dual && pages.len() == 1 {
-            width *= 2.0;
+            width += self.empty_half(pages.start);
         }
         let height = sizes.iter().map(|s| s.height).fold(0.0, f32::max);
         Some(Size { width, height })
+    }
+
+    /// The width in PDF points of the empty half beside `page`, alone in
+    /// its spread: the width of the page beside it in the document, the
+    /// next one for a right-hand page and the one before for a left-hand
+    /// page; its own width when there is no page there.
+    fn empty_half(&self, page: usize) -> f32 {
+        let beside = if self.on_right(page) {
+            Some(page + 1)
+        } else {
+            page.checked_sub(1)
+        };
+        beside
+            .and_then(|p| self.page_sizes.get(p))
+            .unwrap_or(&self.page_sizes[page])
+            .width
     }
 
     /// The gap between the pages of a spread, in UI points.
@@ -575,6 +593,31 @@ mod tests {
         assert_eq!(layout.spread_count(), 1);
         assert_eq!(layout.spread_pages(0), 0..1);
         assert!(layout.page_rect(0).unwrap().x > 630.0);
+    }
+
+    #[test]
+    fn a_wide_lone_first_page_leaves_its_neighbours_width_empty() {
+        let landscape = size(792.0, 612.0);
+        let mut pages = letters(3);
+        pages.insert(0, landscape);
+        // Room for the cover and an empty letter-wide half: no more.
+        let width = 612.0 + PAGE_GAP + 792.0 + 2.0 * MARGIN;
+        let layout = arranged(pages, BOOK, width);
+        assert_eq!(layout.spread_size(0), Some(size(612.0 + 792.0, 612.0)));
+        assert_eq!(layout.widest_spread(), 612.0 + 792.0);
+        assert_eq!(layout.content_width(), width);
+        assert_eq!(layout.page_rect(0).unwrap().x, MARGIN + 612.0 + PAGE_GAP);
+    }
+
+    #[test]
+    fn a_wide_lone_last_page_leaves_its_neighbours_width_empty() {
+        let mut pages = letters(2);
+        pages.push(size(792.0, 612.0));
+        let width = 792.0 + PAGE_GAP + 612.0 + 2.0 * MARGIN;
+        let layout = arranged(pages, DUAL, width);
+        assert_eq!(layout.widest_spread(), 792.0 + 612.0);
+        assert_eq!(layout.content_width(), width);
+        assert_eq!(layout.page_rect(2).unwrap().x, MARGIN);
     }
 
     #[test]
