@@ -420,7 +420,8 @@ fn page_size_text(sizes: &[Size], pixels: bool) -> String {
     )
 }
 
-/// "2024-03-05 14:22 +01:00": as the document wrote it.
+/// "2024-03-05 14:22 +01:00": as the document wrote it, a zero offset
+/// left unsaid.
 fn date_text(date: Date) -> String {
     let Date {
         year,
@@ -432,8 +433,8 @@ fn date_text(date: Date) -> String {
     } = date;
     let when = format!("{year}-{month:02}-{day:02} {hour:02}:{minute:02}");
     match date.utc_offset {
-        None => when,
-        Some(0) => format!("{when} UTC"),
+        // A zero offset may be "Z" or no offset at all: left unsaid.
+        None | Some(0) => when,
         Some(offset) => {
             let sign = if offset < 0 { '−' } else { '+' };
             let offset = offset.unsigned_abs();
@@ -549,7 +550,7 @@ mod tests {
     fn dates_show_their_offset() {
         assert_eq!(date_text(date(Some(60))), "2024-03-05 14:22 +01:00");
         assert_eq!(date_text(date(Some(-270))), "2024-03-05 14:22 −04:30");
-        assert_eq!(date_text(date(Some(0))), "2024-03-05 14:22 UTC");
+        assert_eq!(date_text(date(Some(0))), "2024-03-05 14:22");
         assert_eq!(date_text(date(None)), "2024-03-05 14:22");
     }
 

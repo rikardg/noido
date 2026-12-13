@@ -216,7 +216,8 @@ pub struct Properties {
 }
 
 /// A date as the document writes it. `utc_offset` is in minutes, `None`
-/// when the date doesn't say.
+/// when the date doesn't say or says zero (a PDF Info date can't tell
+/// "Z" from no offset, so neither source claims UTC).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Date {
     pub year: u16,
