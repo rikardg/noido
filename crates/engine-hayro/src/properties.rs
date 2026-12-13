@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use hayro::hayro_syntax::object::{Array, DateTime, Dict, Name, ObjectIdentifier, Stream};
 use hayro::hayro_syntax::page::Resources;
 use hayro::hayro_syntax::{Pdf, PdfVersion};
-use noido_engine::{Date, Font, Format, Properties};
+use noido_engine::{Date, DatePrecision, Font, Format, Properties};
 
 use crate::pdf_string::decode_text;
 
@@ -85,6 +85,8 @@ fn info_date(d: DateTime) -> Date {
         minute: d.minute,
         second: d.second,
         utc_offset: (offset != 0).then_some(offset),
+        // hayro doesn't say how much of the date was written.
+        precision: DatePrecision::Time,
     }
 }
 
@@ -163,8 +165,11 @@ fn xmp_date(text: &str) -> Option<Date> {
     let (date, time) = text.split_once('T').unwrap_or((text, ""));
     let mut parts = date.split('-');
     let year = num(parts.next()?)?;
-    let month = parts.next().map_or(Some(1), num)?;
-    let day = parts.next().map_or(Some(1), num)?;
+    let (month_given, day_given) = (parts.next().map(num), parts.next().map(num));
+    let (month, day) = (
+        month_given.unwrap_or(Some(1))?,
+        day_given.unwrap_or(Some(1))?,
+    );
     let (clock, utc_offset) = if let Some(clock) = time.strip_suffix('Z') {
         (clock, Some(0))
     } else if let Some(i) = time.rfind(['+', '-']) {
@@ -184,9 +189,19 @@ fn xmp_date(text: &str) -> Option<Date> {
     } else {
         (time, None)
     };
-    let mut clock = clock.split(':');
+    let precision = match (month_given, day_given) {
+        (None, _) => DatePrecision::Year,
+        (Some(_), None) => DatePrecision::Month,
+        (Some(_), Some(_)) if clock.is_empty() => DatePrecision::Day,
+        _ => DatePrecision::Time,
+    };
+    let mut clock = clock.split(':').filter(|_| !clock.is_empty());
     let mut next = || clock.next().map_or(Some(0), |s| num(s.split('.').next()?));
-    let (hour, minute, second) = (next()?, next()?, next()?);
+    let (mut hour, mut minute, mut second) = (next()?, next()?, next()?);
+    if precision < DatePrecision::Time {
+        // A time after a partial date: not kept, as a partial date says.
+        (hour, minute, second) = (0, 0, 0);
+    }
     let valid = (1..=12).contains(&month)
         && (1..=31).contains(&day)
         && hour < 24
@@ -200,6 +215,7 @@ fn xmp_date(text: &str) -> Option<Date> {
         minute: minute as u8,
         second: second as u8,
         utc_offset: utc_offset.filter(|&o| o != 0),
+        precision,
     })
 }
 
@@ -320,6 +336,31 @@ mod tests {
         assert_eq!(offset("2024-03-05T10:00-00"), Some(None));
         assert_eq!(offset("2024-03-05T10:00+24"), None);
         assert_eq!(offset("2024-03-05T10:00+1"), None);
+    }
+
+    #[test]
+    fn xmp_date_keeps_its_precision() {
+        let precision = |text: &str| xmp_date(text).map(|d| d.precision);
+        assert_eq!(precision("2024"), Some(DatePrecision::Year));
+        assert_eq!(precision("2024-03"), Some(DatePrecision::Month));
+        assert_eq!(precision("2024-03-05"), Some(DatePrecision::Day));
+        assert_eq!(precision("2024-03-05T10:00"), Some(DatePrecision::Time));
+        assert_eq!(
+            precision("2024-03-05T10:00:30.5+01:00"),
+            Some(DatePrecision::Time)
+        );
+        let year = xmp_date("2024").unwrap();
+        assert_eq!((year.month, year.day, year.hour), (1, 1, 0));
+        // An offset alone is no time of day.
+        assert_eq!(precision("2024-03-05TZ"), Some(DatePrecision::Day));
+        assert_eq!(precision("2024-03-05T+01:00"), Some(DatePrecision::Day));
+        // A time after a partial date isn't kept: finer fields are least.
+        let month = xmp_date("2024-03T10:30:15").unwrap();
+        assert_eq!(month.precision, DatePrecision::Month);
+        assert_eq!(
+            (month.day, month.hour, month.minute, month.second),
+            (1, 0, 0, 0)
+        );
     }
 
     #[test]
