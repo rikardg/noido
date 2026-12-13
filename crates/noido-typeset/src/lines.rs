@@ -522,11 +522,14 @@ struct Atom {
     image: Option<(ImageId, f32, String)>,
 }
 
+/// The text of an image with nothing better to read.
+pub(crate) const IMAGE_TEXT: &str = "[image]";
+
 /// What an image that is not drawn stands for: its alt text, or
-/// "[image]" when it has none worth reading.
+/// [`IMAGE_TEXT`] when it has none worth reading.
 fn stand_in(src: &str, alt: &str) -> String {
     if alt.is_empty() || is_file_stem(alt, src) {
-        "[image]".to_string()
+        IMAGE_TEXT.to_string()
     } else {
         alt.to_string()
     }
@@ -540,7 +543,7 @@ fn figure_line(para: &Para, image: ImageId, width: f32, height: f32, measure: f3
         Style::Image { src, alt, .. } => Some((stand_in(src, alt), s.drawn.clone())),
         _ => None,
     });
-    let (text, drawn) = found.map_or(("[image]".to_string(), None), |(t, d)| (t, Some(d)));
+    let (text, drawn) = found.map_or((IMAGE_TEXT.to_string(), None), |(t, d)| (t, Some(d)));
     let x = (measure - width) / 2.0;
     let links = para
         .text
@@ -552,21 +555,49 @@ fn figure_line(para: &Para, image: ImageId, width: f32, height: f32, measure: f3
         })
         .collect();
     SetLine {
-        glyphs: vec![SetGlyph {
-            face: FaceId(0),
-            id: 0,
-            size: height,
-            x,
-            advance: width,
-            rise: 0.0,
-            text,
-            drawn,
-            image: Some((image, height)),
-        }],
-        decorations: Vec::new(),
         links,
+        ..image_line(image, x, (width, height), text, drawn)
+    }
+}
+
+/// A line of one glyph that is an image's rectangle, `x` from the
+/// line's left edge, standing for `text` (from `drawn`, if anything).
+pub(crate) fn image_line(
+    image: ImageId,
+    x: f32,
+    (width, height): (f32, f32),
+    text: String,
+    drawn: Option<Range<usize>>,
+) -> SetLine {
+    SetLine {
+        glyphs: vec![image_glyph(image, x, (width, height), text, drawn)],
+        decorations: Vec::new(),
+        links: Vec::new(),
         height,
         ascent: height,
+    }
+}
+
+/// A glyph that is an image's rectangle, `x` from the line's left edge,
+/// standing for `text` (from `drawn`, if anything).
+fn image_glyph(
+    image: ImageId,
+    x: f32,
+    (advance, height): (f32, f32),
+    text: String,
+    drawn: Option<Range<usize>>,
+) -> SetGlyph {
+    SetGlyph {
+        // No face: an image's glyph draws no outline.
+        face: FaceId(0),
+        id: 0,
+        size: height,
+        x,
+        advance,
+        rise: 0.0,
+        text,
+        drawn,
+        image: Some((image, height)),
     }
 }
 
@@ -824,17 +855,13 @@ impl Ctx<'_> {
             0.0
         };
         if let Some((image, height, stand_in)) = &atom.image {
-            out.push(SetGlyph {
-                face: FaceId(0),
-                id: 0,
-                size: *height,
+            out.push(image_glyph(
+                *image,
                 x,
-                advance: atom.advance,
-                rise: 0.0,
-                text: stand_in.clone(),
+                (atom.advance, *height),
+                stand_in.clone(),
                 drawn,
-                image: Some((*image, *height)),
-            });
+            ));
             return;
         }
         let glyph = |i: usize, id: u16, dx: f32, adv: f32| SetGlyph {
@@ -1279,6 +1306,25 @@ mod tests {
     use crate::paragraphs::{no_images, paragraphs};
     use hypher::Lang;
     use noido_blocks::markdown::parse;
+
+    #[test]
+    fn an_image_line_is_one_glyph_the_image_s_rectangle() {
+        let line = image_line(
+            ImageId::test(3),
+            5.0,
+            (40.0, 60.0),
+            "Bild ä".to_string(),
+            Some(2..9),
+        );
+        assert_eq!(line.glyphs.len(), 1);
+        let g = &line.glyphs[0];
+        assert_eq!((g.x, g.advance, g.size), (5.0, 40.0, 60.0));
+        assert_eq!(g.text, "Bild ä");
+        assert_eq!(g.drawn, Some(2..9));
+        assert_eq!(g.image, Some((ImageId::test(3), 60.0)));
+        assert_eq!((line.height, line.ascent), (60.0, 60.0));
+        assert!(line.links.is_empty() && line.decorations.is_empty());
+    }
 
     const LONG: &str = "The quick brown fox jumps over the lazy dog while the information \
         age continues to produce documentation about internationalization and \
