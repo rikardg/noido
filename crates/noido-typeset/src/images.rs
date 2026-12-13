@@ -121,6 +121,10 @@ pub(crate) struct Images {
     /// Stands in for reading and decoding an image, for the tests.
     #[cfg(test)]
     decoder: Mutex<Option<TestDecoder>>,
+    /// Where the pixels of the last resize were read from (0 for none
+    /// yet), for the tests.
+    #[cfg(test)]
+    resized_from: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
@@ -139,6 +143,8 @@ impl Images {
             decodes: Default::default(),
             #[cfg(test)]
             decoder: Mutex::new(None),
+            #[cfg(test)]
+            resized_from: Default::default(),
         }
     }
 
@@ -202,7 +208,9 @@ impl Images {
         if whole.dimensions() == (width, height) {
             return Some(whole);
         }
-        let drawn = Arc::new(noido_image::resized((*whole).clone(), width, height));
+        // Read from the held decode, not a copy of it: for the largest
+        // images a copy would be another 128 MB, if briefly.
+        let drawn = Arc::new(self.resize(&whole, width, height));
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         // Another thread may have made it meanwhile; keep that one.
         if let Some(Some(made)) = cache.get(sized) {
@@ -210,6 +218,16 @@ impl Images {
         }
         cache.put(sized, Some(drawn.clone()));
         Some(drawn)
+    }
+
+    /// `source` resized to `width` x `height`, read where it is.
+    fn resize(&self, source: &RgbaImage, width: u32, height: u32) -> RgbaImage {
+        #[cfg(test)]
+        self.resized_from.store(
+            source.as_raw().as_ptr() as usize,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        noido_image::resized_from(source, width, height)
     }
 
     fn decode(&self, id: ImageId) -> Option<RgbaImage> {
@@ -391,6 +409,22 @@ mod tests {
         // One decode of each image, however many asked.
         assert_eq!(images.decodes.load(Ordering::SeqCst), 3);
         assert!(images.cache.lock().unwrap().deciding.is_empty());
+    }
+
+    #[test]
+    fn a_size_is_made_from_the_decode_without_copying_it() {
+        let images = Images::none();
+        *images.decoder.lock().unwrap() = Some(Arc::new(|_| Some(side(64))));
+        let whole = images.pixels(ImageId(0), 64, 64).unwrap();
+        let small = images.pixels(ImageId(0), 16, 16).unwrap();
+        assert_eq!(small.dimensions(), (16, 16));
+        // The resize read the held decode's own pixels, not a copy.
+        assert_eq!(
+            images
+                .resized_from
+                .load(std::sync::atomic::Ordering::SeqCst),
+            whole.as_raw().as_ptr() as usize
+        );
     }
 
     #[test]

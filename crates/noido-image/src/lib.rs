@@ -243,11 +243,17 @@ pub fn resized(image: image::RgbaImage, width: u32, height: u32) -> image::RgbaI
     if image.width() == width && image.height() == height {
         return image;
     }
+    resized_from(&image, width, height)
+}
+
+/// [`resized`], from a borrowed image: its pixels are read where they
+/// are, not copied first. Always a new image, even at the same size.
+pub fn resized_from(image: &image::RgbaImage, width: u32, height: u32) -> image::RgbaImage {
     let (source_width, source_height) = image.dimensions();
-    let source = fast_image_resize::images::Image::from_vec_u8(
+    let source = fast_image_resize::images::ImageRef::new(
         source_width,
         source_height,
-        image.into_raw(),
+        image.as_raw(),
         fast_image_resize::PixelType::U8x4,
     )
     .expect("an RGBA image is the right size");
