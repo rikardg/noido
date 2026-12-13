@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use eframe::egui;
 use noido_core::{Family, families};
-use noido_engine::{Date, Format, PdfBytes, PdfEngine, Properties, Size};
+use noido_engine::{Date, DatePrecision, Format, PdfBytes, PdfEngine, Properties, Size};
 use noido_render::{Counted, read_properties};
 
 use crate::icons;
@@ -422,7 +422,8 @@ fn page_size_text(sizes: &[Size], pixels: bool) -> String {
 }
 
 /// "2024-03-05 14:22 +01:00": as the document wrote it, a zero offset
-/// left unsaid.
+/// left unsaid; "2024", "2024-03" or "2024-03-05" for a date given only
+/// so far.
 fn date_text(date: Date) -> String {
     let Date {
         year,
@@ -432,6 +433,12 @@ fn date_text(date: Date) -> String {
         minute,
         ..
     } = date;
+    match date.precision {
+        DatePrecision::Year => return format!("{year}"),
+        DatePrecision::Month => return format!("{year}-{month:02}"),
+        DatePrecision::Day => return format!("{year}-{month:02}-{day:02}"),
+        DatePrecision::Time => {}
+    }
     let when = format!("{year}-{month:02}-{day:02} {hour:02}:{minute:02}");
     match date.utc_offset {
         // A zero offset may be "Z" or no offset at all: left unsaid.
@@ -544,6 +551,7 @@ mod tests {
             minute: 22,
             second: 1,
             utc_offset,
+            precision: DatePrecision::Time,
         }
     }
 
@@ -553,6 +561,21 @@ mod tests {
         assert_eq!(date_text(date(Some(-270))), "2024-03-05 14:22 −04:30");
         assert_eq!(date_text(date(Some(0))), "2024-03-05 14:22");
         assert_eq!(date_text(date(None)), "2024-03-05 14:22");
+    }
+
+    #[test]
+    fn dates_show_as_much_as_they_give() {
+        let given = |precision| Date {
+            precision,
+            ..date(Some(60))
+        };
+        assert_eq!(date_text(given(DatePrecision::Year)), "2024");
+        assert_eq!(date_text(given(DatePrecision::Month)), "2024-03");
+        assert_eq!(date_text(given(DatePrecision::Day)), "2024-03-05");
+        assert_eq!(
+            date_text(given(DatePrecision::Time)),
+            "2024-03-05 14:22 +01:00"
+        );
     }
 
     fn shown(path: &str) -> PathBuf {

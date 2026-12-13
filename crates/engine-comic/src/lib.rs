@@ -10,8 +10,8 @@ use std::cmp::Ordering;
 use std::io::{Cursor, Read};
 
 use noido_engine::{
-    Date, Document, EngineError, Format, PdfBytes, PdfEngine, PixelRect, Properties, Rgba8Image,
-    Size,
+    Date, DatePrecision, Document, EngineError, Format, PdfBytes, PdfEngine, PixelRect, Properties,
+    Rgba8Image, Size,
 };
 use noido_image::{MAX_ENTRY_BYTES, MAX_PIXELS};
 use zip::ZipArchive;
@@ -349,14 +349,24 @@ fn parse_comic_info(xml: &str) -> Properties {
             .map(str::to_owned)
     };
     let number = |tag: &str| text(tag).and_then(|text| text.parse::<u16>().ok());
-    let created = number("Year").map(|year| Date {
-        year,
-        month: number("Month").unwrap_or(1).clamp(1, 12) as u8,
-        day: number("Day").unwrap_or(1).clamp(1, 31) as u8,
-        hour: 0,
-        minute: 0,
-        second: 0,
-        utc_offset: None,
+    let created = number("Year").map(|year| {
+        // A day counts only within a month.
+        let month = number("Month");
+        let day = month.and(number("Day"));
+        Date {
+            year,
+            month: month.unwrap_or(1).clamp(1, 12) as u8,
+            day: day.unwrap_or(1).clamp(1, 31) as u8,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            utc_offset: None,
+            precision: match (month, day) {
+                (None, _) => DatePrecision::Year,
+                (Some(_), None) => DatePrecision::Month,
+                (Some(_), Some(_)) => DatePrecision::Day,
+            },
+        }
     });
     Properties {
         format: Format::Comic,
@@ -418,6 +428,29 @@ fn trim_zeros(run: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_comic_date_keeps_its_precision() {
+        let precision = |fields: &str| {
+            parse_comic_info(&format!("<ComicInfo>{fields}</ComicInfo>"))
+                .created
+                .map(|d| d.precision)
+        };
+        assert_eq!(precision("<Year>2024</Year>"), Some(DatePrecision::Year));
+        assert_eq!(
+            precision("<Year>2024</Year><Month>3</Month>"),
+            Some(DatePrecision::Month)
+        );
+        assert_eq!(
+            precision("<Year>2024</Year><Month>3</Month><Day>5</Day>"),
+            Some(DatePrecision::Day)
+        );
+        // A day without a month says no more than the year.
+        assert_eq!(
+            precision("<Year>2024</Year><Day>5</Day>"),
+            Some(DatePrecision::Year)
+        );
+    }
 
     #[test]
     fn sniffing_a_non_image_is_not_an_image() {

@@ -217,7 +217,8 @@ pub struct Properties {
 
 /// A date as the document writes it. `utc_offset` is in minutes, `None`
 /// when the date doesn't say or says zero (a PDF Info date can't tell
-/// "Z" from no offset, so neither source claims UTC).
+/// "Z" from no offset, so neither source claims UTC). Fields finer than
+/// `precision` aren't given: they hold their least value (1 or 0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Date {
     pub year: u16,
@@ -227,6 +228,17 @@ pub struct Date {
     pub minute: u8,
     pub second: u8,
     pub utc_offset: Option<i16>,
+    pub precision: DatePrecision,
+}
+
+/// How much of a date the document gives: "2024", "2024-03",
+/// "2024-03-05", or a time of day as well.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DatePrecision {
+    Year,
+    Month,
+    Day,
+    Time,
 }
 
 /// A font the document uses.

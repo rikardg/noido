@@ -1,5 +1,5 @@
 use engine_hayro::HayroEngine;
-use noido_engine::{Date, Document, Font, Format, PdfBytes, PdfEngine, Properties};
+use noido_engine::{Date, DatePrecision, Document, Font, Format, PdfBytes, PdfEngine, Properties};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
 
@@ -45,6 +45,7 @@ fn info_dictionary_dates_keep_their_offset() {
             minute: 22,
             second: 1,
             utc_offset: Some(60),
+            precision: DatePrecision::Time,
         })
     );
 }
@@ -64,6 +65,7 @@ fn xmp_fills_what_the_info_dictionary_lacks() {
             minute: 30,
             second: 0,
             utc_offset: Some(-240),
+            precision: DatePrecision::Time,
         })
     );
 }

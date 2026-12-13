@@ -8481,6 +8481,7 @@ pub(crate) mod tests {
                     minute: 22,
                     second: 1,
                     utc_offset: Some(60),
+                    precision: noido_engine::DatePrecision::Time,
                 }),
                 version: Some("1.7".into()),
                 tagged: true,
