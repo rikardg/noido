@@ -131,14 +131,35 @@ pub struct Incoming {
 /// by hand.
 pub(crate) const GLIDE_CUTOFF: f32 = 20.0;
 
-/// How the scroll area `id` stands to a glide: whether it moves at all,
-/// and whether it glides fast enough that a press on it only stops it
-/// (see [`GLIDE_CUTOFF`]).
+/// How the scroll area `id` stands to a glide: whether egui keeps a
+/// speed for it at all, and whether it glides fast enough that a press on
+/// it only stops it (see [`GLIDE_CUTOFF`]). Called once a frame for each
+/// area, before it is shown.
+///
+/// An axis whose offset didn't change since the last call doesn't count
+/// towards the glide: with overlay scroll bars, egui keeps the speed of a
+/// fling along an axis with nothing to scroll, such as across pages that
+/// fit the width, though nothing moves until it decays.
 pub(crate) fn glide_of(ctx: &egui::Context, id: Option<egui::Id>) -> (bool, bool) {
-    let speed = id
-        .and_then(|id| egui::scroll_area::State::load(ctx, id))
-        .map_or(0.0, |state| state.velocity().length());
-    (speed > 0.0, speed >= GLIDE_CUTOFF)
+    let Some(id) = id else { return (false, false) };
+    let Some(state) = egui::scroll_area::State::load(ctx, id) else {
+        return (false, false);
+    };
+    let offset = state.unclamped_offset();
+    let key = id.with("noido glide offset");
+    let last = ctx.data_mut(|d| {
+        let last = d.get_temp::<Vec2>(key);
+        d.insert_temp(key, offset);
+        last
+    });
+    let velocity = state.velocity();
+    let moved = |d: usize| last.is_none_or(|last| last[d] != offset[d]);
+    let speed = vec2(
+        if moved(0) { velocity.x } else { 0.0 },
+        if moved(1) { velocity.y } else { 0.0 },
+    )
+    .length();
+    (velocity != Vec2::ZERO, speed >= GLIDE_CUTOFF)
 }
 
 /// Asking the text thread to find the highlights again, and what is
@@ -6214,6 +6235,12 @@ pub(crate) mod tests {
     /// Drags upwards from `at` with the primary button and lets go while
     /// moving, so what is under it glides on.
     fn fling_at(h: &mut Harness, at: egui::Pos2) {
+        fling_by(h, at, vec2(0.0, -40.0));
+    }
+
+    /// Drags from `at` with the primary button by `step` a frame and lets
+    /// go while moving, so what is under it glides on.
+    fn fling_by(h: &mut Harness, at: egui::Pos2, step: Vec2) {
         let modifiers = h.modifiers;
         let button = |pos, pressed| Event::PointerButton {
             pos,
@@ -6225,7 +6252,7 @@ pub(crate) mod tests {
         h.frames(1, vec![button(at, true)]);
         let mut pos = at;
         for _ in 0..4 {
-            pos.y -= 40.0;
+            pos += step;
             h.frames(1, vec![Event::PointerMoved(pos)]);
         }
         h.frames(1, vec![button(pos, false)]);
@@ -17343,6 +17370,21 @@ pub(crate) mod tests {
             speed > 0.0 && speed < GLIDE_CUTOFF,
             "the glide is at {speed} pt/s"
         );
+    }
+
+    #[test]
+    fn a_click_after_a_fling_across_pages_that_fit_follows_a_link() {
+        let mut h = linking(&linked_everywhere());
+        h.frames(2, vec![]);
+        let at = h.app.last_scroll.unwrap().inner.center();
+        fling_by(&mut h, at, vec2(-40.0, 0.0));
+        h.frames(1, vec![]);
+        // Nothing moves, but egui keeps the speed.
+        assert_eq!(h.app.view.offset(), (0.0, 0.0));
+        assert!(glide(&h).x.abs() >= GLIDE_CUTOFF, "{:?}", glide(&h));
+        h.click(at);
+        h.frames(2, vec![]);
+        assert_eq!(h.opened, vec!["https://example.org/".to_owned()]);
     }
 
     #[test]
