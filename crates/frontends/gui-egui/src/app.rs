@@ -845,6 +845,12 @@ impl NoidoApp {
     fn search_typed(&mut self) {
         let from = self.current_page().unwrap_or(0);
         self.search_state.start(from, search::First::Jump);
+        self.search_query_changed();
+    }
+
+    /// A new query was started: its results show. Or the search was
+    /// cleared: the tab before them returns.
+    fn search_query_changed(&mut self) {
         if self.search_state.searched().is_some() {
             self.sidebar.search_started();
         } else {
@@ -1373,7 +1379,11 @@ impl NoidoApp {
         self.texts.reset(page_count);
         self.select.clear();
         let from = self.view.centre_page().unwrap_or(0);
-        self.search_state.rerun(from);
+        if self.search_state.rerun(from) {
+            // Text typed during the delay: a new query, or a cleared one,
+            // shown as the delay would have shown it.
+            self.search_query_changed();
+        }
         self.focus = None;
         self.chosen = None;
         self.clicked_entry = None;
@@ -14616,6 +14626,42 @@ pub(crate) mod tests {
         click_tab(&mut h, SidebarTab::Thumbnails);
         h.reload(Arc::new(more_cats()), recompiled_key());
         h.until(|h| h.app.search_state.finished() && !h.app.search_state.hits.is_empty());
+        h.frames(2, vec![]);
+        assert_eq!(h.app.sidebar.tab, SidebarTab::Thumbnails);
+    }
+
+    /// A reload during the typing delay searches the new text, a new
+    /// query, so it shows the results as the delay would have.
+    #[test]
+    fn reload_while_typing_goes_to_results() {
+        let mut h = searching(&more_cats());
+        h.press(egui::Key::F9, Modifiers::NONE);
+        search_for(&mut h, "cat");
+        click_tab(&mut h, SidebarTab::Thumbnails);
+        focus_search(&mut h);
+        h.typed("dog");
+        assert_eq!(h.app.search_state.searched(), Some("cat"));
+        h.reload(Arc::new(more_cats()), recompiled_key());
+        assert_eq!(h.app.search_state.searched(), Some("dog"));
+        h.frames(2, vec![]);
+        assert_eq!(h.app.sidebar.tab, SidebarTab::Results);
+    }
+
+    /// A reload during the typing delay with blank text clears the
+    /// search, so the tab before the results returns, as the delay does.
+    #[test]
+    fn reload_while_typing_blank_returns_from_results() {
+        let mut h = searching(&more_cats());
+        h.press(egui::Key::F9, Modifiers::NONE);
+        click_tab(&mut h, SidebarTab::Thumbnails);
+        search_for(&mut h, "cat");
+        h.frames(2, vec![]);
+        assert_eq!(h.app.sidebar.tab, SidebarTab::Results);
+        focus_search(&mut h);
+        h.typed("  ");
+        assert_eq!(h.app.search_state.searched(), Some("cat"));
+        h.reload(Arc::new(more_cats()), recompiled_key());
+        assert_eq!(h.app.search_state.searched(), None);
         h.frames(2, vec![]);
         assert_eq!(h.app.sidebar.tab, SidebarTab::Thumbnails);
     }
