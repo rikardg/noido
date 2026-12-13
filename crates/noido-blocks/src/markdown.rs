@@ -413,7 +413,7 @@ impl<'a> Builder<'a> {
                 leaf.text
                     .push(&s[1..], chars.range(range.start + 1..range.end));
             }
-            Event::Text(s) => leaf.text.push(&s, chars.range(range)),
+            Event::Text(s) => push_text(&mut leaf.text, &s, chars.range(range)),
             Event::SoftBreak => leaf.text.push(" ", chars.range(range)),
             Event::HardBreak => leaf.text.push("\n", chars.range(range)),
             Event::Code(s) => {
@@ -484,6 +484,25 @@ fn code_inside(source: &str, range: Range<usize>) -> Range<usize> {
         end -= 1;
     }
     start..end.max(start)
+}
+
+/// Appends text from `source`. Text with no source (the spaces left
+/// over from a tab that the indent, container marker plus code indent,
+/// took part of) takes the character before, the tab, so a highlight
+/// over it covers something; unless that is the first character or
+/// earlier text already maps to it.
+fn push_text(text: &mut Text, drawn: &str, mut source: Range<usize>) {
+    if !drawn.is_empty()
+        && source.is_empty()
+        && source.start > 0
+        && text
+            .segments
+            .last()
+            .is_none_or(|last| last.source.end < source.start)
+    {
+        source.start -= 1;
+    }
+    text.push(drawn, source);
 }
 
 /// The leaf being read; in a tight list item, a bare one opened at
@@ -822,6 +841,53 @@ mod tests {
             assert_eq!(text.source_of(0), at, "{source:?}");
             assert_eq!(text.drawn_of(at), Some(0), "{source:?}");
         }
+    }
+
+    #[test]
+    fn tabs_expanded_to_spaces_map_to_the_tab_before_the_text() {
+        // The code indent takes the first tab's 2 columns left after the
+        // `>` and 2 columns of the second tab; the two spaces are the
+        // second tab's remaining 2 columns, with no source.
+        let tree = parse(">\t\tcode\n");
+        let BlockKind::Quote(inner) = &tree.blocks[0].kind else {
+            panic!("{tree:?}")
+        };
+        let BlockKind::Code { text, .. } = &inner[0].kind else {
+            panic!("{tree:?}")
+        };
+        assert_eq!(text.string, "  code\n");
+        assert_eq!(text.source_of(0), 2); // the second tab
+        assert_eq!(text.source_of(1), 2);
+        assert_eq!(text.source_of(2), 3); // `c`
+        assert_eq!(text.drawn_of(2), Some(0));
+        assert_eq!(text.drawn_of(3), Some(2));
+    }
+
+    #[test]
+    fn text_with_no_source_takes_a_free_character_before() {
+        let mut t = Text::default();
+        push_text(&mut t, "ab", 0..2);
+        push_text(&mut t, "  ", 4..4); // spaces from a tab at 3
+        push_text(&mut t, "c", 4..5);
+        assert_eq!(t.string, "ab  c");
+        assert_eq!(t.source_of(2), 3);
+        assert_eq!(t.source_of(3), 3);
+        assert_eq!(t.source_of(4), 4);
+        assert_eq!(t.drawn_of(3), Some(2));
+    }
+
+    #[test]
+    fn text_with_no_source_and_no_free_character_before_keeps_it_empty() {
+        // At the start, and right after other text: nothing to take.
+        let mut t = Text::default();
+        push_text(&mut t, " ", 0..0);
+        push_text(&mut t, "a", 0..1);
+        push_text(&mut t, " ", 1..1);
+        push_text(&mut t, "b", 1..2);
+        assert_eq!(t.string, " a b");
+        assert_eq!(t.source_of(0), 0);
+        assert_eq!(t.source_of(2), 1);
+        assert_eq!(t.source_of(3), 1);
     }
 
     #[test]
