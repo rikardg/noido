@@ -880,13 +880,18 @@ impl NoidoApp {
         };
         // A search is one jump: stepping from hit to hit, or searching
         // again from a hit, adds nothing.
+        let before = self.here();
         if !std::mem::replace(&mut self.searched_away, true)
-            && let Some(here) = self.here()
+            && let Some(here) = before
         {
             self.history.leave(here);
         }
         self.view.reveal(hit.page, &hit.text.rects);
-        self.drop_flashes();
+        // A hit already in view moves nothing: the line and the flash
+        // still mark the place shown.
+        if self.here() != before {
+            self.drop_flashes();
+        }
         self.chosen = None;
         self.search_state.at_hit = true;
     }
@@ -15221,11 +15226,27 @@ pub(crate) mod tests {
     #[test]
     fn a_search_hit_drops_the_screen_edge() {
         let mut h = searching(&TextEngine::cats());
-        h.frames(2, vec![]);
-        fading_edge(&mut h);
         search_for(&mut h, "cat");
-        assert!(h.app.search_state.hits.current().is_some(), "no hit");
+        assert_eq!(h.app.search_state.hits.current(), Some(0), "no hit");
+        // Set after the search, so it can't time out while that runs.
+        fading_edge(&mut h);
+        let before = h.app.view.offset();
+        h.app.go_to_hit(1);
+        assert_ne!(h.app.view.offset(), before, "the view didn't move");
         assert!(h.app.screen_edge.is_none());
+    }
+
+    #[test]
+    fn a_search_hit_in_view_keeps_the_screen_edge() {
+        let mut h = searching(&TextEngine::cats());
+        search_for(&mut h, "dog");
+        assert_eq!(h.app.search_state.hits.current(), Some(0), "no hit");
+        // Set after the search, so it can't time out while that runs.
+        fading_edge(&mut h);
+        let before = h.app.view.offset();
+        h.app.go_to_hit(0);
+        assert_eq!(h.app.view.offset(), before, "the view moved");
+        assert!(h.app.screen_edge.is_some(), "dropped");
     }
 
     #[test]
