@@ -156,7 +156,8 @@ fn xmp_value(doc: &roxmltree::Document<'_>, ns: &str, name: &str) -> Option<Stri
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-/// An XMP date: `YYYY[-MM[-DD[Thh:mm[:ss[.s+]][Z|±hh:mm]]]]`.
+/// An XMP date: `YYYY[-MM[-DD[Thh:mm[:ss[.s+]][Z|±hh:mm]]]]`. A zero
+/// offset is left unsaid, as in [`info_date`].
 fn xmp_date(text: &str) -> Option<Date> {
     let num = |s: &str| s.parse::<u16>().ok();
     let (date, time) = text.split_once('T').unwrap_or((text, ""));
@@ -192,7 +193,7 @@ fn xmp_date(text: &str) -> Option<Date> {
         hour: hour as u8,
         minute: minute as u8,
         second: second as u8,
-        utc_offset,
+        utc_offset: utc_offset.filter(|&o| o != 0),
     })
 }
 
@@ -291,5 +292,14 @@ mod tests {
         assert_eq!(offset("2024-03-05T10:00+9999:00"), None);
         assert_eq!(offset("2024-03-05T10:00+25:00"), None);
         assert_eq!(offset("2024-03-05T10:00+05:61"), None);
+    }
+
+    #[test]
+    fn xmp_date_with_a_zero_offset_has_none() {
+        // As an Info date with offset zero: left unsaid, not claimed as UTC.
+        let offset = |text: &str| xmp_date(text).map(|d| d.utc_offset);
+        assert_eq!(offset("2024-03-05T10:00Z"), Some(None));
+        assert_eq!(offset("2024-03-05T10:00+00:00"), Some(None));
+        assert_eq!(offset("2024-03-05T10:00-00:00"), Some(None));
     }
 }
