@@ -14,6 +14,19 @@ pub const FILE_NAME: &str = "noido.desktop";
 /// The icon's file name; `Icon=noido` in the entry finds it by this name.
 pub const ICON_FILE_NAME: &str = "noido.svg";
 
+/// The line marking an entry as noido's own, so `--uninstall` leaves alone
+/// a `noido.desktop` someone else wrote.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+const MARKER: &str = "X-Noido-Installed=true";
+
+/// The `Comment` lines of the entries noido wrote before [`MARKER`]; with
+/// `Name=noido` they tell such an entry apart from one noido didn't write.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+const OLD_COMMENTS: [&str; 2] = [
+    "Comment=Read PDFs and take notes",
+    "Comment=Read PDFs and comics, and take notes",
+];
+
 /// Rebuilds the MIME type cache of an applications directory.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub const REFRESH_TOOL: &str = "update-desktop-database";
@@ -76,7 +89,8 @@ pub fn desktop_entry(exe: &Path) -> Result<String, String> {
          StartupNotify=true\n\
          StartupWMClass=noido\n\
          MimeType=application/pdf;application/vnd.comicbook+zip;x-scheme-handler/noido;\n\
-         Categories=Office;Viewer;\n",
+         Categories=Office;Viewer;\n\
+         {MARKER}\n",
         exec_argument(exe),
         // A plain string: only the key file's own escape applies.
         exe.replace('\\', "\\\\")
@@ -138,25 +152,41 @@ fn write_if_different(path: PathBuf, contents: String) -> Option<Step> {
     })
 }
 
-/// Removes the entry and the icon, whichever is there.
+/// Whether noido wrote this entry: it has [`MARKER`], or it is an older
+/// noido's, from before the marker.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn written_by_noido(entry: &str) -> bool {
+    let has = |line: &str| entry.lines().any(|l| l.trim_end() == line);
+    has(MARKER) || (has("Name=noido") && OLD_COMMENTS.iter().any(|c| has(c)))
+}
+
+/// Removes the entry and the icon, whichever is there; the entry only when
+/// noido wrote it.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn plan_uninstall(places: &Places) -> Plan {
     let path = places.applications.join(FILE_NAME);
     let icon = places.icon_path();
     let entry_there = path.exists();
+    // As bytes, lossily: a file that isn't text isn't noido's.
+    let entry_ours = entry_there
+        && std::fs::read(&path).is_ok_and(|b| written_by_noido(&String::from_utf8_lossy(&b)));
     let icon_there = icon.exists();
-    let mut steps: Vec<Step> = [path.clone(), icon]
+    let mut steps: Vec<Step> = [(path.clone(), entry_ours), (icon, icon_there)]
         .into_iter()
-        .filter(|p| p.exists())
-        .map(Step::Remove)
+        .filter(|(_, remove)| *remove)
+        .map(|(p, _)| Step::Remove(p))
         .collect();
     if steps.is_empty() {
-        return Plan::Nothing(format!("Not installed: no {}", path.display()));
+        return Plan::Nothing(if entry_there {
+            format!("Not installed: {} was not written by noido", path.display())
+        } else {
+            format!("Not installed: no {}", path.display())
+        });
     }
     if icon_there {
         steps.push(Step::Touch(places.icon_theme.clone()));
     }
-    if entry_there {
+    if entry_ours {
         steps.push(Step::Refresh(places.applications.clone()));
     }
     Plan::Steps(steps)
@@ -371,6 +401,7 @@ mod tests {
             "StartupWMClass=noido",
             "MimeType=application/pdf;application/vnd.comicbook+zip;x-scheme-handler/noido;",
             "Categories=Office;Viewer;",
+            "X-Noido-Installed=true",
         ] {
             assert!(lines.contains(&line), "missing {line:?} in\n{entry}");
         }
@@ -523,6 +554,17 @@ mod tests {
         );
     }
 
+    /// The entry the first noido wrote: no icon of its own, no marker.
+    const FIRST_ENTRY: &str = "[Desktop Entry]\nType=Application\nName=noido\n\
+        GenericName=PDF Reader\nComment=Read PDFs and take notes\n\
+        Exec=/opt/noido/noido %f\nIcon=x-office-document\nTerminal=false\n\
+        StartupNotify=true\nStartupWMClass=noido\nMimeType=application/pdf;\n\
+        Categories=Office;Viewer;\n";
+
+    /// An entry noido didn't write, e.g. the user's own.
+    const OTHER_ENTRY: &str = "[Desktop Entry]\nType=Application\nName=noido\n\
+        Exec=/usr/bin/noido %f\nMimeType=application/pdf;\n";
+
     #[test]
     fn uninstall_with_only_the_file_removes_it_and_refreshes() {
         // As left by a noido from before the icon.
@@ -530,7 +572,7 @@ mod tests {
         let places = places(&dir);
         let path = places.applications.join(FILE_NAME);
         std::fs::create_dir_all(&places.applications).unwrap();
-        std::fs::write(&path, "x").unwrap();
+        std::fs::write(&path, FIRST_ENTRY).unwrap();
         assert_eq!(
             plan_uninstall(&places),
             Plan::Steps(vec![
@@ -551,6 +593,68 @@ mod tests {
             Plan::Steps(vec![
                 Step::Remove(places.icon_path()),
                 Step::Touch(places.icon_theme.clone()),
+            ])
+        );
+    }
+
+    #[test]
+    fn uninstall_keeps_an_entry_noido_did_not_write() {
+        let dir = temp_dir("uninstall-other");
+        let places = places(&dir);
+        installed(&places);
+        std::fs::write(places.applications.join(FILE_NAME), OTHER_ENTRY).unwrap();
+        assert_eq!(
+            plan_uninstall(&places),
+            Plan::Steps(vec![
+                Step::Remove(places.icon_path()),
+                Step::Touch(places.icon_theme.clone()),
+            ])
+        );
+        std::fs::remove_file(places.icon_path()).unwrap();
+        let Plan::Nothing(why) = plan_uninstall(&places) else {
+            panic!("expected nothing to do");
+        };
+        assert!(why.contains("not written by noido"), "{why}");
+    }
+
+    #[test]
+    fn uninstall_removes_an_entry_from_before_the_marker() {
+        // The comics-era entry, as written before the marker.
+        let dir = temp_dir("uninstall-pre-marker");
+        let places = places(&dir);
+        let path = places.applications.join(FILE_NAME);
+        let entry = desktop_entry(&places.exe).unwrap();
+        let old = entry.replace(&format!("{MARKER}\n"), "");
+        assert!(
+            old.contains(OLD_COMMENTS[1]) && !old.contains(MARKER),
+            "{old}"
+        );
+        std::fs::create_dir_all(&places.applications).unwrap();
+        std::fs::write(&path, old).unwrap();
+        assert_eq!(
+            plan_uninstall(&places),
+            Plan::Steps(vec![
+                Step::Remove(path),
+                Step::Refresh(places.applications.clone())
+            ])
+        );
+    }
+
+    #[test]
+    fn uninstall_removes_a_marked_entry_edited_by_hand() {
+        let dir = temp_dir("uninstall-marked-edited");
+        let places = places(&dir);
+        let path = places.applications.join(FILE_NAME);
+        let entry = desktop_entry(&places.exe).unwrap();
+        let edited = entry.replace("Name=noido\n", "Name=My reader\n");
+        assert_ne!(edited, entry);
+        std::fs::create_dir_all(&places.applications).unwrap();
+        std::fs::write(&path, edited).unwrap();
+        assert_eq!(
+            plan_uninstall(&places),
+            Plan::Steps(vec![
+                Step::Remove(path),
+                Step::Refresh(places.applications.clone())
             ])
         );
     }
