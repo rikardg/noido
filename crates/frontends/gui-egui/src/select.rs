@@ -293,6 +293,17 @@ pub struct State {
     pub edge_since: Option<f64>,
 }
 
+/// How a click on the pages stands to a glide of theirs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glide {
+    /// None was stopped.
+    None,
+    /// Its press stopped one: the click does nothing else.
+    Stopped,
+    /// An earlier click of its double or triple click stopped one.
+    Earlier,
+}
+
 impl State {
     /// Whether a highlight was resized since last asked.
     pub fn take_resized(&mut self) -> bool {
@@ -467,14 +478,17 @@ impl State {
     /// Follows the drag under way on the pages: a selecting drag moves the
     /// selection's focus; a click selects the highlight under it, or clears
     /// the selection when there is none or `on_link` gives the click to a
-    /// link. Also notes whether the pointer is over text, and places
-    /// selection ends waiting for their page's text.
+    /// link, unless `glide` says it stopped a glide; with
+    /// [`Glide::Earlier`], the click that stopped one counts toward no
+    /// double or triple click. Also notes whether the pointer is over
+    /// text, and places selection ends waiting for their page's text.
     pub fn update(
         &mut self,
         pages: &Pages,
         ui: &egui::Ui,
         highlights: &mut Highlights,
         on_link: bool,
+        glide: Glide,
     ) {
         let Pages {
             texts,
@@ -565,11 +579,19 @@ impl State {
                         .button_triple_clicked(egui::PointerButton::Primary),
                 )
             });
+            // The click that stopped a glide counts for none of a double
+            // or triple click.
+            let (double, triple) = match glide {
+                Glide::Earlier => (triple, false),
+                _ => (double, triple),
+            };
             let point =
                 layout.doc_point(drag.origin.x - content.min.x, drag.origin.y - content.min.y);
             if drag.kind == DragKind::Handle && self.editing.is_some() {
                 // The handles resized the highlight being edited.
                 self.settle_or_wait(texts, locations, highlights);
+            } else if click && glide == Glide::Stopped {
+                // It only stopped the glide.
             } else if click && drag.kind == DragKind::Select && (double || triple) {
                 self.editing = None;
                 self.bar_doc = point.map(|doc| BarPoint { doc, end: Some(1) });

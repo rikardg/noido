@@ -297,6 +297,9 @@ pub struct NoidoApp {
     /// Whether the last press on the pages landed while they glided: it
     /// stops the glide and clicks nothing.
     press_stopped_glide: bool,
+    /// Whether the clicks counting toward a double or triple click began
+    /// with one that stopped a glide: that one counts for none.
+    clicks_after_glide: bool,
     /// Picks a PDF when asked, in the desktop's own dialog, handing it to
     /// [`NoidoApp::open`] with the window as the dialog's parent and the
     /// open document's directory as the dialog's starting point: the real
@@ -475,6 +478,7 @@ impl NoidoApp {
             clicked_link: None,
             press_in_menu: false,
             press_stopped_glide: false,
+            clicks_after_glide: false,
             pick: Box::new(open::pick_document),
             requests: None,
             open: Arc::new(open::open),
@@ -2457,8 +2461,15 @@ impl NoidoApp {
             content,
             viewport: viewport.translate(content.min.to_vec2()),
         };
+        let glide = if self.press_stopped_glide {
+            select::Glide::Stopped
+        } else if self.clicks_after_glide {
+            select::Glide::Earlier
+        } else {
+            select::Glide::None
+        };
         self.select
-            .update(&shown, ui, &mut self.highlights, on_link);
+            .update(&shown, ui, &mut self.highlights, on_link, glide);
         self.select.place(&shown);
         let visible_pages = visible.clone();
         // Not over a scroll bar, the sidebar or a popup: the response
@@ -3850,6 +3861,20 @@ impl NoidoApp {
             });
             if pressed_on_pages && primary {
                 self.press_stopped_glide = gliding;
+            }
+            let clicks = ui.input(|i| {
+                let button = egui::PointerButton::Primary;
+                if i.pointer.button_triple_clicked(button) {
+                    3
+                } else if i.pointer.button_double_clicked(button) {
+                    2
+                } else {
+                    u8::from(i.pointer.button_clicked(button))
+                }
+            });
+            if clicks > 0 {
+                self.clicks_after_glide =
+                    self.press_stopped_glide || (clicks > 1 && self.clicks_after_glide);
             }
             if move_scroll || (pressed_on_pages && gliding) {
                 ui.spacing_mut().scroll.kinetic.decay_time = 0.0;
@@ -17078,6 +17103,118 @@ pub(crate) mod tests {
         h.click(at);
         h.frames(2, vec![]);
         assert_eq!(h.opened, vec!["https://example.org/".to_owned()]);
+    }
+
+    /// Eleven pages full of lines of words, so a word is under the
+    /// pointer wherever a glide stops, long enough that a word selected
+    /// there puts no handle under the pointer; with the select tool on.
+    fn text_everywhere() -> Harness {
+        let line = format!("the cat {}", "abcdefghijklmnopqrstuvwxyz ".repeat(3));
+        let lines = vec![line.as_str(); 34];
+        let engine = TextEngine::new(&[lines.as_slice(); 11]);
+        let mut h = searching(&engine);
+        h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+        h.press(egui::Key::S, Modifiers::NONE);
+        h.frames(2, vec![]);
+        h
+    }
+
+    /// Flings the pages with Shift held, which pans with the select tool
+    /// on, and stops the glide with a click at the pages' centre with
+    /// `modifiers` held; returns where it clicked.
+    fn stop_a_glide_with_a_click(h: &mut Harness, modifiers: Modifiers) -> egui::Pos2 {
+        h.modifiers = Modifiers::SHIFT;
+        fling(h);
+        h.modifiers = modifiers;
+        // On a line of text where this glide stops, not between two.
+        let at = h.app.last_scroll.unwrap().inner.center() - vec2(0.0, 8.0);
+        h.click(at);
+        h.modifiers = Modifiers::NONE;
+        at
+    }
+
+    #[test]
+    fn a_click_that_stops_a_glide_keeps_the_selection() {
+        let mut h = text_everywhere();
+        drag_text(&mut h, 0, (73.0, 95.0), (112.0, 95.0), Modifiers::NONE);
+        assert_eq!(selected_on(&h, 0), Some(0..7));
+        let selection = h.app.select.selection;
+        let at = stop_a_glide_with_a_click(&mut h, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert_eq!(h.app.select.selection, selection);
+        // The next click is a click again.
+        past_double_click(&mut h);
+        h.click(at);
+        h.frames(1, vec![]);
+        assert_eq!(h.app.select.selection, None);
+    }
+
+    #[test]
+    fn a_click_that_stops_a_glide_selects_no_highlight() {
+        let mut h = text_everywhere();
+        let caret = |page| Caret { page, char: 0 };
+        h.app
+            .highlights
+            .add(Highlight::new(caret(0), caret(10), HighlightColour::Yellow));
+        let at = stop_a_glide_with_a_click(&mut h, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert_eq!(h.app.select.editing, None);
+        // The next click is a click again.
+        past_double_click(&mut h);
+        h.click(at);
+        h.frames(1, vec![]);
+        assert_eq!(h.app.select.editing, Some(0));
+    }
+
+    #[test]
+    fn a_double_click_that_stops_a_glide_selects_no_word() {
+        let mut h = text_everywhere();
+        let at = stop_a_glide_with_a_click(&mut h, Modifiers::NONE);
+        h.click(at);
+        h.frames(2, vec![]);
+        assert_eq!(h.app.select.selection, None);
+        // The next double click is a double click again.
+        past_double_click(&mut h);
+        h.click(at);
+        h.click(at);
+        h.frames(1, vec![]);
+        assert!(h.app.select.selection.is_some());
+    }
+
+    #[test]
+    fn a_shift_click_that_stops_a_glide_extends_no_selection() {
+        let mut h = text_everywhere();
+        drag_text(&mut h, 0, (73.0, 95.0), (112.0, 95.0), Modifiers::NONE);
+        let selection = h.app.select.selection;
+        let at = stop_a_glide_with_a_click(&mut h, Modifiers::SHIFT);
+        h.frames(2, vec![]);
+        assert_eq!(h.app.select.selection, selection);
+        // The next Shift+click extends again.
+        past_double_click(&mut h);
+        h.modifiers = Modifiers::SHIFT;
+        h.click(at);
+        h.modifiers = Modifiers::NONE;
+        h.frames(1, vec![]);
+        assert_ne!(h.app.select.selection, selection);
+    }
+
+    #[test]
+    fn a_triple_click_that_stops_a_glide_selects_a_word() {
+        let mut h = text_everywhere();
+        let at = stop_a_glide_with_a_click(&mut h, Modifiers::NONE);
+        h.click(at);
+        h.click(at);
+        h.frames(2, vec![]);
+        let (start, end) = h.app.select.selection.unwrap().carets().unwrap();
+        assert_eq!(end.char - start.char, 26, "not a word");
+        // Not for want of a line there: three clicks after it select it.
+        past_double_click(&mut h);
+        h.click(at);
+        h.click(at);
+        h.click(at);
+        h.frames(2, vec![]);
+        let (start, end) = h.app.select.selection.unwrap().carets().unwrap();
+        assert_eq!(end.char - start.char, 89, "not the line");
     }
 
     #[test]
