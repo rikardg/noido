@@ -56,7 +56,8 @@ pub enum Plan {
     Steps(Vec<Step>),
 }
 
-/// The `.desktop` file launching `exe`.
+/// The `.desktop` file launching `exe`. `TryExec` names it too, so the
+/// desktop hides the entry once the binary is gone (e.g. a `cargo clean`).
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn desktop_entry(exe: &Path) -> Result<String, String> {
     let exe = exe
@@ -69,13 +70,16 @@ pub fn desktop_entry(exe: &Path) -> Result<String, String> {
          GenericName=PDF and comic reader\n\
          Comment=Read PDFs and comics, and take notes\n\
          Exec={} %u\n\
+         TryExec={}\n\
          Icon=noido\n\
          Terminal=false\n\
          StartupNotify=true\n\
          StartupWMClass=noido\n\
          MimeType=application/pdf;application/vnd.comicbook+zip;x-scheme-handler/noido;\n\
          Categories=Office;Viewer;\n",
-        exec_argument(exe)
+        exec_argument(exe),
+        // A plain string: only the key file's own escape applies.
+        exe.replace('\\', "\\\\")
     ))
 }
 
@@ -360,6 +364,7 @@ mod tests {
             "GenericName=PDF and comic reader",
             "Comment=Read PDFs and comics, and take notes",
             "Exec=/opt/noido/noido %u",
+            "TryExec=/opt/noido/noido",
             "Icon=noido",
             "Terminal=false",
             "StartupNotify=true",
@@ -377,6 +382,17 @@ mod tests {
         // Quoted per the Exec rules, then backslashes doubled for the file.
         assert!(
             entry.contains("Exec=\"/home/a b/\\\\$x/no\\\\\"ido\" %u\n"),
+            "{entry}"
+        );
+    }
+
+    #[test]
+    fn entry_try_exec_names_the_path_unquoted() {
+        // TryExec is a plain path: no Exec quoting, no `%` doubling; only
+        // the key file's own backslash escape.
+        let entry = desktop_entry(Path::new("/home/a b/100%/x\\y/noido")).unwrap();
+        assert!(
+            entry.contains("\nTryExec=/home/a b/100%/x\\\\y/noido\n"),
             "{entry}"
         );
     }
