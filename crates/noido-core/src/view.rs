@@ -89,11 +89,15 @@ const EDGE_EPSILON: f32 = 0.5;
 
 /// A place waiting for the first non-empty viewport: a point for the
 /// viewport's centre, or a line's top for a height below its top.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Pending {
     point: DocPoint,
     /// UI points below the viewport's top; `None` centres the point.
     height: Option<f32>,
+    /// The saved centre and anchor it was restored from, saved again as
+    /// they are while it waits: without a viewport there is no scale to
+    /// say where a line at a height leaves the centre.
+    saved: Option<(DocPoint, Option<ViewAnchor>)>,
 }
 
 /// What the reader sees: page arrangement, zoom, viewport size and scroll
@@ -253,6 +257,7 @@ impl View {
         let (cx, cy) = self.centre();
         Some(
             self.pending
+                .as_ref()
                 .map(|p| p.point)
                 .or_else(|| {
                     self.layout
@@ -340,9 +345,14 @@ impl View {
         band.start.min(spread.start)..band.end.max(spread.end)
     }
 
-    /// A snapshot to restore in a later run; `None` with zero pages.
+    /// A snapshot to restore in a later run; `None` with zero pages. A
+    /// place restored by [`View::restore_in`] and still waiting for a
+    /// viewport gives the centre it was restored from.
     pub fn state(&self) -> Option<ViewState> {
-        let centre = self.place()?;
+        let mut centre = self.place()?;
+        if let Some((saved, _)) = self.pending.as_ref().and_then(|p| p.saved.as_ref()) {
+            centre = *saved;
+        }
         Some(ViewState {
             zoom: self.mode,
             scale: self.scale(),
@@ -397,11 +407,19 @@ impl View {
         {
             self.go_to_place(&Place::Text(anchor.at), map);
         }
+        if let Some(pending) = &mut self.pending {
+            pending.saved = Some((state.centre, anchor.cloned()));
+        }
     }
 
     /// The anchor to save beside [`View::state`] in text that reflows,
-    /// laid out as `layout`; `None` on fixed pages.
+    /// laid out as `layout`; `None` on fixed pages. A place restored by
+    /// [`View::restore_in`] and still waiting for a viewport gives the
+    /// anchor it was restored from.
     pub fn anchor(&self, map: &LocationMap, layout: Option<&str>) -> Option<ViewAnchor> {
+        if let Some((_, saved)) = self.pending.as_ref().and_then(|p| p.saved.as_ref()) {
+            return saved.clone();
+        }
         match self.here(map)? {
             Place::Text(at) => Some(ViewAnchor {
                 at,
@@ -427,6 +445,7 @@ impl View {
         self.pending = Some(Pending {
             point: centre,
             height: None,
+            saved: None,
         });
         if self.viewport.0 > 0.0 && self.viewport.1 > 0.0 {
             self.place_pending();
@@ -492,7 +511,7 @@ impl View {
     /// has no viewport yet: the first line from the pending point down, at
     /// the height it waits for (the top for a centred point).
     fn pending_text(&self, map: &LocationMap) -> Option<(Location, f32)> {
-        let pending = self.pending?;
+        let pending = self.pending.as_ref()?;
         let (at, _) = map.first_from(pending.point.page, pending.point.y)?;
         Some((at, pending.height.unwrap_or(0.0)))
     }
@@ -541,7 +560,11 @@ impl View {
                 ..self.layout.mode()
             });
         }
-        self.pending = Some(Pending { point, height });
+        self.pending = Some(Pending {
+            point,
+            height,
+            saved: None,
+        });
         if self.viewport.0 > 0.0 && self.viewport.1 > 0.0 {
             self.place_pending();
         }
@@ -578,7 +601,7 @@ impl View {
     /// point at the centre, a line at its height, or at the top if the
     /// document can't scroll that far.
     fn place_pending(&mut self) {
-        let Some(Pending { point, height }) = self.pending.take() else {
+        let Some(Pending { point, height, .. }) = self.pending.take() else {
             return;
         };
         let scale = self.fit_scale_for(self.mode, self.layout.spread_of(point.page));
@@ -639,6 +662,7 @@ impl View {
                 self.pending = Some(Pending {
                     point,
                     height: None,
+                    saved: None,
                 });
                 if self.viewport.0 > 0.0 && self.viewport.1 > 0.0 {
                     self.place_pending();
