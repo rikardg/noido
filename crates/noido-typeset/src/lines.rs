@@ -7,6 +7,7 @@ use noido_blocks::{Style, Text};
 use parley::{FontContext, FontFamily, FontStyle, FontWeight, LayoutContext, StyleProperty};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider};
+use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::fonts::{FaceId, Family, fonts};
 use crate::hang;
@@ -159,9 +160,10 @@ impl Shaper {
     }
 
     /// How wide a cell would be: its widest word (no hyphenation; a
-    /// word ends at a space and after a hyphen or a dash, where the line
-    /// breaker may break), its widest line unwrapped, and whether it has
-    /// such a place to break at.
+    /// word ends at a space and after a hyphen or a dash, or the last of
+    /// a run of them, that does not start a word after a space or
+    /// opening punctuation: where the line breaker may break), its widest
+    /// line unwrapped, and whether it has such a place to break at.
     pub(crate) fn want(&mut self, para: &Para, notes: &Notes, _lang: hypher::Lang) -> Want {
         let shape = Shape::new(para, notes);
         let layout = self.shape(&shape, para, Face::of(&para.role));
@@ -692,8 +694,9 @@ fn atoms_of(layout: &parley::Layout<()>, text: &str) -> Vec<Atom> {
 
 /// Whether a line may break before `atoms[n]` because it follows a hard
 /// hyphen or an en or em dash, or a run of them, that does not start a
-/// word: not after one that follows a space or the start of the text, as
-/// in `--uninstall` or `-5` (UAX #14, LB20a). The line breaker and
+/// word: not after one that follows a space, opening punctuation or the
+/// start of the text, as in `--uninstall`, `-5` or `(--yes)` (UAX #14,
+/// LB20a). A run breaks only after its last dash. The line breaker and
 /// `Shaper::want` both ask this, so a cell's narrowest width is what its
 /// lines can be.
 fn breaks_after_dash(text: &str, atoms: &[Atom], n: usize) -> bool {
@@ -701,11 +704,20 @@ fn breaks_after_dash(text: &str, atoms: &[Atom], n: usize) -> bool {
     if n == 0 || atoms[n].kind == Kind::Space || atoms[n - 1].kind == Kind::Space {
         return false;
     }
+    if text[atoms[n].range.start..].starts_with(is_dash) {
+        return false;
+    }
+    let opens = |c: char| {
+        matches!(
+            get_general_category(c),
+            GeneralCategory::OpenPunctuation | GeneralCategory::InitialPunctuation
+        )
+    };
     let mut before = text[..atoms[n].range.start].chars().rev();
     before.next().is_some_and(is_dash)
         && before
             .find(|&c| !is_dash(c))
-            .is_some_and(|c| !c.is_whitespace())
+            .is_some_and(|c| !c.is_whitespace() && !opens(c))
 }
 
 /// The runs of atoms between hard line breaks. A final break ends the
@@ -2310,6 +2322,91 @@ mod tests {
             .map(|l| text_of(l).trim().to_string())
             .collect();
         assert_eq!(texts, ["aaaa x--", "yyyy"]);
+    }
+
+    #[test]
+    fn want_keeps_a_word_whole_after_opening_punctuation_and_dashes() {
+        let notes = Notes(HashMap::new());
+        for text in [
+            "(--yes)",
+            "[--flag]",
+            "\u{201c}-5\u{201d}",
+            "\u{ab}\u{2014}aside\u{bb}",
+        ] {
+            let w = Shaper::new().want(&cell(text, false, 11.0), &notes, Lang::English);
+            assert!((w.min - w.max).abs() < 1e-3, "{text}: {w:?}");
+            assert!(!w.wraps, "{text}: {w:?}");
+        }
+    }
+
+    #[test]
+    fn want_breaks_only_after_a_whole_run_of_dashes() {
+        let notes = Notes(HashMap::new());
+        let width = |text: &str| end_of(&set_cell(&cell(text, false, 11.0), 10_000.0)[0]);
+        for (text, piece) in [("xxxxx--y", "xxxxx--"), ("word---w", "word---")] {
+            let w = Shaper::new().want(&cell(text, false, 11.0), &notes, Lang::English);
+            assert!((w.min - width(piece)).abs() < 0.5, "{text}: {w:?}");
+        }
+    }
+
+    #[test]
+    fn no_break_after_opening_punctuation_and_dashes() {
+        let width = |text: &str| end_of(&set_cell(&cell(text, false, 11.0), 10_000.0)[0]);
+        for word in [
+            "(--yes)",
+            "[--flag]",
+            "\u{201c}-5\u{201d}",
+            "\u{ab}\u{2014}aside\u{bb}",
+        ] {
+            // Room for the first line up to the word's dashes, not for
+            // the whole word.
+            let lead = "aaaa bbbb cccc dddd";
+            let text = format!("{lead} {word}");
+            let (at, dash) = word
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| c == '-' || c == '\u{2014}')
+                .unwrap();
+            let broken = format!("{lead} {}", &word[..at + dash.len_utf8()]);
+            let lines = set_cell(&cell(&text, false, 11.0), width(&broken) + 1.0);
+            let texts: Vec<String> = lines
+                .iter()
+                .map(|l| text_of(l).trim().to_string())
+                .collect();
+            assert_eq!(texts, [lead, word], "{text}");
+        }
+    }
+
+    #[test]
+    fn no_break_inside_a_run_of_dashes() {
+        let notes = Notes(HashMap::new());
+        for text in ["aaaa x--yyyy", "word---word"] {
+            let para = cell(text, false, 11.0);
+            let w = Shaper::new().want(&para, &notes, Lang::English);
+            // Every measure from the widest piece (so no emergency break)
+            // to the whole text.
+            let mut width = w.min + 1.0;
+            while width < w.max + 2.0 {
+                let lines = set_cell(&para, width);
+                let texts: Vec<String> = lines
+                    .iter()
+                    .map(|l| text_of(l).trim().to_string())
+                    .collect();
+                assert!(
+                    texts.iter().all(|l| !l.starts_with('-')),
+                    "{text} at {width}: {texts:?}"
+                );
+                width += 0.5;
+            }
+        }
+        // Breaks after the whole run.
+        let width = |text: &str| end_of(&set_cell(&cell(text, false, 11.0), 10_000.0)[0]);
+        let lines = set_cell(&cell("word---word", false, 11.0), width("word---") + 1.0);
+        let texts: Vec<String> = lines
+            .iter()
+            .map(|l| text_of(l).trim().to_string())
+            .collect();
+        assert_eq!(texts, ["word---", "word"]);
     }
 
     /// The lines of a markdown document's `n`th paragraph, `width` wide.

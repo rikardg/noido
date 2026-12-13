@@ -3011,6 +3011,7 @@ dependencies = [
  "parley",
  "skrifa 0.49.0",
  "tiny-skia 0.12.0",
+ "unicode-general-category",
  "unicode-normalization",
  "zip",
 ]

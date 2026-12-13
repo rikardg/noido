@@ -85,6 +85,7 @@ rfd = "0.18"
 url = "2.5"
 interprocess = "2"
 unicode-normalization = "0.1"
+unicode-general-category = "1.1"
 roxmltree = "0.21"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 resvg = { version = "0.50", default-features = false }
