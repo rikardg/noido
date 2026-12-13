@@ -160,16 +160,20 @@ fn written_by_noido(entry: &str) -> bool {
     has(MARKER) || (has("Name=noido") && OLD_COMMENTS.iter().any(|c| has(c)))
 }
 
-/// Removes the entry and the icon, whichever is there; the entry only when
-/// noido wrote it.
+/// Removes the entry and the icon, whichever is there. An entry noido didn't
+/// write is kept, and the icon with it, since the entry may name it.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn plan_uninstall(places: &Places) -> Plan {
     let path = places.applications.join(FILE_NAME);
     let icon = places.icon_path();
-    let entry_there = path.exists();
     // As bytes, lossily: a file that isn't text isn't noido's.
-    let entry_ours = entry_there
-        && std::fs::read(&path).is_ok_and(|b| written_by_noido(&String::from_utf8_lossy(&b)));
+    if path.exists()
+        && !std::fs::read(&path).is_ok_and(|b| written_by_noido(&String::from_utf8_lossy(&b)))
+    {
+        return Plan::Nothing(format!("Keeping {}: not written by noido", path.display()));
+    }
+    // Past the early return, an entry that is there is noido's.
+    let entry_ours = path.exists();
     let icon_there = icon.exists();
     let mut steps: Vec<Step> = [(path.clone(), entry_ours), (icon, icon_there)]
         .into_iter()
@@ -177,11 +181,7 @@ pub fn plan_uninstall(places: &Places) -> Plan {
         .map(|(p, _)| Step::Remove(p))
         .collect();
     if steps.is_empty() {
-        return Plan::Nothing(if entry_there {
-            format!("Not installed: {} was not written by noido", path.display())
-        } else {
-            format!("Not installed: no {}", path.display())
-        });
+        return Plan::Nothing(format!("Not installed: no {}", path.display()));
     }
     if icon_there {
         steps.push(Step::Touch(places.icon_theme.clone()));
@@ -332,12 +332,18 @@ pub fn ask_to_proceed(lines: &[String]) -> Result<bool, String> {
     Ok(confirmed((read > 0).then_some(answer.as_str())))
 }
 
+/// The line shown for a plan with nothing to do.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn nothing_to_do(why: &str) -> String {
+    format!("{why}. Nothing to do.")
+}
+
 /// Shows the steps, asks unless `yes`, and carries them out on a yes.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 fn proceed(plan: Plan, yes: bool) -> Result<(), String> {
     let steps = match plan {
         Plan::Nothing(why) => {
-            println!("{why}. Nothing to do.");
+            println!("{}", nothing_to_do(&why));
             return Ok(());
         }
         Plan::Steps(steps) => steps,
@@ -598,23 +604,35 @@ mod tests {
     }
 
     #[test]
-    fn uninstall_keeps_an_entry_noido_did_not_write() {
+    fn uninstall_keeps_an_entry_noido_did_not_write_and_the_icon() {
+        // The entry may use `Icon=noido`, so the icon stays with it.
         let dir = temp_dir("uninstall-other");
         let places = places(&dir);
         installed(&places);
-        std::fs::write(places.applications.join(FILE_NAME), OTHER_ENTRY).unwrap();
+        let path = places.applications.join(FILE_NAME);
+        std::fs::write(&path, OTHER_ENTRY).unwrap();
+        let keeping = format!("Keeping {}: not written by noido", path.display());
+        assert_eq!(plan_uninstall(&places), Plan::Nothing(keeping.clone()));
         assert_eq!(
-            plan_uninstall(&places),
-            Plan::Steps(vec![
-                Step::Remove(places.icon_path()),
-                Step::Touch(places.icon_theme.clone()),
-            ])
+            nothing_to_do(&keeping),
+            format!(
+                "Keeping {}: not written by noido. Nothing to do.",
+                path.display()
+            )
         );
         std::fs::remove_file(places.icon_path()).unwrap();
-        let Plan::Nothing(why) = plan_uninstall(&places) else {
-            panic!("expected nothing to do");
-        };
-        assert!(why.contains("not written by noido"), "{why}");
+        assert_eq!(plan_uninstall(&places), Plan::Nothing(keeping));
+    }
+
+    #[test]
+    fn uninstall_without_the_file_does_nothing_and_names_it() {
+        let dir = temp_dir("not-installed-named");
+        let places = places(&dir);
+        let path = places.applications.join(FILE_NAME);
+        assert_eq!(
+            plan_uninstall(&places),
+            Plan::Nothing(format!("Not installed: no {}", path.display()))
+        );
     }
 
     #[test]
@@ -657,12 +675,6 @@ mod tests {
                 Step::Refresh(places.applications.clone())
             ])
         );
-    }
-
-    #[test]
-    fn uninstall_without_the_file_does_nothing() {
-        let dir = temp_dir("not-installed");
-        assert!(matches!(plan_uninstall(&places(&dir)), Plan::Nothing(_)));
     }
 
     #[test]
