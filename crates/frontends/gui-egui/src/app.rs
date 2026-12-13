@@ -1599,9 +1599,10 @@ impl NoidoApp {
 
     /// Whether the settings or document info page is open: it covers the
     /// document, so the document's highlights must not change behind it.
-    /// Presses (all but Quit) and the selection's bar wait for it to close,
-    /// and Undo, Redo and the delete keys are held back; view actions still
-    /// reach the document, from the menu and the title bar.
+    /// Presses (all but Quit and Close window) and the selection's bar wait
+    /// for it to close, and Undo, Redo and the delete keys are held back;
+    /// view actions still reach the document, from the menu and the title
+    /// bar.
     fn page_open(&self) -> bool {
         self.settings_page.is_some() || self.info_page.is_some()
     }
@@ -1643,14 +1644,17 @@ impl NoidoApp {
         let editing = ctx.text_edit_focused();
         let presses = key_presses(ctx);
         // The settings and info pages are modal: the document doesn't move
-        // behind them. Quit still quits, as closing the window does; the
-        // settings page has saved each change as it was made.
+        // behind them. Quit and Close window still work, as the window's
+        // close button does; the settings page has saved each change as it
+        // was made.
         if self.page_open() {
-            let quit = presses
-                .iter()
-                .any(|(press, _)| self.keymap.action(*press, editing) == Some(Action::Quit));
-            if quit {
-                self.apply(ctx, parent, Action::Quit);
+            let ending = presses.iter().find_map(|(press, _)| {
+                self.keymap
+                    .action(*press, editing)
+                    .filter(|action| matches!(action, Action::Quit | Action::CloseWindow))
+            });
+            if let Some(action) = ending {
+                self.apply(ctx, parent, action);
             }
             return;
         }
@@ -7672,14 +7676,61 @@ pub(crate) mod tests {
         assert!(h.commands.contains(&egui::ViewportCommand::Close));
     }
 
+    /// The press the keymap binds to Close window, on every platform
+    /// Mod+W.
+    fn press_close_window(h: &mut Harness) {
+        let close = KeyPress {
+            key: Key::W,
+            command: true,
+            shift: false,
+            alt: false,
+        };
+        assert_eq!(h.app.keymap.key_for(Action::CloseWindow), Some(close));
+        h.press(egui::Key::W, Modifiers::COMMAND);
+    }
+
     #[test]
-    fn other_keys_still_wait_behind_the_settings_page() {
+    fn close_window_closes_the_window_while_settings_are_open() {
         let mut h = Harness::new();
         open_settings(&mut h);
-        h.press(egui::Key::W, Modifiers::COMMAND);
+        press_close_window(&mut h);
+        assert!(h.commands.contains(&egui::ViewportCommand::Close));
+    }
+
+    #[test]
+    fn with_requests_close_window_closes_its_window_while_settings_are_open() {
+        let (requests, rx, _) = shell_end();
+        let mut h = Harness::build(|app| app.with_requests(requests));
+        open_settings(&mut h);
+        press_close_window(&mut h);
+        assert!(h.commands.contains(&egui::ViewportCommand::Close));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn close_window_closes_the_window_while_document_info_is_open() {
+        let mut h = with_info_source(b"Info Title");
+        show_info(&mut h);
+        press_close_window(&mut h);
+        assert!(h.commands.contains(&egui::ViewportCommand::Close));
+    }
+
+    #[test]
+    fn other_keys_still_wait_behind_the_settings_page() {
+        // A source, so Mod+I would have a page to show.
+        let mut h = with_info_source(b"Info Title");
+        open_settings(&mut h);
         h.press(egui::Key::F9, Modifiers::NONE);
-        assert!(!h.commands.contains(&egui::ViewportCommand::Close));
         assert!(!h.app.sidebar.open);
+        let info = KeyPress {
+            key: Key::I,
+            command: true,
+            shift: false,
+            alt: false,
+        };
+        assert_eq!(h.app.keymap.key_for(Action::ShowDocumentInfo), Some(info));
+        h.press(egui::Key::I, Modifiers::COMMAND);
+        assert!(h.app.info_page.is_none());
     }
 
     #[test]
