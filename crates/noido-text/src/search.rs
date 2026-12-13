@@ -146,6 +146,11 @@ pub(crate) enum Hyphen {
     Belongs,
 }
 
+/// The hyphens that may break a word at a line end, on any page.
+pub(crate) fn is_hyphen(c: char) -> bool {
+    matches!(c, '-' | '\u{2010}' | '¬' | '\u{ad}')
+}
+
 /// Whether `chars[i]` is a hyphen at a line end, after a letter and before
 /// a letter on the next line, what kind, and where the next line starts.
 /// Spaces may come between the hyphen and the line break, as in OCR layers.
@@ -161,10 +166,7 @@ pub(crate) fn line_end_hyphen(chars: &[char], i: usize, marked: bool) -> Option<
     let added = marked && hyphen == '\u{ad}';
     // Typeset lines also break after a dash, and before anything.
     let dash = marked && matches!(hyphen, '\u{2013}' | '\u{2014}');
-    if !(dash || matches!(hyphen, '-' | '\u{2010}' | '¬' | '\u{ad}'))
-        || i == 0
-        || !(added || chars[i - 1].is_alphabetic())
-    {
+    if !(dash || is_hyphen(hyphen)) || i == 0 || !(added || chars[i - 1].is_alphabetic()) {
         return None;
     }
     let mut j = i + 1;

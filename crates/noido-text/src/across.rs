@@ -1,7 +1,7 @@
 //! Finding text across a few consecutive pages, and taking a quote with its
 //! neighbours. Built over a small window of pages, never a whole book.
 
-use crate::search::{Folds, fold};
+use crate::search::{Folds, fold, is_hyphen};
 use crate::{PageText, Query, copy_text};
 
 /// Characters of a quote's prefix and suffix.
@@ -52,6 +52,12 @@ impl<'a> Joined<'a> {
     fn locate(&self, i: usize) -> (usize, usize) {
         let p = self.starts.partition_point(|&s| s <= i).saturating_sub(1);
         (self.first + p, i - self.starts[p])
+    }
+
+    /// Joined character `i`, before folding; `None` for a page separator.
+    fn char_of(&self, i: usize) -> Option<char> {
+        let (page, char) = self.locate(i);
+        self.pages[page - self.first].text().chars().nth(char)
     }
 
     /// The joined index of a (page, char), if inside the window.
@@ -112,7 +118,8 @@ impl<'a> Joined<'a> {
     /// `prefix` agree, and how many of `suffix`. A space where the match
     /// meets its neighbours doesn't count, on either side: a selection may
     /// or may not take in the space next to it, and its copied text is
-    /// trimmed.
+    /// trimmed. A hyphen that broke a word just before the match, which
+    /// the window's fold drops, agrees with a prefix ending on it.
     pub fn agreement_folded(&self, span: Span, prefix: &[char], suffix: &[char]) -> (usize, usize) {
         let (Some(start), Some(end)) = (self.index_of(span.start), self.index_of(span.end)) else {
             return (0, 0);
@@ -128,8 +135,24 @@ impl<'a> Joined<'a> {
             after -= 1;
         }
         let mut window_before = &chars[..before];
-        if window_before.last() == Some(&' ') {
+        let trimmed = window_before.last() == Some(&' ');
+        if trimmed {
             window_before = &window_before[..before - 1];
+        }
+        // A span starting on a broken word's second fragment: the window's
+        // fold dropped the hyphen and line break before it, but the quote's
+        // prefix, copied from that fragment's start, ends on the hyphen.
+        let mut prefix = prefix;
+        let mut dropped = 0;
+        if let Some(&hyphen) = prefix.last()
+            && is_hyphen(hyphen)
+            && !trimmed
+            && before > 0
+            && source[before - 1] + 1 < start
+            && self.char_of(source[before - 1] + 1) == Some(hyphen)
+        {
+            prefix = &prefix[..prefix.len() - 1];
+            dropped = 1;
         }
         let mut window_after = &chars[after..];
         if window_after.first() == Some(&' ') {
@@ -140,7 +163,8 @@ impl<'a> Joined<'a> {
             .rev()
             .zip(window_before.iter().rev())
             .take_while(|(a, b)| a == b)
-            .count();
+            .count()
+            + dropped;
         let forward = suffix
             .iter()
             .zip(window_after)
@@ -471,6 +495,49 @@ mod tests {
         };
         let (_, prefix, suffix) = j.quote(span);
         assert!(scores_full(&j, span, &prefix, &suffix));
+    }
+
+    #[test]
+    fn a_span_starting_on_a_broken_words_second_fragment_scores_full() {
+        // Each hyphen that breaks a word, on one page and at a page end.
+        for hyphen in ['-', '\u{2010}', '\u{ad}', '¬'] {
+            let broken = format!("the magis{hyphen}");
+            let one = text(&[&broken, "trates ruled"]);
+            let (a, b) = (text(&[&broken]), text(&["trates ruled"]));
+            let start = one.text().find("trates").unwrap();
+            let cases = [
+                (
+                    vec![&one],
+                    Span {
+                        start: (0, one.text()[..start].chars().count()),
+                        end: (0, one.text()[..start].chars().count() + 6),
+                    },
+                ),
+                (
+                    vec![&a, &b],
+                    Span {
+                        start: (1, 0),
+                        end: (1, 6),
+                    },
+                ),
+            ];
+            for (pages, span) in cases {
+                let j = Joined::new(0, &pages);
+                let (exact, prefix, suffix) = j.quote(span);
+                assert_eq!(exact, "trates");
+                assert!(scores_full(&j, span, &prefix, &suffix), "{prefix:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hyphen_before_the_span_must_be_a_break_to_be_dropped() {
+        // "magis-" agrees with "magis" only where the window's hyphen
+        // broke the word: not where the window has no hyphen at all.
+        let a = text(&["the magis trates ruled"]);
+        let j = Joined::new(0, &[&a]);
+        let span = j.find(&q("trates"))[0];
+        assert!(!scores_full(&j, span, "the magis- ", " ruled"));
     }
 
     #[test]
