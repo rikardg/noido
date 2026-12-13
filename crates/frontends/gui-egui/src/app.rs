@@ -11146,6 +11146,61 @@ pub(crate) mod tests {
         assert!(scrim(&h).is_some(), "scrim not back");
     }
 
+    /// The paper squares last frame, by the paper they show.
+    fn paper_squares(h: &Harness) -> Vec<(noido_core::Paper, Rect)> {
+        noido_core::Paper::ALL
+            .into_iter()
+            .flat_map(|paper| {
+                filled_with(h, paper_colour(paper))
+                    .into_iter()
+                    .filter(|rect| rect.width() == 20.0 && rect.height() == 20.0)
+                    .map(move |rect| (paper, rect))
+            })
+            .collect()
+    }
+
+    /// The papers whose squares have a stroke drawn around them, apart
+    /// from their own frame: one wider than the square, but not by much
+    /// (the dialog's frame is around them all).
+    fn ringed_papers(h: &Harness) -> Vec<noido_core::Paper> {
+        let squares = paper_squares(h);
+        let rings: Vec<Rect> = h
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(r) if r.stroke.width > 0.0 => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        squares
+            .into_iter()
+            .filter(|(_, square)| {
+                rings.iter().any(|ring| {
+                    ring.contains_rect(*square)
+                        && ring.width() > square.width()
+                        && ring.width() < 2.0 * square.width()
+                })
+            })
+            .map(|(paper, _)| paper)
+            .collect()
+    }
+
+    #[test]
+    fn tabbing_onto_a_paper_square_rings_it() {
+        let mut h = Harness::new();
+        open_settings(&mut h);
+        h.frames(30, vec![]);
+        assert_eq!(ringed_papers(&h), vec![], "ringed before any Tab");
+        h.press(egui::Key::Tab, Modifiers::NONE);
+        h.frames(2, vec![]);
+        // The first square is the chosen one, white: its selection frame
+        // is always there, so the ring has to be more than that.
+        assert_eq!(ringed_papers(&h), vec![noido_core::Paper::White]);
+        h.press(egui::Key::Tab, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert_eq!(ringed_papers(&h), vec![noido_core::Paper::Sepia]);
+    }
+
     #[test]
     fn sidebar_draws_lowres_without_sharp() {
         let mut h = Harness::build(|app| {

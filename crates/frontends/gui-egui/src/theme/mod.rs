@@ -85,6 +85,8 @@ pub struct Palette {
     pub sidebar_selection: Color32,
     pub dialog_fill: Color32,
     pub separator: Color32,
+    /// The ring around a widget with keyboard focus.
+    pub focus_ring: egui::Stroke,
 }
 
 /// The resolved light and dark themes.
@@ -229,6 +231,10 @@ impl Theme {
             sidebar_selection: convert::color(theme.sidebar.selection_background),
             dialog_fill: convert::color(theme.dialog.background_color),
             separator: convert::color(theme.separator.line_color),
+            focus_ring: convert::stroke(
+                theme.defaults.focus_ring_width,
+                theme.defaults.focus_ring_color,
+            ),
         }
     }
 
