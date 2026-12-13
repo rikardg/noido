@@ -456,13 +456,14 @@ pub(crate) fn number(n: usize) -> String {
     grouped
 }
 
-/// "2.4 MB", "830 kB", "512 bytes". The unit and the number of decimals
-/// are picked after rounding, so 999 999 bytes is "1.0 MB", not "1000 kB".
+/// "1.5 GB", "2.4 MB", "830 kB", "512 bytes". The unit and the number of
+/// decimals are picked after rounding, so 999 999 bytes is "1.0 MB", not
+/// "1000 kB". GB is the largest unit: a terabyte is "1000 GB".
 fn file_size_text(bytes: u64) -> String {
     if bytes < 1_000 {
         return format!("{bytes} bytes");
     }
-    const UNITS: [&str; 2] = ["kB", "MB"];
+    const UNITS: [&str; 3] = ["kB", "MB", "GB"];
     let mut value = bytes as f64 / 1e3;
     for (i, name) in UNITS.iter().enumerate() {
         if (value * 10.0).round() < 100.0 {
@@ -632,5 +633,14 @@ mod tests {
         assert_eq!(file_size_text(999_500), "1.0 MB");
         assert_eq!(file_size_text(999_999), "1.0 MB");
         assert_eq!(file_size_text(9_960_000), "10 MB");
+    }
+
+    #[test]
+    fn file_sizes_of_a_gigabyte_and_up_are_in_gb() {
+        assert_eq!(file_size_text(999_499_999), "999 MB");
+        assert_eq!(file_size_text(999_500_000), "1.0 GB");
+        assert_eq!(file_size_text(1_500_000_000), "1.5 GB");
+        assert_eq!(file_size_text(9_960_000_000), "10 GB");
+        assert_eq!(file_size_text(1_500_000_000_000), "1500 GB");
     }
 }
