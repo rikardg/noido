@@ -132,11 +132,13 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
         )
     });
     // Added before the controls, so they take presses first: what reaches
-    // this is the empty part of the bar.
+    // this is the empty part of the bar. Not focusable
+    // (`Sense::click_and_drag()` is): focused, it would take the arrow keys
+    // from scrolling.
     let background = ui.interact(
         full,
         ui.scope_id().with("background"),
-        Sense::click_and_drag(),
+        Sense::CLICK | Sense::DRAG,
     );
     if background.drag_started() {
         ui.send_viewport_cmd(ViewportCommand::StartDrag);

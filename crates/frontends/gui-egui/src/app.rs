@@ -15286,6 +15286,25 @@ pub(crate) mod tests {
         }
     }
 
+    /// The title bar's empty part takes clicks and drags (to maximise and
+    /// to move the window), not focus: focused, it would take the arrow
+    /// keys from scrolling.
+    #[test]
+    fn tab_never_focuses_the_title_bar_background() {
+        let mut h = Harness::new();
+        for _ in 0..40 {
+            h.press(egui::Key::Tab, Modifiers::NONE);
+            let focused = h.ctx.memory(|m| m.focused());
+            if let Some(response) = focused.and_then(|id| h.ctx.read_response(id)) {
+                assert!(
+                    response.rect.width() < h.size.x,
+                    "the title bar's background took focus: {:?}",
+                    response.rect
+                );
+            }
+        }
+    }
+
     /// Clicks `button` (the mouse's back or forward) mid-window.
     fn mouse_button(h: &mut Harness, button: egui::PointerButton) {
         let pos = pos2(h.size.x / 2.0, h.size.y / 2.0);
