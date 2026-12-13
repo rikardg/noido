@@ -11146,6 +11146,85 @@ pub(crate) mod tests {
         assert!(scrim(&h).is_some(), "scrim not back");
     }
 
+    #[test]
+    fn focus_on_a_paper_square_clears_scrim() {
+        let mut h = Harness::new();
+        open_settings(&mut h);
+        h.frames(30, vec![]);
+        assert!(scrim(&h).is_some(), "no scrim to begin with");
+        h.press(egui::Key::Tab, Modifiers::NONE);
+        h.frames(30, vec![]);
+        assert_eq!(scrim(&h), None, "scrim with a square focused");
+        // Past the last square, onto what follows the row.
+        for _ in noido_core::Paper::ALL {
+            h.press(egui::Key::Tab, Modifiers::NONE);
+        }
+        h.frames(30, vec![]);
+        assert_eq!(ringed_papers(&h), vec![], "a square still focused");
+        assert!(scrim(&h).is_some(), "scrim not back");
+    }
+
+    /// Shift+Tab moves focus at the start of the next frame, and an arrow
+    /// key at the end of its own: either way the squares see the change a
+    /// frame after the key, in a frame with no input. The scrim still
+    /// follows with no further input: egui gives each request for a frame
+    /// two, for such frame-late changes.
+    #[test]
+    fn focus_moved_a_frame_late_still_moves_the_scrim() {
+        let mut h = Harness::new();
+        open_settings(&mut h);
+        h.frames(30, vec![]);
+        // Onto "Fit width", the first widget after the squares.
+        for _ in 0..=noido_core::Paper::ALL.len() {
+            h.press(egui::Key::Tab, Modifiers::NONE);
+        }
+        h.frames(30, vec![]);
+        assert!(scrim(&h).is_some(), "no scrim with Fit width focused");
+        h.press(egui::Key::Tab, Modifiers::SHIFT);
+        settle(&mut h);
+        assert_eq!(
+            ringed_papers(&h),
+            vec![noido_core::Paper::DarkerGrey],
+            "not back on the last square"
+        );
+        assert_eq!(scrim(&h), None, "scrim with a square focused");
+        // Off the row the same way: from the first square, Shift+Tab wraps
+        // round to the last widget.
+        for _ in 1..noido_core::Paper::ALL.len() {
+            h.press(egui::Key::Tab, Modifiers::SHIFT);
+        }
+        settle(&mut h);
+        assert_eq!(ringed_papers(&h), vec![noido_core::Paper::White]);
+        h.press(egui::Key::Tab, Modifiers::SHIFT);
+        settle(&mut h);
+        assert_eq!(ringed_papers(&h), vec![], "a square still focused");
+        assert!(scrim(&h).is_some(), "scrim not back");
+        // Arrow keys move focus at the end of the frame: down off the row
+        // from the last square, Tabbed to round from Close.
+        for _ in 0..=noido_core::Paper::ALL.len() {
+            h.press(egui::Key::Tab, Modifiers::NONE);
+        }
+        settle(&mut h);
+        assert_eq!(ringed_papers(&h), vec![noido_core::Paper::DarkerGrey]);
+        assert_eq!(scrim(&h), None, "scrim with a square focused");
+        h.press(egui::Key::ArrowDown, Modifiers::NONE);
+        settle(&mut h);
+        assert_eq!(ringed_papers(&h), vec![], "a square still focused");
+        assert!(scrim(&h).is_some(), "scrim not back after an arrow");
+    }
+
+    /// Runs frames only while egui asks for one at once, as a window
+    /// does, so a change nothing asks a frame for is left undone.
+    fn settle(h: &mut Harness) {
+        for _ in 0..120 {
+            if h.repaint_delay != Duration::ZERO {
+                return;
+            }
+            h.frames(1, vec![]);
+        }
+        panic!("frames asked for without end");
+    }
+
     /// The paper squares last frame, by the paper they show.
     fn paper_squares(h: &Harness) -> Vec<(noido_core::Paper, Rect)> {
         noido_core::Paper::ALL

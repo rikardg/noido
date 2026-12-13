@@ -23,9 +23,9 @@ pub struct Page {
     /// The file on disk is another version's: its values are not used, and
     /// nothing here is saved over it unless the reader presses Replace.
     pub blocked: bool,
-    /// The pointer was over the Paper row last frame: the scrim clears, so
-    /// the paper can be judged.
-    paper_hovered: bool,
+    /// The pointer was over the Paper row last frame, or one of its squares
+    /// had keyboard focus: the scrim clears, so the paper can be judged.
+    paper_in_use: bool,
     /// The paper whose square the pointer was over last frame: the document
     /// is shown on it, not yet chosen.
     preview: Option<Paper>,
@@ -63,7 +63,7 @@ pub fn show(
     let mut close = false;
     let mut replace = false;
     let id = egui::Id::unique("settings");
-    let clear = ctx.animate_bool_with_time(id.with("scrim"), page.paper_hovered, FADE);
+    let clear = ctx.animate_bool_with_time(id.with("scrim"), page.paper_in_use, FADE);
     let scrim = egui::Color32::from_black_alpha((SCRIM_ALPHA * (1.0 - clear)).round() as u8);
     let theme = crate::theme::Theme::current(ctx);
     let frame = theme.frame(
@@ -72,6 +72,7 @@ pub fn show(
         &ctx.global_style(),
     );
     let modal = egui::Modal::new(id).backdrop_color(scrim).frame(frame);
+    let mut paper_focused = false;
     let mut paper_hovered = false;
     let mut preview = None;
     let response = modal.show(ctx, |ui| {
@@ -87,9 +88,11 @@ pub fn show(
                 ui.add_space(gap / 2.0);
                 ui.spacing_mut().item_spacing.x = 0.0;
                 for choice in Paper::ALL {
-                    if swatch(ui, paper, choice, gap) {
+                    let square = swatch(ui, paper, choice, gap);
+                    if square.hovered() {
                         preview = Some(choice);
                     }
+                    paper_focused |= square.has_focus();
                 }
             });
             paper_hovered = row.response.contains_pointer();
@@ -143,7 +146,7 @@ pub fn show(
             });
         })
     });
-    page.paper_hovered = paper_hovered;
+    page.paper_in_use = paper_hovered || paper_focused;
     page.preview = preview;
     Output {
         changed: *settings != before,
@@ -153,8 +156,8 @@ pub fn show(
 }
 
 /// A square of `choice`'s colour that chooses it, framed when chosen, in a
-/// cell `gap` wider. Whether the pointer is over the cell.
-fn swatch(ui: &mut egui::Ui, paper: &mut Paper, choice: Paper, gap: f32) -> bool {
+/// cell `gap` wider.
+fn swatch(ui: &mut egui::Ui, paper: &mut Paper, choice: Paper, gap: f32) -> egui::Response {
     let cell = egui::vec2(SWATCH + gap, SWATCH);
     let (cell, response) = ui.allocate_exact_size(cell, egui::Sense::click());
     let rect = egui::Rect::from_center_size(cell.center(), egui::vec2(SWATCH, SWATCH));
@@ -182,9 +185,7 @@ fn swatch(ui: &mut egui::Ui, paper: &mut Paper, choice: Paper, gap: f32) -> bool
         let ring = rect.expand(3.0);
         painter.rect_stroke(ring, 6.0, palette.focus_ring, egui::StrokeKind::Outside);
     }
-    let hovered = response.hovered();
-    crate::theme::hover_text(response, choice.name());
-    hovered
+    crate::theme::hover_text(response, choice.name())
 }
 
 fn zoom_name(zoom: StartZoom) -> &'static str {
