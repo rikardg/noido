@@ -4,6 +4,12 @@ on:
     push:
     pull_request:
     workflow_dispatch:
+        inputs:
+            intel_only:
+                description: Intel macOS only (check a branch on Intel without the other legs)
+                required: false
+                type: boolean
+                default: false
 
 permissions:
     contents: read
@@ -34,16 +40,24 @@ jobs:
                 # All are pinned by name: 22.04 is the image the snapshot
                 # releases are built on, so what is checked here is what
                 # ships, and its glibc is the oldest the binary can need.
-                # macos-26 is pinned so the leg stays Apple Silicon.
-                os: [ubuntu-22.04, macos-26]
-                # macos-26-intel, the Intel image of the same OS, is added
-                # by the include below. It takes four times as long as the
-                # others and adds only the Mac-and-x86 pairing (nasm SIMD,
-                # linking for x86_64-apple-darwin), so it runs on main and
-                # by hand only: a merge is still checked, where nobody
-                # waits for it.
+                # macos-26 is pinned so the leg stays Apple Silicon, and
+                # macos-26-intel is the Intel image of the same OS.
+                #
+                # The Intel leg takes four times as long as the others and
+                # adds only the Mac-and-x86 pairing (nasm SIMD, linking for
+                # x86_64-apple-darwin), so it runs on main and by hand only:
+                # a merge is still checked, where nobody waits for it. A run
+                # by hand with "Intel only" ticked runs it alone: the check
+                # lands on the branch's head commit and in the Actions tab,
+                # not in a pull request's list of checks.
                 # docs/superpowers/specs/2026-12-13-ci-intel-on-main-design.md
-                include: ${{ fromJSON((github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && '[{"os":"macos-26-intel"}]' || '[]') }}
+                os: >-
+                    ${{ fromJSON(
+                        inputs.intel_only && '["macos-26-intel"]'
+                        || (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+                            && '["ubuntu-22.04", "macos-26", "macos-26-intel"]'
+                        || '["ubuntu-22.04", "macos-26"]'
+                    ) }}
         steps:
             - uses: actions/checkout@v7
             # setup-rust-toolchain caches via Swatinem/rust-cache by default.
