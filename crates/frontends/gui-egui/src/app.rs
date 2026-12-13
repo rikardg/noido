@@ -6190,6 +6190,13 @@ pub(crate) mod tests {
     /// on down the document.
     fn fling(h: &mut Harness) {
         let at = h.app.last_scroll.unwrap().inner.center();
+        fling_at(h, at);
+        assert!(glide(h).y > 100.0, "no glide: {:?}", glide(h));
+    }
+
+    /// Drags upwards from `at` with the primary button and lets go while
+    /// moving, so what is under it glides on.
+    fn fling_at(h: &mut Harness, at: egui::Pos2) {
         let modifiers = h.modifiers;
         let button = |pos, pressed| Event::PointerButton {
             pos,
@@ -6205,7 +6212,6 @@ pub(crate) mod tests {
             h.frames(1, vec![Event::PointerMoved(pos)]);
         }
         h.frames(1, vec![button(pos, false)]);
-        assert!(glide(h).y > 100.0, "no glide: {:?}", glide(h));
     }
 
     #[test]
@@ -14644,6 +14650,216 @@ pub(crate) mod tests {
             h.frames(1, vec![]);
         }
         assert!(moved > 0, "the wheel never moved the sidebar");
+    }
+
+    /// Flings the sidebar's list upwards from `at` with the primary button,
+    /// so it glides on down; `offset` reads the list's scroll offset.
+    fn fling_sidebar(h: &mut Harness, at: egui::Pos2, offset: fn(&Harness) -> f32) {
+        fling_at(h, at);
+        let before = offset(h);
+        h.frames(2, vec![]);
+        assert!(offset(h) > before, "no glide");
+    }
+
+    fn thumbnails_offset(h: &Harness) -> f32 {
+        h.app.sidebar_view.offset()
+    }
+
+    fn outline_list_offset(h: &Harness) -> f32 {
+        h.app.sidebar_view.outline_offset()
+    }
+
+    #[test]
+    fn only_the_primary_button_pans_the_sidebar() {
+        let mut h = sidebar_on(Arc::new(BlankEngine30));
+        let at = pos2(100.0, 500.0);
+        for button in [
+            egui::PointerButton::Secondary,
+            egui::PointerButton::Middle,
+            egui::PointerButton::Extra1,
+            egui::PointerButton::Extra2,
+        ] {
+            let before = thumbnails_offset(&h);
+            // Close a menu a right-click opened.
+            h.press(egui::Key::Escape, Modifiers::NONE);
+            h.drag_with(button, at, vec2(0.0, -120.0));
+            h.frames(5, vec![]);
+            assert_eq!(thumbnails_offset(&h), before, "{button:?} panned");
+        }
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.drag(at, vec2(0.0, -120.0));
+        h.frames(5, vec![]);
+        assert!(thumbnails_offset(&h) > 0.0, "the primary button didn't pan");
+    }
+
+    #[test]
+    fn a_click_that_stops_a_thumbnails_glide_jumps_nowhere() {
+        let mut h = sidebar_on(Arc::new(BlankEngine30));
+        fling_sidebar(&mut h, pos2(100.0, 500.0), thumbnails_offset);
+        let page = drawn_pages(&h)[1];
+        click_thumbnail(&mut h, page);
+        assert_eq!(h.app.chosen, None, "the click jumped");
+        let after = thumbnails_offset(&h);
+        h.frames(5, vec![]);
+        assert_eq!(thumbnails_offset(&h), after, "glided on");
+        // The next click is a click again.
+        click_thumbnail(&mut h, page);
+        assert_eq!(h.app.chosen, Some(page));
+    }
+
+    #[test]
+    fn a_click_that_stops_an_outline_glide_jumps_nowhere() {
+        let mut h = outline_ready(&long_outline(80));
+        let at = outline_rows(&h)[10].row.center();
+        fling_sidebar(&mut h, at, outline_list_offset);
+        let row = outline_rows(&h)[5].clone();
+        h.click(row.row.center());
+        h.frames(2, vec![]);
+        assert_eq!(h.app.chosen, None, "the click jumped");
+        let after = outline_list_offset(&h);
+        h.frames(5, vec![]);
+        assert_eq!(outline_list_offset(&h), after, "glided on");
+        // The next click is a click again, once it can't make a double
+        // click with the last one.
+        past_double_click(&mut h);
+        let at = row.row.center();
+        let under = outline_rows(&h)
+            .into_iter()
+            .find(|r| r.row.contains(at))
+            .unwrap();
+        h.click(at);
+        h.frames(2, vec![]);
+        assert_eq!(h.app.clicked_entry, Some(under.entry));
+    }
+
+    #[test]
+    fn a_double_click_that_stops_an_outline_glide_jumps_from_a_branch() {
+        // Folded branches, each with a child: a double click unfolds one.
+        let headings = (0..80)
+            .map(|i| {
+                branch(
+                    heading(&format!("Heading {i}"), i),
+                    false,
+                    vec![heading(&format!("Child {i}"), i)],
+                )
+            })
+            .collect();
+        let engine = TextEngine::new(&vec![&["x"] as &[&str]; 80]).with_outline(headings);
+        let mut h = outline_ready(&engine);
+        let at = outline_rows(&h)[10].row.center();
+        fling_sidebar(&mut h, at, outline_list_offset);
+        h.click(at);
+        h.frames(2, vec![]);
+        let under = outline_rows(&h)
+            .into_iter()
+            .find(|r| r.row.contains(at))
+            .unwrap();
+        h.click(at);
+        h.frames(2, vec![]);
+        assert_eq!(h.app.clicked_entry, Some(under.entry), "no jump");
+        assert!(
+            !row_titles(&h).iter().any(|t| t.starts_with("Child")),
+            "unfolded: {:?}",
+            row_titles(&h)
+        );
+    }
+
+    /// Thirty pages, all pinned, on the Pins tab.
+    fn all_pinned() -> Harness {
+        let mut h = sidebar_on(Arc::new(BlankEngine30));
+        h.app.pins = Pins::from_sorted(0..30);
+        click_tab(&mut h, SidebarTab::Pins);
+        h
+    }
+
+    fn pins_list_offset(h: &Harness) -> f32 {
+        h.app.sidebar_view.pins_offset()
+    }
+
+    #[test]
+    fn a_click_that_stops_a_pins_glide_jumps_nowhere() {
+        let mut h = all_pinned();
+        fling_sidebar(&mut h, pos2(100.0, 500.0), pins_list_offset);
+        let page = drawn_pages(&h)[1];
+        click_thumbnail(&mut h, page);
+        assert_eq!(h.app.chosen, None, "the click jumped");
+        assert!(h.app.pin_preview.is_none(), "the click previewed");
+        let after = pins_list_offset(&h);
+        h.frames(5, vec![]);
+        assert_eq!(pins_list_offset(&h), after, "glided on");
+        // The next click is a click again.
+        past_double_click(&mut h);
+        click_thumbnail(&mut h, page);
+        assert!(
+            h.app.chosen == Some(page) || h.app.pin_preview.is_some(),
+            "the next click did nothing"
+        );
+    }
+
+    #[test]
+    fn a_click_that_stops_a_pins_glide_keeps_the_pin() {
+        let mut h = all_pinned();
+        fling_sidebar(&mut h, pos2(100.0, 500.0), pins_list_offset);
+        let page = drawn_pages(&h)[1];
+        // Pressed in the frame after the chip was read, before the glide
+        // takes it from under the pointer: egui hits what it drew last.
+        let at = pin_rect(&h, page).center();
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frames(1, vec![Event::PointerMoved(at), button(true)]);
+        h.frames(1, vec![button(false)]);
+        h.frames(2, vec![]);
+        assert!(h.app.pins.contains(page, &h.app.locations), "unpinned");
+        // The next click on it is a click again.
+        past_double_click(&mut h);
+        h.click(pin_rect(&h, page).center());
+        h.frames(2, vec![]);
+        assert!(!h.app.pins.contains(page, &h.app.locations), "still pinned");
+    }
+
+    fn results_list_offset(h: &Harness) -> f32 {
+        h.app.sidebar_view.results_offset()
+    }
+
+    #[test]
+    fn a_click_that_stops_a_matches_glide_jumps_nowhere() {
+        let engine = TextEngine::new(&[&["the cat sat"] as &[&str]; 60]);
+        let mut h = searching(&engine);
+        search_for(&mut h, "cat");
+        h.frames(2, vec![]);
+        assert_eq!(h.app.sidebar.tab, SidebarTab::Results);
+        let current = h.app.search_state.hits.current();
+        let at = h.app.sidebar_view.result_rows()[3].1.center();
+        fling_sidebar(&mut h, at, results_list_offset);
+        let row = |h: &Harness| {
+            h.app
+                .sidebar_view
+                .result_rows()
+                .iter()
+                .find(|(_, r)| r.contains(at))
+                .map(|(i, _)| *i)
+                .unwrap()
+        };
+        h.click(at);
+        h.frames(2, vec![]);
+        assert_eq!(
+            h.app.search_state.hits.current(),
+            current,
+            "the click jumped"
+        );
+        let after = results_list_offset(&h);
+        h.frames(5, vec![]);
+        assert_eq!(results_list_offset(&h), after, "glided on");
+        // The next click is a click again.
+        past_double_click(&mut h);
+        let under = row(&h);
+        h.click(at);
+        h.frames(2, vec![]);
+        assert_eq!(h.app.search_state.hits.current(), Some(under));
     }
 
     // Text highlights on the thumbnails.

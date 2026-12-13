@@ -250,6 +250,12 @@ pub struct SidebarView {
     pins_width: f32,
     /// The Pins tab's scroll area's id, once shown.
     pins_id: Option<egui::Id>,
+    /// Whether the press held, or let go this frame, landed on a list
+    /// while it glided: it stops the glide and clicks nothing.
+    press_stopped_glide: bool,
+    /// Whether the clicks counting toward a double click began with one
+    /// that stopped a glide: that one counts for none.
+    clicks_after_glide: bool,
     /// Each visible thumbnail's pin last frame: its page, chip and whether
     /// it was pinned.
     #[cfg(test)]
@@ -301,6 +307,8 @@ impl SidebarView {
             pins_offset: 0.0,
             pins_width: 0.0,
             pins_id: None,
+            press_stopped_glide: false,
+            clicks_after_glide: false,
             #[cfg(test)]
             pin_icons: Vec::new(),
             #[cfg(test)]
@@ -594,10 +602,7 @@ impl SidebarView {
             })
             .flatten();
         self.outline_shown = true;
-        let source = ScrollSource {
-            drag: DragScroll::Always,
-            ..Default::default()
-        };
+        let source = self.kinetic(ui, self.outline_id);
         let mut area = ScrollArea::vertical()
             // Its own scroll position, not the thumbnails'.
             .id_salt("outline")
@@ -658,7 +663,11 @@ impl SidebarView {
         });
         self.outline_id = Some(shown.id);
         self.outline_offset = shown.state.clamped_offset().y;
-        let (clicked, toggled, unfolded) = shown.inner;
+        let (clicked, toggled, unfolded) = if self.press_stopped_glide {
+            (None, None, None)
+        } else {
+            shown.inner
+        };
         if let Some(entry) = toggled {
             tree.toggle(entry);
         }
@@ -714,7 +723,9 @@ impl SidebarView {
             }
         }
         if click == RowClick::None && response.clicked() {
-            click = if response.double_clicked() {
+            // The click that stopped a glide counts for none of a double
+            // click.
+            click = if response.double_clicked() && !self.clicks_after_glide {
                 if row.has_children {
                     RowClick::Unfold
                 } else {
@@ -822,10 +833,7 @@ impl SidebarView {
             column.reveal(current, self.offset, height)
         });
         // Left drag scrolls, as on the pages.
-        let source = ScrollSource {
-            drag: DragScroll::Always,
-            ..Default::default()
-        };
+        let source = self.kinetic(ui, self.scroll_id);
         let mut area = ScrollArea::vertical()
             .auto_shrink(false)
             .scroll_source(source);
@@ -1109,6 +1117,11 @@ impl SidebarView {
             // not card clicks.
             clicked = None;
         }
+        if self.press_stopped_glide {
+            clicked = None;
+            toggled = None;
+            pagelet = None;
+        }
         if fading {
             ui.ctx().request_repaint();
         }
@@ -1121,6 +1134,61 @@ impl SidebarView {
             view_mode,
             action,
             ..Output::default()
+        }
+    }
+
+    /// How a list scrolls, before showing it in what `ui` has left: a
+    /// drag by the primary button pans it and flings it. egui's
+    /// drag-to-scroll takes any button, so it is off while another is down
+    /// and as it is let go (it would fling then). A press on it while it
+    /// glides, by any button, stops the glide; a primary one clicks
+    /// nothing, as on the pages. `id` is the list's scroll area, once shown.
+    fn kinetic(&mut self, ui: &mut egui::Ui, id: Option<egui::Id>) -> ScrollSource {
+        let rect = ui.available_rect_before_wrap();
+        let gliding = id
+            .and_then(|id| egui::scroll_area::State::load(ui.ctx(), id))
+            .is_some_and(|state| state.velocity() != egui::Vec2::ZERO);
+        let (pressed_at, primary, held, other_button) = ui.input(|i| {
+            use egui::PointerButton::{Extra1, Extra2, Middle, Secondary};
+            let at = i.pointer.press_origin().filter(|_| i.pointer.any_pressed());
+            let held = i.pointer.any_down() || i.pointer.any_released();
+            let other = [Secondary, Middle, Extra1, Extra2]
+                .into_iter()
+                .any(|b| i.pointer.button_down(b) || i.pointer.button_released(b));
+            (at, i.pointer.primary_pressed(), held, other)
+        });
+        if !held {
+            self.press_stopped_glide = false;
+        }
+        // Not a press on a window or popup over it. (Outside `input`:
+        // egui's locks don't nest.)
+        let pressed_here = pressed_at
+            .is_some_and(|at| rect.contains(at) && ui.ctx().layer_id_at(at) == Some(ui.layer_id()));
+        if pressed_here && primary {
+            self.press_stopped_glide = gliding;
+        }
+        let clicks = ui.input(|i| {
+            let button = egui::PointerButton::Primary;
+            if i.pointer.button_double_clicked(button) {
+                2
+            } else {
+                u8::from(i.pointer.button_clicked(button))
+            }
+        });
+        if clicks > 0 {
+            self.clicks_after_glide =
+                self.press_stopped_glide || (clicks > 1 && self.clicks_after_glide);
+        }
+        if pressed_here && gliding {
+            ui.spacing_mut().scroll.kinetic.decay_time = 0.0;
+        }
+        ScrollSource {
+            drag: if other_button {
+                DragScroll::Never
+            } else {
+                DragScroll::Always
+            },
+            ..Default::default()
         }
     }
 
@@ -1176,10 +1244,7 @@ impl SidebarView {
             })
             .flatten();
         self.pins_shown = true;
-        let source = ScrollSource {
-            drag: DragScroll::Always,
-            ..Default::default()
-        };
+        let source = self.kinetic(ui, self.pins_id);
         let mut area = ScrollArea::vertical()
             // Its own scroll position, not the thumbnails'.
             .id_salt("pins")
@@ -1260,10 +1325,7 @@ impl SidebarView {
                     None
                 }
             });
-        let source = ScrollSource {
-            drag: DragScroll::Always,
-            ..Default::default()
-        };
+        let source = self.kinetic(ui, self.results_id);
         let mut area = ScrollArea::vertical()
             // Its own scroll position, not the thumbnails'.
             .id_salt("results")
@@ -1312,7 +1374,7 @@ impl SidebarView {
         });
         self.results_id = Some(shown.id);
         self.results_offset = shown.state.clamped_offset().y;
-        shown.inner
+        shown.inner.filter(|_| !self.press_stopped_glide)
     }
 
     /// One match as a card: a header with its page and its number on the
@@ -1533,6 +1595,16 @@ impl SidebarView {
     #[cfg(test)]
     pub fn outline_offset(&self) -> f32 {
         self.outline_offset
+    }
+
+    #[cfg(test)]
+    pub fn pins_offset(&self) -> f32 {
+        self.pins_offset
+    }
+
+    #[cfg(test)]
+    pub fn results_offset(&self) -> f32 {
+        self.results_offset
     }
 
     /// The window of pages the renderer is told to keep.
