@@ -175,6 +175,13 @@ fn swatch(ui: &mut egui::Ui, paper: &mut Paper, choice: Paper, gap: f32) -> bool
     let painter = ui.painter();
     painter.rect_filled(rect, 3.0, paper_colour(choice));
     painter.rect_stroke(rect, 3.0, stroke, egui::StrokeKind::Outside);
+    if response.has_focus() {
+        // The theme's focus ring, a point clear of the chosen square's
+        // frame: that frame is always there, so it can't show focus.
+        let palette = crate::theme::Theme::current(ui.ctx()).palette(ui.ctx().theme());
+        let ring = rect.expand(3.0);
+        painter.rect_stroke(ring, 6.0, palette.focus_ring, egui::StrokeKind::Outside);
+    }
     let hovered = response.hovered();
     crate::theme::hover_text(response, choice.name());
     hovered
