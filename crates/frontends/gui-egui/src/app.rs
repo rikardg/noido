@@ -1271,6 +1271,13 @@ impl NoidoApp {
             (Some((wanted, left)), Some(current)) if same_place(&current, &left) => Some(wanted),
             _ => current,
         };
+        // A place restored before the window had a size still waits for
+        // one: it is restored again from what it was restored from, so
+        // the new version makes the same choice the open did.
+        let waiting = self.view.waits_to_restore().then(|| {
+            self.view
+                .anchor(&self.locations, self.layout_key.as_deref())
+        });
         let (width, height) = self.view.viewport_size();
         // The shared transforms take the new version's fit now that it is
         // the shown one, and not before.
@@ -1291,9 +1298,16 @@ impl NoidoApp {
         self.layout_key = reload.info.layout_key;
         let mut view = View::new(page_sizes);
         view.set_viewport_size(width, height);
-        if let Some(state) = &state {
+        match (&state, waiting) {
+            (Some(state), Some(anchor)) => view.restore_in(
+                state,
+                anchor.as_ref(),
+                self.layout_key.as_deref(),
+                &self.locations,
+            ),
             // Clamps to the last page when pages were lost.
-            view.restore(state);
+            (Some(state), None) => view.restore(state),
+            (None, _) => {}
         }
         self.pins.retain_below(page_count, &self.locations);
         if self
@@ -4203,6 +4217,50 @@ pub(crate) mod tests {
                 "under {key}"
             );
         }
+    }
+
+    #[test]
+    fn a_reload_before_the_window_has_a_size_keeps_the_waiting_place() {
+        // Into the same layout, and into another one where the anchor's
+        // line (character 230) is on page 9.
+        for (key, chars, page) in [("paper-b", 50, 4), ("paper-c", 25, 9)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let opened = Arc::new(KeyedFlowEngine {
+                key: "paper-b",
+                chars: 50,
+            });
+            let mut h = Harness::build_unshown(opened, |app| {
+                app.with_persistence(
+                    Store::at(dir.path()),
+                    test_slot(dir.path()),
+                    Some(keyed_flow_state()),
+                )
+            });
+            // The reload comes in the first frame, before the view's size.
+            h.reload(Arc::new(KeyedFlowEngine { key, chars }), recompiled_key());
+            h.frames(3, vec![]);
+            assert_eq!(
+                h.app.view.state().unwrap(),
+                keyed_flow_place(key, chars, keyed_flow_state()),
+                "into {key}"
+            );
+            assert_eq!(h.app.view.centre_page(), Some(page), "into {key}");
+        }
+    }
+
+    #[test]
+    fn a_reload_in_a_window_with_a_size_keeps_the_centre_not_the_anchor() {
+        let (_dir, mut h) = keyed_flow_app("paper-b", 50);
+        let before = h.app.view.state().unwrap();
+        // At 25 characters a page the anchor's line is on page 9.
+        h.reload(
+            Arc::new(KeyedFlowEngine {
+                key: "paper-c",
+                chars: 25,
+            }),
+            recompiled_key(),
+        );
+        assert_eq!(h.app.view.state().unwrap().centre, before.centre);
     }
 
     #[test]
