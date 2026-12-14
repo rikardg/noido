@@ -7773,7 +7773,7 @@ pub(crate) mod tests {
         assert_eq!(dirs.lock().unwrap().as_slice(), &[None]);
     }
 
-    /// Puts the cursor in the search field.
+    /// Opens the settings page.
     fn open_settings(h: &mut Harness) {
         h.press(egui::Key::Comma, Modifiers::COMMAND);
         h.frames(2, vec![]);
@@ -8199,6 +8199,7 @@ pub(crate) mod tests {
         );
     }
 
+    /// Puts the cursor in the search field.
     fn focus_search(h: &mut Harness) {
         h.press(egui::Key::F, Modifiers::COMMAND);
         h.frames(2, vec![]);
