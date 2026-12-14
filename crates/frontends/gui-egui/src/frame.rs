@@ -95,20 +95,30 @@ fn fills_screen(ctx: &egui::Context) -> bool {
     })
 }
 
-/// Resizes the window from its edges: the matching cursor on hover, a native
-/// resize on press.
-pub fn resize_edges(ctx: &egui::Context) {
-    if fills_screen(ctx) {
-        return;
+/// The resize the window's edge at `pointer` starts, if the window has an
+/// edge there: none on macOS, whose own frame resizes the window, and none
+/// when it is maximised or fullscreen. [`resize_edges`] and
+/// [`in_resize_band`] both ask here, so they agree on where the edge is.
+fn edge_at(ctx: &egui::Context, pointer: Pos2) -> Option<ResizeDirection> {
+    if cfg!(target_os = "macos") || fills_screen(ctx) {
+        return None;
     }
-    let (window, pointer, pressed) = ctx.input(|i| {
-        (
-            i.content_rect(),
-            i.pointer.hover_pos(),
-            i.pointer.primary_pressed(),
-        )
-    });
-    let Some(direction) = pointer.and_then(|p| resize_direction(window, p, RESIZE_BAND)) else {
+    resize_direction(ctx.content_rect(), pointer, RESIZE_BAND)
+}
+
+/// Whether `pointer` is on the window's edge, where a press is a resize
+/// ([`resize_edges`]): nothing under it, such as the title bar, should
+/// act on that press too.
+pub fn in_resize_band(ctx: &egui::Context, pointer: Pos2) -> bool {
+    edge_at(ctx, pointer).is_some()
+}
+
+/// Resizes the window from its edges: the matching cursor on hover, a native
+/// resize on press. Does nothing where the window has no edge to resize
+/// (see [`edge_at`]).
+pub fn resize_edges(ctx: &egui::Context) {
+    let (pointer, pressed) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.primary_pressed()));
+    let Some(direction) = pointer.and_then(|p| edge_at(ctx, p)) else {
         return;
     };
     ctx.set_cursor_icon(cursor(direction));

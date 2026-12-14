@@ -9251,6 +9251,56 @@ pub(crate) mod tests {
         );
     }
 
+    /// The band along the top, and the side bands where the bar meets
+    /// them, are the window's edge: a drag there resizes and doesn't also
+    /// move the window. Just below the top band the bar moves the window;
+    /// maximised, with no edge, the top moves it too.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn drag_in_top_band_resizes_without_moving() {
+        let mut h = Harness::new();
+        let x = empty_bar_point(&h).x;
+        h.drag(pos2(x, 2.0), vec2(0.0, 30.0));
+        assert!(
+            h.commands.contains(&egui::ViewportCommand::BeginResize(
+                egui::ResizeDirection::North
+            )),
+            "{:?}",
+            h.commands
+        );
+        assert!(!h.started_move(), "{:?}", h.commands);
+
+        // The bar's ends meet the window's sides: the same there. Below
+        // the sidebar toggle, which covers the band beside it.
+        let mut h = Harness::new();
+        let y = h.app.bar.sidebar.bottom() + 2.0;
+        h.drag(pos2(2.0, y), vec2(30.0, 0.0));
+        assert!(
+            h.commands.contains(&egui::ViewportCommand::BeginResize(
+                egui::ResizeDirection::West
+            )),
+            "{:?}",
+            h.commands
+        );
+        assert!(!h.started_move(), "{:?}", h.commands);
+
+        let mut h = Harness::new();
+        h.drag(pos2(x, 7.0), vec2(0.0, 30.0));
+        assert!(h.started_move(), "{:?}", h.commands);
+        assert!(
+            !h.commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::BeginResize(_))),
+            "{:?}",
+            h.commands
+        );
+
+        let mut h = Harness::new();
+        h.maximized = true;
+        h.drag(pos2(x, 2.0), vec2(0.0, 30.0));
+        assert!(h.started_move(), "{:?}", h.commands);
+    }
+
     #[test]
     fn no_resize_band_when_maximised() {
         let mut h = Harness::new();

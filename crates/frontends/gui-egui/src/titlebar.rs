@@ -13,7 +13,7 @@ use noido_core::{
     Action, Check, Keymap, PageNumbers, Platform, SidebarState, menu, shortcut_label,
 };
 
-use crate::theme;
+use crate::{frame, theme};
 
 /// Height of the bar, in UI points. On macOS, the bar AppKit makes for a
 /// window with a unified toolbar (see `noido_macos::unify_title_bars`),
@@ -140,7 +140,15 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
         ui.scope_id().with("background"),
         Sense::CLICK | Sense::DRAG,
     );
-    if background.drag_started() {
+    // A drag from the window's edge, along the bar's top or ends, is the
+    // resize `frame::resize_edges` began on the press: moving the window
+    // too could start a move once the resize ends (a lost release on
+    // X11). Judged where the press was, as the drag starts some points
+    // away.
+    let pressed_on_edge = ui
+        .input(|i| i.pointer.press_origin())
+        .is_some_and(|at| frame::in_resize_band(ui.ctx(), at));
+    if background.drag_started() && !pressed_on_edge {
         ui.send_viewport_cmd(ViewportCommand::StartDrag);
     }
     if background.double_clicked() {
