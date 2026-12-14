@@ -108,11 +108,6 @@ mod tests {
         Some(run.font().data.data().to_vec())
     }
 
-    fn is_ours(data: &[u8]) -> bool {
-        let f = fonts();
-        (0..f.faces.len() as u16).any(|i| f.data(FaceId(i)) == data)
-    }
-
     #[test]
     fn fonts_unpack_once() {
         assert!(std::ptr::eq(fonts(), fonts()));
@@ -139,8 +134,10 @@ mod tests {
 
     #[test]
     fn no_system_font_is_seen() {
-        if let Some(data) = shape_a("Helvetica") {
-            assert!(is_ours(&data));
-        }
+        // A family that isn't bundled shapes nothing on its own, so a test
+        // of it alone passes vacuously: a bundled one after it shows the
+        // system families were passed over, not found.
+        let data = shape_a("Helvetica, sans-serif, Libron").expect("a run");
+        assert_eq!(family_of(&data), Some("Libron"));
     }
 }

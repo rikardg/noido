@@ -57,12 +57,6 @@ pub struct TypesetEngine {
     parsed: std::sync::atomic::AtomicUsize,
 }
 
-impl TypesetEngine {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
 impl PdfEngine for TypesetEngine {
     fn open(&self, bytes: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
         let epub = noido_epub::is_epub(&bytes);
@@ -180,7 +174,7 @@ mod tests {
 
     #[test]
     fn opening_the_same_bytes_twice_lays_out_once() {
-        let engine = TypesetEngine::new();
+        let engine = TypesetEngine::default();
         let source = "# Hi\n\nThere.\n";
         engine.open(bytes(source)).unwrap();
         let first = engine.last.lock().unwrap().as_ref().unwrap().1.clone();
@@ -195,7 +189,7 @@ mod tests {
     #[test]
     fn opening_the_same_epub_twice_parses_it_once() {
         use std::sync::atomic::Ordering;
-        let engine = TypesetEngine::new();
+        let engine = TypesetEngine::default();
         let first = engine.open(fixture("book.epub")).unwrap();
         let second = engine.open(fixture("book.epub")).unwrap();
         assert_eq!(engine.parsed.load(Ordering::SeqCst), 1);
@@ -203,7 +197,7 @@ mod tests {
     }
 
     fn open_error(len: usize, fill: u8) -> Option<String> {
-        match TypesetEngine::new().open(PdfBytes::from(vec![fill; len])) {
+        match TypesetEngine::default().open(PdfBytes::from(vec![fill; len])) {
             Err(error) => Some(error.to_string()),
             Ok(_) => None,
         }
@@ -222,7 +216,7 @@ mod tests {
 
     #[test]
     fn invalid_utf8_is_not_a_readable_document() {
-        let error = match TypesetEngine::new().open(PdfBytes::from(vec![0xff, 0xfe, 0x00])) {
+        let error = match TypesetEngine::default().open(PdfBytes::from(vec![0xff, 0xfe, 0x00])) {
             Err(error) => error,
             Ok(_) => panic!("opened bytes that are not text"),
         };
@@ -231,7 +225,7 @@ mod tests {
 
     #[test]
     fn a_document_answers_from_its_book() {
-        let document = TypesetEngine::new()
+        let document = TypesetEngine::default()
             .open(bytes("# Hi\n\nThere.\n"))
             .unwrap();
         assert_eq!(document.page_count(), 1);
@@ -247,7 +241,7 @@ mod tests {
 
     #[test]
     fn the_layout_key_names_tables() {
-        let document = TypesetEngine::new().open(bytes("# Hi\n")).unwrap();
+        let document = TypesetEngine::default().open(bytes("# Hi\n")).unwrap();
         assert_eq!(
             document.layout_key().as_deref(),
             Some("b-format 11/14 images lists tables")
@@ -266,7 +260,7 @@ mod tests {
 
     #[test]
     fn an_epub_opens_as_its_book() {
-        let document = TypesetEngine::new().open(fixture("book.epub")).unwrap();
+        let document = TypesetEngine::default().open(fixture("book.epub")).unwrap();
         assert!(document.page_count() >= 3);
         assert_eq!(document.properties().format, noido_engine::Format::Epub);
     }
@@ -294,13 +288,15 @@ mod tests {
         w.write_all(&vec![7u8; MAX_SOURCE + 1024 * 1024]).unwrap();
         let bytes = w.finish().unwrap().into_inner();
         assert!(bytes.len() > MAX_SOURCE);
-        let document = TypesetEngine::new().open(PdfBytes::from(bytes)).unwrap();
+        let document = TypesetEngine::default()
+            .open(PdfBytes::from(bytes))
+            .unwrap();
         assert_eq!(document.properties().format, noido_engine::Format::Epub);
     }
 
     #[test]
     fn epub_errors_are_sentences() {
-        let error = match TypesetEngine::new().open(fixture("drm.epub")) {
+        let error = match TypesetEngine::default().open(fixture("drm.epub")) {
             Err(error) => error,
             Ok(_) => panic!("opened a DRM-protected book"),
         };
