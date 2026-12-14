@@ -697,7 +697,8 @@ fn atoms_of(layout: &parley::Layout<()>, text: &str) -> Vec<Atom> {
 /// hyphen or an en or em dash, or a run of them, that does not start a
 /// word: not after one that follows a space, opening punctuation or the
 /// start of the text, as in `--uninstall`, `-5` or `(--yes)` (UAX #14,
-/// LB20a). A run breaks only after its last dash, and not before closing
+/// LB20a), nor after a quote that does, as in `"--yes"` or `»—aside»`.
+/// A run breaks only after its last dash, and not before closing
 /// punctuation, as in `to—”` or `-)`. The line breaker and
 /// `Shaper::want` both ask this, so a cell's narrowest width is what its
 /// lines can be.
@@ -710,17 +711,31 @@ fn breaks_after_dash(text: &str, atoms: &[Atom], n: usize) -> bool {
     if text[atoms[n].range.start..].starts_with(|c: char| is_dash(c) || closes(c)) {
         return false;
     }
+    let mut before = text[..atoms[n].range.start].chars().rev();
+    if !before.next().is_some_and(is_dash) {
+        return false;
+    }
+    // What the run follows starts a word: a space, opening punctuation,
+    // the start of the text, or a quote that follows one of these (UAX
+    // #14, LB15a). Any quote may open or close: Swedish opens with `”`
+    // and `»`, German closes with `“` and `«`.
     let opens = |c: char| {
         matches!(
             get_general_category(c),
             GeneralCategory::OpenPunctuation | GeneralCategory::InitialPunctuation
         )
     };
-    let mut before = text[..atoms[n].range.start].chars().rev();
-    before.next().is_some_and(is_dash)
-        && before
-            .find(|&c| !is_dash(c))
-            .is_some_and(|c| !c.is_whitespace() && !opens(c))
+    let quote = |c: char| {
+        matches!(c, '"' | '\'')
+            || matches!(
+                get_general_category(c),
+                GeneralCategory::InitialPunctuation | GeneralCategory::FinalPunctuation
+            )
+    };
+    before
+        .skip_while(|&c| is_dash(c))
+        .find(|&c| !quote(c))
+        .is_some_and(|c| !c.is_whitespace() && !opens(c))
 }
 
 /// Whether `c` is punctuation that ends what comes before it, so that
@@ -2742,6 +2757,69 @@ mod tests {
                     );
                     width += 0.25;
                 }
+            }
+        }
+    }
+
+    /// Words that open with a quote used as an opening one, then dashes.
+    const QUOTE_THEN_DASHES: [&str; 7] = [
+        "\"--yes\"",
+        "\u{201c}--yes",
+        "(\u{201c}--yes\u{201d})",
+        "'-5'",
+        // Swedish opens with a right double quotation mark.
+        "\u{201d}-5\u{201d}",
+        "\u{bb}\u{2014}aside\u{bb}",
+        "(\"--yes\")",
+    ];
+
+    #[test]
+    fn want_keeps_a_word_whole_after_an_opening_quote_and_dashes() {
+        let notes = Notes(HashMap::new());
+        for text in QUOTE_THEN_DASHES {
+            let w = Shaper::new().want(&cell(text, false, 11.0), &notes, Lang::English);
+            assert!((w.min - w.max).abs() < 1e-3, "{text}: {w:?}");
+            assert!(!w.wraps, "{text}: {w:?}");
+        }
+        // After a letter, a quote closes, and the dash after it still
+        // breaks: German closes with “ and «.
+        let width = |text: &str| end_of(&set_cell(&cell(text, false, 11.0), 10_000.0)[0]);
+        for (text, piece) in [
+            ("word\"-next", "word\"-"),
+            (
+                "\u{201e}Hallo\u{201c}\u{2014}sagte",
+                "\u{201e}Hallo\u{201c}\u{2014}",
+            ),
+            (
+                "\u{bb}Hallo\u{ab}\u{2014}sagte",
+                "\u{bb}Hallo\u{ab}\u{2014}",
+            ),
+        ] {
+            let w = Shaper::new().want(&cell(text, false, 11.0), &notes, Lang::English);
+            assert!(w.wraps, "{text}: {w:?}");
+            assert!((w.min - width(piece)).abs() < 0.5, "{text}: {w:?}");
+        }
+    }
+
+    #[test]
+    fn no_break_after_an_opening_quote_and_dashes() {
+        let lead = "aaaa bbbb cccc dddd";
+        for word in QUOTE_THEN_DASHES {
+            let text = format!("{lead} {word}");
+            let (at, dash) = word
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| c == '-' || c == '\u{2014}')
+                .unwrap();
+            let upto = format!("{lead} {}", &word[..at + dash.len_utf8()]);
+            for (para, upto) in [
+                (cell(&text, false, 11.0), cell(&upto, false, 11.0)),
+                (body(&text), body(&upto)),
+            ] {
+                // Room for the first line up to the word's dashes, not
+                // for the whole word.
+                let texts = line_texts(&para, natural(&upto) + 1.0);
+                assert_eq!(texts, [lead, word], "{text}");
             }
         }
     }
