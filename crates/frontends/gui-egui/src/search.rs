@@ -31,6 +31,9 @@ pub fn current_fill(warning: Color32) -> Color32 {
 pub enum First {
     /// Go there: the reader just typed the query.
     Jump,
+    /// Once the search is done, go to the last hit before the page it
+    /// started from, else the last: the reader stepped back while typing.
+    Back,
     /// Make it current without moving: the query was re-run on a reload.
     Select,
     /// Nothing: done, or the reader moved first.
@@ -67,6 +70,8 @@ pub struct Search {
     /// The query being searched; `None` with no search.
     searched: Option<String>,
     generation: u64,
+    /// The page the current query was searched from.
+    from_page: usize,
     /// Pages searched so far for this query.
     pages_searched: usize,
     /// Set when the search finished: whether it was cut short.
@@ -92,6 +97,7 @@ impl Search {
             changed_at: None,
             searched: None,
             generation: 0,
+            from_page: 0,
             pages_searched: 0,
             done: None,
             first: First::Done,
@@ -154,6 +160,7 @@ impl Search {
         self.changed_at = None;
         self.hits.clear();
         self.pages_searched = 0;
+        self.from_page = from_page;
         self.done = None;
         self.at_hit = false;
         // Blank text finds nothing; it is no search, not one that never ends.
@@ -202,17 +209,18 @@ impl Search {
     /// Re-runs the search, if any, with the text thread of a new version.
     /// The view stays, unless the text was edited during the typing delay
     /// or the search was still on its way to its first jump: then it jumps
-    /// to its first hit, as the delay would have. Returns whether the text
+    /// to its first hit, as the delay would have, or, for a step back
+    /// still to come, to the hit before the page. Returns whether the text
     /// searched is new, a query of its own rather than the old one again.
     pub fn rerun(&mut self, from_page: usize) -> bool {
         let Some(searched) = &self.searched else {
             return false;
         };
         let new = *searched != self.text;
-        let first = if new || self.first == First::Jump {
-            First::Jump
-        } else {
-            First::Select
+        let first = match self.first {
+            _ if new => First::Jump,
+            first @ (First::Jump | First::Back) => first,
+            _ => First::Select,
         };
         self.start(from_page, first);
         new
@@ -235,6 +243,10 @@ impl Search {
                         continue;
                     }
                     self.hits.add_page(page, hits);
+                    // The pages before the start come last.
+                    if self.first == First::Back {
+                        continue;
+                    }
                     if let First::Keep {
                         page: kept,
                         start,
@@ -262,7 +274,7 @@ impl Search {
                     arrived = match std::mem::replace(&mut self.first, First::Done) {
                         First::Jump => Some(Arrived::Jump),
                         First::Select => Some(Arrived::Selected),
-                        First::Done | First::Keep { .. } => continue,
+                        First::Done | First::Back | First::Keep { .. } => continue,
                     };
                     self.hits.set_current(Some(index));
                 }
@@ -271,6 +283,14 @@ impl Search {
                     cut_short,
                 } if generation == self.generation && self.searched.is_some() => {
                     self.done = Some(cut_short);
+                    if self.first == First::Back {
+                        self.first = First::Done;
+                        let from = self.from_page;
+                        if let Some(index) = self.hits.last_where(|hit| hit.page < from) {
+                            self.hits.set_current(Some(index));
+                            arrived = Some(Arrived::Jump);
+                        }
+                    }
                 }
                 SearchUpdate::Text {
                     page,
@@ -325,10 +345,16 @@ impl Search {
     /// The reader moved the page view: a jump still to come is dropped, and
     /// next and previous go from the view.
     pub fn reader_moved(&mut self) {
-        if self.first == First::Jump {
+        if matches!(self.first, First::Jump | First::Back) {
             self.first = First::Done;
         }
         self.at_hit = false;
+    }
+
+    /// The reader went to a hit: it stays current, whatever the search
+    /// was still to do with its first hit.
+    pub fn hit_picked(&mut self) {
+        self.first = First::Done;
     }
 
     /// The match counter for the title bar.

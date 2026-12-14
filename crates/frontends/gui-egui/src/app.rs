@@ -748,7 +748,7 @@ impl NoidoApp {
         let now = ctx.input(|i| i.time);
         if let Some(left) = self.search_edited(now) {
             if left <= 0.0 {
-                self.search_typed();
+                self.search_typed(search::First::Jump);
             } else {
                 ctx.request_repaint_after(Duration::from_secs_f64(left));
             }
@@ -840,11 +840,11 @@ impl NoidoApp {
         left
     }
 
-    /// Searches the field's text from the current page, jumping to the
-    /// first hit, or clears the search if the field is empty.
-    fn search_typed(&mut self) {
+    /// Searches the field's text from the current page, `first` saying
+    /// where to go, or clears the search if the field is empty.
+    fn search_typed(&mut self, first: search::First) {
         let from = self.current_page().unwrap_or(0);
-        self.search_state.start(from, search::First::Jump);
+        self.search_state.start(from, first);
         self.search_query_changed();
     }
 
@@ -860,12 +860,17 @@ impl NoidoApp {
 
     /// Goes to the next hit (`forward`) or the previous one. Text typed
     /// but not yet searched, `now` being within the typing delay, is
-    /// searched at once instead: the step goes to its first hit, where
-    /// the search would have jumped, not through the old query's hits.
+    /// searched at once instead: forward goes to its first hit, where the
+    /// search would have jumped, back to the hit before that, once the
+    /// search is done; not through the old query's hits.
     fn step_hit(&mut self, forward: bool, now: f64) {
         // Also takes in the field's text, which `search_typed` searches.
         if self.search_edited(now).is_some() {
-            self.search_typed();
+            self.search_typed(if forward {
+                search::First::Jump
+            } else {
+                search::First::Back
+            });
             return;
         }
         if let Some(index) = self.hit_target(forward) {
@@ -910,6 +915,7 @@ impl NoidoApp {
     }
     /// Makes hit `index` current and brings it into view.
     fn go_to_hit(&mut self, index: usize) {
+        self.search_state.hit_picked();
         self.search_state.hits.set_current(Some(index));
         let Some(hit) = self.search_state.hits.get(index) else {
             return;
@@ -14855,11 +14861,161 @@ pub(crate) mod tests {
         step_while_typing_searches_new_text(egui::Key::F3, Modifiers::NONE);
     }
 
-    /// Back, too, goes to the new text's first hit from the current page,
-    /// as the delay would have, not to the old query's previous hit.
+    /// Back goes to the new text's hit before the current page, here
+    /// wrapping round to its only one, not to the old query's previous hit.
     #[test]
     fn shift_enter_while_typing_searches_new_text() {
         step_while_typing_searches_new_text(egui::Key::Enter, Modifiers::SHIFT);
+    }
+
+    /// A step typed into the delay from page `from` of [`more_cats`]:
+    /// where it lands once the search is done, page and hit.
+    fn step_while_typing_from(
+        from: usize,
+        key: egui::Key,
+        modifiers: Modifiers,
+    ) -> (Option<usize>, Option<usize>) {
+        let mut h = searching(&more_cats());
+        go_to(&mut h, from);
+        assert_eq!(h.app.view.centre_page(), Some(from));
+        focus_search(&mut h);
+        h.typed("cat");
+        h.press(key, modifiers);
+        assert_eq!(h.app.search_state.searched(), Some("cat"));
+        h.until(|h| h.app.search_state.finished());
+        h.frames(3, vec![]);
+        (h.app.view.centre_page(), current(&h))
+    }
+
+    /// Back during the delay goes to the last hit before the current
+    /// page, where a step back from the delayed search's jump would go.
+    #[test]
+    fn shift_enter_while_typing_goes_to_last_hit_before() {
+        assert_eq!(
+            step_while_typing_from(5, egui::Key::Enter, Modifiers::SHIFT),
+            (Some(2), Some(1))
+        );
+    }
+
+    /// Before the first hit, back wraps round to the last, as a step back
+    /// from the first hit does.
+    #[test]
+    fn shift_enter_while_typing_wraps_to_last_hit() {
+        assert_eq!(
+            step_while_typing_from(1, egui::Key::Enter, Modifiers::SHIFT),
+            (Some(7), Some(3))
+        );
+    }
+
+    #[test]
+    fn shift_f3_while_typing_goes_to_last_hit_before() {
+        assert_eq!(
+            step_while_typing_from(5, egui::Key::F3, Modifiers::SHIFT),
+            (Some(2), Some(1))
+        );
+    }
+
+    #[test]
+    fn enter_while_typing_goes_to_first_hit_from_page() {
+        assert_eq!(
+            step_while_typing_from(5, egui::Key::Enter, Modifiers::NONE),
+            (Some(5), Some(2))
+        );
+    }
+
+    /// Twenty pages, "cat" on pages 1, 3, 5 and 10, page 18's text gated.
+    fn gated_cats() -> TextEngine {
+        let mut pages: Vec<&[&str]> = vec![&["a dog"]; 20];
+        for page in [1, 3, 5, 10] {
+            pages[page] = &["one cat"];
+        }
+        TextEngine::new(&pages).gated_pages(&[18])
+    }
+
+    /// The page of the current hit.
+    fn current_hit_page(h: &Harness) -> Option<usize> {
+        let hits = &h.app.search_state.hits;
+        hits.current().and_then(|i| hits.get(i)).map(|hit| hit.page)
+    }
+
+    /// On page 3 of [`gated_cats`], "cat" typed and stepped back from
+    /// during the delay: the search waits at page 18 with the hits on 3,
+    /// 5 and 10 in, the step back to page 1 still to come.
+    fn back_pending(engine: &TextEngine) -> Harness {
+        let mut h = searching(engine);
+        go_to(&mut h, 3);
+        assert_eq!(h.app.view.centre_page(), Some(3));
+        focus_search(&mut h);
+        h.typed("cat");
+        h.press(egui::Key::Enter, Modifiers::SHIFT);
+        h.until(|h| h.app.search_state.hits.len() == 3);
+        assert!(!h.app.search_state.finished());
+        assert_eq!(h.app.search_state.first(), search::First::Back);
+        h
+    }
+
+    /// A second step while the first one back waits is the reader's pick:
+    /// the search finishing does not take the view away from it.
+    #[test]
+    fn second_step_drops_pending_back() {
+        let engine = gated_cats();
+        let mut h = back_pending(&engine);
+        h.press(egui::Key::Enter, Modifiers::SHIFT);
+        assert_eq!(current_hit_page(&h), Some(3));
+        engine.open_gate();
+        h.until(|h| h.app.search_state.finished());
+        h.frames(3, vec![]);
+        assert_eq!(current_hit_page(&h), Some(3));
+        assert_eq!(h.app.view.centre_page(), Some(3));
+    }
+
+    /// So is a click on a result while the step back waits.
+    #[test]
+    fn click_on_result_drops_pending_back() {
+        let engine = gated_cats();
+        let mut h = back_pending(&engine);
+        h.frames(2, vec![]);
+        let (_, row) = h.app.sidebar_view.result_rows()[2];
+        h.click(row.center());
+        h.frames(2, vec![]);
+        assert_eq!(current_hit_page(&h), Some(10));
+        engine.open_gate();
+        h.until(|h| h.app.search_state.finished());
+        h.frames(3, vec![]);
+        assert_eq!(current_hit_page(&h), Some(10));
+        assert_eq!(h.app.view.centre_page(), Some(10));
+    }
+
+    /// The reader moving while the step back waits drops it, as it drops
+    /// a jump.
+    #[test]
+    fn reader_move_cancels_pending_back() {
+        let engine = gated_cats();
+        let mut h = back_pending(&engine);
+        h.press(egui::Key::PageDown, Modifiers::NONE);
+        h.frames(3, vec![]);
+        let offset = h.app.view.offset();
+        engine.open_gate();
+        h.until(|h| h.app.search_state.finished());
+        h.frames(3, vec![]);
+        assert_eq!(h.app.view.offset(), offset);
+        assert_eq!(current(&h), None);
+    }
+
+    /// A reload while the step back waits keeps it: the re-run search,
+    /// when done, goes to the last hit before the page.
+    #[test]
+    fn reload_keeps_pending_back() {
+        let engine = gated_cats();
+        let mut h = back_pending(&engine);
+        let reloaded = gated_cats();
+        reloaded.open_gate();
+        h.reload(Arc::new(reloaded), recompiled_key());
+        engine.open_gate();
+        h.until(|h| h.app.search_state.finished());
+        h.frames(3, vec![]);
+        assert_eq!(current_hit_page(&h), Some(1));
+        assert_eq!(h.app.view.centre_page(), Some(1));
     }
 
     /// A step on a field emptied in the same frame clears the search
