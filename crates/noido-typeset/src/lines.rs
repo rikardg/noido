@@ -740,9 +740,28 @@ fn breaks_after_dash(text: &str, atoms: &[Atom], n: usize) -> bool {
 
 /// Whether `c` is punctuation that ends what comes before it, so that
 /// no line starts with it: closing brackets and quotes (any quote, as
-/// UAX #14's LB19 has it), and `. , ; : ! ?`.
+/// UAX #14's LB19 has it), `. , ; : ! ?`, and the marks below, by
+/// their UAX #14 class.
 fn closes(c: char) -> bool {
     matches!(c, '"' | '\'' | '.' | ',' | ';' | ':' | '!' | '?')
+        || matches!(
+            c,
+            // IN (LB22): leaders and ellipses.
+            '\u{2024}'..='\u{2026}' | '\u{22ef}' | '\u{fe19}'
+            // EX (LB13): fullwidth, vertical and small `! ?`; Arabic
+            // `; ? .` and end-of-text and triple-dot marks.
+                | '\u{ff01}' | '\u{ff1f}' | '\u{fe15}' | '\u{fe16}'
+                | '\u{fe56}' | '\u{fe57}' | '\u{61b}' | '\u{61d}'..='\u{61f}'
+                | '\u{6d4}'
+            // NS (LB21): `‼ ‽ ⁇ ⁈ ⁉`; fullwidth, vertical and small `: ;`.
+                | '\u{203c}' | '\u{203d}' | '\u{2047}'..='\u{2049}'
+                | '\u{ff1a}' | '\u{ff1b}' | '\u{fe13}' | '\u{fe14}'
+                | '\u{fe54}' | '\u{fe55}'
+            // CL (LB13) with general category Po: ideographic, fullwidth,
+            // vertical and small commas and full stops.
+                | '\u{3001}' | '\u{3002}' | '\u{ff0c}' | '\u{ff0e}'
+                | '\u{fe10}'..='\u{fe12}' | '\u{fe50}'..='\u{fe52}'
+        )
         || matches!(
             get_general_category(c),
             GeneralCategory::ClosePunctuation
@@ -2709,7 +2728,7 @@ mod tests {
     }
 
     /// Words where closing punctuation follows a dash.
-    const DASH_THEN_CLOSING: [&str; 9] = [
+    const DASH_THEN_CLOSING: [&str; 11] = [
         "to\u{2014}\u{201d}",
         "(x-)",
         "[x\u{2013}]",
@@ -2720,12 +2739,59 @@ mod tests {
         "word-\"",
         "word--.",
         "word-,",
+        "word\u{2014}\u{2026}",
+        "word\u{2014}\u{203c}",
+    ];
+
+    /// The rest of the marks no line starts with, after a dash: the
+    /// leaders and ellipses (UAX #14's IN); the fullwidth, vertical and
+    /// small `! ?` and Arabic `; ? .` and end-of-text and triple-dot marks
+    /// (EX); `‽ ⁇ ⁈ ⁉` and the fullwidth, vertical and small `: ;` (NS);
+    /// and the ideographic, fullwidth, vertical and small commas and full
+    /// stops (CL, but Po).
+    const DASH_THEN_MARK: [&str; 36] = [
+        "word\u{2014}\u{2024}",
+        "word\u{2014}\u{2025}",
+        "word\u{2014}\u{22ef}",
+        "word\u{2014}\u{fe19}",
+        "word\u{2014}\u{203d}",
+        "word\u{2014}\u{2047}",
+        "word\u{2014}\u{2048}",
+        "word\u{2014}\u{2049}",
+        "word\u{2014}\u{ff01}",
+        "word\u{2014}\u{ff1f}",
+        "word\u{2014}\u{fe15}",
+        "word\u{2014}\u{fe16}",
+        "word\u{2014}\u{fe56}",
+        "word\u{2014}\u{fe57}",
+        "word\u{2014}\u{61b}",
+        "word\u{2014}\u{61f}",
+        "word\u{2014}\u{6d4}",
+        "word-\u{2026}",
+        "word\u{2014}\u{61d}",
+        "word\u{2014}\u{61e}",
+        "word\u{2014}\u{ff1a}",
+        "word\u{2014}\u{ff1b}",
+        "word\u{2014}\u{fe13}",
+        "word\u{2014}\u{fe14}",
+        "word\u{2014}\u{fe54}",
+        "word\u{2014}\u{fe55}",
+        "word\u{2014}\u{3001}",
+        "word\u{2014}\u{2014}\u{3002}",
+        "word\u{2014}\u{ff0c}",
+        "word\u{2014}\u{ff0e}",
+        "word\u{2014}\u{fe10}",
+        "word\u{2014}\u{fe11}",
+        "word\u{2014}\u{fe12}",
+        "word\u{2014}\u{fe50}",
+        "word\u{2014}\u{fe51}",
+        "word\u{2014}\u{fe52}",
     ];
 
     #[test]
     fn want_keeps_a_dash_with_the_closing_punctuation_after_it() {
         let notes = Notes(HashMap::new());
-        for text in DASH_THEN_CLOSING {
+        for text in DASH_THEN_CLOSING.iter().chain(&DASH_THEN_MARK) {
             let w = Shaper::new().want(&cell(text, false, 11.0), &notes, Lang::English);
             assert!((w.min - w.max).abs() < 1e-3, "{text}: {w:?}");
             assert!(!w.wraps, "{text}: {w:?}");
