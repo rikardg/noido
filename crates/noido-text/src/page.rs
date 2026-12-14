@@ -14,6 +14,9 @@ const NEW_LINE: f32 = 0.5;
 /// A gap wider than this many ems between glyphs, less their run's
 /// letter-spacing, is a space.
 const SPACE: f32 = 0.1;
+/// How far past a glyph's start, in ems, a mark's centre must be to count
+/// as over it at a line start: past rounding, short of any drawn accent.
+const START_EDGE: f32 = 1e-3;
 /// Letters further apart than this many ems are not letter-spaced but
 /// set apart.
 const MAX_TRACKING: f32 = 0.15;
@@ -624,15 +627,30 @@ impl Baseline {
         )
     }
 
-    /// Whether `glyph`'s centre lies over this glyph's span.
+    /// Whether `glyph`'s centre lies over this glyph's span, its ends
+    /// included.
     fn covers(&self, glyph: &Glyph) -> bool {
-        let c = glyph.quad.corners;
-        let centre = Point {
-            x: c.iter().map(|p| p.x).sum::<f32>() / 4.0,
-            y: c.iter().map(|p| p.y).sum::<f32>() / 4.0,
-        };
-        let (along, across) = self.project(centre);
+        let (along, across) = self.project(centre(glyph));
         (0.0..=self.advance).contains(&along) && across.abs() <= self.size
+    }
+
+    /// Whether `glyph`'s centre lies over this glyph's span past its start.
+    /// A mark with no advance on the start is drawn at the pen, as after a
+    /// base: at a line start, it isn't this glyph's. Off the quarter turns
+    /// rounding puts such a centre a hair either side, so the start has a
+    /// margin.
+    fn covers_past_start(&self, glyph: &Glyph) -> bool {
+        let (along, _) = self.project(centre(glyph));
+        along > START_EDGE * self.size.max(1.0) && self.covers(glyph)
+    }
+}
+
+/// The middle of `glyph`'s quad.
+fn centre(glyph: &Glyph) -> Point {
+    let c = glyph.quad.corners;
+    Point {
+        x: c.iter().map(|p| p.x).sum::<f32>() / 4.0,
+        y: c.iter().map(|p| p.y).sum::<f32>() / 4.0,
     }
 }
 
@@ -706,7 +724,13 @@ fn assemble(glyphs: &[Glyph]) -> Vec<Cluster> {
             let (along, across) = p.project(glyph.origin);
             let spacing = tracking_of(clusters[*prev_cluster].glyph).min(tracking_of(Some(index)));
             if across.abs() > NEW_LINE * em || along < -NEW_LINE * em {
-                unjoined(pending.take(), glyphs, &mut clusters, line);
+                // A mark over this glyph starts the new line with it; any
+                // other ends the line above.
+                if let Some((_, mark_index)) = pending
+                    && !baseline.covers_past_start(&glyphs[mark_index])
+                {
+                    unjoined(pending.take(), glyphs, &mut clusters, line);
+                }
                 clusters.push(Cluster {
                     text: "\n".into(),
                     glyph: None,
@@ -1341,6 +1365,95 @@ mod tests {
         assert_eq!(page.text(), "a b\u{308}");
         let sources: Vec<_> = (0..4).map(|c| page.glyph_of(c)).collect();
         assert_eq!(sources, vec![Some(0), None, Some(2), Some(2)]);
+    }
+
+    #[test]
+    fn a_mark_starting_a_line_joins_the_glyph_under_it() {
+        // TeX's \"O draws the ¨ first: it sits over the O that starts the
+        // next line, not over the y ending this one.
+        let mut glyphs = line("xy", 72.0, 100.0, 10.0);
+        glyphs.push(glyph_along("¨", 73.0, 114.0, 10.0, 0.3, (1.0, 0.0)));
+        glyphs.push(glyph("O", 72.0, 114.0, 10.0));
+        let page = PageText::new(glyphs);
+        assert_eq!(page.text(), "xy\nÖ");
+        let sources: Vec<_> = (0..4).map(|c| page.glyph_of(c)).collect();
+        assert_eq!(sources, vec![Some(0), Some(1), None, Some(3)]);
+        let lines: Vec<_> = (0..4).map(|c| page.line_of(c)).collect();
+        assert_eq!(lines, vec![0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn a_mark_starting_a_line_over_nothing_ends_the_line_above() {
+        // The ¨ is well short of the O after it: it joins nothing, and
+        // stays with the line above, as before.
+        let mut glyphs = line("xy", 72.0, 100.0, 10.0);
+        glyphs.push(glyph("¨", 72.0, 114.0, 10.0));
+        glyphs.push(glyph("O", 90.0, 114.0, 10.0));
+        let page = PageText::new(glyphs);
+        assert_eq!(page.text(), "xy¨\nO");
+        let sources: Vec<_> = (0..5).map(|c| page.glyph_of(c)).collect();
+        assert_eq!(sources, vec![Some(0), Some(1), Some(2), None, Some(3)]);
+        let lines: Vec<_> = (0..5).map(|c| page.line_of(c)).collect();
+        assert_eq!(lines, vec![0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn a_mark_with_no_advance_at_a_line_start_ends_the_line_above() {
+        // Drawn at the pen with no advance, the mark sits on the O's start
+        // edge: that is where it would go after a base, so it doesn't
+        // join the O.
+        let mut glyphs = line("xy", 72.0, 100.0, 10.0);
+        glyphs.push(glyph_along("¨", 72.0, 114.0, 10.0, 0.0, (1.0, 0.0)));
+        glyphs.push(glyph("O", 72.0, 114.0, 10.0));
+        let page = PageText::new(glyphs);
+        assert_eq!(page.text(), "xy¨\nO");
+        let sources: Vec<_> = (0..5).map(|c| page.glyph_of(c)).collect();
+        assert_eq!(sources, vec![Some(0), Some(1), Some(2), None, Some(3)]);
+    }
+
+    #[test]
+    fn a_mark_with_no_advance_at_its_base_start_joins_it() {
+        // Drawn after the e at the e's own start: it joins the e.
+        let mut glyphs = line("xe", 72.0, 100.0, 10.0);
+        glyphs.push(glyph_along("´", 77.0, 100.0, 10.0, 0.0, (1.0, 0.0)));
+        glyphs.push(glyph("t", 82.0, 100.0, 10.0));
+        assert_eq!(text(glyphs), "xét");
+    }
+
+    #[test]
+    fn a_mark_with_no_advance_before_its_base_after_a_gap_joins_it() {
+        // Drawn before the e, at its start, past a word gap: it joins
+        // the e, after the space.
+        let mut glyphs = line("xy", 72.0, 100.0, 10.0);
+        glyphs.push(glyph_along("´", 95.0, 100.0, 10.0, 0.0, (1.0, 0.0)));
+        glyphs.push(glyph("e", 95.0, 100.0, 10.0));
+        assert_eq!(text(glyphs), "xy é");
+    }
+
+    #[test]
+    fn a_mark_with_no_advance_at_a_line_start_ends_the_line_above_at_any_angle() {
+        // Turned off the quarter turns, rounding puts the mark a hair
+        // either side of the O's start; it still doesn't join the O.
+        for step in 0..360 {
+            let angle = (step as f32).to_radians();
+            let dir = (angle.cos(), angle.sin());
+            let up = (dir.1, -dir.0);
+            let at = |along: f32, down: f32| {
+                (
+                    200.0 + dir.0 * along - up.0 * down,
+                    200.0 + dir.1 * along - up.1 * down,
+                )
+            };
+            let mut glyphs = Vec::new();
+            for (i, c) in ["x", "y"].into_iter().enumerate() {
+                let (x, y) = at(i as f32 * 5.0, 0.0);
+                glyphs.push(glyph_along(c, x, y, 10.0, 0.5, dir));
+            }
+            let (x, y) = at(0.0, 14.0);
+            glyphs.push(glyph_along("¨", x, y, 10.0, 0.0, dir));
+            glyphs.push(glyph_along("O", x, y, 10.0, 0.5, dir));
+            assert_eq!(text(glyphs), "xy¨\nO", "at {step}°");
+        }
     }
 
     #[test]
