@@ -162,8 +162,9 @@ impl Shaper {
     /// How wide a cell would be: its widest word (no hyphenation; a
     /// word ends at a space and after a hyphen or a dash, or the last of
     /// a run of them, that does not start a word after a space or
-    /// opening punctuation: where the line breaker may break), its widest
-    /// line unwrapped, and whether it has such a place to break at.
+    /// opening punctuation nor come before closing punctuation: where the
+    /// line breaker may break), its widest line unwrapped, and whether it
+    /// has such a place to break at.
     pub(crate) fn want(&mut self, para: &Para, notes: &Notes, _lang: hypher::Lang) -> Want {
         let shape = Shape::new(para, notes);
         let layout = self.shape(&shape, para, Face::of(&para.role));
@@ -696,7 +697,8 @@ fn atoms_of(layout: &parley::Layout<()>, text: &str) -> Vec<Atom> {
 /// hyphen or an en or em dash, or a run of them, that does not start a
 /// word: not after one that follows a space, opening punctuation or the
 /// start of the text, as in `--uninstall`, `-5` or `(--yes)` (UAX #14,
-/// LB20a). A run breaks only after its last dash. The line breaker and
+/// LB20a). A run breaks only after its last dash, and not before closing
+/// punctuation, as in `to—”` or `-)`. The line breaker and
 /// `Shaper::want` both ask this, so a cell's narrowest width is what its
 /// lines can be.
 fn breaks_after_dash(text: &str, atoms: &[Atom], n: usize) -> bool {
@@ -704,7 +706,8 @@ fn breaks_after_dash(text: &str, atoms: &[Atom], n: usize) -> bool {
     if n == 0 || atoms[n].kind == Kind::Space || atoms[n - 1].kind == Kind::Space {
         return false;
     }
-    if text[atoms[n].range.start..].starts_with(is_dash) {
+    // Not inside a run, nor before closing punctuation (LB13, LB19).
+    if text[atoms[n].range.start..].starts_with(|c: char| is_dash(c) || closes(c)) {
         return false;
     }
     let opens = |c: char| {
@@ -718,6 +721,19 @@ fn breaks_after_dash(text: &str, atoms: &[Atom], n: usize) -> bool {
         && before
             .find(|&c| !is_dash(c))
             .is_some_and(|c| !c.is_whitespace() && !opens(c))
+}
+
+/// Whether `c` is punctuation that ends what comes before it, so that
+/// no line starts with it: closing brackets and quotes (any quote, as
+/// UAX #14's LB19 has it), and `. , ; : ! ?`.
+fn closes(c: char) -> bool {
+    matches!(c, '"' | '\'' | '.' | ',' | ';' | ':' | '!' | '?')
+        || matches!(
+            get_general_category(c),
+            GeneralCategory::ClosePunctuation
+                | GeneralCategory::FinalPunctuation
+                | GeneralCategory::InitialPunctuation
+        )
 }
 
 /// The runs of atoms between hard line breaks. A final break ends the
@@ -2652,6 +2668,82 @@ mod tests {
             .map(|l| text_of(l).trim().to_string())
             .collect();
         assert_eq!(texts, ["word---", "word"]);
+    }
+
+    /// A body paragraph of `text`, not indented.
+    fn body(text: &str) -> Para {
+        Para {
+            role: Role::Body { indent: false },
+            ..cell(text, false, 11.0)
+        }
+    }
+
+    /// The trimmed texts of `para`'s lines, `width` wide.
+    fn line_texts(para: &Para, width: f32) -> Vec<String> {
+        let lines = Shaper::new().set_at(para, &Notes(HashMap::new()), Lang::English, width);
+        lines
+            .iter()
+            .map(|l| text_of(l).trim().to_string())
+            .collect()
+    }
+
+    /// How wide `para` sets on one line.
+    fn natural(para: &Para) -> f32 {
+        let notes = Notes(HashMap::new());
+        end_of(&Shaper::new().set_at(para, &notes, Lang::English, 10_000.0)[0])
+    }
+
+    /// Words where closing punctuation follows a dash.
+    const DASH_THEN_CLOSING: [&str; 9] = [
+        "to\u{2014}\u{201d}",
+        "(x-)",
+        "[x\u{2013}]",
+        "word-\u{2019}",
+        "word\u{2014}\u{bb}",
+        // German closes with a left-pointing guillemet.
+        "ging\u{2014}\u{ab}",
+        "word-\"",
+        "word--.",
+        "word-,",
+    ];
+
+    #[test]
+    fn want_keeps_a_dash_with_the_closing_punctuation_after_it() {
+        let notes = Notes(HashMap::new());
+        for text in DASH_THEN_CLOSING {
+            let w = Shaper::new().want(&cell(text, false, 11.0), &notes, Lang::English);
+            assert!((w.min - w.max).abs() < 1e-3, "{text}: {w:?}");
+            assert!(!w.wraps, "{text}: {w:?}");
+        }
+    }
+
+    #[test]
+    fn no_break_between_a_dash_and_closing_punctuation() {
+        let lead = "aaaa bbbb going";
+        for word in DASH_THEN_CLOSING {
+            let text = format!("{lead} {word}");
+            let last = word.chars().last().unwrap();
+            let upto = format!("{lead} {}", &word[..word.len() - last.len_utf8()]);
+            for (para, upto) in [
+                (cell(&text, false, 11.0), cell(&upto, false, 11.0)),
+                (body(&text), body(&upto)),
+            ] {
+                // Every measure from a little less than the line up to
+                // the dash to the whole text (one where the punctuation
+                // hangs into the margin, too): the punctuation never
+                // starts a line.
+                let mut width = natural(&upto) - 2.0;
+                let whole = natural(&para);
+                while width < whole + 2.0 {
+                    let texts = line_texts(&para, width);
+                    assert!(
+                        texts.iter().all(|l| !l.starts_with(last)),
+                        "{text} at {width}: {texts:?}"
+                    );
+                    width += 0.25;
+                }
+            }
+        }
     }
 
     /// The lines of a markdown document's `n`th paragraph, `width` wide.
