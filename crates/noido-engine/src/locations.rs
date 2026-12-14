@@ -109,7 +109,8 @@ impl LocationMap {
     /// gap (no source) is the next run's start; one after the last run
     /// is that run's end. So this is not the inverse of
     /// [`Self::page_char`] there: a gap character's location maps back
-    /// to the next run's offset. None for a page without runs.
+    /// to the next run's offset. When it reflows, None for a page without
+    /// runs or that doesn't exist.
     pub fn location(&self, page: usize, char: usize) -> Option<Location> {
         if !self.reflows() {
             return Some(Location { part: page, char });
@@ -298,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn past_the_end_is_none() {
+    fn past_the_text_is_none_but_past_a_pages_runs_is_their_end() {
         let map = two_pages();
         assert_eq!(map.page_char(at(0, 151)), None);
         assert_eq!(map.page_char(at(1, 0)), None);
@@ -378,12 +379,18 @@ mod tests {
     }
 
     #[test]
-    fn from_lines_still_sums() {
-        let placed = LocationMap::from_placed(vec![
-            vec![(0, run(0, 0, 40, 36.0)), (40, run(0, 40, 80, 46.0))],
-            vec![(0, run(0, 120, 30, 36.0))],
-        ]);
-        assert_eq!(two_pages(), placed);
+    fn from_lines_sums_offsets_per_page() {
+        let map = two_pages();
+        let line = |page, offset, run| Line { page, offset, run };
+        assert_eq!(
+            map.lines,
+            [
+                line(0, 0, run(0, 0, 40, 36.0)),
+                line(0, 40, run(0, 40, 80, 46.0)),
+                line(1, 0, run(0, 120, 30, 36.0)),
+            ]
+        );
+        assert_eq!(map.pages, [0..2, 2..3]);
     }
 
     #[test]
