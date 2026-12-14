@@ -3486,8 +3486,14 @@ impl NoidoApp {
         self.update_thumbnails(&ctx);
 
         if !cfg!(target_os = "macos") {
-            // Before the page view, so a press on an edge resizes rather than
-            // starting a drag of the page.
+            // Being first keeps nothing from a press: egui hands presses to
+            // widgets by last frame's rects, whatever runs first. Widgets
+            // under the 5-point band see the press too: the title bar along
+            // the top, the sidebar (no margin) along the left and bottom.
+            // The central frame's 8-point margin keeps the pages out of only
+            // the outer 3 points, as egui gives a press with nothing under
+            // it to a widget within 5 points. Being first lets the page view
+            // see the resize cursor already set and leave out its hand.
             frame::resize_edges(&ctx);
         }
         // Off macOS, fullscreen is the pages and nothing else: the bar, and
