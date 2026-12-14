@@ -148,9 +148,11 @@ impl Walk {
 
     /// The pages [`Walk::page`] expects for `page` in a document of
     /// `page_count` pages: `page - 1` through `page + span()`, clamped.
-    /// This is the contract; drivers take their window from here.
+    /// This is the contract; drivers take their window from here. For a
+    /// `page_count` of 0 the window is `0..=0`, which holds no real page;
+    /// drivers only ask for a `page` below `page_count`.
     pub fn window(&self, page: usize, page_count: usize) -> RangeInclusive<usize> {
-        page.saturating_sub(1)..=(page + self.span()).min(page_count - 1)
+        page.saturating_sub(1)..=(page + self.span()).min(page_count.saturating_sub(1))
     }
 
     /// Records the matches that start on `page`, with their context. The
@@ -665,6 +667,12 @@ mod tests {
         assert_eq!(walk.window(0, 10), 0..=3);
         assert_eq!(walk.window(5, 10), 4..=8);
         assert_eq!(walk.window(9, 10), 8..=9);
+    }
+
+    #[test]
+    fn walk_window_of_an_empty_document_does_not_underflow() {
+        let walk = Walk::new(vec![(0, plain((0, 0), (0, 1)))]);
+        assert_eq!(walk.window(0, 0), 0..=0);
     }
 
     #[test]
