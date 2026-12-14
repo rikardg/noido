@@ -223,11 +223,13 @@ pub fn open(bytes: &[u8], limit: usize) -> Result<Epub, EpubError> {
             }
         } else {
             // A lying header can't inflate past what is left of the limit.
+            // The zip crate already refuses to read past an entry's declared
+            // size; this cap is a backstop should it stop doing so.
             let left = (limit - read) as u64;
             let data = zip
                 .by_name(&item.path)
                 .ok()
-                .and_then(|mut entry| read_capped(&mut entry, left + 1));
+                .and_then(|mut entry| read_capped(&mut entry, left.saturating_add(1)));
             match data {
                 Some(data) => {
                     read += data.len();

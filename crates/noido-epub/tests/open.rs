@@ -98,6 +98,62 @@ fn too_large_counts_the_spine_xhtml() {
     assert!(open(&bytes, n).is_ok());
 }
 
+/// `bytes` with the uncompressed size of `name` rewritten to `size`, in
+/// its local header and in the central directory.
+fn with_declared_size(mut bytes: Vec<u8>, name: &str, size: u32) -> Vec<u8> {
+    let sizes: Vec<usize> = bytes
+        .windows(4)
+        .enumerate()
+        .filter_map(|(at, signature)| match signature {
+            b"PK\x03\x04" => Some((at + 22, at + 30)),
+            b"PK\x01\x02" => Some((at + 24, at + 46)),
+            _ => None,
+        })
+        .filter(|&(_, name_at)| bytes.get(name_at..name_at + name.len()) == Some(name.as_bytes()))
+        .map(|(size_at, _)| size_at)
+        .collect();
+    assert_eq!(sizes.len(), 2);
+    for size_at in sizes {
+        bytes[size_at..size_at + 4].copy_from_slice(&size.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn a_chapter_larger_than_its_header_says_is_not_read() {
+    let big = format!(
+        r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>{}</p></body></html>"#,
+        "x".repeat(500)
+    );
+    let honest = zip_of(&[
+        ("META-INF/container.xml", CONTAINER),
+        ("p.opf", OPF_PLAIN),
+        ("a.xhtml", &big),
+    ]);
+    let lying = with_declared_size(honest, "a.xhtml", 10);
+    let mut zip = zip::ZipArchive::new(Cursor::new(&lying[..])).unwrap();
+    assert_eq!(zip.by_name("a.xhtml").unwrap().size(), 10);
+    // The declared 10 bytes pass the first check. The zip reader stops at
+    // the declared size with an error, before the cap of what is left of
+    // the limit, so the chapter is unreadable and nothing past it inflates.
+    // This pins the zip crate's own guard: a canary for a zip upgrade that
+    // drops it and leaves only the cap.
+    for limit in [100, 8 << 20] {
+        let book = open(&lying, limit).ok().unwrap();
+        assert_eq!(kind(&book.parts[0].kind), "Unreadable", "{limit}");
+    }
+}
+
+#[test]
+fn no_limit_at_all_opens() {
+    let bytes = zip_of(&[
+        ("META-INF/container.xml", CONTAINER),
+        ("p.opf", OPF_PLAIN),
+        ("a.xhtml", A),
+    ]);
+    assert!(open(&bytes, usize::MAX).is_ok());
+}
+
 #[test]
 fn not_an_epub() {
     let comic = fixture("comic.cbz");
