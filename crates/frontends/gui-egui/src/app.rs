@@ -3711,8 +3711,11 @@ impl NoidoApp {
             }
             // A hand where a drag pans (not over the scroll bars), unless a
             // resize edge or the sidebar's handle set a cursor already.
-            let cursor_free = ui.ctx().output(|o| o.cursor_icon) == egui::CursorIcon::Default;
-            if cursor_free {
+            let grab_free = ui.ctx().output(|o| o.cursor_icon) == egui::CursorIcon::Default;
+            // Only the grab hand while a menu is open: a click on the pages
+            // closes it and a drag pans, over a link, text or a handle too.
+            let cursor_free = grab_free && !egui::Popup::is_any_open(ui.ctx());
+            if grab_free {
                 scroll_area = scroll_area
                     .on_hover_cursor(egui::CursorIcon::Grab)
                     .on_drag_cursor(egui::CursorIcon::Grabbing);
@@ -3750,7 +3753,6 @@ impl NoidoApp {
             // The arrow over a handle, where a press takes it.
             let on_handle = self.select.drag.is_none()
                 && self.select.pages_hovered
-                && !egui::Popup::is_any_open(ui.ctx())
                 && ui
                     .ctx()
                     .input(|i| i.pointer.hover_pos())
@@ -16759,6 +16761,56 @@ pub(crate) mod tests {
         assert_eq!(h.app.chosen, None);
     }
 
+    /// A point on the pages clear of the open main menu, and of any other
+    /// layer above the pages: searched for, from the bottom left, as the
+    /// menu's place and size differ by platform (on macOS it sits at the
+    /// window's right edge, in a taller title bar).
+    fn clear_of_the_menu(h: &Harness) -> egui::Pos2 {
+        let inner = h.app.last_scroll.unwrap().inner.shrink(60.0);
+        let steps = |len: f32| (0..=(len / 40.0) as usize).map(|i| i as f32 * 40.0);
+        steps(inner.width())
+            .flat_map(|dx| steps(inner.height()).map(move |dy| (dx, dy)))
+            .map(|(dx, dy)| inner.left_bottom() + vec2(dx, -dy))
+            .find(|&at| h.ctx.layer_id_at(at).map(|l| l.order) == Some(egui::Order::Background))
+            .expect("the menu covers the pages")
+    }
+
+    #[test]
+    fn a_drag_with_a_menu_open_pans_and_keeps_the_menu() {
+        let mut h = linking_text();
+        open_menu(&mut h);
+        let at = clear_of_the_menu(&h);
+        h.drag(at, vec2(0.0, -80.0));
+        h.frames(2, vec![]);
+        assert!(egui::Popup::is_any_open(&h.ctx), "menu closed");
+        assert_ne!(h.app.view.offset(), (0.0, 0.0));
+    }
+
+    /// With a menu open a click on the pages closes it and a drag pans:
+    /// the grab hand over text and links, not the I-beam or the hand.
+    #[test]
+    fn grab_over_text_and_links_while_a_menu_is_open() {
+        let mut h = linking_text();
+        h.press(egui::Key::S, Modifiers::NONE);
+        let text = screen_pos(&h, 0, 100.0, 116.0);
+        let link = screen_pos(&h, 0, 100.0, 96.0);
+        h.frames(2, vec![Event::PointerMoved(text)]);
+        assert_eq!(h.cursor, egui::CursorIcon::Text);
+        hover_link(&mut h, link);
+        open_menu(&mut h);
+        assert!(egui::Popup::is_any_open(&h.ctx), "menu not open");
+        for at in [text, link] {
+            h.frames(2, vec![Event::PointerMoved(at)]);
+            assert!(egui::Popup::is_any_open(&h.ctx), "menu closed");
+            assert_eq!(
+                h.ctx.layer_id_at(at).map(|l| l.order),
+                Some(egui::Order::Background),
+                "under the menu"
+            );
+            assert_eq!(h.cursor, egui::CursorIcon::Grab, "at {at:?}");
+        }
+    }
+
     #[test]
     fn tool_click_on_link_follows() {
         let mut h = linking_text();
@@ -16918,8 +16970,10 @@ pub(crate) mod tests {
         assert_eq!(selected_on(&h, 0), selected);
     }
 
+    /// With the menu open a press on a handle takes no handle: a click
+    /// there closes the menu and a drag pans, so it shows the grab hand.
     #[test]
-    fn no_arrow_over_a_handle_with_the_menu_open() {
+    fn grab_over_a_handle_with_the_menu_open() {
         let (mut h, _) = selecting();
         select_the_cat(&mut h);
         h.frames(1, vec![]);
@@ -16928,7 +16982,8 @@ pub(crate) mod tests {
         h.frames(2, vec![]);
         assert!(egui::Popup::is_any_open(&h.ctx), "the menu is open");
         h.frames(2, vec![Event::PointerMoved(end)]);
-        assert_ne!(h.cursor, egui::CursorIcon::Default);
+        assert!(egui::Popup::is_any_open(&h.ctx), "the menu closed");
+        assert_eq!(h.cursor, egui::CursorIcon::Grab);
     }
 
     /// Presses on page 0's text and holds the pointer at `at`; the offsets
