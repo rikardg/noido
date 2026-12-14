@@ -25,22 +25,38 @@ fn nav_of(doc: &Document, doc_path: &str) -> Vec<TocEntry> {
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "nav")
         .collect();
-    // Whether `n`'s `attr` (`epub:type` or `role`) names any of `values`.
+    // Whether `n`'s `attr` (`epub:type` or `role`) names any of `values`,
+    // in any case: books write "TOC" too.
     let names = |n: &Node, attr: &str, values: &[&str]| {
+        n.attributes().any(|a| {
+            a.name() == attr
+                && a.value()
+                    .split_whitespace()
+                    .any(|t| values.iter().any(|v| t.eq_ignore_ascii_case(v)))
+        })
+    };
+    let typed = |n: &Node| {
         n.attributes()
-            .any(|a| a.name() == attr && a.value().split_whitespace().any(|t| values.contains(&t)))
+            .any(|a| a.name() == "type" && !a.value().trim().is_empty())
+    };
+    // A nav marked as another list than the table of contents.
+    let is_other = |n: &Node| {
+        names(
+            n,
+            "type",
+            &["landmarks", "page-list", "loi", "lot", "loa", "lov"],
+        ) || names(n, "role", &["doc-pagelist"])
     };
     // The nav marked as the table of contents, by `epub:type`, else by
-    // its ARIA role; else the first nav not marked as another list (the
-    // landmarks or the page list). With none, the outline is empty and
-    // the NCX, if there is one, is read instead.
-    let is_other = |n: &Node| {
-        names(n, "type", &["landmarks", "page-list"]) || names(n, "role", &["doc-pagelist"])
-    };
+    // its ARIA role; else the first nav with no `epub:type`; else the
+    // first whose `epub:type` is odd but not another list (books type
+    // their contents "contents" or "bodymatter"). With none, the outline
+    // is empty and the NCX, if there is one, is read instead.
     let Some(nav) = navs
         .iter()
         .find(|n| names(n, "type", &["toc"]))
         .or_else(|| navs.iter().find(|n| names(n, "role", &["doc-toc"])))
+        .or_else(|| navs.iter().find(|n| !typed(n) && !is_other(n)))
         .or_else(|| navs.iter().find(|n| !is_other(n)))
     else {
         return Vec::new();
@@ -349,5 +365,46 @@ mod which_nav {
         let landmarks = nav("epub:type=\"landmarks\"", "Landmarks");
         let pages = nav("role=\"doc-pagelist\"", "Pages");
         assert!(titles(&format!("{landmarks}{pages}")).is_empty());
+    }
+
+    #[test]
+    fn without_a_toc_nav_a_list_of_illustrations_is_passed_over() {
+        let loi = nav("epub:type=\"loi\"", "Figure 1");
+        let plain = nav("", "Contents");
+        assert_eq!(titles(&format!("{loi}{plain}")), ["Contents"]);
+    }
+
+    #[test]
+    fn without_a_toc_nav_an_oddly_typed_contents_nav_still_counts() {
+        let landmarks = nav("epub:type=\"landmarks\"", "Landmarks");
+        let contents = nav("epub:type=\"contents\"", "Contents");
+        assert_eq!(titles(&format!("{landmarks}{contents}")), ["Contents"]);
+        let loi = nav("epub:type=\"loi\"", "Figure 1");
+        let body = nav("epub:type=\"bodymatter\"", "Chapters");
+        assert_eq!(titles(&format!("{loi}{body}")), ["Chapters"]);
+    }
+
+    #[test]
+    fn an_untyped_nav_goes_before_an_oddly_typed_one() {
+        let odd = nav("epub:type=\"frontmatter\"", "Odd");
+        let plain = nav("", "Contents");
+        assert_eq!(titles(&format!("{odd}{plain}")), ["Contents"]);
+    }
+
+    #[test]
+    fn epub_type_toc_is_matched_in_any_case() {
+        for toc in ["TOC", "Toc"] {
+            let plain = nav("", "Other");
+            let typed = nav(&format!("epub:type=\"{toc}\""), "Contents");
+            assert_eq!(titles(&format!("{plain}{typed}")), ["Contents"], "{toc}");
+        }
+    }
+
+    #[test]
+    fn only_lists_of_illustrations_tables_audio_or_video_give_no_toc() {
+        for kind in ["loi", "lot", "loa", "lov"] {
+            let list = nav(&format!("epub:type=\"{kind}\""), "Item 1");
+            assert!(titles(&list).is_empty(), "{kind}");
+        }
     }
 }
