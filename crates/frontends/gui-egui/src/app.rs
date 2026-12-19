@@ -3230,7 +3230,12 @@ impl NoidoApp {
         let on_icon = pointer
             .and_then(|at| self.note_at(at))
             .filter(|&i| i != notes::NEW);
-        let on_card = pointer.and_then(|at| self.cards.card_at(at));
+        // A card is cut off at the edge of the pages: beyond it the
+        // pointer is on the bars, not the card.
+        let in_view = |at: &egui::Pos2| self.last_scroll.is_some_and(|l| l.inner.contains(*at));
+        let on_card = pointer
+            .filter(in_view)
+            .and_then(|at| self.cards.card_at(at));
         self.cards.lit = on_card.or(on_icon);
         match on_icon {
             Some(index)
@@ -3614,8 +3619,13 @@ impl NoidoApp {
         let mut field = None;
         let mut scrolls = false;
         let one_row = notes::header_fits(ctx, size.x, with_auto);
+        // Cut off at the edges of the pages, as the pages are, rather than
+        // drawn over the bars: a laid-out card scrolls with its page. Its
+        // presses are cut there too. Not pushed back in view.
         let shown = egui::Area::new(egui::Id::unique("note-card").with(key))
             .order(egui::Order::Foreground)
+            .constrain_to(view)
+            .constrain(false)
             .fixed_pos(at.min)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
@@ -24483,6 +24493,112 @@ pub(crate) mod tests {
         hover(&mut h, at);
         h.frames(30, vec![]);
         assert_eq!(h.app.cards.peek, Some(index));
+    }
+
+    /// Scrolls the pages by `by` points, the pointer away from any card.
+    fn scroll_by(h: &mut Harness, by: f32) {
+        let at = away(h);
+        h.frames(
+            1,
+            vec![
+                Event::PointerMoved(at),
+                wheel(
+                    egui::MouseWheelUnit::Point,
+                    -by,
+                    egui::MouseWheelSource::Trackpad,
+                ),
+            ],
+        );
+        h.frames(30, vec![]);
+    }
+
+    /// With every note shown, scrolls a card's top 20 points past the top
+    /// of the pages, under the title bar: a laid-out card scrolls with
+    /// its page.
+    fn card_under_the_bar(h: &mut Harness) -> (usize, Rect) {
+        h.app.settings.show_notes = true;
+        let index = add_spot(h, 0, 7, "under the bar");
+        h.frames(1, vec![]);
+        let view = h.app.last_scroll.unwrap().inner;
+        let card = controls_of(h, index).card;
+        scroll_by(h, card.top() - view.top() + 20.0);
+        let card = controls_of(h, index).card;
+        assert!(
+            card.top() < view.top() && card.bottom() > view.top(),
+            "not half under the bar: {card:?} in {view:?}"
+        );
+        (index, view)
+    }
+
+    #[test]
+    fn a_card_scrolled_under_the_title_bar_is_cut_off_at_the_pages() {
+        let (mut h, _) = selecting();
+        let (index, view) = card_under_the_bar(&mut h);
+        let card = controls_of(&h, index).card;
+        // The card's frame: from its corner, as large as the card and its
+        // shadow.
+        let frame = h
+            .shapes
+            .iter()
+            .find(|s| {
+                let bounds = s.shape.visual_bounding_rect();
+                (bounds.min - card.min).length() < 3.0 && bounds.contains_rect(card)
+            })
+            .expect("the card's frame is drawn");
+        assert!(
+            frame.clip_rect.top() >= view.top() - 0.5,
+            "drawn over the title bar: clip {:?}, pages {view:?}",
+            frame.clip_rect
+        );
+    }
+
+    #[test]
+    fn the_pointer_over_a_cards_hidden_part_is_not_on_the_card() {
+        let (mut h, _) = selecting();
+        let (index, view) = card_under_the_bar(&mut h);
+        let card = controls_of(&h, index).card;
+        hover(&mut h, pos2(card.center().x, card.bottom() - 10.0));
+        assert_eq!(h.app.cards.lit, Some(index), "not lit on its shown part");
+        hover(
+            &mut h,
+            pos2(card.center().x, (card.top() + view.top()) / 2.0),
+        );
+        assert_eq!(h.app.cards.lit, None, "lit from under the title bar");
+    }
+
+    #[test]
+    fn a_card_under_the_title_bar_takes_no_press_there() {
+        let (mut h, _) = selecting();
+        let (index, view) = card_under_the_bar(&mut h);
+        let card = controls_of(&h, index).card;
+        // A drag on the header, hidden by the bar, doesn't move the card.
+        let from = pos2(card.center().x, (card.top() + view.top()) / 2.0);
+        h.frames(1, vec![Event::PointerMoved(from)]);
+        h.frames(
+            1,
+            vec![Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        h.frames(1, vec![Event::PointerMoved(from + vec2(0.0, 100.0))]);
+        assert_eq!(
+            h.app.cards.dragging, None,
+            "the hidden header took the drag"
+        );
+        h.frames(
+            1,
+            vec![Event::PointerButton {
+                pos: from + vec2(0.0, 100.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        h.frames(2, vec![]);
+        assert_eq!(controls_of(&h, index).card, card);
     }
 
     #[test]
