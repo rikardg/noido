@@ -3237,11 +3237,25 @@ impl NoidoApp {
             .filter(in_view)
             .and_then(|at| self.cards.card_at(at));
         self.cards.lit = on_card.or(on_icon);
+        // On the way from the icon to its peek, which may be in a margin
+        // across the page: the box spanning both keeps the peek, and other
+        // icons in it don't take it over.
+        let on_the_way = self.cards.peek.is_some_and(|peek| {
+            let icon = self.note_icons.iter().find(|(i, _)| *i == peek);
+            let card = self.cards.controls.iter().find(|(i, _)| *i == peek);
+            match (icon, card, pointer) {
+                (Some((_, icon)), Some((_, card)), Some(at)) => {
+                    icon.union(card.card).contains(at) && in_view(&at)
+                }
+                _ => false,
+            }
+        });
         match on_icon {
             Some(index)
                 if !self.cards.open.contains(&index)
                     && !self.laid_out(index)
-                    && !self.page_open() =>
+                    && !self.page_open()
+                    && (!on_the_way || self.cards.peek == Some(index)) =>
             {
                 self.cards.peek = Some(index);
                 self.cards.peek_left = None;
@@ -3249,7 +3263,7 @@ impl NoidoApp {
             _ => {
                 if let Some(peek) = self.cards.peek {
                     let held = self.cards.dragging.is_some_and(|(i, ..)| i == peek);
-                    if held || on_card == Some(peek) || on_icon == Some(peek) {
+                    if held || on_card == Some(peek) || on_icon == Some(peek) || on_the_way {
                         self.cards.peek_left = None;
                     } else {
                         let left = *self.cards.peek_left.get_or_insert(now);
@@ -3278,13 +3292,9 @@ impl NoidoApp {
         {
             self.cards.pinned = None;
         }
-        // With every card shown, the layout places them; a peek at a hidden
-        // one, and a note being made, are drawn by their icons as before.
-        let places = if self.settings.show_notes {
-            self.card_places(ctx, view)
-        } else {
-            Vec::new()
-        };
+        // The layout places every card shown, or with only some shown,
+        // those beside a margin; the rest are drawn by their icons.
+        let places = self.card_places(ctx, view);
         let mut shown: Vec<usize> = places.iter().map(|(i, ..)| *i).collect();
         for index in self.cards.shown() {
             let extra = !self.settings.show_notes
@@ -3297,11 +3307,9 @@ impl NoidoApp {
         }
         for index in shown {
             let place = places.iter().find(|(i, ..)| *i == index);
-            // A peek at a hidden card beside a margin keeps the margin's
-            // rule too: no place of its own, and no A.
             let in_margin = match place {
                 Some((.., margin)) => *margin,
-                None => self.settings.show_notes && self.beside_a_margin(index, view),
+                None => self.beside_a_margin(index, view),
             };
             self.note_card(ctx, index, view, place.map(|(_, r, _)| *r), in_margin);
             // The indices after a removed spot have moved: the rest are
@@ -3334,6 +3342,16 @@ impl NoidoApp {
     /// and this one not hidden.
     fn laid_out(&self, index: usize) -> bool {
         self.settings.show_notes && index != notes::NEW && !self.cards.hidden.contains(&index)
+    }
+
+    /// Whether the layout places `index`'s card this frame: every card
+    /// shown, or one opened or peeked at beside a margin, which goes there
+    /// whether or not every card is shown.
+    fn in_layout(&self, index: usize, view: Rect) -> bool {
+        self.laid_out(index)
+            || (index != notes::NEW
+                && (self.cards.open.contains(&index) || self.cards.peek == Some(index))
+                && self.beside_a_margin(index, view))
     }
 
     /// With every card shown, a click on `index`'s icon: hides its card,
@@ -3461,7 +3479,9 @@ impl NoidoApp {
             .note_icons
             .iter()
             .zip(&self.note_icon_pages)
-            .filter(|((index, _), _)| self.laid_out(*index) || (*index == notes::NEW && making))
+            .filter(|((index, _), _)| {
+                self.in_layout(*index, view) || (*index == notes::NEW && making)
+            })
             .map(|(&(index, icon), &page)| {
                 let note = self.annotations.get(index).and_then(|a| a.note.as_ref());
                 let width = note
@@ -3492,7 +3512,42 @@ impl NoidoApp {
             })
             .collect();
         let page_of = |index: usize| cards.iter().find(|c| c.key == index).map(|c| c.page);
-        lay_out(&pages, &cards, view_x, self.content_x, height)
+        // In stages, each around the cards placed before it: those every
+        // card shown puts there, and those kept where they are; then, with only some shown, each opened
+        // card in the order it was opened; then a peek. A card coming
+        // later moves none placed earlier, and a peek opened lands where
+        // it peeked.
+        let stage = |card: &LaidCard| {
+            let key = card.key;
+            if self.laid_out(key) || key == notes::NEW || card.fixed.is_some() {
+                0
+            } else if let Some(at) = self.cards.open.iter().position(|&i| i == key) {
+                1 + at
+            } else {
+                usize::MAX
+            }
+        };
+        let mut stages: Vec<usize> = cards.iter().map(stage).collect();
+        stages.sort_unstable();
+        stages.dedup();
+        let mut placed: Vec<(usize, noido_core::note_layout::Area)> = Vec::new();
+        for at in stages {
+            let round: Vec<LaidCard> = cards
+                .iter()
+                .filter_map(|c| {
+                    if let Some(&(_, area)) = placed.iter().find(|(k, _)| *k == c.key) {
+                        Some(LaidCard {
+                            fixed: Some(area),
+                            ..*c
+                        })
+                    } else {
+                        (stage(c) == at).then_some(*c)
+                    }
+                })
+                .collect();
+            placed = lay_out(&pages, &round, view_x, self.content_x, height);
+        }
+        placed
             .into_iter()
             .map(|(index, a)| {
                 let rect = Rect::from_min_size(pos2(a.x, a.y), vec2(a.width, a.height));
@@ -3881,7 +3936,9 @@ impl NoidoApp {
                 self.cards.close(index, &mut self.annotations);
             }
         } else if close {
-            if place.is_some() {
+            // With every card shown, closing one hides it; one opened or
+            // peeked at, in a margin or not, just closes.
+            if self.laid_out(index) {
                 self.hide_or_show(index);
             } else {
                 self.cards.close(index, &mut self.annotations);
@@ -25583,8 +25640,15 @@ pub(crate) mod tests {
         );
     }
 
+    /// Whether `index`'s card was drawn in a margin beside the first page.
+    fn in_the_margin(h: &Harness, index: usize) -> bool {
+        let page = page_on_screen(h, 0);
+        let card = controls_of(h, index).card;
+        card.min.x >= page.max.x || card.max.x <= page.min.x
+    }
+
     #[test]
-    fn a_peek_beside_a_margin_hangs_from_its_icon_without_an_a() {
+    fn a_peek_beside_a_margin_goes_to_the_margin_without_an_a() {
         let mut h = three_notes(vec2(700.0, 1000.0), egui::Key::F);
         showing(&mut h);
         let at = header_of(&h, 1);
@@ -25599,16 +25663,129 @@ pub(crate) mod tests {
         hover(&mut h, icon.center());
         h.frames(1, vec![]);
         assert_eq!(h.app.cards.peek, Some(1), "no peek");
+        assert_eq!(controls_of(&h, 1).auto, None, "an A beside a margin");
+        assert!(in_the_margin(&h, 1), "{:?}", controls_of(&h, 1).card);
+        assert!(none_overlap(&cards_drawn(&h)), "{:?}", cards_drawn(&h));
+    }
+
+    #[test]
+    fn with_notes_hidden_an_opened_card_goes_to_the_margin() {
+        let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+        assert!(!h.app.settings.show_notes);
+        open_card(&mut h, 1);
+        open_card(&mut h, 2);
+        assert!(in_the_margin(&h, 1), "{:?}", controls_of(&h, 1).card);
+        assert!(in_the_margin(&h, 2), "{:?}", controls_of(&h, 2).card);
+        assert_eq!(controls_of(&h, 1).auto, None, "an A in the margin");
+        assert!(none_overlap(&cards_drawn(&h)), "{:?}", cards_drawn(&h));
+        assert_eq!(cards_drawn(&h).len(), 2, "more than the opened ones");
+    }
+
+    #[test]
+    fn with_notes_hidden_a_card_in_the_margin_closes_every_time() {
+        let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+        for round in 0..3 {
+            open_card(&mut h, 1);
+            assert!(in_the_margin(&h, 1), "round {round}");
+            h.click(controls_of(&h, 1).close.center());
+            h.frames(2, vec![]);
+            assert!(!h.app.cards.open.contains(&1), "still open, round {round}");
+            assert!(
+                !cards_drawn(&h).iter().any(|(i, _)| *i == 1),
+                "still drawn, round {round}"
+            );
+        }
+    }
+
+    #[test]
+    fn closing_a_peek_at_a_hidden_card_in_the_margin_keeps_it_hidden() {
+        let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+        showing(&mut h);
+        h.click(controls_of(&h, 1).close.center());
+        h.frames(1, vec![]);
+        assert!(h.app.cards.hidden.contains(&1), "not hidden");
+        let icon = icon_of(&h, 1);
+        hover(&mut h, icon.center());
+        h.frames(1, vec![]);
+        assert_eq!(h.app.cards.peek, Some(1), "no peek");
+        let close = controls_of(&h, 1).close.center();
+        h.click(close);
+        h.frames(2, vec![]);
+        assert!(h.app.cards.hidden.contains(&1), "shown again");
+    }
+
+    #[test]
+    fn a_peek_in_the_margin_moves_no_other_card() {
+        let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+        open_card(&mut h, 2);
+        let at = icon_of(&h, 1).center();
+        let before = controls_of(&h, 2).card;
+        hover(&mut h, at);
+        h.frames(1, vec![]);
+        assert_eq!(h.app.cards.peek, Some(1), "no peek");
+        assert!(in_the_margin(&h, 1), "{:?}", controls_of(&h, 1).card);
+        assert_eq!(controls_of(&h, 2).card, before, "moved by the peek");
+        assert!(none_overlap(&cards_drawn(&h)), "{:?}", cards_drawn(&h));
+        // Opened, it stays where it peeked, and the other card too.
+        let peeked = controls_of(&h, 1).card;
+        h.click(at);
+        h.frames(2, vec![]);
+        assert_eq!(controls_of(&h, 1).card, peeked);
+        assert_eq!(controls_of(&h, 2).card, before);
+    }
+
+    #[test]
+    fn a_peek_in_the_margin_can_be_reached_slowly_past_other_icons() {
+        let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+        let from = icon_of(&h, 1).center();
+        hover(&mut h, from);
+        h.frames(1, vec![]);
+        assert!(in_the_margin(&h, 1), "{:?}", controls_of(&h, 1).card);
+        let to = controls_of(&h, 1).card.center();
+        // Over the next note's icon on the way, slower than the grace.
+        let past = icon_of(&h, 2).center();
+        assert!(past.x > from.x && past.x < to.x, "{from:?} {past:?} {to:?}");
+        let steps = 20;
+        let mut path = vec![past];
+        path.extend((1..=steps).map(|k| from + (to - from) * (k as f32 / steps as f32)));
+        for at in path {
+            hover(&mut h, at);
+            h.frames(2, vec![]);
+            assert_eq!(h.app.cards.peek, Some(1), "lost at {at:?}");
+        }
+    }
+
+    #[test]
+    fn with_notes_hidden_a_peek_goes_to_the_margin() {
+        let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+        let icon = icon_of(&h, 1);
+        hover(&mut h, icon.center());
+        h.frames(1, vec![]);
+        assert_eq!(h.app.cards.peek, Some(1), "no peek");
+        assert!(in_the_margin(&h, 1), "{:?}", controls_of(&h, 1).card);
+        // Opening it doesn't move it.
+        let peeked = controls_of(&h, 1).card;
+        h.click(icon.center());
+        h.frames(2, vec![]);
+        assert!(h.app.cards.open.contains(&1), "not opened");
+        assert_eq!(controls_of(&h, 1).card, peeked);
+    }
+
+    #[test]
+    fn with_notes_hidden_and_no_margin_an_opened_card_hangs_from_its_icon() {
+        let mut h = three_notes(vec2(700.0, 1000.0), egui::Key::F);
+        open_card(&mut h, 1);
+        let icon = icon_of(&h, 1);
         let card = controls_of(&h, 1);
-        assert_eq!(card.auto, None, "an A beside a margin");
         let view = h.app.last_scroll.unwrap().inner;
         let hanging = crate::notes::card_rect(icon, card.card.size(), None, view);
         assert!(
             (card.card.min - hanging.min).length() < 1.0,
-            "{:?} at its moved place, not {:?}",
+            "{:?}, not {:?}",
             card.card,
             hanging
         );
+        assert!(card.auto.is_some(), "no A on the page");
     }
 
     #[test]
