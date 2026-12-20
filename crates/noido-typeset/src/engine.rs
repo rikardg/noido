@@ -68,8 +68,11 @@ impl PdfEngine for TypesetEngine {
         // Held while laying out: a second thread with the same bytes waits
         // for the book instead of parsing and making its own.
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        // Not one read from bytes that broke since: it may be made of
+        // zeros, and its images remembered as unreadable.
         if let Some((kept, book)) = &*last
             && *kept == print
+            && book.images.readable()
         {
             return Ok(Box::new(TypesetDocument(book.clone())));
         }
@@ -194,6 +197,19 @@ mod tests {
         let second = engine.open(fixture("book.epub")).unwrap();
         assert_eq!(engine.parsed.load(Ordering::SeqCst), 1);
         assert_eq!(first.page_count(), second.page_count());
+    }
+
+    #[test]
+    fn a_book_read_from_bytes_that_broke_is_not_reused() {
+        let engine = TypesetEngine::default();
+        let epub = fixture("book.epub").to_vec();
+        let (broken, breaker) = PdfBytes::breakable(epub.clone());
+        engine.open(broken).unwrap();
+        let first = engine.last.lock().unwrap().as_ref().unwrap().1.clone();
+        breaker.break_now();
+        engine.open(PdfBytes::from(epub)).unwrap();
+        let second = engine.last.lock().unwrap().as_ref().unwrap().1.clone();
+        assert!(!Arc::ptr_eq(&first, &second), "the broken book was reused");
     }
 
     fn open_error(len: usize, fill: u8) -> Option<String> {
