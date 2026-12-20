@@ -3486,7 +3486,9 @@ impl NoidoApp {
                 let note = self.annotations.get(index).and_then(|a| a.note.as_ref());
                 let width = note
                     .and_then(|n| n.size)
-                    .map_or(notes::CARD_SIZE.x, |[w, _]| w);
+                    .map_or_else(|| notes::card_width(ctx), |[w, _]| w)
+                    // A size kept from smaller text is shown wide enough.
+                    .max(notes::card_min(ctx).x);
                 let from = match self.cards.pinned {
                     Some((i, at)) if i == index => Some(at),
                     _ if index == notes::NEW => {
@@ -3587,10 +3589,12 @@ impl NoidoApp {
             };
             (annotation.note.clone(), annotation.colour)
         };
-        let size = note
-            .as_ref()
-            .and_then(|n| n.size)
-            .map_or(notes::CARD_SIZE, |[w, h]| vec2(w, h));
+        // A size kept from smaller text is shown wide enough for the
+        // buttons, and left as it is in the note.
+        let size = note.as_ref().and_then(|n| n.size).map_or_else(
+            || vec2(notes::card_width(ctx), notes::CARD_SIZE.y),
+            |[w, h]| vec2(w.max(notes::card_min(ctx).x), h),
+        );
         // Beside a margin a card has no place of its own.
         let offset = note
             .as_ref()
@@ -3630,7 +3634,7 @@ impl NoidoApp {
         // placed; until then it fits its text, up to the default.
         let exact = resizing || place.is_some() || note.as_ref().is_some_and(|n| n.size.is_some());
         let size = if resizing {
-            (self.cards.resize_from + grown).max(notes::CARD_MIN)
+            (self.cards.resize_from + grown).max(notes::card_min(ctx))
         } else if let Some(place) = place {
             place.size()
         } else {
@@ -25541,46 +25545,108 @@ pub(crate) mod tests {
         assert_eq!(controls_of(&h, index).auto.map(|(_, lit)| lit), Some(true));
     }
 
+    /// The interface's text at `size` points: 11 is what the test theme
+    /// gives on macOS, 14.67 what it gives on Linux.
+    fn text_size(h: &mut Harness, size: f32) {
+        h.ctx.all_styles_mut(|style| {
+            for text in [egui::TextStyle::Button, egui::TextStyle::Body] {
+                style
+                    .text_styles
+                    .insert(text, egui::FontId::proportional(size));
+            }
+        });
+        h.frames(2, vec![]);
+    }
+
     #[test]
     fn a_default_cards_header_is_one_row() {
-        let (mut h, _) = selecting();
-        let index = add_spot(&mut h, 0, 7, "default");
-        open_card(&mut h, index);
-        let c = controls_of(&h, index);
-        let (auto, _) = c.auto.expect("no A");
-        assert!(auto.min.x >= c.swatches[4].max.x, "{auto:?} on the colours");
-        assert!(
-            auto.top() < c.swatches[4].bottom(),
-            "the buttons on a second row"
-        );
+        for size in [11.0, 14.67, 20.0] {
+            let (mut h, _) = selecting();
+            text_size(&mut h, size);
+            let index = add_spot(&mut h, 0, 7, "default");
+            open_card(&mut h, index);
+            let c = controls_of(&h, index);
+            let (auto, _) = c.auto.expect("no A");
+            assert!(
+                auto.min.x >= c.swatches[4].max.x,
+                "{size}: {auto:?} on the colours"
+            );
+            assert!(
+                auto.top() < c.swatches[4].bottom(),
+                "{size}: the buttons on a second row"
+            );
+            assert!(c.card.contains_rect(auto), "{size}: {auto:?} outside");
+        }
     }
 
     #[test]
     fn a_narrowest_cards_header_controls_do_not_overlap() {
-        let (mut h, _) = selecting();
-        let index = add_spot(&mut h, 0, 7, "narrow");
-        open_card(&mut h, index);
-        let grip = controls_of(&h, index).grip.center();
-        h.drag(grip, vec2(-400.0, 0.0));
-        h.frames(2, vec![]);
-        let c = controls_of(&h, index);
-        assert!(
-            (c.card.width() - crate::notes::CARD_MIN.x).abs() < 1.0,
-            "{:?}",
-            c.card
-        );
-        let mut rects: Vec<Rect> = c.swatches.to_vec();
-        rects.extend([c.delete, c.close, c.auto.expect("no A").0]);
-        for (i, a) in rects.iter().enumerate() {
-            assert!(c.card.contains_rect(*a), "{a:?} outside {:?}", c.card);
-            for b in &rects[i + 1..] {
+        for size in [11.0, 14.67, 20.0] {
+            let (mut h, _) = selecting();
+            text_size(&mut h, size);
+            let index = add_spot(&mut h, 0, 7, "narrow");
+            open_card(&mut h, index);
+            let grip = controls_of(&h, index).grip.center();
+            h.drag(grip, vec2(-400.0, 0.0));
+            h.frames(2, vec![]);
+            let c = controls_of(&h, index);
+            assert!(
+                (c.card.width() - crate::notes::card_min(&h.ctx).x).abs() < 1.0,
+                "{size}: {:?}",
+                c.card
+            );
+            let mut rects: Vec<Rect> = c.swatches.to_vec();
+            rects.extend([c.delete, c.close, c.auto.expect("no A").0]);
+            for (i, a) in rects.iter().enumerate() {
                 assert!(
-                    !a.intersects(*b) || a.intersect(*b).area() < 0.01,
-                    "{a:?} on {b:?}"
+                    c.card.contains_rect(*a),
+                    "{size}: {a:?} outside {:?}",
+                    c.card
+                );
+                for b in &rects[i + 1..] {
+                    assert!(
+                        !a.intersects(*b) || a.intersect(*b).area() < 0.01,
+                        "{size}: {a:?} on {b:?}"
+                    );
+                }
+            }
+            assert!(
+                !c.text.intersects(c.delete),
+                "{size}: the text under the buttons"
+            );
+        }
+    }
+
+    #[test]
+    fn a_card_kept_narrower_than_its_buttons_need_is_shown_wide_enough() {
+        for size in [11.0, 14.67] {
+            let (mut h, _) = selecting();
+            text_size(&mut h, size);
+            let index = add_spot(&mut h, 0, 7, "narrow");
+            // Resized by an earlier version, at a smaller text size.
+            h.app
+                .annotations
+                .set_card(index, Some([150.0, 120.0]), None);
+            open_card(&mut h, index);
+            let c = controls_of(&h, index);
+            assert!(
+                c.card.width() >= crate::notes::card_min(&h.ctx).x - 0.5,
+                "{size}: {:?}",
+                c.card
+            );
+            let mut rects: Vec<Rect> = c.swatches.to_vec();
+            rects.extend([c.delete, c.close, c.auto.expect("no A").0]);
+            for r in rects {
+                assert!(
+                    c.card.contains_rect(r),
+                    "{size}: {r:?} outside {:?}",
+                    c.card
                 );
             }
+            // Shown so, not written so.
+            let note = card_of(&h, index).unwrap();
+            assert_eq!(note.size, Some([150.0, 120.0]), "{size}");
         }
-        assert!(!c.text.intersects(c.delete), "the text under the buttons");
     }
 
     #[test]
