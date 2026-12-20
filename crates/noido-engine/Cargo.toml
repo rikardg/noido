@@ -19,6 +19,10 @@ libc.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true
 
+[features]
+# Bytes a test can make unreadable at will, as a broken mapping is.
+test-util = []
+
 [dev-dependencies]
 tempfile.workspace = true
 

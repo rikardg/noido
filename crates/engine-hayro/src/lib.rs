@@ -29,13 +29,8 @@ pub struct HayroEngine;
 
 impl PdfEngine for HayroEngine {
     fn open(&self, bytes: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
-        // A mapped clone and bytes read into memory open alike: hayro only
-        // asks for a slice either way.
-        let pdf = match bytes {
-            PdfBytes::Mapped(map) => Pdf::new(map),
-            PdfBytes::Memory(bytes) => Pdf::new(bytes),
-        }
-        .map_err(open_error)?;
+        // Mapped or read, the bytes open alike: hayro only asks for a slice.
+        let pdf = Pdf::new(std::sync::Arc::new(bytes)).map_err(open_error)?;
         Ok(Box::new(HayroDocument::new(pdf)))
     }
 }
@@ -290,11 +285,7 @@ mod tests {
     }
 
     fn open_bytes(bytes: PdfBytes) -> HayroDocument {
-        let pdf = match bytes {
-            PdfBytes::Mapped(map) => Pdf::new(map),
-            PdfBytes::Memory(bytes) => Pdf::new(bytes),
-        };
-        HayroDocument::new(pdf.unwrap())
+        HayroDocument::new(Pdf::new(std::sync::Arc::new(bytes)).unwrap())
     }
 
     #[test]

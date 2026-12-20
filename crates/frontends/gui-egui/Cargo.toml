@@ -49,6 +49,7 @@ noido-macos.workspace = true
 winit.workspace = true
 
 [dev-dependencies]
+noido-engine = { workspace = true, features = ["test-util"] }
 # The glyph builders the tests lay text out with.
 noido-text = { workspace = true, features = ["testing"] }
 # Decodes the macOS icon's PNGs in its tests.
