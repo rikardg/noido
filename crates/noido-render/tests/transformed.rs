@@ -557,3 +557,106 @@ fn transforms_forward_scale_to_fit() {
     assert_eq!(transforms.get(2).scale, 0.5);
     assert_eq!(transforms.get(0).scale, 1.0);
 }
+
+/// A page of a document whose file broke, for the reads that come after.
+struct Whole;
+
+impl Document for Whole {
+    fn page_count(&self) -> usize {
+        1
+    }
+
+    fn page_size(&self, _: usize) -> Result<Size, EngineError> {
+        Ok(size(612.0, 792.0))
+    }
+
+    fn render_tile(&self, _: usize, _: f32, rect: PixelRect) -> Result<Rgba8Image, EngineError> {
+        let pixels = vec![255; rect.width as usize * rect.height as usize * 4];
+        Ok(Rgba8Image::from_premultiplied(rect.width, rect.height, pixels).unwrap())
+    }
+}
+
+struct WholeEngine;
+
+impl PdfEngine for WholeEngine {
+    fn open(&self, _: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
+        Ok(Box::new(Whole))
+    }
+}
+
+#[test]
+fn open_after_break_is_unreadable() {
+    let (bytes, breaker) = PdfBytes::breakable(b"%PDF-1.7".to_vec());
+    breaker.break_now();
+    let opened = open_transformed(&WholeEngine, bytes, &Transforms::default());
+    assert!(matches!(opened, Err(EngineError::Unreadable)));
+}
+
+#[test]
+fn a_render_after_break_is_unreadable() {
+    let (bytes, breaker) = PdfBytes::breakable(b"%PDF-1.7".to_vec());
+    let doc = open_transformed(&WholeEngine, bytes, &Transforms::default()).unwrap();
+    assert!(doc.render_page(0, 10, 10).is_ok());
+    breaker.break_now();
+    assert!(matches!(
+        doc.render_page(0, 10, 10),
+        Err(EngineError::Unreadable)
+    ));
+    assert!(matches!(doc.text(0), Err(EngineError::Unreadable)));
+    assert!(matches!(doc.links(0), Err(EngineError::Unreadable)));
+    assert!(matches!(doc.page_size(0), Err(EngineError::Unreadable)));
+}
+
+#[test]
+fn a_turned_tile_after_break_is_unreadable() {
+    /// A page that can't be sized once the file broke.
+    struct Unsized(Arc<Mutex<bool>>);
+
+    impl Document for Unsized {
+        fn page_count(&self) -> usize {
+            1
+        }
+
+        fn page_size(&self, _: usize) -> Result<Size, EngineError> {
+            if *self.0.lock().unwrap() {
+                return Err(EngineError::Render("no size".into()));
+            }
+            Ok(size(612.0, 792.0))
+        }
+
+        fn render_tile(&self, _: usize, _: f32, _: PixelRect) -> Result<Rgba8Image, EngineError> {
+            unreachable!("the size failed first")
+        }
+    }
+
+    struct UnsizedEngine(Arc<Mutex<bool>>);
+
+    impl PdfEngine for UnsizedEngine {
+        fn open(&self, _: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
+            Ok(Box::new(Unsized(self.0.clone())))
+        }
+    }
+
+    let broken = Arc::new(Mutex::new(false));
+    let (bytes, breaker) = PdfBytes::breakable(b"%PDF-1.7".to_vec());
+    let transforms = Transforms::new(PageTransforms::from_records([(
+        0,
+        PageTransform {
+            rotation: Rotation::R90,
+            ..PageTransform::default()
+        },
+    )]));
+    let doc = open_transformed(&UnsizedEngine(broken.clone()), bytes, &transforms).unwrap();
+    breaker.break_now();
+    *broken.lock().unwrap() = true;
+    let rect = PixelRect {
+        x: 0,
+        y: 0,
+        width: 10,
+        height: 10,
+    };
+    assert!(matches!(
+        doc.render_tile(0, 1.0, rect),
+        Err(EngineError::Unreadable)
+    ));
+}

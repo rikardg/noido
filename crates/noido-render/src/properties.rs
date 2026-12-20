@@ -11,6 +11,7 @@ use noido_engine::{PdfBytes, PdfEngine, Properties};
 
 /// Starts reading the document's properties; returns at once. One reply
 /// arrives, then `waker` is called. A document that doesn't open has none.
+/// A file that broke while read sends nothing: what it gave may be zeros.
 /// If the thread panics, or can't start, the sender hangs up instead and
 /// `waker` is called all the same; when the thread can't start, that
 /// happens on the caller's thread before this returns, so the caller must
@@ -29,17 +30,19 @@ pub fn read_properties(
         .name("noido-properties".into())
         .spawn(move || {
             let properties = engine
-                .open(bytes)
+                .open(bytes.clone())
                 .map(|document| document.properties())
                 .unwrap_or_default();
-            reply.send(properties);
+            if bytes.readable() {
+                reply.send(properties);
+            }
         });
     replies
 }
 
 /// The way back to the app. When dropped, after a reply or without one
-/// (the thread panicked), it hangs up first and then calls its waker, so
-/// the app, woken, finds the hang-up.
+/// (the file broke, or the thread panicked), it hangs up first and then
+/// calls its waker, so the app, woken, finds the hang-up.
 struct Reply {
     reply: Option<Sender<Properties>>,
     waker: Box<dyn Fn() + Send>,

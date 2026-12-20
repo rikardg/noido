@@ -61,6 +61,9 @@ impl Transforms {
 /// An engine document shown with the reader's transforms.
 pub struct Transformed {
     inner: Box<dyn Document>,
+    /// What `inner` reads: a call made while they went unreadable may have
+    /// read zeros, so its result is not used.
+    bytes: PdfBytes,
     transforms: Transforms,
 }
 
@@ -77,12 +80,37 @@ pub fn open_transformed(
     bytes: PdfBytes,
     transforms: &Transforms,
 ) -> Result<Transformed, EngineError> {
-    Ok(Transformed::new(engine.open(bytes)?, transforms.clone()))
+    let inner = engine.open(bytes.clone());
+    Ok(Transformed {
+        inner: checked(&bytes, inner)?,
+        bytes,
+        transforms: transforms.clone(),
+    })
+}
+
+/// `result`, or `Unreadable` if `bytes` went unreadable while it was made.
+fn checked<T>(bytes: &PdfBytes, result: Result<T, EngineError>) -> Result<T, EngineError> {
+    if bytes.readable() {
+        result
+    } else {
+        Err(EngineError::Unreadable)
+    }
 }
 
 impl Transformed {
+    /// For a document not read from a file: its bytes are always readable,
+    /// so nothing it answers is turned into `Unreadable`. A file's bytes
+    /// open through [`open_transformed`].
     pub fn new(inner: Box<dyn Document>, transforms: Transforms) -> Self {
-        Self { inner, transforms }
+        Self {
+            inner,
+            bytes: PdfBytes::default(),
+            transforms,
+        }
+    }
+
+    fn checked<T>(&self, result: Result<T, EngineError>) -> Result<T, EngineError> {
+        checked(&self.bytes, result)
     }
 
     /// How `page` is shown now.
@@ -163,7 +191,7 @@ impl Document for Transformed {
     }
 
     fn page_size(&self, page: usize) -> Result<Size, EngineError> {
-        let size = self.inner.page_size(page)?;
+        let size = self.checked(self.inner.page_size(page))?;
         Ok(self.transform(page).size(size))
     }
 
@@ -179,14 +207,14 @@ impl Document for Transformed {
         // the page's own scale.
         let product = scale * transform.scale;
         if rotation == noido_core::Rotation::R0 {
-            return self.inner.render_tile(page, product, rect);
+            return self.checked(self.inner.render_tile(page, product, rect));
         }
         // The tile's place on the unturned page, in whole pixels of the
         // page as shown: the grid the app renders pages on, so a tile
         // meets the page's edge where the app's own page does. Sized by
         // the transform read above, so a change under way cannot mix one
         // page's grid with another's turn.
-        let shown = transform.size(self.inner.page_size(page)?);
+        let shown = transform.size(self.checked(self.inner.page_size(page))?);
         let (width, height) = crate::render_pixels(shown, scale);
         let pixels = Size {
             width: width as f32,
@@ -207,10 +235,8 @@ impl Document for Transformed {
             width: part.width.round() as u32,
             height: part.height.round() as u32,
         };
-        Ok(self
-            .inner
-            .render_tile(page, product, unturned)?
-            .turned(rotation))
+        let image = self.inner.render_tile(page, product, unturned);
+        Ok(self.checked(image)?.turned(rotation))
     }
 
     fn render_page(&self, page: usize, width: u32, height: u32) -> Result<Rgba8Image, EngineError> {
@@ -219,16 +245,18 @@ impl Document for Transformed {
             noido_core::Rotation::R90 | noido_core::Rotation::R270 => (height, width),
             _ => (width, height),
         };
-        Ok(self.inner.render_page(page, w, h)?.turned(rotation))
+        Ok(self
+            .checked(self.inner.render_page(page, w, h))?
+            .turned(rotation))
     }
 
     fn text(&self, page: usize) -> Result<Vec<Glyph>, EngineError> {
-        let glyphs = self.inner.text(page)?;
+        let glyphs = self.checked(self.inner.text(page))?;
         let transform = self.transform(page);
         if transform.is_identity() {
             return Ok(glyphs);
         }
-        let size = self.inner.page_size(page)?;
+        let size = self.checked(self.inner.page_size(page))?;
         Ok(glyphs
             .into_iter()
             .map(|g| Glyph {
@@ -241,10 +269,10 @@ impl Document for Transformed {
     }
 
     fn links(&self, page: usize) -> Result<Vec<Link>, EngineError> {
-        let links = self.inner.links(page)?;
+        let links = self.checked(self.inner.links(page))?;
         let transform = self.transform(page);
-        let size = self.inner.page_size(page)?;
-        Ok(links
+        let size = self.checked(self.inner.page_size(page))?;
+        let links = links
             .into_iter()
             .map(|link| Link {
                 areas: link
@@ -252,9 +280,11 @@ impl Document for Transformed {
                     .into_iter()
                     .map(|a| transform.rect(a, size))
                     .collect(),
+                // Sizes the target's page, which reads too.
                 target: self.link_target(link.target),
             })
-            .collect())
+            .collect();
+        self.checked(Ok(links))
     }
 
     fn named_destination(&self, name: &str) -> Option<Destination> {

@@ -65,3 +65,15 @@ fn a_thread_that_panics_hangs_up_and_wakes_the_app() {
     // Woken, the app looks once: the hang-up must be there already.
     assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Disconnected));
 }
+
+#[test]
+fn a_broken_file_has_nothing_to_say() {
+    let bytes = std::fs::read(format!("{FIXTURES}/properties.pdf")).unwrap();
+    let (bytes, breaker) = PdfBytes::breakable(bytes);
+    breaker.break_now();
+    let reply = read_properties(Arc::new(HayroEngine), bytes, Box::new(|| {}));
+    assert_eq!(
+        reply.recv_timeout(Duration::from_secs(30)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+}

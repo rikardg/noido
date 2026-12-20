@@ -16,6 +16,7 @@ epaint.workspace = true
 bytemuck.workspace = true
 
 [dev-dependencies]
+noido-engine = { workspace = true, features = ["test-util"] }
 engine-hayro.workspace = true
 
 [lints]
