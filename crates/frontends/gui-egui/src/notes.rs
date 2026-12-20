@@ -468,6 +468,40 @@ pub fn card_height(ctx: &egui::Context, text: &str, width: f32, with_auto: bool)
 /// (×, Delete, and A `with_auto`) on one row; if not, the buttons go on a
 /// second row, so that none lies over a colour.
 pub fn header_fits(ctx: &egui::Context, width: f32, with_auto: bool) -> bool {
+    header_swatches(ctx) + header_buttons(ctx, with_auto) <= header_inner(ctx, width)
+}
+
+/// How wide a card is before the reader resizes it: the default, or
+/// wider where the interface's text leaves its colours and buttons no
+/// room on one row there.
+pub fn card_width(ctx: &egui::Context) -> f32 {
+    let one_row = header_swatches(ctx) + header_buttons(ctx, true);
+    // On whole points, as egui puts a card: one kept at the view's edge
+    // stays inside it.
+    CARD_SIZE.x.max((one_row + header_frame(ctx)).ceil())
+}
+
+/// The smallest a card is resized to: `CARD_MIN`, or wider where the
+/// interface's text needs it for its buttons on a row of their own.
+pub fn card_min(ctx: &egui::Context) -> Vec2 {
+    let gap = ctx.global_style().spacing.item_spacing.x;
+    // The last button has no gap after it.
+    let buttons = header_buttons(ctx, true) - gap;
+    vec2(
+        CARD_MIN.x.max((buttons + header_frame(ctx)).ceil()),
+        CARD_MIN.y,
+    )
+}
+
+/// The width of the colours, with the gaps between and after them.
+fn header_swatches(ctx: &egui::Context) -> f32 {
+    let gap = ctx.global_style().spacing.item_spacing.x;
+    5.0 * 18.0 + 5.0 * gap - gap
+}
+
+/// The width of the buttons (×, Delete, and A `with_auto`), each with a
+/// gap before the next.
+fn header_buttons(ctx: &egui::Context, with_auto: bool) -> f32 {
     // Resolved before the fonts are borrowed: nested locks deadlock.
     let style = ctx.global_style();
     let spacing = &style.spacing;
@@ -490,16 +524,21 @@ pub fn header_fits(ctx: &egui::Context, width: f32, with_auto: bool) -> bool {
     let gap = spacing.item_spacing.x;
     // Sized as egui sizes a button: its text padded, at least the width
     // of anything one interacts with.
-    let buttons: f32 = texts
+    texts
         .iter()
         .map(|t| (t + 2.0 * spacing.button_padding.x).max(spacing.interact_size.x) + gap)
-        .sum();
-    // The swatches with the gaps between and after them; each button has
-    // a gap before the next.
-    let swatches = 5.0 * 18.0 + 5.0 * gap - gap;
-    // The frame's margin and a coloured stroke, and a little slack.
-    let inner = width - spacing.menu_margin.sum().x - 4.0 - 4.0;
-    swatches + buttons <= inner
+        .sum()
+}
+
+/// What a card's frame takes of its width: the frame's margin and a
+/// coloured stroke, and a little slack.
+fn header_frame(ctx: &egui::Context) -> f32 {
+    ctx.global_style().spacing.menu_margin.sum().x + 4.0 + 4.0
+}
+
+/// The width inside a card `width` wide that its header has.
+fn header_inner(ctx: &egui::Context, width: f32) -> f32 {
+    width - header_frame(ctx)
 }
 
 /// Where a card of `size` goes for an icon at `icon`: hanging below it,
@@ -517,6 +556,65 @@ pub fn card_rect(icon: Rect, size: Vec2, offset: Option<Vec2>, view: Rect) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A context whose buttons use `size`-point text: 11 is what the
+    /// test theme gives on macOS, 14.67 what it gives on Linux.
+    fn button_text(size: f32) -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::theme::Theme::preset("adwaita")
+            .expect("the bundled preset")
+            .install(&ctx);
+        let mut style = (*ctx.global_style()).clone();
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(size));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(size));
+        ctx.set_global_style(style);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        ctx
+    }
+
+    #[test]
+    fn a_default_card_has_its_buttons_beside_its_colours_at_any_text_size() {
+        for size in [11.0, 14.67, 20.0] {
+            let ctx = button_text(size);
+            let width = card_width(&ctx);
+            assert!(width >= CARD_SIZE.x, "{size}: {width}");
+            assert!(header_fits(&ctx, width, true), "{size}: {width}");
+            // On whole points, as egui puts the card: kept in view.
+            assert_eq!(width.fract(), 0.0, "{size}: {width}");
+        }
+    }
+
+    #[test]
+    fn the_default_card_width_is_kept_where_the_header_fits_in_it() {
+        assert_eq!(card_width(&button_text(11.0)), CARD_SIZE.x);
+    }
+
+    #[test]
+    fn the_narrowest_card_holds_its_buttons_at_any_text_size() {
+        for size in [11.0, 14.67, 20.0] {
+            let ctx = button_text(size);
+            let min = card_min(&ctx);
+            assert!(
+                min.x >= CARD_MIN.x && min.y == CARD_MIN.y,
+                "{size}: {min:?}"
+            );
+            let spacing = ctx.global_style().spacing.clone();
+            let buttons = header_buttons(&ctx, true) - spacing.item_spacing.x;
+            let inner = min.x - spacing.menu_margin.sum().x - 4.0 - 4.0;
+            assert!(buttons <= inner, "{size}: {buttons} in {inner}");
+            assert_eq!(min.x.fract(), 0.0, "{size}: {min:?}");
+        }
+    }
+
+    #[test]
+    fn the_narrowest_card_is_the_least_where_its_buttons_fit_in_it() {
+        assert_eq!(card_min(&button_text(11.0)), CARD_MIN);
+    }
 
     fn view() -> Rect {
         Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))
