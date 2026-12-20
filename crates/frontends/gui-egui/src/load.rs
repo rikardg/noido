@@ -12,11 +12,15 @@ use noido_state::DocKey;
 /// system can make one. Below it the bytes are not worth a temporary inode.
 pub const MAPPED_FROM: u64 = 8 * 1024 * 1024;
 
-/// The key a document's state is kept under. A ZIP is sampled at its ends:
-/// its central directory at the end names every entry, and hashing a large
-/// comic whole would read the whole of it before the first page appears.
+/// The key a document's state is kept under. A ZIP or a PDF is sampled at
+/// its ends: a ZIP's central directory names every entry, and nearly every
+/// edit of a PDF appends to it or rewrites its cross-reference table there.
+/// Hashing a large file whole would read all of it before the first page
+/// appears. Anything else is hashed whole: text, which is read whole anyway
+/// and keeps its length when a typo is fixed, and a PDF with junk before its
+/// header.
 pub fn doc_key(bytes: &PdfBytes, path: &Path) -> DocKey {
-    if bytes.starts_with(b"PK\x03\x04") {
+    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"%PDF-") {
         DocKey::sampled(bytes, path)
     } else {
         DocKey::new(bytes, path)
@@ -159,33 +163,20 @@ mod tests {
     }
 
     #[test]
-    fn a_zip_key_sees_a_wide_tail_and_a_pdf_key_sees_the_middle() {
+    fn a_zip_or_pdf_key_sees_a_wide_tail_and_a_text_key_sees_the_middle() {
         let path = Path::new("/papers/a");
-        let zip = |at: usize, byte: u8| {
-            let mut bytes = vec![0u8; 8 * 1024 * 1024];
-            bytes[..4].copy_from_slice(b"PK\x03\x04");
+        let key = |header: &[u8], at: usize, byte: u8| {
+            let mut bytes = vec![b'a'; 8 * 1024 * 1024];
+            bytes[..header.len()].copy_from_slice(header);
             bytes[at] = byte;
-            PdfBytes::from(bytes)
+            doc_key(&PdfBytes::from(bytes), path).hex()
         };
         // 2 MiB is outside the sampled ends; 5 MiB is inside the 4 MiB tail.
-        assert_eq!(
-            doc_key(&zip(2 * 1024 * 1024, 0), path).hex(),
-            doc_key(&zip(2 * 1024 * 1024, 1), path).hex()
-        );
-        assert_ne!(
-            doc_key(&zip(5 * 1024 * 1024, 0), path).hex(),
-            doc_key(&zip(5 * 1024 * 1024, 1), path).hex()
-        );
-        let pdf = |at: usize, byte: u8| {
-            let mut bytes = vec![0u8; 8 * 1024 * 1024];
-            bytes[..5].copy_from_slice(b"%PDF-");
-            bytes[at] = byte;
-            PdfBytes::from(bytes)
-        };
-        assert_ne!(
-            doc_key(&pdf(5 * 1024 * 1024, 0), path).hex(),
-            doc_key(&pdf(5 * 1024 * 1024, 1), path).hex()
-        );
+        for header in [&b"PK\x03\x04"[..], b"%PDF-"] {
+            assert_eq!(key(header, 2 << 20, 0), key(header, 2 << 20, 1));
+            assert_ne!(key(header, 5 << 20, 0), key(header, 5 << 20, 1));
+        }
+        assert_ne!(key(b"# A book", 2 << 20, 0), key(b"# A book", 2 << 20, 1));
     }
 
     #[test]

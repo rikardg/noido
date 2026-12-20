@@ -108,7 +108,7 @@ impl Requests {
 
 /// Builds a document's app for the window `viewport`; the message says
 /// why it couldn't. Production: [`crate::document::open`]; tests: fakes.
-/// It reads and hashes the whole file, so it runs on a worker thread.
+/// It reads the file and keys it, so it runs on a worker thread.
 pub type OpenDoc =
     Arc<dyn Fn(&Path, Option<Target>, ViewportId) -> Result<NoidoApp, String> + Send + Sync>;
 
