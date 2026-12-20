@@ -156,6 +156,11 @@ impl Images {
         }
     }
 
+    /// Whether the bytes images are read from still can be.
+    pub(crate) fn readable(&self) -> bool {
+        self.bytes.as_ref().is_none_or(PdfBytes::readable)
+    }
+
     /// The image at `path` in the archive and its size in pixels; `None`
     /// when there is none, or its header cannot be read.
     pub(crate) fn size(&mut self, path: &str) -> Option<Sized> {

@@ -26,6 +26,7 @@ flate2.workspace = true
 noido-fonts = { workspace = true, features = ["libron", "libertinus-serif", "libertinus-sans", "newcm", "monaspace-neon"] }
 
 [dev-dependencies]
+noido-engine = { workspace = true, features = ["test-util"] }
 zip.workspace = true
 
 [lints]
