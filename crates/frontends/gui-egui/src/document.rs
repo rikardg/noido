@@ -197,6 +197,7 @@ pub fn open(
     let watcher = Watcher::start(
         path,
         key,
+        source.bytes.clone(),
         stamp,
         engine.clone(),
         transforms.clone(),
