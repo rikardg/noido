@@ -20,8 +20,10 @@ use crate::load::{doc_key, load_document};
 /// write the file in several steps.
 const QUIET: Duration = Duration::from_millis(300);
 
-/// How long the watching thread sleeps with nothing pending.
-const IDLE: Duration = Duration::from_secs(3600);
+/// How often the shown bytes are looked at, and a file that broke tried
+/// again: file events don't come for a network share, nor when it comes
+/// back.
+const POLL: Duration = Duration::from_secs(3);
 
 /// Wakes the UI.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -89,20 +91,21 @@ impl Debounce {
     }
 }
 
-/// Opens the file at `path` if its content differs from `current`. A missing,
-/// empty or unreadable file is no reload: the shown version stays. Nor is a
-/// document without pages, which a file cut short mid-write can open as;
-/// `Renderer::start` refuses that one.
+/// Opens the file at `path` if its content differs from `current`, or with
+/// `force` even if not. A missing, empty or unreadable file is no reload:
+/// the shown version stays. Nor is a document without pages, which a file
+/// cut short mid-write can open as; `Renderer::start` refuses that one.
 fn open_new(
     engine: &Arc<dyn PdfEngine>,
     transforms: &Transforms,
     path: &Path,
     current: &DocKey,
+    force: bool,
     waker: &Waker,
 ) -> Option<Reload> {
     let bytes = load_document(path).ok()?;
     let key = doc_key(&bytes, path);
-    if key.hex() == current.hex() {
+    if !force && key.hex() == current.hex() {
         return None;
     }
     let boxed = |waker: &Waker| -> Box<dyn Fn() + Send> {
@@ -253,6 +256,7 @@ impl Watcher {
     pub fn start(
         path: &Path,
         current: DocKey,
+        shown: PdfBytes,
         before: Option<FileStamp>,
         engine: Arc<dyn PdfEngine>,
         transforms: Transforms,
@@ -278,9 +282,12 @@ impl Watcher {
         thread::Builder::new()
             .name("noido-watch".into())
             .spawn(move || {
-                let open =
-                    |current: &DocKey| open_new(&engine, &transforms, &path, current, &waker);
-                run(current, changed, open, &waker, &events, &shared, concerns);
+                let open = |current: &DocKey, force| {
+                    open_new(&engine, &transforms, &path, current, force, &waker)
+                };
+                run(
+                    current, shown, changed, POLL, open, &waker, &events, &shared, concerns,
+                );
             })
             .map_err(|e| e.to_string())?;
         Ok(Watcher {
@@ -310,11 +317,14 @@ impl Watcher {
 
 /// The watching thread: ends when the watcher or the app goes away. With
 /// `changed`, the file may have changed before it was watched, and is read
-/// once to begin with.
+/// once to begin with. `shown` is the shown version's bytes.
+#[allow(clippy::too_many_arguments)]
 fn run(
     mut current: DocKey,
+    mut shown: PdfBytes,
     changed: bool,
-    open: impl Fn(&DocKey) -> Option<Reload>,
+    poll: Duration,
+    open: impl Fn(&DocKey, bool) -> Option<Reload>,
     waker: &Waker,
     events: &Receiver<notify::Result<Event>>,
     newest: &Weak<Mutex<Option<Reload>>>,
@@ -325,19 +335,32 @@ fn run(
     if changed {
         debounce.event(Instant::now());
     }
+    // Kept across events, which a busy directory may send more often.
+    let mut poll_at = Instant::now() + poll;
     loop {
-        let timeout = debounce.wait(Instant::now()).unwrap_or(IDLE);
+        let to_poll = poll_at.saturating_duration_since(Instant::now());
+        let timeout = debounce
+            .wait(Instant::now())
+            .map_or(to_poll, |wait| wait.min(to_poll));
         match events.recv_timeout(timeout) {
-            Ok(Ok(event)) if concerns(&event) => {
-                debounce.event(Instant::now());
-            }
-            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+            Ok(Ok(event)) if concerns(&event) => debounce.event(Instant::now()),
             Err(RecvTimeoutError::Disconnected) => return,
+            _ => {}
         }
-        if debounce.fire(Instant::now())
-            && let Some(reload) = open(&current)
+        let now = Instant::now();
+        let polled = now >= poll_at;
+        if polled {
+            poll_at = now + poll;
+        }
+        // The shown bytes break with no event, so they are looked at every
+        // `poll`; while broken the file is tried then, and reloaded even if
+        // unchanged, since the broken mapping has to go.
+        let broken = !shown.readable();
+        if (debounce.fire(now) || polled && broken)
+            && let Some(reload) = open(&current, broken)
         {
             current = reload.key.clone();
+            shown = reload.bytes.clone();
             // The app has gone.
             let Some(slot) = newest.upgrade() else {
                 return;
@@ -472,6 +495,7 @@ mod tests {
                 &Transforms::default(),
                 &path,
                 &current,
+                false,
                 &no_waker()
             )
             .is_none()
@@ -489,6 +513,7 @@ mod tests {
                 &Transforms::default(),
                 &path,
                 &current,
+                false,
                 &no_waker()
             )
             .is_none()
@@ -507,6 +532,7 @@ mod tests {
                 &Transforms::default(),
                 &path,
                 &current,
+                false,
                 &no_waker()
             )
             .is_none()
@@ -529,6 +555,7 @@ mod tests {
                     &Transforms::default(),
                     &path,
                     &current,
+                    false,
                     &no_waker(),
                 )
                 .unwrap(),
@@ -551,6 +578,7 @@ mod tests {
                 &Transforms::default(),
                 &path,
                 &current,
+                false,
                 &no_waker()
             )
             .is_none()
@@ -575,7 +603,7 @@ mod tests {
             },
         );
         let transforms = Transforms::new(shown.clone());
-        assert!(open_new(&engine(), &transforms, &path, &current, &no_waker()).is_none());
+        assert!(open_new(&engine(), &transforms, &path, &current, false, &no_waker()).is_none());
         assert_eq!(transforms.snapshot(), shown);
     }
 
@@ -589,7 +617,7 @@ mod tests {
         let current = DocKey::new(b"four", &path);
         let transforms = Transforms::default();
         transforms.set_scale_to_fit(true);
-        let reload = open_new(&engine(), &transforms, &path, &current, &no_waker()).unwrap();
+        let reload = open_new(&engine(), &transforms, &path, &current, false, &no_waker()).unwrap();
         assert_eq!(reload.info.engine_sizes.len(), 7);
         assert!(reload.info.transforms.scale_to_fit());
         // The big first page is fitted in the reload's transforms...
@@ -610,12 +638,203 @@ mod tests {
             &Transforms::default(),
             &path,
             &current,
+            false,
             &no_waker(),
         )
         .unwrap();
         assert_ne!(reload.key.hex(), current.hex());
         assert_eq!(reload.key.hex(), DocKey::new(b"seven!!", &path).hex());
         assert_eq!(reload.info.page_sizes.len(), 7);
+    }
+
+    /// A broken mapping has to be replaced even when the content is the
+    /// same.
+    #[test]
+    fn a_forced_open_reloads_an_unchanged_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.pdf");
+        fs::write(&path, b"four").unwrap();
+        let current = DocKey::new(b"four", &path);
+        let open = |force| {
+            open_new(
+                &engine(),
+                &Transforms::default(),
+                &path,
+                &current,
+                force,
+                &no_waker(),
+            )
+        };
+        assert!(open(true).is_some());
+        assert!(open(false).is_none());
+    }
+
+    /// Runs `run` on `shown`, the file being `a.pdf`, polling every
+    /// `poll`, `open` answering the `n`th call (from 1) with `answer(n)`,
+    /// until `until` returns, sending what events it likes; then the
+    /// channel is dropped. Gives how often `open` was called.
+    fn poll_run(
+        shown: PdfBytes,
+        poll: Duration,
+        answer: impl Fn(usize) -> Option<Reload> + Send,
+        until: impl FnOnce(&Newest, &mpsc::Sender<notify::Result<Event>>),
+    ) -> usize {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let newest = Newest::default();
+        let (events_tx, events) = mpsc::channel();
+        let weak = Arc::downgrade(&newest.0);
+        let (calls_ref, weak_ref) = (&calls, &weak);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let open = |_: &DocKey, force: bool| {
+                    assert!(force);
+                    answer(calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1)
+                };
+                let current = DocKey::new(b"one", Path::new("a.pdf"));
+                run(
+                    current,
+                    shown,
+                    false,
+                    poll,
+                    open,
+                    &no_waker(),
+                    &events,
+                    weak_ref,
+                    |event| concerns(event, std::ffi::OsStr::new("a.pdf")),
+                );
+            });
+            until(&newest, &events_tx);
+            drop(events_tx);
+        });
+        calls.into_inner()
+    }
+
+    /// File events don't come for a share coming back: while the shown
+    /// version can't be read, the file is tried again and again, and
+    /// reloaded even if its content is the same.
+    #[test]
+    fn a_broken_shown_version_is_reloaded_even_when_unchanged() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.pdf");
+        fs::write(&path, b"one").unwrap();
+        let current = DocKey::new(b"one", &path);
+        let (shown, breaker) = PdfBytes::breakable(b"one".to_vec());
+        breaker.break_now();
+        let calls = poll_run(
+            shown,
+            MS,
+            |n| {
+                (n >= 3).then(|| {
+                    open_new(
+                        &engine(),
+                        &Transforms::default(),
+                        &path,
+                        &current,
+                        true,
+                        &no_waker(),
+                    )
+                    .unwrap()
+                })
+            },
+            |newest, _| assert!(wait_for_reload(newest).bytes.readable()),
+        );
+        assert_eq!(calls, 3);
+    }
+
+    /// The reload put in `newest` (30 s guard); then room for polls that
+    /// should not come.
+    fn wait_for_reload(newest: &Newest) -> Reload {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let reload = loop {
+            if let Some(reload) = newest.take() {
+                break reload;
+            }
+            assert!(Instant::now() < deadline, "never reloaded");
+            std::thread::sleep(MS);
+        };
+        std::thread::sleep(50 * MS);
+        reload
+    }
+
+    /// The bytes break while the watcher waits, with no file event: a
+    /// share that goes away sends none.
+    #[test]
+    fn a_version_that_breaks_while_shown_is_reloaded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.pdf");
+        fs::write(&path, b"one").unwrap();
+        let current = DocKey::new(b"one", &path);
+        let (shown, breaker) = PdfBytes::breakable(b"one".to_vec());
+        let calls = poll_run(
+            shown,
+            MS,
+            |_| {
+                open_new(
+                    &engine(),
+                    &Transforms::default(),
+                    &path,
+                    &current,
+                    true,
+                    &no_waker(),
+                )
+            },
+            |newest, _| {
+                // The watcher is waiting by now.
+                std::thread::sleep(50 * MS);
+                breaker.break_now();
+                wait_for_reload(newest);
+            },
+        );
+        assert_eq!(calls, 1);
+    }
+
+    /// A busy directory sends events, none for the file, more often than
+    /// the poll: the broken file is still tried.
+    #[test]
+    fn unrelated_events_dont_hold_off_the_poll() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.pdf");
+        fs::write(&path, b"one").unwrap();
+        let current = DocKey::new(b"one", &path);
+        let (shown, breaker) = PdfBytes::breakable(b"one".to_vec());
+        breaker.break_now();
+        let calls = poll_run(
+            shown,
+            20 * MS,
+            |_| {
+                open_new(
+                    &engine(),
+                    &Transforms::default(),
+                    &path,
+                    &current,
+                    true,
+                    &no_waker(),
+                )
+            },
+            |newest, events| {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while newest.take().is_none() {
+                    assert!(Instant::now() < deadline, "never reloaded");
+                    let other = event(EventKind::Any, &["/d/b.pdf"]);
+                    events.send(Ok(other)).unwrap();
+                    std::thread::sleep(MS);
+                }
+            },
+        );
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn a_readable_shown_version_is_not_polled() {
+        let calls = poll_run(
+            PdfBytes::from(b"one".to_vec()),
+            MS,
+            |_| None,
+            |_, _| {
+                std::thread::sleep(50 * MS);
+            },
+        );
+        assert_eq!(calls, 0);
     }
 
     fn event(kind: EventKind, paths: &[&str]) -> Event {
@@ -735,6 +954,7 @@ mod tests {
         let watcher = Watcher::start(
             &path,
             DocKey::new(b"one", &path),
+            PdfBytes::from(b"one".to_vec()),
             Some(before),
             engine(),
             Transforms::default(),
@@ -758,6 +978,7 @@ mod tests {
         let watcher = Watcher::start(
             &path,
             DocKey::new(b"one", &path),
+            PdfBytes::from(b"one".to_vec()),
             Some(before),
             engine(),
             Transforms::default(),
@@ -795,6 +1016,7 @@ mod tests {
         let watcher = Watcher::start(
             &path,
             DocKey::new(b"one", &path),
+            PdfBytes::from(b"one".to_vec()),
             Some(before),
             engine(),
             Transforms::default(),
