@@ -16,7 +16,7 @@ use noido_settings::{LoadError, Settings, SettingsFile};
 use noido_state::{DocState, Frame, Pagelet, Slot, Store};
 
 use crate::frame;
-use crate::image::{Fades, PageImage, paint_failure, paint_page};
+use crate::image::{FAILED_PAGE, Fades, PageImage, UNREADABLE_PAGE, paint_failure, paint_page};
 use crate::info;
 use crate::instance::Activation;
 use crate::links::{FLASH_SECONDS, Links, Named};
@@ -195,6 +195,9 @@ pub struct NoidoApp {
     /// [`App::render_cost_per_megapixel`].
     #[cfg(test)]
     render_cost: Option<f32>,
+    /// The pages whose renders have come back, in order, so a test can wait.
+    #[cfg(test)]
+    renders_received: Vec<usize>,
     /// Full renders fading in over their thumbnails.
     fades: Fades,
     keymap: Keymap,
@@ -481,6 +484,8 @@ impl NoidoApp {
             texture_budget: PAGE_TEXTURE_BUDGET,
             #[cfg(test)]
             render_cost: None,
+            #[cfg(test)]
+            renders_received: Vec::new(),
             fades: Fades::default(),
             keymap: Keymap::native(),
             last_scroll: None,
@@ -607,6 +612,14 @@ impl NoidoApp {
     #[cfg(test)]
     pub(crate) fn source_engine(&self) -> Option<Arc<dyn noido_engine::PdfEngine>> {
         self.source.as_ref().map(|source| source.engine.clone())
+    }
+
+    /// What a failed page says: the file may have gone out from under it.
+    fn failure_label(&self) -> &'static str {
+        match &self.source {
+            Some(source) if !source.bytes.readable() => UNREADABLE_PAGE,
+            _ => FAILED_PAGE,
+        }
     }
 
     /// Reads the document's info from `source` when asked.
@@ -2243,6 +2256,8 @@ impl NoidoApp {
         let now = ctx.input(|i| i.time);
         self.fades.forget_finished(now);
         while let Some(rendered) = self.renderer.try_recv() {
+            #[cfg(test)]
+            self.renders_received.push(rendered.page);
             // Made before the page last turned.
             if rendered.transform != self.transforms.get(rendered.page) {
                 continue;
@@ -2260,6 +2275,10 @@ impl NoidoApp {
                     }
                     self.tracker.mark_ready(rendered.page, rendered.scale);
                 }
+                // A page already shown stays up; it isn't asked for again
+                // until the file is reloaded.
+                Err(noido_engine::EngineError::Unreadable)
+                    if self.textures.contains_key(&rendered.page) => {}
                 Err(e) => {
                     eprintln!("noido: page {}: {e}", rendered.page + 1);
                     // Not an image of an earlier version in its place.
@@ -2683,7 +2702,7 @@ impl NoidoApp {
             );
             if self.tracker.failed(page) {
                 let stand_in = self.thumbnail(page).is_some();
-                paint_failure(painter, rect, stand_in, ui.visuals());
+                paint_failure(painter, rect, stand_in, self.failure_label(), ui.visuals());
             }
             // The document's highlights, under the selection and the
             // matches. The one being edited follows the selection, so a
@@ -4201,7 +4220,13 @@ impl NoidoApp {
                 if failed {
                     let mut painter = ui.painter().clone();
                     painter.multiply_opacity(opacity);
-                    paint_failure(&painter, page_rect, stand_in.is_some(), ui.visuals());
+                    paint_failure(
+                        &painter,
+                        page_rect,
+                        stand_in.is_some(),
+                        self.failure_label(),
+                        ui.visuals(),
+                    );
                 }
                 if fading {
                     // The fade finishes only if something asks for the
@@ -12016,6 +12041,64 @@ pub(crate) mod tests {
         let scroll = h.app.last_scroll.expect("no pages drawn");
         let min = scroll.inner.min - scroll.offset + vec2(r.x, r.y);
         Rect::from_min_size(min, vec2(r.width, r.height))
+    }
+
+    #[test]
+    fn an_unreadable_file_labels_new_pages_and_keeps_shown_ones() {
+        let (bytes, breaker) = PdfBytes::breakable(vec![0; 16]);
+        let engine: Arc<dyn PdfEngine> = Arc::new(SizedEngine::letter(10));
+        let source = crate::info::Source {
+            engine: engine.clone(),
+            bytes: bytes.clone(),
+            path: "a.pdf".into(),
+        };
+        let mut h = Harness::build_over(
+            engine,
+            bytes,
+            "adwaita",
+            noido_render::Transforms::default(),
+            MAX_RENDER_SIDE as usize,
+            |app| app.with_source(source),
+        );
+        h.until(|h| h.app.textures.contains_key(&0));
+        breaker.break_now();
+        h.press(egui::Key::End, Modifiers::NONE);
+        h.until(|h| h.app.tracker.failed(9));
+        h.frames(2, vec![]);
+        assert!(text_rect(&h, crate::image::UNREADABLE_PAGE).is_some());
+        assert!(text_rect(&h, crate::image::FAILED_PAGE).is_none());
+        assert!(
+            h.app.textures.contains_key(&0),
+            "shown page lost its texture"
+        );
+    }
+
+    #[test]
+    fn a_shown_page_keeps_its_image_when_a_re_render_finds_the_file_broken() {
+        let (bytes, breaker) = PdfBytes::breakable(vec![0; 16]);
+        let engine: Arc<dyn PdfEngine> = Arc::new(SizedEngine::letter(10));
+        let source = crate::info::Source {
+            engine: engine.clone(),
+            bytes: bytes.clone(),
+            path: "a.pdf".into(),
+        };
+        let mut h = Harness::build_over(
+            engine,
+            bytes,
+            "adwaita",
+            noido_render::Transforms::default(),
+            MAX_RENDER_SIDE as usize,
+            |app| app.with_source(source),
+        );
+        h.until(|h| h.app.textures.contains_key(&0));
+        breaker.break_now();
+        let received = h.app.renders_received.len();
+        h.press(egui::Key::Plus, Modifiers::COMMAND);
+        h.until(|h| h.app.renders_received[received..].contains(&0));
+        h.frames(2, vec![]);
+        assert!(h.app.textures.contains_key(&0), "shown page lost its image");
+        assert!(!h.app.tracker.failed(0), "shown page marked failed");
+        assert!(text_rect(&h, crate::image::UNREADABLE_PAGE).is_none());
     }
 
     #[test]
