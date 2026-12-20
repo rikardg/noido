@@ -60,9 +60,11 @@ impl DocKey {
     }
 
     /// A key from the bytes' length, their first four kilobytes and their last
-    /// four mebibytes. For a ZIP archive that is enough: its central directory at the end records
-    /// every entry's CRC and size, so a changed page changes the key, while
-    /// hashing the whole of a large book would read all of it. Not for a
+    /// four mebibytes. For a ZIP archive that is enough: its central directory
+    /// at the end records every entry's CRC and size, so a changed page
+    /// changes the key, while hashing the whole of a large book would read
+    /// all of it. A PDF's edits nearly always reach its end too: an update is
+    /// appended, a rewrite rebuilds the cross-reference table. Not for a
     /// format whose edits can leave both ends untouched.
     pub fn sampled(bytes: &[u8], path: &Path) -> Self {
         const END: usize = 4 * 1024 * 1024;
