@@ -33,6 +33,9 @@ pub(crate) fn paper_colour(paper: Paper) -> Color32 {
 /// The label on a page whose render failed.
 pub(crate) const FAILED_PAGE: &str = "This page could not be drawn";
 
+/// The label on a failed page while the file itself can't be read.
+pub(crate) const UNREADABLE_PAGE: &str = "The file can't be read right now";
+
 /// How long a page's render takes to fade in over its stand-in.
 pub(crate) const FADE_SECONDS: f64 = 0.15;
 
@@ -98,11 +101,12 @@ pub(crate) fn paint_page(
 /// Marks a page whose render failed, painted over what [`paint_page`] drew.
 /// With no `stand_in` the page is greyed and labelled in its middle; over a
 /// thumbnail, which still shows the page, the label sits at its foot.
-/// A page too small for the label is only greyed.
+/// A page too small for `label` is only greyed.
 pub(crate) fn paint_failure(
     painter: &egui::Painter,
     rect: Rect,
     stand_in: bool,
+    label: &str,
     visuals: &egui::Visuals,
 ) {
     // Not over the pages around it on a small page.
@@ -111,7 +115,7 @@ pub(crate) fn paint_failure(
         painter.rect_filled(rect, 0.0, FAILED_PAGE_SHADE);
     }
     let galley = painter.layout_no_wrap(
-        FAILED_PAGE.to_owned(),
+        label.to_owned(),
         egui::FontId::proportional(FAILED_LABEL_SIZE),
         visuals.weak_text_color(),
     );
