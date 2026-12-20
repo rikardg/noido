@@ -20776,48 +20776,60 @@ pub(crate) mod tests {
 
     #[test]
     fn bar_hangs_from_the_click_on_a_highlight() {
-        let (mut h, _) = selecting();
-        let caret = |char| Caret { page: 0, char };
-        // "the cat sat": a highlight long enough that its end sits well
-        // away from a click near its start.
-        h.app.annotations.add(Annotation::new(
-            caret(0),
-            caret(11),
-            HighlightColour::Yellow,
-        ));
-        let click = screen_pos(&h, 0, 75.0, 95.0);
-        h.click(click);
-        h.frames(1, vec![]);
-        assert_eq!(h.app.select.editing, Some(0));
-        let bar = h.app.select.bar_rect.expect("the bar is drawn");
-        // Hung from the click, the gap above it.
-        assert!(
-            (bar.bottom() - (click.y - SELECTION_BAR_GAP)).abs() <= 1.0,
-            "the bar {bar:?} does not hang from the click at {click:?}"
-        );
-        // Centred on the click, or as near the window's left edge as a
-        // bar this wide can get.
-        assert!(
-            (bar.center().x - click.x).abs() <= 3.0 || bar.left() <= 1.0,
-            "the bar {bar:?} is not over the click at {click:?}"
-        );
-        let line_top = screen_pos(&h, 0, 100.0, 90.4).y;
-        assert!(
-            bar.bottom() <= line_top,
-            "the bar {bar:?} is not above the line at {line_top}"
-        );
+        // At macOS's text size and Linux's larger one, which makes the bar
+        // wider.
+        for size in [11.0, 14.67] {
+            // A line long enough that a click well into it has room for the
+            // bar centred on it, and whose end sits well away from that.
+            let line = "the cat sat on the mat by the old door";
+            let engine = TextEngine::new(&[&[line, "on the mat"]]);
+            let mut h = searching(&engine);
+            h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+            text_size(&mut h, size);
+            let caret = |char| Caret { page: 0, char };
+            h.app.annotations.add(Annotation::new(
+                caret(0),
+                caret(line.len()),
+                HighlightColour::Yellow,
+            ));
+            let click = screen_pos(&h, 0, 75.0, 95.0);
+            h.click(click);
+            h.frames(1, vec![]);
+            assert_eq!(h.app.select.editing, Some(0), "{size}");
+            let bar = h.app.select.bar_rect.expect("the bar is drawn");
+            // Hung from the click, the gap above it.
+            assert!(
+                (bar.bottom() - (click.y - SELECTION_BAR_GAP)).abs() <= 1.0,
+                "{size}: the bar {bar:?} does not hang from the click at {click:?}"
+            );
+            // Centred on the click, or as near the window's left edge as a
+            // bar this wide can get.
+            assert!(
+                (bar.center().x - click.x).abs() <= 3.0 || bar.left() <= 1.0,
+                "{size}: the bar {bar:?} is not over the click at {click:?}"
+            );
+            let line_top = screen_pos(&h, 0, 100.0, 90.4).y;
+            assert!(
+                bar.bottom() <= line_top,
+                "{size}: the bar {bar:?} is not above the line at {line_top}"
+            );
 
-        // Further into the highlight there is room to centre it, and the
-        // highlight's own end (its right edge) is the wrong place.
-        past_double_click(&mut h);
-        let into = screen_pos(&h, 0, 127.0, 95.0);
-        h.click(into);
-        h.frames(1, vec![]);
-        let bar = h.app.select.bar_rect.expect("the bar is drawn");
-        assert!(
-            (bar.center().x - into.x).abs() <= 3.0,
-            "the bar {bar:?} is not over the click at {into:?}"
-        );
+            // Further into the highlight there is room to centre it, and the
+            // highlight's own end (its right edge) is the wrong place.
+            past_double_click(&mut h);
+            let into = screen_pos(&h, 0, 200.0, 95.0);
+            h.click(into);
+            h.frames(1, vec![]);
+            let bar = h.app.select.bar_rect.expect("the bar is drawn");
+            assert!(
+                bar.left() > 1.0,
+                "{size}: {bar:?} at the window's edge, not centred on {into:?}"
+            );
+            assert!(
+                (bar.center().x - into.x).abs() <= 3.0,
+                "{size}: the bar {bar:?} is not over the click at {into:?}"
+            );
+        }
     }
 
     /// The bar is drawn hanging from `at`: the gap above it and centred on
@@ -25446,7 +25458,17 @@ pub(crate) mod tests {
         h.press(egui::Key::ArrowDown, Modifiers::NONE);
         h.frames(3, vec![]);
         assert_ne!(icon_of(&h, 0), icon, "did not scroll");
-        assert_eq!(offsets(&h), before);
+        // Equal but for float rounding, which differs with how far down
+        // the pages start: under a taller title bar on macOS.
+        let after = offsets(&h);
+        assert_eq!(after.len(), before.len());
+        assert!(
+            after
+                .iter()
+                .zip(&before)
+                .all(|(a, b)| (*a - *b).length() < 0.01),
+            "{after:?} from {before:?}"
+        );
     }
 
     #[test]
