@@ -15,6 +15,9 @@ pub enum EngineError {
     TooLarge { width: u32, height: u32 },
     #[error("render failed: {0}")]
     Render(String),
+    /// The file's bytes went bad under the call: a guarded mapping broke.
+    #[error("the file can't be read right now")]
+    Unreadable,
 }
 
 /// A PDF backend. Opening is cheap to call from any thread; the returned

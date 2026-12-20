@@ -1,6 +1,6 @@
 //! Reading a document: its bytes mapped through a private clone of the
-//! file where the file system can make one, the bytes themselves where it
-//! cannot.
+//! file where the file system can make one, the file itself mapped and
+//! guarded where it cannot, and the bytes read where neither works.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use noido_engine::PdfBytes;
 use noido_state::DocKey;
 
-/// Files at least this large are mapped through a clone where the file
-/// system can make one. Below it the bytes are not worth a temporary inode.
+/// Files at least this large are mapped: through a clone where the file
+/// system can make one, guarded otherwise. Below it the bytes are read.
 pub const MAPPED_FROM: u64 = 8 * 1024 * 1024;
 
 /// The key a document's state is kept under. A ZIP or a PDF is sampled at
@@ -32,10 +32,11 @@ pub fn load_document(path: &Path) -> Result<PdfBytes, String> {
     load_with(path, MAPPED_FROM, scratch_dir)
 }
 
-/// Reads the file at `path`: mapped when it is at least `mapped_from` bytes
-/// and the file system can clone it, read otherwise. `scratch` is where a
-/// clone goes when the file's own directory will not take it; it is only
-/// asked for once that has failed.
+/// Reads the file at `path`: mapped when it is at least `mapped_from` bytes,
+/// through a clone where the file system can make one, guarded otherwise;
+/// read where neither works. `scratch` is where a clone goes when the
+/// file's own directory will not take it; it is only asked for once that
+/// has failed.
 fn load_with(
     path: &Path,
     mapped_from: u64,
@@ -57,7 +58,7 @@ fn load_with(
         return Err(format!("{shown}: file is empty"));
     }
     // A file whose bytes are worth keeping out of RAM: mapped through a
-    // clone of it where the file system can make one.
+    // clone of it where the file system can make one, as it is otherwise.
     if len >= mapped_from {
         let dir = path
             .parent()
@@ -69,6 +70,9 @@ fn load_with(
         if let Some(scratch) = scratch()
             && let Some(bytes) = PdfBytes::mapped_in(path, &scratch)
         {
+            return Ok(bytes);
+        }
+        if let Some(bytes) = PdfBytes::guarded(path) {
             return Ok(bytes);
         }
     }
@@ -234,21 +238,19 @@ mod tests {
         assert!(bytes.ends_with(b"TAIL"));
     }
 
-    #[cfg(unix)]
+    /// A directory that won't take a clone, and no scratch: the file is
+    /// mapped as it is, guarded, not read.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn a_clone_that_cannot_be_made_falls_back_to_the_bytes() {
+    fn an_uncloneable_file_is_guarded_not_read() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp_dir("readonly");
-        if !clones(&dir) {
-            eprintln!("skipping: this file system cannot clone");
-            return;
-        }
+        let dir = temp_dir("uncloneable");
         let path = file(&dir, "doc.pdf", 200_000);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let bytes = load_with(&path, 200_000, || None);
+        let bytes = load_with(&path, 0, || None);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let bytes = bytes.unwrap();
-        assert!(!bytes.is_mapped());
+        assert!(matches!(bytes, PdfBytes::Guarded(_)), "{bytes:?}");
         assert!(bytes.ends_with(b"TAIL"));
     }
 

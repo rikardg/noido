@@ -1,5 +1,6 @@
 //! The document's bytes: a private clone of the file, mapped, where the
-//! file system can make one; read into memory where it cannot.
+//! file system can make one; the file itself mapped and guarded, or read
+//! into memory, where it cannot.
 
 use std::ops::Deref;
 use std::path::Path;
@@ -12,8 +13,28 @@ pub enum PdfBytes {
     /// A private clone of the file, mapped: no RAM of its own, and nothing
     /// else can change the bytes underneath.
     Mapped(Arc<Mmap>),
+    /// The file itself, mapped and guarded: lazy like a clone, but other
+    /// programs can cut it short under the mapping (see [`Self::readable`]).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Guarded(Arc<crate::guard::Guarded>),
     /// The file's bytes, read.
     Memory(Arc<Vec<u8>>),
+    /// Bytes in memory that a test can make unreadable.
+    #[cfg(feature = "test-util")]
+    Breakable(Arc<Vec<u8>>, Breaker),
+}
+
+/// Makes [`PdfBytes::breakable`] bytes unreadable, as a broken guarded
+/// mapping is.
+#[cfg(feature = "test-util")]
+#[derive(Clone)]
+pub struct Breaker(Arc<std::sync::atomic::AtomicBool>);
+
+#[cfg(feature = "test-util")]
+impl Breaker {
+    pub fn break_now(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl PdfBytes {
@@ -25,9 +46,47 @@ impl PdfBytes {
         cloned(path, dir).map(|map| Self::Mapped(Arc::new(map)))
     }
 
+    /// The file at `path` mapped as it is, guarded: `None` where there is no
+    /// guard (Windows), and for anything else that goes wrong.
+    pub fn guarded(path: &Path) -> Option<Self> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let file = std::fs::File::open(path).ok()?;
+            let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+            crate::guard::map(&file, len).map(|map| Self::Guarded(Arc::new(map)))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
+    /// Bytes in memory, and what makes them unreadable.
+    #[cfg(feature = "test-util")]
+    pub fn breakable(bytes: Vec<u8>) -> (Self, Breaker) {
+        let breaker = Breaker(Arc::default());
+        (Self::Breakable(Arc::new(bytes), breaker.clone()), breaker)
+    }
+
     /// Whether these are a mapped clone rather than bytes read into memory.
     pub fn is_mapped(&self) -> bool {
         matches!(self, Self::Mapped(_))
+    }
+
+    /// False once some of the bytes could not be read and read as zeros:
+    /// whatever was made from them since may be wrong. Always true but for
+    /// a guarded mapping.
+    pub fn readable(&self) -> bool {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Guarded(map) => map.readable(),
+            #[cfg(feature = "test-util")]
+            Self::Breakable(_, Breaker(broken)) => {
+                !broken.load(std::sync::atomic::Ordering::SeqCst)
+            }
+            _ => true,
+        }
     }
 }
 
@@ -127,7 +186,14 @@ fn cloned(_path: &Path, _dir: &Path) -> Option<Mmap> {
 
 impl std::fmt::Debug for PdfBytes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let kind = if self.is_mapped() { "Mapped" } else { "Memory" };
+        let kind = match self {
+            Self::Mapped(_) => "Mapped",
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Guarded(_) => "Guarded",
+            Self::Memory(_) => "Memory",
+            #[cfg(feature = "test-util")]
+            Self::Breakable(..) => "Breakable",
+        };
         write!(f, "PdfBytes::{kind}({} bytes)", self.len())
     }
 }
@@ -138,8 +204,18 @@ impl Deref for PdfBytes {
     fn deref(&self) -> &[u8] {
         match self {
             Self::Mapped(map) => map,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Guarded(map) => map,
             Self::Memory(bytes) => bytes,
+            #[cfg(feature = "test-util")]
+            Self::Breakable(bytes, _) => bytes,
         }
+    }
+}
+
+impl AsRef<[u8]> for PdfBytes {
+    fn as_ref(&self) -> &[u8] {
+        self
     }
 }
 
@@ -247,6 +323,18 @@ mod tests {
             b"leftover"
         );
         assert!(!dir.path().join("free").exists(), "the clone kept its name");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_guarded_file_reads_like_the_file() {
+        let _lock = crate::guard::TABLE_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(dir.path(), "doc.pdf", 64 * 1024);
+        let bytes = PdfBytes::guarded(&path).expect("a guarded mapping");
+        assert!(bytes.ends_with(b"TAIL"));
+        assert!(bytes.readable());
+        assert!(!bytes.is_mapped());
     }
 
     #[test]

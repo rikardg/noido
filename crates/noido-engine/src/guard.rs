@@ -3,9 +3,6 @@
 //! the mapping broken, where it would otherwise kill the process with
 //! SIGBUS. Whoever reads the bytes checks [`Guarded::readable`] after.
 
-// Only the tests use it until `PdfBytes` holds one.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::ffi::{c_int, c_void};
 use std::ops::Deref;
 use std::os::fd::AsRawFd;
@@ -15,6 +12,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 /// How many guarded mappings can be live at once: open documents and
 /// reloads in flight.
 pub(crate) const SLOTS: usize = 64;
+
+/// Held by the crate's tests that keep a guarded mapping in this process:
+/// the ones that fill the table count on having it to themselves.
+#[cfg(test)]
+pub(crate) static TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// One guarded range. `start` is 0 while the slot is free and `CLAIMED`
 /// while it is being mapped; the range is live while `len` is not 0.
@@ -44,8 +46,9 @@ static INSTALLED: OnceLock<bool> = OnceLock::new();
 static PREVIOUS: OnceLock<libc::sigaction> = OnceLock::new();
 static PAGE: AtomicUsize = AtomicUsize::new(0);
 
-/// A file mapped read-only and shared, guarded.
-pub(crate) struct Guarded {
+/// A file mapped read-only and shared, guarded. Public only to be held by
+/// `PdfBytes::Guarded`; the module is private, so nothing outside can name it.
+pub struct Guarded {
     ptr: usize,
     len: usize,
     slot: usize,
@@ -258,10 +261,6 @@ mod tests {
     use std::io::Write;
     use std::os::unix::process::ExitStatusExt;
     use std::process::{Command, Output, Stdio};
-    use std::sync::Mutex;
-
-    /// The tests that fill the table run one at a time.
-    static TABLE_LOCK: Mutex<()> = Mutex::new(());
 
     /// In the child, runs `work` and gives `None`; in the parent, runs the
     /// test `name` again in a child process and gives its output. A fault
