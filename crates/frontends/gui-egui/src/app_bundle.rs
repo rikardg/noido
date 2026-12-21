@@ -35,8 +35,12 @@ const NOTICES: &str = include_str!(concat!(
 ///
 /// `version` is the full one, commit included (`0.1.0+69fa5bc6`). macOS
 /// gets only the numbers before the `+`; the full version goes in a key of
-/// noido's own, which is what tells two builds apart.
-pub fn info_plist(version: &str) -> String {
+/// noido's own.
+///
+/// `binary` is the [`fingerprint`] of the binary the bundle was built from,
+/// before it was signed: two builds of one commit have the same version, and
+/// signing changes the copy, so nothing else tells them apart.
+pub fn info_plist(version: &str, binary: &str) -> String {
     let numbers = version.split('+').next().unwrap_or(version);
     let claims: String = [
         ("PDF document", types::PDF),
@@ -68,6 +72,7 @@ pub fn info_plist(version: &str) -> String {
 <key>CFBundleIconFile</key><string>noido</string>
 <key>CFBundleShortVersionString</key><string>{numbers}</string>
 <key>NoidoVersion</key><string>{version}</string>
+<key>NoidoBinary</key><string>{binary}</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>11.0</string>
 <key>CFBundleDocumentTypes</key>
@@ -115,6 +120,9 @@ pub fn info_plist(version: &str) -> String {
 pub struct Identity {
     pub identifier: String,
     pub version: String,
+    /// The [`fingerprint`] of the binary it was built from; an older bundle
+    /// has none.
+    pub binary: Option<String>,
 }
 
 /// The identifier and version in a plist's top-level dict; `None` when it
@@ -144,7 +152,17 @@ pub fn identity(plist_xml: &str) -> Option<Identity> {
     Some(Identity {
         identifier: value("CFBundleIdentifier")?,
         version: value("NoidoVersion").or_else(|| value("CFBundleShortVersionString"))?,
+        binary: value("NoidoBinary"),
     })
+}
+
+/// The blake3 hash of the file at `path`, in hex.
+fn fingerprint(path: &Path) -> Result<String, String> {
+    let mut hasher = blake3::Hasher::new();
+    std::fs::File::open(path)
+        .and_then(|file| hasher.update_reader(file).map(|_| ()))
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 /// The identity of the bundle at `app`, `None` when its plist is unreadable.
@@ -174,8 +192,13 @@ pub fn write_bundle(exe: &Path, app: &Path, version: &str) -> Result<(), String>
     }
     let macos = app.join("Contents/MacOS");
     std::fs::create_dir_all(&macos).map_err(|e| fail("cannot create", &macos, e))?;
+    let target = macos.join("noido");
+    std::fs::copy(exe, &target)
+        .map_err(|e| format!("cannot copy {} to {}: {e}", exe.display(), target.display()))?;
+    // The copy's own bytes, before anything changes them.
     let plist = app.join("Contents/Info.plist");
-    std::fs::write(&plist, info_plist(version)).map_err(|e| fail("cannot write", &plist, e))?;
+    std::fs::write(&plist, info_plist(version, &fingerprint(&target)?))
+        .map_err(|e| fail("cannot write", &plist, e))?;
     let resources = app.join("Contents/Resources");
     std::fs::create_dir_all(&resources).map_err(|e| fail("cannot create", &resources, e))?;
     let icon = resources.join(ICON_FILE);
@@ -184,9 +207,6 @@ pub fn write_bundle(exe: &Path, app: &Path, version: &str) -> Result<(), String>
         let path = resources.join(name);
         std::fs::write(&path, text).map_err(|e| fail("cannot write", &path, e))?;
     }
-    let target = macos.join("noido");
-    std::fs::copy(exe, &target)
-        .map_err(|e| format!("cannot copy {} to {}: {e}", exe.display(), target.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -291,8 +311,8 @@ pub enum Step {
     Remove {
         app: PathBuf,
         version: Option<String>,
-        /// Same version, replaced only because its icon is not this build's.
-        stale_icon: bool,
+        /// Same version, but not this binary.
+        other_build: bool,
     },
     Write {
         app: PathBuf,
@@ -314,7 +334,7 @@ pub enum Plan {
 
 enum Found {
     Missing,
-    Ours(String),
+    Ours(Identity),
     Foreign,
 }
 
@@ -323,40 +343,47 @@ fn found(app: &Path) -> Found {
         return Found::Missing;
     }
     match read_identity(app) {
-        Some(id) if id.identifier == IDENTIFIER => Found::Ours(id.version),
+        Some(id) if id.identifier == IDENTIFIER => Found::Ours(id),
         _ => Found::Foreign,
     }
 }
 
-pub fn plan_install(places: &Places) -> Plan {
+pub fn plan_install(places: &Places) -> Result<Plan, String> {
     if places.system_apps.join(APP_NAME).exists() {
-        return Plan::Nothing(format!(
+        return Ok(Plan::Nothing(format!(
             "{APP_NAME} is already in {}; remove it first, or use that one",
             places.system_apps.display()
-        ));
+        )));
     }
     let app = places.user_apps.join(APP_NAME);
     if runs_from(&places.exe, &app) {
-        return Plan::Nothing(format!(
+        return Ok(Plan::Nothing(format!(
             "noido is running from {}; run --install from another noido binary",
             app.display()
-        ));
+        )));
     }
     let mut steps = Vec::new();
     match found(&app) {
         Found::Missing => {}
-        Found::Ours(v) => {
-            let stale_icon = v == places.version;
-            if stale_icon && has_our_icon(&app) {
-                return Plan::Nothing(format!("Already installed: {}, version {v}", app.display()));
+        Found::Ours(installed) => {
+            // The binary is hashed only when the version doesn't tell. Its
+            // hash covers everything the bundle gets: the icon, the plist
+            // and the notices are compiled in.
+            let same_version = installed.version == places.version;
+            if same_version && installed.binary == Some(fingerprint(&places.exe)?) {
+                return Ok(Plan::Nothing(format!(
+                    "Already installed: {}, version {}",
+                    app.display(),
+                    installed.version
+                )));
             }
             steps.push(Step::Remove {
                 app: app.clone(),
-                version: Some(v),
-                stale_icon,
+                version: Some(installed.version),
+                other_build: same_version,
             });
         }
-        Found::Foreign => return foreign(&app),
+        Found::Foreign => return Ok(foreign(&app)),
     }
     steps.push(Step::Write {
         app: app.clone(),
@@ -365,7 +392,7 @@ pub fn plan_install(places: &Places) -> Plan {
     });
     steps.push(Step::Sign(app.clone()));
     steps.push(Step::Register(app));
-    Plan::Steps(steps)
+    Ok(Plan::Steps(steps))
 }
 
 pub fn plan_uninstall(places: &Places) -> Plan {
@@ -373,21 +400,15 @@ pub fn plan_uninstall(places: &Places) -> Plan {
     match found(&app) {
         Found::Missing => Plan::Nothing(format!("Not installed: no {}", app.display())),
         Found::Foreign => foreign(&app),
-        Found::Ours(v) => Plan::Steps(vec![
+        Found::Ours(installed) => Plan::Steps(vec![
             Step::Unregister(app.clone()),
             Step::Remove {
                 app,
-                version: Some(v),
-                stale_icon: false,
+                version: Some(installed.version),
+                other_build: false,
             },
         ]),
     }
-}
-
-/// Whether the bundle at `app` holds this build's icon: a bundle from
-/// before the icon, or from a build with another one, does not.
-fn has_our_icon(app: &Path) -> bool {
-    std::fs::read(app.join("Contents/Resources").join(ICON_FILE)).is_ok_and(|icon| icon == ICON)
 }
 
 fn foreign(app: &Path) -> Plan {
@@ -401,10 +422,10 @@ pub fn describe(step: &Step) -> String {
         Step::Remove {
             app,
             version: Some(v),
-            stale_icon,
+            other_build,
         } => {
-            let why = if *stale_icon {
-                "; its icon is out of date"
+            let why = if *other_build {
+                "; a different build"
             } else {
                 ""
             };
@@ -494,7 +515,7 @@ pub fn install(yes: bool) -> Result<(), String> {
         "This builds noido.app in ~/Applications from {}, so Finder offers noido for PDFs, comics, EPUB and markdown. Your default apps stay as they are.",
         places.exe.display()
     );
-    if proceed(plan_install(&places), yes)? {
+    if proceed(plan_install(&places)?, yes)? {
         println!();
         println!(
             "To open one of these with noido by default: select a file of that kind in Finder, Get Info, Open With: noido, Change All\u{2026}"
@@ -528,7 +549,8 @@ mod tests {
             identity(xml),
             Some(Identity {
                 identifier: "a.b".into(),
-                version: "1.2".into()
+                version: "1.2".into(),
+                binary: None,
             })
         );
     }
@@ -538,6 +560,7 @@ mod tests {
         let id = |identifier: &str, version: &str| Identity {
             identifier: identifier.into(),
             version: version.into(),
+            binary: None,
         };
         assert_eq!(stale_hint(None, "0.2.0"), None);
         let current = id(IDENTIFIER, env!("NOIDO_VERSION"));
@@ -574,7 +597,7 @@ mod tests {
 
     #[test]
     fn plist_is_xml_and_declares_pdfs_and_the_scheme() {
-        let xml = info_plist("1.2.3");
+        let xml = info_plist("1.2.3", "f00d");
         roxmltree::Document::parse(&xml).unwrap();
         for wanted in [
             "<key>CFBundleExecutable</key><string>noido</string>",
@@ -622,7 +645,7 @@ mod tests {
 
     #[test]
     fn the_plist_claims_what_noido_opens_but_not_plain_text() {
-        let xml = info_plist("1.2.3");
+        let xml = info_plist("1.2.3", "f00d");
         let doc = roxmltree::Document::parse(&xml).unwrap();
         let mut claimed = Vec::new();
         for claim in dicts(&doc, "CFBundleDocumentTypes") {
@@ -638,7 +661,7 @@ mod tests {
 
     #[test]
     fn the_plist_imports_markdown_which_the_system_does_not_declare() {
-        let xml = info_plist("1.2.3");
+        let xml = info_plist("1.2.3", "f00d");
         let doc = roxmltree::Document::parse(&xml).unwrap();
         let imported = dicts(&doc, "UTImportedTypeDeclarations");
         assert_eq!(imported.len(), 1);
@@ -674,10 +697,11 @@ mod tests {
     #[test]
     fn identity_reads_back_what_the_plist_says() {
         assert_eq!(
-            identity(&info_plist("1.2.3")),
+            identity(&info_plist("1.2.3", "f00d")),
             Some(Identity {
                 identifier: IDENTIFIER.into(),
-                version: "1.2.3".into()
+                version: "1.2.3".into(),
+                binary: Some("f00d".into()),
             })
         );
         assert_eq!(identity("not xml"), None);
@@ -700,7 +724,7 @@ mod tests {
 
     #[test]
     fn the_plist_carries_the_full_version_and_macos_the_numbers() {
-        let xml = info_plist("1.2.3+abcdef12");
+        let xml = info_plist("1.2.3+abcdef12", "f00d");
         assert!(xml.contains("<key>CFBundleShortVersionString</key><string>1.2.3</string>"));
         assert!(xml.contains("<key>NoidoVersion</key><string>1.2.3+abcdef12</string>"));
         assert!(!xml.contains("CFBundleVersion<"));
@@ -709,7 +733,10 @@ mod tests {
 
     #[test]
     fn the_plist_names_the_icon() {
-        assert!(info_plist("1.2.3").contains("<key>CFBundleIconFile</key><string>noido</string>"));
+        assert!(
+            info_plist("1.2.3", "f00d")
+                .contains("<key>CFBundleIconFile</key><string>noido</string>")
+        );
     }
 
     /// The entries of an `.icns`: (type, data), checking the lengths.
@@ -779,38 +806,86 @@ mod tests {
         assert_eq!(at(512, 1020).alpha(), 0);
     }
 
-    #[test]
-    fn install_same_version_without_the_icon_replaces() {
-        let dir = tempfile::tempdir().unwrap();
-        let places = places(dir.path());
-        install_at(&places, "2.0.0");
-        std::fs::remove_file(app_of(&places).join("Contents/Resources/noido.icns")).unwrap();
+    /// The steps replacing an app of the same version.
+    fn other_build_steps(places: &Places) -> Vec<Step> {
         let mut steps = vec![Step::Remove {
-            app: app_of(&places),
-            version: Some("2.0.0".into()),
-            stale_icon: true,
+            app: app_of(places),
+            version: Some(places.version.clone()),
+            other_build: true,
         }];
-        steps.extend(fresh_steps(&places));
-        assert_eq!(plan_install(&places), Plan::Steps(steps));
+        steps.extend(fresh_steps(places));
+        steps
     }
 
     #[test]
-    fn install_same_version_with_another_icon_replaces() {
+    fn install_same_version_with_another_binary_replaces() {
         let dir = tempfile::tempdir().unwrap();
         let places = places(dir.path());
         install_at(&places, "2.0.0");
-        std::fs::write(
-            app_of(&places).join("Contents/Resources/noido.icns"),
-            b"old",
-        )
-        .unwrap();
-        let mut steps = vec![Step::Remove {
-            app: app_of(&places),
-            version: Some("2.0.0".into()),
-            stale_icon: true,
-        }];
-        steps.extend(fresh_steps(&places));
-        assert_eq!(plan_install(&places), Plan::Steps(steps));
+        std::fs::write(&places.exe, b"rebuilt").unwrap();
+        assert_eq!(
+            plan_install(&places).unwrap(),
+            Plan::Steps(other_build_steps(&places))
+        );
+    }
+
+    #[test]
+    fn install_same_version_without_a_fingerprint_replaces() {
+        // As an app from before the fingerprint.
+        let dir = tempfile::tempdir().unwrap();
+        let places = places(dir.path());
+        install_at(&places, "2.0.0");
+        let plist = app_of(&places).join("Contents/Info.plist");
+        let without: String = std::fs::read_to_string(&plist)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.contains("NoidoBinary"))
+            .collect();
+        std::fs::write(&plist, without).unwrap();
+        assert_eq!(
+            plan_install(&places).unwrap(),
+            Plan::Steps(other_build_steps(&places))
+        );
+    }
+
+    #[test]
+    fn install_from_a_binary_that_cannot_be_read_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let places = places(dir.path());
+        install_at(&places, "2.0.0");
+        std::fs::remove_file(&places.exe).unwrap();
+        let e = plan_install(&places).unwrap_err();
+        assert!(e.contains(places.exe.to_str().unwrap()), "{e}");
+    }
+
+    /// Signing rewrites the copy; the fingerprint is the source binary's.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn install_again_after_signing_is_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut places = places(dir.path());
+        places.exe = "/usr/bin/true".into();
+        let app = app_of(&places);
+        write_bundle(&places.exe, &app, "2.0.0").unwrap();
+        sign(&app).unwrap();
+        assert_ne!(
+            std::fs::read(app.join("Contents/MacOS/noido")).unwrap(),
+            std::fs::read(&places.exe).unwrap()
+        );
+        assert!(matches!(plan_install(&places).unwrap(), Plan::Nothing(_)));
+    }
+
+    #[test]
+    fn a_bundle_says_which_binary_it_was_built_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let places = places(dir.path());
+        install_at(&places, "2.0.0");
+        let plist = std::fs::read_to_string(app_of(&places).join("Contents/Info.plist")).unwrap();
+        let hash = blake3::hash(b"bin").to_hex();
+        assert!(
+            plist.contains(&format!("<key>NoidoBinary</key><string>{hash}</string>")),
+            "{plist}"
+        );
     }
 
     #[test]
@@ -822,10 +897,10 @@ mod tests {
         let mut steps = vec![Step::Remove {
             app: app_of(&places),
             version: Some("2.0.0+aaaaaaaa".into()),
-            stale_icon: false,
+            other_build: false,
         }];
         steps.extend(fresh_steps(&places));
-        assert_eq!(plan_install(&places), Plan::Steps(steps));
+        assert_eq!(plan_install(&places).unwrap(), Plan::Steps(steps));
     }
 
     #[test]
@@ -941,7 +1016,10 @@ mod tests {
     fn install_fresh() {
         let dir = tempfile::tempdir().unwrap();
         let places = places(dir.path());
-        assert_eq!(plan_install(&places), Plan::Steps(fresh_steps(&places)));
+        assert_eq!(
+            plan_install(&places).unwrap(),
+            Plan::Steps(fresh_steps(&places))
+        );
     }
 
     #[test]
@@ -950,7 +1028,7 @@ mod tests {
         let places = places(dir.path());
         install_at(&places, "2.0.0");
         assert_eq!(
-            plan_install(&places),
+            plan_install(&places).unwrap(),
             Plan::Nothing(format!(
                 "Already installed: {}, version 2.0.0",
                 app_of(&places).display()
@@ -966,10 +1044,10 @@ mod tests {
         let mut steps = vec![Step::Remove {
             app: app_of(&places),
             version: Some("1.0.0".into()),
-            stale_icon: false,
+            other_build: false,
         }];
         steps.extend(fresh_steps(&places));
-        assert_eq!(plan_install(&places), Plan::Steps(steps));
+        assert_eq!(plan_install(&places).unwrap(), Plan::Steps(steps));
     }
 
     #[test]
@@ -978,7 +1056,7 @@ mod tests {
         let places = places(dir.path());
         std::fs::create_dir_all(places.system_apps.join(APP_NAME)).unwrap();
         assert_eq!(
-            plan_install(&places),
+            plan_install(&places).unwrap(),
             Plan::Nothing(format!(
                 "noido.app is already in {}; remove it first, or use that one",
                 places.system_apps.display()
@@ -994,7 +1072,7 @@ mod tests {
         let app = app_of(&places).canonicalize().unwrap();
         places.exe = app.join("Contents/MacOS/noido");
         assert_eq!(
-            plan_install(&places),
+            plan_install(&places).unwrap(),
             Plan::Nothing(format!(
                 "noido is running from {}; run --install from another noido binary",
                 app_of(&places).display()
@@ -1007,7 +1085,7 @@ mod tests {
         std::fs::create_dir_all(&contents).unwrap();
         std::fs::write(
             contents.join("Info.plist"),
-            info_plist("1.0.0").replace(IDENTIFIER, "com.example.other"),
+            info_plist("1.0.0", "f00d").replace(IDENTIFIER, "com.example.other"),
         )
         .unwrap();
     }
@@ -1018,7 +1096,7 @@ mod tests {
         let places = places(dir.path());
         someone_elses_app(&places);
         assert_eq!(
-            plan_install(&places),
+            plan_install(&places).unwrap(),
             Plan::Nothing(format!(
                 "{} is not noido's; leaving it",
                 app_of(&places).display()
@@ -1039,7 +1117,7 @@ mod tests {
                 Step::Remove {
                     app,
                     version: Some("1.0.0".into()),
-                    stale_icon: false,
+                    other_build: false,
                 }
             ])
         );
@@ -1076,7 +1154,7 @@ mod tests {
             describe(&Step::Remove {
                 app: app.clone(),
                 version: Some("1.0.0".into()),
-                stale_icon: false,
+                other_build: false,
             }),
             "Remove /U/noido.app (noido 1.0.0)"
         );
@@ -1084,9 +1162,9 @@ mod tests {
             describe(&Step::Remove {
                 app: app.clone(),
                 version: Some("1.0.0".into()),
-                stale_icon: true,
+                other_build: true,
             }),
-            "Remove /U/noido.app (noido 1.0.0; its icon is out of date)"
+            "Remove /U/noido.app (noido 1.0.0; a different build)"
         );
         assert_eq!(
             describe(&Step::Write {
@@ -1139,7 +1217,7 @@ mod tests {
         let remove = [Step::Remove {
             app: app.clone(),
             version: None,
-            stale_icon: false,
+            other_build: false,
         }];
         carry_out(&remove, "noido-no-such-tool").unwrap();
         assert!(!app.exists());
