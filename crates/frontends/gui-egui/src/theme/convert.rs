@@ -7,6 +7,32 @@ pub(crate) fn color(value: Rgba) -> Color32 {
     Color32::from_rgba_unmultiplied(value.r, value.g, value.b, value.a)
 }
 
+/// The contrast the selection's text keeps with its background: WCAG's
+/// least for large text and for marks.
+const READABLE: f32 = 3.0;
+
+/// The selection's `text` for its `background`: the theme's own while it
+/// can be read, else black where that reads better. macOS gives white on
+/// every accent, its yellow too.
+pub(crate) fn selection_text(text: Rgba, background: Rgba) -> Color32 {
+    let (text, background) = (color(text), color(background));
+    let own = contrast(text, background);
+    if own < READABLE && contrast(Color32::BLACK, background) > own {
+        Color32::BLACK
+    } else {
+        text
+    }
+}
+
+/// The WCAG contrast ratio of two opaque colours.
+pub(crate) fn contrast(a: Color32, b: Color32) -> f32 {
+    let luminance = |colour: Color32| {
+        0.2126 * linear(colour.r()) + 0.7152 * linear(colour.g()) + 0.0722 * linear(colour.b())
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
 /// The OKLab lightness of `colour`: 0.0 for black, 1.0 for white.
 pub(crate) fn lightness(colour: Color32) -> f32 {
     oklab(colour).0

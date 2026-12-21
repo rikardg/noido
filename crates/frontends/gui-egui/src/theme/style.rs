@@ -30,7 +30,10 @@ pub(super) fn global(
     style.visuals.text_cursor.stroke.color = convert::color(theme.input.caret_color);
     style.visuals.selection = egui::style::Selection {
         bg_fill: convert::color(defaults.selection_background),
-        stroke: convert::stroke(1.0, defaults.selection_text_color),
+        stroke: Stroke::new(
+            1.0,
+            convert::selection_text(defaults.selection_text_color, defaults.selection_background),
+        ),
     };
     style.visuals.hyperlink_color = convert::color(defaults.link_color);
     style.visuals.warn_fg_color = convert::color(defaults.warning_color);
@@ -377,7 +380,10 @@ fn sidebar(theme: &ResolvedTheme, style: &mut egui::Style) {
     style.visuals.panel_fill = convert::color(sidebar.background_color);
     style.visuals.selection = egui::style::Selection {
         bg_fill: convert::color(sidebar.selection_background),
-        stroke: convert::stroke(1.0, sidebar.selection_text_color),
+        stroke: Stroke::new(
+            1.0,
+            convert::selection_text(sidebar.selection_text_color, sidebar.selection_background),
+        ),
     };
     style.visuals.widgets.hovered.weak_bg_fill = convert::color(sidebar.hover_background);
     style.visuals.widgets.hovered.bg_fill = style.visuals.widgets.hovered.weak_bg_fill;

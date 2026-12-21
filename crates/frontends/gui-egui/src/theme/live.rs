@@ -104,6 +104,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_changed_accent_reaches_the_selection_in_both_modes() {
+        let ctx = egui::Context::default();
+        let preset = || Theme::preset("macos-tahoe").unwrap();
+        preset().install(&ctx);
+        let (mut live, tx) = Live::with_loader(move || {
+            Ok(preset().with_accent(
+                native_theme::Rgba::rgb(0xe1, 0xac, 0x15),
+                native_theme::Rgba::rgb(0xd1, 0x9e, 0x00),
+            ))
+        });
+        tx.send(()).unwrap();
+        assert!(live.poll(&ctx));
+        for (mode, fill) in [
+            (
+                egui::Theme::Light,
+                egui::Color32::from_rgb(0xe1, 0xac, 0x15),
+            ),
+            (egui::Theme::Dark, egui::Color32::from_rgb(0xd1, 0x9e, 0x00)),
+        ] {
+            let selection = ctx.style_of(mode).visuals.selection;
+            assert_eq!(selection.bg_fill, fill, "{mode:?}");
+            assert_eq!(selection.stroke.color, egui::Color32::BLACK, "{mode:?}");
+        }
+    }
+
     /// The watcher's callback runs off the main thread, where macOS can't
     /// tell the scroller style; the UI thread reads the theme, once for a
     /// burst of changes.
