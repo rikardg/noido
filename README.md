@@ -1,19 +1,20 @@
 # noido
 
-Early stage document reader with upcoming annotation functionality. Built on
+Early stage document reader with highlights and notes. Built on
 [hayro](https://github.com/LaurenzV/hayro) and [egui](https://github.com/emilk/egui).
 
 Features:
 
 - Fast viewer.
+- Highlights and notes.
 - Files are never modified. All edits are saved separately.
 
 Supported formats:
 
 - PDF
 - CBZ comic archives
+- EPUB (without DRM)
 - Markdown and text files
-- EPUB
 
 ## Developing
 
