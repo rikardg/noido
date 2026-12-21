@@ -1707,14 +1707,24 @@ fn arrow_rect(thumb: Rect) -> Rect {
     )
 }
 
+/// The fill and ink of a chip drawn over a page: the selection's colours
+/// when it is `on`, as the current page's number has them, else the panel's
+/// with a muted ink, solid under the pointer.
+fn chip_colours(visuals: &egui::Visuals, on: bool, hovered: bool) -> (Color32, Color32) {
+    if on {
+        return (visuals.selection.bg_fill, visuals.selection.stroke.color);
+    }
+    let strength = if hovered { 1.0 } else { 0.85 };
+    (
+        visuals.panel_fill.gamma_multiply(strength),
+        visuals.weak_text_color(),
+    )
+}
+
 /// Draws `rect`'s arrow chip and glyph; returns the ink it used.
 fn paint_arrow(ui: &egui::Ui, rect: Rect, open: bool, hovered: bool, band: bool) -> Color32 {
     let visuals = ui.visuals();
-    let ink = if open {
-        visuals.selection.stroke.color
-    } else {
-        visuals.weak_text_color()
-    };
+    let (fill, ink) = chip_colours(visuals, open, hovered);
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     // A grey band over the whole strip while the pointer is on the card,
     // light enough to read the page through it: it shows the strip as the
@@ -1733,8 +1743,6 @@ fn paint_arrow(ui: &egui::Ui, rect: Rect, open: bool, hovered: bool, band: bool)
     }
     // The pin's chip on top of it, outlined so it reads on a white page as
     // on a scan.
-    let chip = if hovered { 1.0 } else { 0.85 };
-    let fill = visuals.panel_fill.gamma_multiply(chip);
     let behind = Rect::from_center_size(rect.center(), egui::Vec2::splat(ARROW_STRIP));
     painter.rect(
         behind,
@@ -1765,16 +1773,11 @@ fn pin_rect(thumb: Rect) -> Rect {
 /// Draws `rect`'s pin chip and glyph; returns the ink it used.
 fn paint_pin(ui: &egui::Ui, rect: Rect, pinned: bool, hovered: bool) -> Color32 {
     let visuals = ui.visuals();
-    let ink = if pinned {
-        visuals.selection.stroke.color
-    } else {
-        visuals.weak_text_color()
-    };
+    let (fill, ink) = chip_colours(visuals, pinned, hovered);
     let clip = rect.expand(PIN_ROUNDING).intersect(ui.clip_rect());
     let painter = ui.painter().with_clip_rect(clip);
     // A chip under it, so the pin reads on a white page or a dark scan.
-    let chip = if hovered { 1.0 } else { 0.85 };
-    painter.rect_filled(rect, PIN_ROUNDING, visuals.panel_fill.gamma_multiply(chip));
+    painter.rect_filled(rect, PIN_ROUNDING, fill);
     let centre = rect.center();
     // The pin: a head, a needle and its shoulder.
     painter.circle_filled(
