@@ -488,21 +488,24 @@ impl Store {
     /// Deletes all but the `keep` most recently written documents' files,
     /// along with the temp files a failed or interrupted save left behind
     /// and the window and frame files an older noido wrote, once they are
-    /// an hour old. An older entry stays while it holds highlights or pins:
-    /// the annotations cannot be recovered from the document, so age never
-    /// drops them.
+    /// an hour old. An older entry stays while it holds highlights, notes or
+    /// pins, or can't be read in full and so may hold some: the annotations
+    /// cannot be recovered from the document, so age never drops them. Nor
+    /// are the copies of damaged files removed.
     pub fn prune(&self, keep: usize) {
         self.flush();
         let mut entries = self.files_with(STATE_SUFFIX);
         entries.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
         for (hex, _) in entries.iter().skip(keep) {
             let state = self.docs.join(format!("{hex}{STATE_SUFFIX}"));
-            // An entry that can't be read is pruned as before: nothing says
-            // it holds annotations.
-            let annotated = read_entry(&state).is_some_and(|entry| {
-                !entry.highlights.is_empty() || !entry.notes.is_empty() || !entry.pins.is_empty()
+            // An entry that can't be read in full may hold annotations.
+            let bare = read_entry(&state).is_some_and(|entry| {
+                !entry.loses_annotations()
+                    && entry.highlights.is_empty()
+                    && entry.notes.is_empty()
+                    && entry.pins.is_empty()
             });
-            if !annotated {
+            if bare {
                 let _ = fs::remove_file(&state);
             }
         }

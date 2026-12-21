@@ -529,21 +529,27 @@ fn prune_keeps_a_temp_a_save_is_using() {
 }
 
 #[test]
-fn prune_drops_an_entry_it_cannot_read() {
+fn prune_keeps_what_it_cannot_read_in_full() {
     let dir = TempDir::new().unwrap();
     let store = Store::at(dir.path());
     let newer = DocKey::new(b"newer", Path::new("/papers/newer.pdf"));
+    let lost = DocKey::new(b"lost", Path::new("/papers/lost.pdf"));
     store.save(&slot(&store, &newer), &state(1)).unwrap();
+    store.save(&slot(&store, &lost), &state(1)).unwrap();
     store.flush();
+    // One that isn't TOML, and one whose only highlight can't be read, so
+    // that it looks like an entry without any.
     let broken = docs(&dir).join(format!("{}.toml", "a".repeat(64)));
     fs::write(&broken, "not toml {{").unwrap();
-    set_age(&broken, 100);
+    append(&dir, &lost, "[[highlights]]\nstart_part = 1\n");
+    let copy = docs(&dir).join(format!("{}.toml.damaged", "b".repeat(64)));
+    fs::write(&copy, "not toml {{").unwrap();
+    let before = names(&docs(&dir));
+    for file in [&broken, &file_of(&dir, &lost), &copy] {
+        set_age(file, 2 * 60 * 60);
+    }
     store.prune(1);
-    assert!(!broken.exists(), "kept an entry it could not read");
-    assert!(
-        loaded(&store, &newer).is_some(),
-        "dropped the readable entry"
-    );
+    assert_eq!(names(&docs(&dir)), before);
 }
 
 #[test]
