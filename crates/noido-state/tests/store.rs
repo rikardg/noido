@@ -2357,3 +2357,164 @@ fn a_file_that_cannot_be_copied_is_left_alone() {
     assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), original);
     assert_eq!(store.load(key).1, Some(state(5)));
 }
+
+/// Rows that can't be read, one for each list of annotations: `text`,
+/// an entry [`damaged`] wrote, with one put first in each.
+fn with_bad_rows(text: String) -> Vec<u8> {
+    let highlight = "[[highlights]]\nstart_part = 0\nstart_char = 1\nend_part = 0\n\
+         end_char = 4\ncolour = \"bad row\"\n\n";
+    let note = "[[notes]]\nkind = \"spot\"\npart = \"bad row\"\nnote = \"lost\"\n\n";
+    let edited = text
+        .replacen("[[highlights]]", &format!("{highlight}[[highlights]]"), 1)
+        .replacen("[[notes]]", &format!("{note}[[notes]]"), 1)
+        .replacen("pins = [", "pins = [\"bad row\", ", 1);
+    assert_eq!(edited.matches("bad row").count(), 3, "{edited}");
+    edited.into_bytes()
+}
+
+#[test]
+fn a_damaged_annotation_drops_only_itself_and_is_copied() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let (store, original) = damaged(&dir, &key, with_bad_rows);
+    let expected = DocState {
+        annotations: vec![
+            highlight((1, 3), (1, 9), HighlightColour::Yellow),
+            spot(2, 4, "kept"),
+        ],
+        pins: Pins::from_sorted([2, 7]),
+        ..state(3)
+    };
+    let (slot, loaded) = store.load(key.clone());
+    assert_eq!(loaded, Some(expected.clone()));
+    store.last_frame();
+    assert!(copies(&dir).is_empty(), "copied by a read");
+
+    store.save(&slot, &expected).unwrap();
+    store.flush();
+    store.save(&slot, &expected).unwrap();
+    store.flush();
+    assert_eq!(copies(&dir).len(), 1);
+    assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), original);
+    let text = fs::read_to_string(file_of(&dir, &key)).unwrap();
+    assert!(!text.contains("bad row"), "{text}");
+    assert_eq!(store.load(key).1, Some(expected));
+}
+
+#[test]
+fn each_list_of_annotations_alone_is_enough_for_a_copy() {
+    for bad in [
+        "[[highlights]]\nstart_part = 1\n",
+        "[[notes]]\nnote = \"of no kind\"\n",
+        "[[pins]]\npart = 1\n",
+    ] {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+        store.save(&slot(&store, &key), &state(3)).unwrap();
+        store.flush();
+        append(&dir, &key, bad);
+        let original = fs::read(file_of(&dir, &key)).unwrap();
+        // The list's only row is bad: it is left without any.
+        let (slot, loaded) = store.load(key.clone());
+        assert_eq!(loaded, Some(state(3)), "{bad}");
+        store.save(&slot, &state(4)).unwrap();
+        store.flush();
+        store.save(&slot, &state(5)).unwrap();
+        store.flush();
+        assert_eq!(copies(&dir).len(), 1, "{bad}");
+        assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), original, "{bad}");
+        // Nor is the list written back, empty or damaged.
+        let text = fs::read_to_string(file_of(&dir, &key)).unwrap();
+        for list in ["highlights", "notes", "pins"] {
+            assert!(!text.contains(list), "{text}");
+        }
+    }
+}
+
+#[test]
+fn page_rows_that_all_fail_are_not_written_back() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let (store, _) = damaged(&dir, &key, |text| {
+        format!("{text}\n[[pages]]\npage = \"two\"\nrotation = 90\n").into_bytes()
+    });
+    let (slot, loaded) = store.load(key.clone());
+    store.save(&slot, &loaded.unwrap()).unwrap();
+    store.flush();
+    let text = fs::read_to_string(file_of(&dir, &key)).unwrap();
+    assert!(!text.contains("[[pages]]"), "{text}");
+}
+
+#[test]
+fn unknown_fields_stay_on_their_rows_when_a_damaged_one_is_dropped() {
+    let value = resaved(
+        vec![
+            highlight((1, 3), (1, 9), HighlightColour::Yellow),
+            highlight((2, 3), (2, 9), HighlightColour::Green),
+            spot(1, 2, "one"),
+            spot(1, 5, "two"),
+        ],
+        |value| {
+            for list in ["highlights", "notes"] {
+                let rows = value[list].as_array_mut().unwrap();
+                mark(&mut rows[0], "a");
+                mark(&mut rows[1], "b");
+                let mut bad = rows[0].clone();
+                mark(&mut bad, "bad");
+                bad.as_table_mut()
+                    .unwrap()
+                    .insert("orphaned".into(), toml::Value::Integer(5));
+                rows.insert(0, bad);
+            }
+        },
+    );
+    for list in ["highlights", "notes"] {
+        let marks: Vec<_> = value[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row.get("future_row").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(marks, [Some("a"), Some("b")], "{list}");
+    }
+}
+
+#[test]
+fn a_damaged_entry_found_by_path_moves_with_one_copy() {
+    let dir = TempDir::new().unwrap();
+    let before = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let (store, original) = damaged(&dir, &before, with_bad_rows);
+    let after = DocKey::new(b"pdf a, edited", Path::new("/papers/a.pdf"));
+    let (slot, loaded) = store.load(after.clone());
+    let loaded = loaded.unwrap();
+    assert!(slot.edited());
+    assert_eq!(loaded.annotations.len(), 2);
+    store.save(&slot, &loaded).unwrap();
+    store.flush();
+    let copy = copy_of(&dir, &after);
+    assert_eq!(fs::read(&copy).unwrap(), original);
+    assert_eq!(
+        names(&docs(&dir)),
+        [
+            format!("{}.toml", after.hex()),
+            format!("{}.toml.damaged", after.hex())
+        ]
+    );
+}
+
+#[test]
+fn a_newer_kind_of_note_that_cannot_be_kept_is_copied() {
+    // A number too big for a TOML table: the entry reads, but what a newer
+    // noido wrote can't be taken from it.
+    let rows = "[[notes]]\nkind = \"page\"\npage = 2\nnote = \"on a page\"\n\n\
+         [[pages]]\npage = 1\nrotation = 99999999999999999999\n";
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let (store, original) = damaged(&dir, &key, |text| format!("{text}\n{rows}").into_bytes());
+    let (slot, loaded) = store.load(key.clone());
+    store.save(&slot, &loaded.unwrap()).unwrap();
+    store.flush();
+    assert_eq!(copies(&dir).len(), 1);
+    assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), original);
+}
