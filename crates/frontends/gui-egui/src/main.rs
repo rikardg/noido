@@ -496,7 +496,20 @@ fn run_app(
         }
     };
     noido_macos::install_open_urls(wake.clone());
-    noido_macos::install_menu(wake);
+    let egui::IconData {
+        rgba,
+        width,
+        height,
+    } = icon::app_icon_macos();
+    let about = noido_macos::About {
+        version: env!("NOIDO_VERSION"),
+        icon: noido_macos::Icon {
+            rgba,
+            width: width as usize,
+            height: height as usize,
+        },
+    };
+    noido_macos::install_menu(about, wake);
     let outcome = Outcome::default();
     let named_outcome = outcome.clone();
     let create = move |ctx: &egui::Context| -> shell::Shell {
@@ -522,7 +535,6 @@ fn run_app(
                 noido_macos::take_commands()
                     .into_iter()
                     .map(|command| match command {
-                        Native::About => MenuCommand::About,
                         Native::Settings => MenuCommand::Settings,
                         Native::Open => MenuCommand::Open,
                         Native::Reopen => MenuCommand::Reopen,

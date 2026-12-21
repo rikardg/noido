@@ -3,6 +3,9 @@
 pub mod types;
 
 #[cfg(target_os = "macos")]
+mod about;
+
+#[cfg(target_os = "macos")]
 mod activate;
 
 #[cfg(target_os = "macos")]
@@ -22,6 +25,9 @@ mod open_urls;
 
 #[cfg(target_os = "macos")]
 mod title_bar;
+
+#[cfg(target_os = "macos")]
+pub use about::{About, Icon};
 
 #[cfg(target_os = "macos")]
 pub use activate::activate_pid;

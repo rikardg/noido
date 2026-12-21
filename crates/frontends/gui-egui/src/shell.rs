@@ -66,8 +66,6 @@ impl std::fmt::Debug for Loaded {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum MenuCommand {
-    /// The focused window's document info.
-    About,
     /// The focused window's settings.
     Settings,
     /// The Open panel.
@@ -543,7 +541,6 @@ impl Shell {
                 return;
             }
             MenuCommand::Settings => noido_core::Action::OpenSettings,
-            MenuCommand::About => noido_core::Action::ShowDocumentInfo,
             MenuCommand::ClearRecent => {
                 self.handle(ctx, Request::ClearRecent);
                 return;
@@ -2389,7 +2386,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_and_about_go_to_the_focused_window() {
+    fn settings_go_to_the_focused_window() {
         use noido_core::Action;
         let ctx = egui::Context::default();
         let mut shell = shell_with(&ctx, None);
@@ -2398,24 +2395,18 @@ mod tests {
         handle_now(&mut shell, &ctx, open(b.clone(), None));
         focus(&ctx, Some(id_of(&b)));
         shell.menu(&ctx, MenuCommand::Settings);
-        shell.menu(&ctx, MenuCommand::About);
-        assert_eq!(
-            queued(&shell),
-            vec![vec![], vec![Action::OpenSettings, Action::ShowDocumentInfo]]
-        );
+        assert_eq!(queued(&shell), vec![vec![], vec![Action::OpenSettings]]);
         assert!(ctx.has_requested_repaint_for(&id_of(&b)));
     }
 
     #[test]
-    fn settings_and_about_with_no_focused_window_do_nothing() {
+    fn settings_with_no_focused_window_do_nothing() {
         let ctx = egui::Context::default();
         let mut shell = shell_with(&ctx, None);
         shell.menu(&ctx, MenuCommand::Settings);
-        shell.menu(&ctx, MenuCommand::About);
         handle_now(&mut shell, &ctx, open(fixture("text.pdf"), None));
         focus(&ctx, None);
         shell.menu(&ctx, MenuCommand::Settings);
-        shell.menu(&ctx, MenuCommand::About);
         assert_eq!(queued(&shell), vec![Vec::<noido_core::Action>::new()]);
         assert!(shell.received.try_recv().is_err());
     }
