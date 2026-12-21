@@ -213,7 +213,24 @@ pub fn write_bundle(exe: &Path, app: &Path, version: &str) -> Result<(), String>
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| fail("cannot make executable", &target, e))?;
     }
+    // Once writable: a read-only file keeps its attributes.
+    #[cfg(target_os = "macos")]
+    remove_quarantine(&target)?;
     Ok(())
+}
+
+/// Takes the quarantine a downloaded noido passes on to its copy off the
+/// file at `path`: the user has run the binary already, and macOS would
+/// stop the app built from it. Other attributes stay.
+#[cfg(target_os = "macos")]
+fn remove_quarantine(path: &Path) -> Result<(), String> {
+    match rustix::fs::removexattr(path, "com.apple.quarantine") {
+        Ok(()) | Err(rustix::io::Errno::NOATTR) => Ok(()),
+        Err(e) => Err(format!(
+            "cannot take the quarantine off {}: {e}",
+            path.display()
+        )),
+    }
 }
 
 /// The `X.app` when `exe` is `X.app/Contents/MacOS/<name>`, judged by the
@@ -924,6 +941,50 @@ mod tests {
             std::fs::read(app.join("Contents/Resources/noido.icns")).unwrap(),
             ICON
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn attribute(path: &Path, name: &str) -> Option<Vec<u8>> {
+        let mut value = Vec::with_capacity(256);
+        rustix::fs::getxattr(path, name, rustix::buffer::spare_capacity(&mut value)).ok()?;
+        Some(value)
+    }
+
+    /// The source is read-only, as an attribute can't be removed from such
+    /// a file and the copy starts with its mode.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_quarantined_binary_gives_an_app_without_the_quarantine() {
+        use rustix::fs::{XattrFlags, setxattr};
+        use std::os::unix::fs::PermissionsExt;
+
+        const QUARANTINE: &str = "com.apple.quarantine";
+        const OTHER: &str = "io.github.rikardg.noido.test";
+        let value: &[u8] = b"0081;00000000;Safari;";
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("fake-noido");
+        std::fs::write(&exe, b"binary bytes").unwrap();
+        setxattr(&exe, QUARANTINE, value, XattrFlags::empty()).unwrap();
+        setxattr(&exe, OTHER, b"kept", XattrFlags::empty()).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let app = dir.path().join(APP_NAME);
+        write_bundle(&exe, &app, "1.2.3").unwrap();
+        let copy = app.join("Contents/MacOS/noido");
+        assert_eq!(attribute(&copy, QUARANTINE), None);
+        assert_eq!(attribute(&copy, OTHER).as_deref(), Some(&b"kept"[..]));
+        // The source binary keeps both.
+        assert!(attribute(&exe, QUARANTINE).is_some());
+        assert_eq!(attribute(&exe, OTHER).as_deref(), Some(&b"kept"[..]));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_missing_quarantine_is_fine() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("noido");
+        assert!(remove_quarantine(&file).is_err());
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(remove_quarantine(&file), Ok(()));
     }
 
     #[test]

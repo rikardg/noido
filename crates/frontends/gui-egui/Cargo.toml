@@ -47,6 +47,8 @@ tiny-skia.workspace = true
 rfd.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Takes the quarantine off the app bundle's copy of the binary.
+rustix.workspace = true
 winit.workspace = true
 
 [dev-dependencies]

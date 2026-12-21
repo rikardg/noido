@@ -1880,6 +1880,7 @@ dependencies = [
  "resvg",
  "rfd",
  "roxmltree 0.21.2",
+ "rustix 1.1.6",
  "tempfile",
  "tiny-skia 0.12.0",
  "url",
