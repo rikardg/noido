@@ -9,9 +9,10 @@
 //! the window's close request. The Edit items find no taker in a document
 //! window (winit's view has no `copy:`), so AppKit disables them there
 //! and ⌘C and the rest go on to egui; in the Open panel's fields they
-//! work. The rest is queued for the shell, which [`take_commands`]
-//! drains; About and Settings, which go to the focused document window,
-//! are disabled while none is key.
+//! work. About noido shows its panel from here, with or without a
+//! document. The rest is queued for the shell, which [`take_commands`]
+//! drains; Settings, which goes to the focused document window, is
+//! disabled while none is key.
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
@@ -23,17 +24,18 @@ use objc2::encode::Encode;
 use objc2::ffi::class_addMethod;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, Imp, Sel};
-use objc2::{AnyThread, ClassType, define_class, msg_send, sel};
+use objc2::{AnyThread, ClassType, DefinedClass, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSDocumentController, NSEventModifierFlags, NSMenu, NSMenuItem, NSPanel,
     NSWindow,
 };
 use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSString, NSURL};
 
+use crate::about::{self, About};
+
 /// What a menu item asks of noido's shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuCommand {
-    About,
     Settings,
     Open,
     /// The Dock icon was clicked, or the app opened again, with no
@@ -48,6 +50,8 @@ pub enum MenuCommand {
 pub enum Does {
     /// Asks the shell.
     Shell(MenuCommand),
+    /// Shows the About panel.
+    About,
     /// AppKit's own action, sent along the responder chain.
     AppKit(&'static CStr),
     /// A separator, not an item.
@@ -84,8 +88,8 @@ pub struct Item {
 /// The menu bar, menu by menu in order. AppKit lists the windows at the
 /// end of the Window menu.
 pub fn menu_items() -> Vec<Item> {
-    use Does::{AppKit, Recent, Separator, Services, Shell};
-    use MenuCommand::{About, Open, Settings};
+    use Does::{About, AppKit, Recent, Separator, Services, Shell};
+    use MenuCommand::{Open, Settings};
     let item = |menu, title, key, does| Item {
         menu,
         title,
@@ -95,7 +99,7 @@ pub fn menu_items() -> Vec<Item> {
     };
     let separator = |menu| item(menu, "", "", Separator);
     vec![
-        item("noido", "About noido", "", Shell(About)),
+        item("noido", "About noido", "", About),
         separator("noido"),
         item("noido", "Settings…", ",", Shell(Settings)),
         separator("noido"),
@@ -157,16 +161,26 @@ static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// The commands a shell item can carry, by its tag.
-const COMMANDS: [MenuCommand; 5] = [
-    MenuCommand::About,
+const COMMANDS: [MenuCommand; 4] = [
     MenuCommand::Settings,
     MenuCommand::Open,
     MenuCommand::Reopen,
     MenuCommand::ClearRecent,
 ];
 
-fn tag_of(command: MenuCommand) -> isize {
-    COMMANDS.iter().position(|c| *c == command).unwrap_or(0) as isize
+/// The tag of an item that carries no command. Not 0, a new item's tag,
+/// which is the first command's.
+const NO_COMMAND: isize = -1;
+
+/// The tag of an item that does `does`: its command's, if it has one.
+fn tag_of(does: Does) -> isize {
+    let Does::Shell(command) = does else {
+        return NO_COMMAND;
+    };
+    COMMANDS
+        .iter()
+        .position(|c| *c == command)
+        .map_or(NO_COMMAND, |tag| tag as isize)
 }
 
 /// The command of the item tagged `tag`.
@@ -184,13 +198,13 @@ fn chosen(tag: isize) {
     }
 }
 
-/// Whether the item for `command` is enabled, with or without a
-/// document window `key`: About and Settings are the document window's.
-fn enabled(command: MenuCommand, key: bool) -> bool {
-    match command {
-        MenuCommand::About | MenuCommand::Settings => key,
+/// Whether the item tagged `tag` is enabled, with or without a document
+/// window `key`: Settings is the document window's.
+fn enabled(tag: isize, key: bool) -> bool {
+    command_of(tag).is_none_or(|command| match command {
+        MenuCommand::Settings => key,
         MenuCommand::Open | MenuCommand::Reopen | MenuCommand::ClearRecent => true,
-    }
+    })
 }
 
 /// Whether a document window is key: the root is never shown, so any
@@ -226,6 +240,7 @@ define_class!(
     // SAFETY: NSObject has no subclassing requirements and Target has no
     // Drop.
     #[unsafe(super = NSObject)]
+    #[ivars = About]
     struct Target;
 
     // SAFETY: NSObjectProtocol has no safety requirements.
@@ -237,6 +252,15 @@ define_class!(
         #[unsafe(method(noidoCommand:))]
         fn command(&self, sender: &NSMenuItem) {
             chosen(sender.tag());
+        }
+
+        /// Shows the About panel.
+        // SAFETY: A menu item sends its action with itself as the sender.
+        #[unsafe(method(noidoAbout:))]
+        fn about(&self, _sender: &NSMenuItem) {
+            if let Some(mtm) = MainThreadMarker::new() {
+                about::show(mtm, self.ivars());
+            }
         }
 
         /// Opens the file the item carries, as Finder's would: through
@@ -255,22 +279,22 @@ define_class!(
             }
         }
 
-        /// Disables About and Settings with no document window to
-        /// carry them out; AppKit asks before showing the menu and
-        /// before a key equivalent.
+        /// Disables Settings with no document window to carry it out;
+        /// AppKit asks before showing the menu and before a key equivalent.
         #[unsafe(method(validateMenuItem:))]
         fn validate(&self, item: &NSMenuItem) -> bool {
-            command_of(item.tag()).is_none_or(|command| enabled(command, document_window_key()))
+            enabled(item.tag(), document_window_key())
         }
     }
 );
 
 impl Target {
-    fn new() -> Retained<Self> {
+    fn new(about: About) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(about);
         // SAFETY: The signature of NSObject's init is correct.
         #[allow(unsafe_code)]
         unsafe {
-            msg_send![Self::alloc(), init]
+            msg_send![super(this), init]
         }
     }
 }
@@ -289,7 +313,7 @@ extern "C-unwind" fn should_handle_reopen(
     Bool::YES
 }
 
-/// The menu item for `item`, sent to `target` if it is the shell's.
+/// The menu item for `item`, sent to `target` if noido answers it.
 fn menu_item(
     mtm: MainThreadMarker,
     item: &Item,
@@ -323,6 +347,7 @@ fn menu_item(
             return holder;
         }
         Does::Shell(_) => sel!(noidoCommand:),
+        Does::About => sel!(noidoAbout:),
         Does::AppKit(name) => Sel::register(name),
     };
     // SAFETY: The action is a selector taking the sender, which the
@@ -337,10 +362,10 @@ fn menu_item(
         )
     };
     menu_item.setKeyEquivalentModifierMask(modifier_mask(item));
-    if let Does::Shell(command) = item.does {
-        menu_item.setTag(tag_of(command));
-        // SAFETY: The target answers `noidoCommand:`; it lives as long as
-        // the process.
+    if let Does::Shell(_) | Does::About = item.does {
+        menu_item.setTag(tag_of(item.does));
+        // SAFETY: The target answers `noidoCommand:` and `noidoAbout:`; it
+        // lives as long as the process.
         #[allow(unsafe_code)]
         unsafe {
             menu_item.setTarget(Some(target));
@@ -400,7 +425,7 @@ pub fn set_recent(entries: &[(String, PathBuf)]) {
                 item
             };
             // Not a shell command: `validateMenuItem:` leaves it be.
-            item.setTag(-1);
+            item.setTag(NO_COMMAND);
             menu.submenu.addItem(&item);
         }
         if !entries.is_empty() {
@@ -417,7 +442,7 @@ pub fn set_recent(entries: &[(String, PathBuf)]) {
                 clear.setTarget(Some(&menu.target));
                 clear
             };
-            clear.setTag(tag_of(MenuCommand::ClearRecent));
+            clear.setTag(tag_of(Does::Shell(MenuCommand::ClearRecent)));
             menu.submenu.addItem(&clear);
         }
         menu.holder.setEnabled(!entries.is_empty());
@@ -450,11 +475,12 @@ pub fn clear_recent() {
 /// Puts noido's menu bar in place of winit's (build the event loop
 /// without winit's default menu), turns window tabbing off, and has a
 /// click on the Dock icon with no window showing queue
-/// [`MenuCommand::Reopen`]. Each queued command calls `wake`. Main thread
-/// only; call it before the first window, so AppKit lists every window
-/// in the Window menu (and the Dock's), and after winit's event loop is
-/// built, which sets the app delegate. A second call does nothing.
-pub fn install_menu(wake: impl Fn() + Send + Sync + 'static) {
+/// [`MenuCommand::Reopen`]. Each queued command calls `wake`; `about` is
+/// what the About panel shows. Main thread only; call it before the first
+/// window, so AppKit lists every window in the Window menu (and the
+/// Dock's), and after winit's event loop is built, which sets the app
+/// delegate. A second call does nothing.
+pub fn install_menu(about: About, wake: impl Fn() + Send + Sync + 'static) {
     let mtm = MainThreadMarker::new().expect("the menu is installed on the main thread");
     if INSTALLED.swap(true, Ordering::SeqCst) {
         return;
@@ -463,7 +489,7 @@ pub fn install_menu(wake: impl Fn() + Send + Sync + 'static) {
     let app = NSApplication::sharedApplication(mtm);
     NSWindow::setAllowsAutomaticWindowTabbing(false, mtm);
 
-    let target = Target::new();
+    let target = Target::new(about);
     let bar = NSMenu::new(mtm);
     let mut menus: Vec<(&'static str, Retained<NSMenu>)> = Vec::new();
     for item in menu_items() {
@@ -567,8 +593,8 @@ mod tests {
     fn shell_items_and_a_reopen_with_no_window_queue_their_command() {
         // Off the main thread here, so without AppKit: what the item's
         // action and the delegate method call.
-        chosen(tag_of(MenuCommand::Settings));
-        chosen(-1);
+        chosen(tag_of(Does::Shell(MenuCommand::Settings)));
+        chosen(NO_COMMAND);
         chosen(COMMANDS.len() as isize);
         reopened(true);
         reopened(false);
@@ -580,26 +606,34 @@ mod tests {
     }
 
     #[test]
-    fn about_and_settings_need_a_document_window() {
-        use MenuCommand::{About, Open, Reopen, Settings};
-        for command in [About, Settings] {
-            assert!(enabled(command, true), "{command:?}");
-            assert!(!enabled(command, false), "{command:?}");
+    fn only_settings_needs_a_document_window() {
+        for item in menu_items() {
+            let tag = tag_of(item.does);
+            assert!(enabled(tag, true), "{}", item.title);
+            let settings = item.does == Does::Shell(MenuCommand::Settings);
+            assert_eq!(enabled(tag, false), !settings, "{}", item.title);
         }
-        for command in [Open, Reopen] {
-            assert!(enabled(command, true), "{command:?}");
-            assert!(enabled(command, false), "{command:?}");
-        }
+        assert!(enabled(
+            tag_of(Does::Shell(MenuCommand::ClearRecent)),
+            false
+        ));
+    }
+
+    #[test]
+    fn about_asks_nothing_of_the_shell() {
+        let about = menu_items()[0];
+        assert_eq!((about.title, about.does), ("About noido", Does::About));
+        assert_eq!(command_of(tag_of(about.does)), None);
     }
 
     #[test]
     fn menu_items_are_the_minimal_menu() {
         use Does::{AppKit, Shell};
-        use MenuCommand::{About, Open, Settings};
+        use MenuCommand::{Open, Settings};
         assert_eq!(
             menu_items(),
             vec![
-                item("noido", "About noido", "", Shell(About)),
+                item("noido", "About noido", "", Does::About),
                 separator("noido"),
                 item("noido", "Settings…", ",", Shell(Settings)),
                 separator("noido"),
