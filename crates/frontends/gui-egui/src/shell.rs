@@ -107,7 +107,7 @@ pub type Job = Box<dyn FnOnce() + Send>;
 /// Runs a [`Job`]: on a thread of its own, or in tests when they say.
 pub type Spawn = Box<dyn FnMut(Job)>;
 
-/// Where to say how an open went, once the file was tried.
+/// Where to say how an open went, once the file was tried or the app quits.
 pub type Answerer = Box<dyn FnOnce(Answer)>;
 
 /// A document being loaded, and who asked for it.
@@ -657,10 +657,18 @@ impl Shell {
         id
     }
 
-    /// Saves every window and notes which are open, for a quit; a
-    /// document still loading counts as open. Then waits for the writes
-    /// to land: the process may end as soon as this returns.
+    /// Tells the launches waiting for an answer that the app is quitting,
+    /// saves every window and notes which are open; a document still
+    /// loading counts as open. Then waits for the writes to land: the
+    /// process may end as soon as this returns. Some quits come here twice.
     fn shut_down(&mut self) {
+        if let Some(requests) = &self.app_requests {
+            requests.quit();
+        }
+        let waiting = self.loading.iter_mut().flat_map(|(_, l)| &mut l.waiting);
+        for answer in waiting.filter_map(|(_, answer)| answer.take()) {
+            answer(Answer::Quitting);
+        }
         for (_, window) in self.windows.iter() {
             lock(&window.app).save_now();
         }
@@ -1359,6 +1367,58 @@ mod tests {
             shell.open_at_quit,
             Some(vec![Windows::<Window>::canonical(&path)])
         );
+    }
+
+    #[test]
+    fn quitting_answers_a_launch_whose_document_is_loading() {
+        let ctx = egui::Context::default();
+        let (mut shell, _jobs, _) = held_shell(&ctx);
+        let path = fixture("text.pdf");
+        let (first, first_answers) = recorder();
+        let (second, second_answers) = recorder();
+        shell.open(&ctx, &path, None, Some(first));
+        shell.open(&ctx, &path, None, Some(second));
+        shell.handle(&ctx, Request::Quit);
+        // Some quits come here twice.
+        shell.shut_down();
+        assert_eq!(*first_answers.lock().unwrap(), vec![Answer::Quitting]);
+        assert_eq!(*second_answers.lock().unwrap(), vec![Answer::Quitting]);
+        assert_eq!(
+            shell.open_at_quit,
+            Some(vec![Windows::<Window>::canonical(&path)])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quitting_answers_a_launch_not_yet_taken_in() {
+        use crate::instance::{AppClaim, OpenRequest, claim_app_at};
+
+        const LONG: Duration = Duration::from_secs(30);
+        let dir = tempfile::TempDir::new().unwrap();
+        let address = dir.path().join("a.sock");
+        let AppClaim::First(listener) = claim_app_at(&address, LONG, LONG, None) else {
+            panic!("first claim");
+        };
+        let (tx, arrived) = mpsc::channel();
+        let requests = listener.serve(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        let ctx = egui::Context::default();
+        let mut shell = shell_with(&ctx, None).with_app_requests(requests);
+        let launch = std::thread::spawn(move || {
+            let request = OpenRequest {
+                path: fixture("text.pdf"),
+                target: None,
+            };
+            claim_app_at(&address, LONG, LONG, Some(&request))
+        });
+        arrived.recv_timeout(LONG).unwrap();
+        shell.handle(&ctx, Request::Quit);
+        assert!(matches!(
+            launch.join().unwrap(),
+            AppClaim::Running(Some(Answer::Quitting))
+        ));
     }
 
     #[test]
