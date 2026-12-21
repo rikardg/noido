@@ -14295,6 +14295,45 @@ pub(crate) mod tests {
         assert_ne!(ink(&h, 1), accent, "an unpinned page's pin");
     }
 
+    /// The fill of page `page`'s pin chip, as painted last frame.
+    fn pin_chip(h: &Harness, page: usize) -> Color32 {
+        let pin = pin_rect(h, page);
+        h.shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(r) if r.rect == pin => Some(r.fill),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no chip under page {page}'s pin"))
+    }
+
+    /// The light theme's selection text is white: on the panel's own colour
+    /// it can't be seen.
+    #[test]
+    fn a_pinned_pins_chip_is_the_selection_fill() {
+        let mut h = sidebar_on(Arc::new(BlankEngine));
+        h.ctx.set_theme(egui::ThemePreference::Light);
+        h.click(pin_rect(&h, 2).center());
+        h.frames(2, vec![]);
+        let fill = h.theme().palette(egui::Theme::Light).sidebar_selection;
+        assert_eq!(pin_chip(&h, 2), fill, "under the pointer");
+        assert_ne!(pin_chip(&h, 1), fill, "an unpinned page's pin");
+        h.frames(2, vec![Event::PointerMoved(egui::pos2(600.0, 500.0))]);
+        assert_eq!(pin_chip(&h, 2), fill, "away from the pointer");
+    }
+
+    #[test]
+    fn the_open_pagelets_arrow_chip_is_the_selection_fill() {
+        let mut h = sidebar_on(Arc::new(BlankEngine));
+        h.ctx.set_theme(egui::ThemePreference::Light);
+        open_pagelet(&mut h, 2);
+        let fill = h.theme().palette(egui::Theme::Light).sidebar_selection;
+        h.frames(2, vec![Event::PointerMoved(thumb_rect(&h, 1).center())]);
+        let chip = |h: &Harness, page: usize| arrow_chip(h, arrow_rect(h, page)).1;
+        assert_eq!(chip(&h, 2), fill, "the open page's arrow");
+        assert_ne!(chip(&h, 1), fill, "another page's arrow");
+    }
+
     #[test]
     fn hovering_a_pin_brightens_its_chip() {
         let mut h = sidebar_on(Arc::new(BlankEngine));
@@ -14437,7 +14476,8 @@ pub(crate) mod tests {
         click_tab(&mut h, SidebarTab::Pins);
         let fill = h.ctx.global_style().visuals.selection.bg_fill;
         let card = thumb_rect(&h, 2);
-        assert!(filled_with(&h, fill).iter().any(|r| r.intersects(card)));
+        // Around the card: a pinned page's pin has the same fill, on it.
+        assert!(filled_with(&h, fill).iter().any(|r| r.contains_rect(card)));
     }
 
     #[test]
