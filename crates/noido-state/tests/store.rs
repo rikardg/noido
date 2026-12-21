@@ -2166,3 +2166,194 @@ fn unknown_fields_stay_on_a_note_after_a_newer_kind_of_note() {
         "{value}"
     );
 }
+
+/// The copy noido makes of `key`'s file when it is damaged.
+fn copy_of(dir: &TempDir, key: &DocKey) -> PathBuf {
+    docs(dir).join(format!("{}.toml.damaged", key.hex()))
+}
+
+/// The names of the copies of damaged files in `dir`.
+fn copies(dir: &TempDir) -> Vec<String> {
+    let mut names = names(&docs(dir));
+    names.retain(|name| name.contains(".damaged"));
+    names
+}
+
+/// A store with an entry for `key` that holds a highlight, a note and a
+/// pin, its file then changed by `edit`; and the file's new contents.
+fn damaged(dir: &TempDir, key: &DocKey, edit: impl FnOnce(String) -> Vec<u8>) -> (Store, Vec<u8>) {
+    let store = Store::at(dir.path());
+    let saved = DocState {
+        annotations: vec![
+            highlight((1, 3), (1, 9), HighlightColour::Yellow),
+            spot(2, 4, "kept"),
+        ],
+        pins: Pins::from_sorted([2, 7]),
+        ..state(3)
+    };
+    store.save(&slot(&store, key), &saved).unwrap();
+    store.flush();
+    let bytes = edit(fs::read_to_string(file_of(dir, key)).unwrap());
+    fs::write(file_of(dir, key), &bytes).unwrap();
+    (store, bytes)
+}
+
+/// `text`, an entry, made one that is refused: its scale is no number.
+fn refused(text: String) -> Vec<u8> {
+    text.replace("scale = 1.5", "scale = \"big\"").into_bytes()
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_copied_before_a_save() {
+    type Edit = fn(String) -> Vec<u8>;
+    let not_utf8 = |text: String| [text.as_bytes(), b"\n# \xff\n"].concat();
+    let edits: [(&str, Edit); 4] = [
+        ("broken TOML", |text| {
+            format!("{text}\n[[highl").into_bytes()
+        }),
+        ("not UTF-8", not_utf8),
+        ("another version", |text| {
+            text.replace("version = 1", "version = 2").into_bytes()
+        }),
+        ("a bad field", refused),
+    ];
+    for (what, edit) in edits {
+        let dir = TempDir::new().unwrap();
+        let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+        let (store, original) = damaged(&dir, &key, edit);
+        let (slot, loaded) = store.load(key.clone());
+        assert_eq!(loaded, None, "{what}");
+        assert!(copies(&dir).is_empty(), "{what}: copied by a read");
+        store.save(&slot, &state(5)).unwrap();
+        store.save(&slot, &state(6)).unwrap();
+        store.flush();
+        store.save(&slot, &state(7)).unwrap();
+        store.flush();
+        assert_eq!(copies(&dir).len(), 1, "{what}: {:?}", copies(&dir));
+        assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), original, "{what}");
+        assert_eq!(store.load(key).1, Some(state(7)), "{what}");
+    }
+}
+
+#[test]
+fn an_annotation_left_out_after_reading_is_copied_before_a_save() {
+    // Both read as rows, and are then no annotation: a range that ends
+    // before it starts, and a spot without its text.
+    for (from, to) in [("end_char = 9", "end_char = 1"), ("note = \"kept\"\n", "")] {
+        let dir = TempDir::new().unwrap();
+        let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+        let (store, original) = damaged(&dir, &key, |text| text.replace(from, to).into_bytes());
+        let (slot, loaded) = store.load(key.clone());
+        let loaded = loaded.unwrap();
+        assert_eq!(loaded.annotations.len(), 1, "{from}");
+        store.save(&slot, &loaded).unwrap();
+        store.flush();
+        store.save(&slot, &loaded).unwrap();
+        store.flush();
+        assert_eq!(copies(&dir).len(), 1, "{from}");
+        assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), original, "{from}");
+    }
+}
+
+#[test]
+fn an_earlier_copy_is_kept_beside_a_new_one() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let (store, original) = damaged(&dir, &key, refused);
+    let first = copy_of(&dir, &key);
+    let second = docs(&dir).join(format!("{}.toml.damaged.2", key.hex()));
+    let third = docs(&dir).join(format!("{}.toml.damaged.3", key.hex()));
+    fs::write(&first, "an earlier one").unwrap();
+    store.save(&slot(&store, &key), &state(5)).unwrap();
+    store.flush();
+    assert_eq!(fs::read_to_string(&first).unwrap(), "an earlier one");
+    assert_eq!(fs::read(&second).unwrap(), original);
+
+    // The same damage again needs no copy; other damage gets the next one.
+    fs::write(file_of(&dir, &key), &original).unwrap();
+    store.save(&slot(&store, &key), &state(5)).unwrap();
+    store.flush();
+    assert_eq!(copies(&dir).len(), 2);
+    fs::write(file_of(&dir, &key), "not toml {{").unwrap();
+    store.save(&slot(&store, &key), &state(5)).unwrap();
+    store.flush();
+    assert_eq!(fs::read_to_string(&first).unwrap(), "an earlier one");
+    assert_eq!(fs::read(&second).unwrap(), original);
+    assert_eq!(fs::read_to_string(&third).unwrap(), "not toml {{");
+}
+
+#[test]
+fn a_file_read_in_full_or_short_of_a_step_is_not_copied() {
+    for rows in [
+        "",
+        "[[pages]]\npage = \"two\"\nrotation = 90\n",
+        "[[back]]\npage = \"two\"\nx = 1.0\ny = 1.0\n",
+        // A newer noido's kind of note is kept, not lost.
+        "[[notes]]\nkind = \"page\"\npage = 2\nnote = \"on a page\"\n",
+    ] {
+        let dir = TempDir::new().unwrap();
+        let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+        let (store, _) = damaged(&dir, &key, |text| {
+            // An empty `back` is written as a key, which a table can't extend.
+            let text = text.replace("back = []\n", "");
+            format!("{text}\n{rows}").into_bytes()
+        });
+        let (slot, loaded) = store.load(key.clone());
+        store.save(&slot, &loaded.expect(rows)).unwrap();
+        store.flush();
+        assert!(copies(&dir).is_empty(), "{rows}");
+    }
+}
+
+#[test]
+fn a_damaged_file_a_move_would_replace_is_copied() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let (store, original) = damaged(&dir, &key, refused);
+    // Another entry for the same document: it is found by path, and moved
+    // over the one that can't be read.
+    let other = DocKey::new(b"pdf a, before", Path::new("/papers/a.pdf"));
+    let elsewhere = TempDir::new().unwrap();
+    let source = Store::at(elsewhere.path());
+    source.save(&slot(&source, &other), &state(8)).unwrap();
+    source.flush();
+    fs::copy(file_of(&elsewhere, &other), file_of(&dir, &other)).unwrap();
+
+    assert_eq!(loaded(&store, &key), Some(state(8)));
+    store.flush();
+    assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), original);
+    assert_eq!(loaded(&store, &key), Some(state(8)));
+    assert!(!file_of(&dir, &other).exists(), "not moved");
+}
+
+/// Permissions that keep a file from being read, but not from being
+/// replaced, are a unix thing.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_copied_is_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let (store, original) = damaged(&dir, &key, refused);
+    let file = file_of(&dir, &key);
+    let allow = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o000);
+    if fs::read(&file).is_ok() {
+        return; // Run as root, which reads anything.
+    }
+    let (slot, loaded) = store.load(key.clone());
+    assert_eq!(loaded, None, "it opens all the same");
+    store.save(&slot, &state(5)).unwrap();
+    store.flush();
+    assert!(store.take_failure(&slot), "the save was not told as failed");
+    allow(0o600);
+    assert_eq!(fs::read(&file).unwrap(), original);
+
+    // Once it can be read, the next try copies it and saves.
+    store.save(&slot, &state(5)).unwrap();
+    store.flush();
+    assert!(!store.take_failure(&slot));
+    assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), original);
+    assert_eq!(store.load(key).1, Some(state(5)));
+}

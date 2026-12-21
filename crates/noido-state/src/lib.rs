@@ -199,7 +199,8 @@ fn state_dir(
 ///
 /// Its files are written on a thread of its own, which the clones of a
 /// store share: a write returns before it reaches the disk, and writes
-/// land in the order they were made. Reads see them: a list reads as its
+/// land in the order they were made. A document's file that wasn't read
+/// in full is copied there before it is replaced or moved. Reads see them: a list reads as its
 /// queued write, and a document's entry is read once the queue is empty.
 /// [`flush`](Self::flush) waits for the queue, and so does dropping the
 /// last clone.
@@ -368,7 +369,12 @@ impl Store {
         let temp = self
             .docs
             .join(format!("{}.tmp-{}", key.hex(), std::process::id()));
-        self.writer.push(Job::Write { target, temp, text });
+        self.writer.push(Job::Write {
+            target,
+            temp,
+            text,
+            entry: true,
+        });
         Ok(())
     }
 
@@ -433,7 +439,12 @@ impl Store {
         let text = toml::to_string(&list).map_err(io::Error::other)?;
         let target = self.dir.join(name);
         let temp = self.dir.join(format!("{name}.tmp-{}", std::process::id()));
-        self.writer.push(Job::Write { target, temp, text });
+        self.writer.push(Job::Write {
+            target,
+            temp,
+            text,
+            entry: false,
+        });
         Ok(())
     }
 
@@ -597,10 +608,25 @@ fn is_temp(name: &str) -> bool {
 }
 
 fn read_entry(path: &Path) -> Option<Entry> {
-    let text = fs::read_to_string(path).ok()?;
-    let mut entry = parse_entry(&text)?;
-    entry.raw = toml::from_str(&text).ok();
+    read_text(&fs::read_to_string(path).ok()?)
+}
+
+/// The entry `text` holds, if it is one this build reads.
+fn read_text(text: &str) -> Option<Entry> {
+    let mut entry = parse_entry(text)?;
+    entry.raw = toml::from_str(text).ok();
     (entry.version == VERSION).then_some(entry)
+}
+
+/// Whether `bytes`, a document's file, may hold annotations that reading
+/// it doesn't give: it can't be read as an entry, or not all of its
+/// highlights, notes and pins can. A lost page's turn or step of Back
+/// doesn't count.
+fn loses_annotations(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(read_text)
+        .is_none_or(|entry| entry.loses_annotations())
 }
 
 /// The entry `text` holds: the entry as it stands, or else the entry with
@@ -1048,6 +1074,14 @@ impl Entry {
         }
     }
 
+    /// Whether some of the entry's annotations are missing from its
+    /// [`state`](Self::state). A note of a newer build's kind isn't lost:
+    /// the next save writes it back.
+    fn loses_annotations(&self) -> bool {
+        let spots = self.notes.iter().filter(|note| note.is_spot()).count();
+        self.state().annotations.len() < self.highlights.len() + spots
+    }
+
     fn state(&self) -> DocState {
         let states = |places: &[StoredPlace]| places.iter().map(StoredPlace::place).collect();
         let tab = match self.sidebar_tab.as_str() {
@@ -1213,10 +1247,14 @@ impl StoredNote {
         })
     }
 
+    fn is_spot(&self) -> bool {
+        self.kind == "spot"
+    }
+
     /// The note this row holds; `None` for a kind this build doesn't
     /// know, or a row without its text.
     fn annotation(&self) -> Option<Annotation> {
-        if self.kind != "spot" {
+        if !self.is_spot() {
             return None;
         }
         let at = Location {
@@ -1402,6 +1440,37 @@ mod writer_tests {
         let recent = store.load_recent();
         store.release();
         assert_eq!(recent, vec![b, a]);
+    }
+
+    #[test]
+    fn a_moved_damaged_file_is_copied_once_as_it_was() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (mut slot, _) = store.load(key("a"));
+        let damaged = "not toml {{";
+        fs::create_dir_all(dir.path().join("docs")).unwrap();
+        fs::write(store.state_path(&slot), damaged).unwrap();
+        store.hold();
+        store.rekey(&mut slot, key("b"));
+        store.save(&slot, &state(1)).unwrap();
+        store.rekey(&mut slot, key("c"));
+        store.save(&slot, &state(2)).unwrap();
+        store.release();
+        store.flush();
+        let mut names: Vec<_> = fs::read_dir(dir.path().join("docs"))
+            .unwrap()
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let copy = format!("{}.toml.damaged", key("b").hex());
+        let mut expected = vec![copy.clone(), format!("{}.toml", key("c").hex())];
+        expected.sort();
+        assert_eq!(names, expected);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("docs").join(copy)).unwrap(),
+            damaged
+        );
+        assert_eq!(store.load(key("c")).1, Some(state(2)));
     }
 
     #[test]
