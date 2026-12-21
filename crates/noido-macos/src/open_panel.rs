@@ -1,5 +1,5 @@
-//! The Open panel: AppKit's own, filtering by the types noido.app claims,
-//! not by the extension.
+//! The Open panel: AppKit's own, filtering by the types noido.app claims
+//! and plain text, not by the extension.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -10,35 +10,32 @@ use objc2_app_kit::{NSApplication, NSModalResponse, NSModalResponseOK, NSOpenPan
 use objc2_foundation::{MainThreadMarker, NSArray, NSString, NSURL};
 use objc2_uniform_type_identifiers::UTType;
 
-/// The PDF type, the one noido.app claims in its Info.plist.
-fn pdf_type() -> Option<Retained<UTType>> {
-    UTType::typeWithIdentifier(&NSString::from_str("com.adobe.pdf"))
+use crate::types;
+
+/// The types looked up by an extension, each with the identifier to fall
+/// back on. The extension comes first because it works also where nothing
+/// declares the type, as without an installed noido.app.
+const BY_EXTENSION: [(&str, &str); 4] = [
+    ("epub", types::EPUB),
+    ("cbz", types::CBZ),
+    ("md", types::MARKDOWN),
+    ("markdown", types::MARKDOWN),
+];
+
+fn by_identifier(identifier: &str) -> Option<Retained<UTType>> {
+    UTType::typeWithIdentifier(&NSString::from_str(identifier))
 }
 
-/// A CBZ, filtered by its extension. Info.plist declares the UTI that makes
-/// Finder offer noido; the panel can work from the extension even when the
-/// bundle is not installed, as in tests.
-const CBZ_UTI: &str = "io.github.rikardg.noido.cbz";
-
-fn cbz_type() -> Option<Retained<UTType>> {
-    UTType::typeWithFilenameExtension(&NSString::from_str("cbz"))
-        .or_else(|| UTType::typeWithIdentifier(&NSString::from_str(CBZ_UTI)))
-}
-
-/// An EPUB, by its extension, else the standard identifier.
-fn epub_type() -> Option<Retained<UTType>> {
-    UTType::typeWithFilenameExtension(&NSString::from_str("epub"))
-        .or_else(|| UTType::typeWithIdentifier(&NSString::from_str("org.idpf.epub-container")))
-}
-
-/// Markdown (`md` and `markdown`, by extension) and plain text.
-fn text_types() -> Vec<Retained<UTType>> {
-    ["md", "markdown"]
+/// The types the panel offers: what noido.app claims, and plain text.
+fn offered() -> Vec<Retained<UTType>> {
+    let by_extension = BY_EXTENSION.iter().filter_map(|(extension, identifier)| {
+        UTType::typeWithFilenameExtension(&NSString::from_str(extension))
+            .or_else(|| by_identifier(identifier))
+    });
+    by_identifier(types::PDF)
         .into_iter()
-        .filter_map(|ext| UTType::typeWithFilenameExtension(&NSString::from_str(ext)))
-        .chain(UTType::typeWithIdentifier(&NSString::from_str(
-            "public.plain-text",
-        )))
+        .chain(by_extension)
+        .chain(by_identifier(types::PLAIN_TEXT))
         .collect()
 }
 
@@ -64,7 +61,7 @@ thread_local! {
     static SHOWING: RefCell<Option<Retained<NSOpenPanel>>> = const { RefCell::new(None) };
 }
 
-/// Asks for PDFs and comics in the Open panel, in front, starting in
+/// Asks for documents noido opens in the Open panel, in front, starting in
 /// `directory` when given; `on_picked` gets the picked files, and is not
 /// called on Cancel. Several can be picked. The panel is not modal: this
 /// returns at once, so it is safe from inside an event handler, and the
@@ -81,11 +78,7 @@ pub fn pick_documents(directory: Option<&Path>, on_picked: impl Fn(Vec<PathBuf>)
     let panel = NSOpenPanel::openPanel(mtm);
     panel.setAllowsMultipleSelection(true);
     panel.setCanChooseDirectories(false);
-    let types: Vec<Retained<UTType>> = [pdf_type(), epub_type(), cbz_type()]
-        .into_iter()
-        .flatten()
-        .chain(text_types())
-        .collect();
+    let types = offered();
     if !types.is_empty() {
         panel.setAllowedContentTypes(&NSArray::from_retained_slice(&types));
     }
@@ -117,36 +110,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_open_panel_filters_by_the_pdf_type_the_bundle_claims() {
-        let pdf = pdf_type().expect("the system knows the PDF type");
-        assert_eq!(pdf.identifier().to_string(), "com.adobe.pdf");
-        let extension = pdf.preferredFilenameExtension().map(|e| e.to_string());
-        assert_eq!(extension.as_deref(), Some("pdf"));
-    }
-
-    #[test]
-    fn the_open_panel_offers_cbz_as_well_as_pdf() {
-        let cbz = cbz_type().expect("the system knows cbz");
-        let extension = cbz.preferredFilenameExtension().map(|e| e.to_string());
-        assert_eq!(extension.as_deref(), Some("cbz"));
-        assert!(pdf_type().is_some());
-    }
-
-    #[test]
-    fn the_open_panel_offers_epub() {
-        let epub = epub_type().expect("the system knows epub");
-        let extension = epub.preferredFilenameExtension().map(|e| e.to_string());
-        assert_eq!(extension.as_deref(), Some("epub"));
-    }
-
-    #[test]
-    fn the_open_panel_offers_markdown_and_plain_text() {
-        let extensions: Vec<_> = text_types()
+    fn the_open_panel_offers_each_kind_noido_opens() {
+        let extensions: Vec<String> = offered()
             .iter()
             .filter_map(|t| t.preferredFilenameExtension().map(|e| e.to_string()))
             .collect();
-        assert!(extensions.contains(&"md".to_owned()), "{extensions:?}");
-        assert!(extensions.contains(&"txt".to_owned()), "{extensions:?}");
+        for wanted in ["pdf", "epub", "cbz", "md", "txt"] {
+            assert!(extensions.iter().any(|e| e == wanted), "{extensions:?}");
+        }
+    }
+
+    /// Where nothing declares markdown, each extension is a type of its own.
+    #[test]
+    fn markdown_is_looked_up_by_both_its_extensions() {
+        for extension in ["md", "markdown"] {
+            assert!(
+                BY_EXTENSION.contains(&(extension, types::MARKDOWN)),
+                "{extension}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_system_s_types_have_the_identifiers_the_bundle_claims() {
+        let offered: Vec<String> = offered()
+            .iter()
+            .map(|t| t.identifier().to_string())
+            .collect();
+        // CBZ and markdown depend on the apps installed.
+        for wanted in [types::PDF, types::EPUB, types::PLAIN_TEXT] {
+            assert!(offered.iter().any(|t| t == wanted), "{offered:?}");
+        }
     }
 
     #[test]

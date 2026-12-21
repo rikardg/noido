@@ -1,4 +1,6 @@
-//! noido on macOS. Empty elsewhere.
+//! noido on macOS. Empty elsewhere, but for the type identifiers.
+
+pub mod types;
 
 #[cfg(target_os = "macos")]
 mod activate;
