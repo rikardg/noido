@@ -52,11 +52,11 @@ pub fn pick_document(
     });
 }
 
-/// Picks PDFs and comics in AppKit's Open panel, the one the app shows by
-/// itself too, handing each to `on_picked`; nothing when cancelled. The
-/// panel filters by the PDF and CBZ types, and it does not block: this
-/// returns at once, and every window keeps running while it is up. Main
-/// thread only, which every caller is on.
+/// Picks documents in AppKit's Open panel, the one the app shows by itself
+/// too, handing each to `on_picked`; nothing when cancelled. The panel
+/// filters by the types noido opens, and it does not block: this returns
+/// at once, and every window keeps running while it is up. Main thread
+/// only, which every caller is on.
 #[cfg(target_os = "macos")]
 pub fn pick_document(
     _frame: Option<&eframe::Frame>,

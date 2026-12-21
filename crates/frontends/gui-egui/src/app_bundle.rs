@@ -6,11 +6,10 @@
 
 use std::path::{Path, PathBuf};
 
+use noido_macos::types;
+
 /// The bundle identifier Launch Services knows noido by.
 pub const IDENTIFIER: &str = "io.github.rikardg.noido";
-
-/// The exported type of a CBZ, so Finder offers noido for one.
-pub const CBZ_UTI: &str = "io.github.rikardg.noido.cbz";
 
 /// The bundle's directory name.
 pub const APP_NAME: &str = "noido.app";
@@ -27,14 +26,37 @@ const NOTICES: &str = include_str!(concat!(
     "/../../../THIRD-PARTY.md"
 ));
 
-/// The `Info.plist` of a bundle holding noido `version`: a viewer for PDFs and comics
-/// (ranked below the default) and the owner of the `noido` URL scheme.
+/// The `Info.plist` of a bundle holding noido `version`: a viewer for PDFs,
+/// comics, EPUB and markdown (ranked below the default) and the owner of the
+/// `noido` URL scheme. Plain text is not claimed.
+///
+/// The CBZ type is noido's to export. Markdown's is imported: macOS doesn't
+/// declare it, and another app's own declaration wins over this one.
 ///
 /// `version` is the full one, commit included (`0.1.0+69fa5bc6`). macOS
 /// gets only the numbers before the `+`; the full version goes in a key of
 /// noido's own, which is what tells two builds apart.
 pub fn info_plist(version: &str) -> String {
     let numbers = version.split('+').next().unwrap_or(version);
+    let claims: String = [
+        ("PDF document", types::PDF),
+        ("Comic book archive", types::CBZ),
+        ("EPUB book", types::EPUB),
+        ("Markdown document", types::MARKDOWN),
+    ]
+    .map(|(name, identifier)| {
+        format!(
+            "<dict>
+<key>CFBundleTypeName</key><string>{name}</string>
+<key>CFBundleTypeRole</key><string>Viewer</string>
+<key>LSHandlerRank</key><string>Alternate</string>
+<key>LSItemContentTypes</key><array><string>{identifier}</string></array>
+</dict>
+"
+        )
+    })
+    .concat();
+    let (cbz, markdown, plain_text) = (types::CBZ, types::MARKDOWN, types::PLAIN_TEXT);
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
@@ -50,28 +72,28 @@ pub fn info_plist(version: &str) -> String {
 <key>LSMinimumSystemVersion</key><string>11.0</string>
 <key>CFBundleDocumentTypes</key>
 <array>
-<dict>
-<key>CFBundleTypeName</key><string>PDF document</string>
-<key>CFBundleTypeRole</key><string>Viewer</string>
-<key>LSHandlerRank</key><string>Alternate</string>
-<key>LSItemContentTypes</key><array><string>com.adobe.pdf</string></array>
-</dict>
-<dict>
-<key>CFBundleTypeName</key><string>Comic book archive</string>
-<key>CFBundleTypeRole</key><string>Viewer</string>
-<key>LSHandlerRank</key><string>Alternate</string>
-<key>LSItemContentTypes</key><array><string>{CBZ_UTI}</string></array>
-</dict>
-</array>
+{claims}</array>
 <key>UTExportedTypeDeclarations</key>
 <array>
 <dict>
-<key>UTTypeIdentifier</key><string>{CBZ_UTI}</string>
+<key>UTTypeIdentifier</key><string>{cbz}</string>
 <key>UTTypeDescription</key><string>Comic book archive</string>
 <key>UTTypeConformsTo</key><array><string>public.zip-archive</string></array>
 <key>UTTypeTagSpecification</key><dict>
 <key>public.filename-extension</key><array><string>cbz</string></array>
 <key>public.mime-type</key><string>application/vnd.comicbook+zip</string>
+</dict>
+</dict>
+</array>
+<key>UTImportedTypeDeclarations</key>
+<array>
+<dict>
+<key>UTTypeIdentifier</key><string>{markdown}</string>
+<key>UTTypeDescription</key><string>Markdown document</string>
+<key>UTTypeConformsTo</key><array><string>{plain_text}</string></array>
+<key>UTTypeTagSpecification</key><dict>
+<key>public.filename-extension</key><array><string>md</string><string>markdown</string></array>
+<key>public.mime-type</key><string>text/markdown</string>
 </dict>
 </dict>
 </array>
@@ -469,13 +491,13 @@ fn proceed(plan: Plan, yes: bool) -> Result<bool, String> {
 pub fn install(yes: bool) -> Result<(), String> {
     let places = Places::here()?;
     println!(
-        "This builds noido.app in ~/Applications from {}, so Finder offers noido for PDFs and comics. Your default apps stay as they are.",
+        "This builds noido.app in ~/Applications from {}, so Finder offers noido for PDFs, comics, EPUB and markdown. Your default apps stay as they are.",
         places.exe.display()
     );
     if proceed(plan_install(&places), yes)? {
         println!();
         println!(
-            "To open PDFs or comics with noido by default: select one in Finder, Get Info, Open With: noido, Change All\u{2026}"
+            "To open one of these with noido by default: select a file of that kind in Finder, Get Info, Open With: noido, Change All\u{2026}"
         );
     }
     Ok(())
@@ -573,6 +595,72 @@ mod tests {
             assert!(xml.contains(wanted), "missing {wanted}");
         }
         assert!(!xml.contains("CFBundleTypeExtensions"));
+    }
+
+    /// The dicts in the top-level array `list`.
+    fn dicts<'a>(doc: &'a roxmltree::Document, list: &str) -> Vec<roxmltree::Node<'a, 'a>> {
+        value_of(doc.root_element().first_element_child().unwrap(), list)
+            .children()
+            .filter(|n| n.has_tag_name("dict"))
+            .collect()
+    }
+
+    /// The value under `key` in `dict`.
+    fn value_of<'a>(dict: roxmltree::Node<'a, 'a>, key: &str) -> roxmltree::Node<'a, 'a> {
+        dict.children()
+            .find(|n| n.has_tag_name("key") && n.text() == Some(key))
+            .and_then(|k| k.next_sibling_element())
+            .unwrap_or_else(|| panic!("no {key}"))
+    }
+
+    fn strings<'a>(node: roxmltree::Node<'a, 'a>) -> Vec<&'a str> {
+        node.descendants()
+            .filter(|n| n.has_tag_name("string"))
+            .filter_map(|n| n.text())
+            .collect()
+    }
+
+    #[test]
+    fn the_plist_claims_what_noido_opens_but_not_plain_text() {
+        let xml = info_plist("1.2.3");
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let mut claimed = Vec::new();
+        for claim in dicts(&doc, "CFBundleDocumentTypes") {
+            assert_eq!(value_of(claim, "CFBundleTypeRole").text(), Some("Viewer"));
+            assert_eq!(value_of(claim, "LSHandlerRank").text(), Some("Alternate"));
+            claimed.extend(strings(value_of(claim, "LSItemContentTypes")));
+        }
+        assert_eq!(
+            claimed,
+            [types::PDF, types::CBZ, types::EPUB, types::MARKDOWN]
+        );
+    }
+
+    #[test]
+    fn the_plist_imports_markdown_which_the_system_does_not_declare() {
+        let xml = info_plist("1.2.3");
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let imported = dicts(&doc, "UTImportedTypeDeclarations");
+        assert_eq!(imported.len(), 1);
+        let is = |key| strings(value_of(imported[0], key));
+        assert_eq!(is("UTTypeIdentifier"), [types::MARKDOWN]);
+        assert_eq!(is("UTTypeConformsTo"), [types::PLAIN_TEXT]);
+        let tags = value_of(imported[0], "UTTypeTagSpecification");
+        assert_eq!(
+            strings(value_of(tags, "public.filename-extension")),
+            ["md", "markdown"]
+        );
+        assert_eq!(
+            strings(value_of(tags, "public.mime-type")),
+            ["text/markdown"]
+        );
+        // Only the CBZ type is noido's own to export.
+        let exported = dicts(&doc, "UTExportedTypeDeclarations");
+        assert_eq!(exported.len(), 1);
+        assert_eq!(
+            strings(value_of(exported[0], "UTTypeIdentifier")),
+            [types::CBZ]
+        );
     }
 
     #[cfg(target_os = "macos")]

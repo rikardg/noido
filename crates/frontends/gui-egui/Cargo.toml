@@ -14,6 +14,8 @@ path = "src/main.rs"
 
 [dependencies]
 noido-engine.workspace = true
+# Off macOS only its type identifiers, which the app bundle's tests check.
+noido-macos.workspace = true
 noido-epub.workspace = true
 engine-hayro.workspace = true
 engine-comic.workspace = true
@@ -45,7 +47,6 @@ tiny-skia.workspace = true
 rfd.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-noido-macos.workspace = true
 winit.workspace = true
 
 [dev-dependencies]
