@@ -1,4 +1,4 @@
-//! `noido <file.pdf>`: open a PDF in the egui frontend; also
+//! `noido <file.pdf>`: open a document in the egui frontend; also
 //! `noido 'noido:///path/file.pdf#page=12'` and `noido file.pdf --page 12`.
 
 mod app;
@@ -76,11 +76,12 @@ const STILL_QUITTING: &str = "noido is still quitting; try again";
 #[command(
     name = "noido",
     version = env!("NOIDO_VERSION"),
-    about = "PDF and comic reader, and note taker",
+    about = "Reader and note taker for PDFs, comics, EPUB and markdown",
     group = clap::ArgGroup::new("install_or_uninstall").args(["install", "uninstall"])
 )]
 struct Args {
-    /// PDF or CBZ file, or a file: or noido: link, to open
+    /// PDF, CBZ, EPUB, markdown or text file, or a file: or noido: link, to
+    /// open
     #[cfg_attr(
         target_os = "macos",
         arg(required_unless_present_any = ["install", "uninstall", "app_bundle", "foreground"])
@@ -94,7 +95,7 @@ struct Args {
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..),
           conflicts_with_all = ["install", "uninstall"])]
     page: Option<u32>,
-    /// Add noido to the desktop's apps for PDFs and comics
+    /// Add noido to the desktop's apps, so the file manager offers it
     #[arg(long, conflicts_with_all = ["path", "uninstall"])]
     install: bool,
     /// Remove what --install added
@@ -883,6 +884,19 @@ mod tests {
             Some(env!("NOIDO_VERSION")),
             "--version shows what the build script stamped"
         );
+    }
+
+    #[test]
+    fn help_names_what_noido_opens() {
+        let help = Args::command().render_help().to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for wanted in [
+            "Reader and note taker for PDFs, comics, EPUB and markdown",
+            "PDF, CBZ, EPUB, markdown or text file, or a file: or noido: link, to open",
+            "Add noido to the desktop's apps, so the file manager offers it",
+        ] {
+            assert!(help.contains(wanted), "missing {wanted:?} in {help}");
+        }
     }
 
     #[cfg(target_os = "macos")]
