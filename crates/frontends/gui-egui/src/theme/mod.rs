@@ -174,6 +174,17 @@ impl Theme {
         self
     }
 
+    /// This theme under another accent, as macOS gives it: a `light` and a
+    /// `dark` selection background, which the sidebar's follows.
+    #[cfg(test)]
+    fn with_accent(mut self, light: native_theme::Rgba, dark: native_theme::Rgba) -> Self {
+        for (theme, accent) in [(&mut self.light, light), (&mut self.dark, dark)] {
+            theme.defaults.selection_background = accent;
+            theme.sidebar.selection_background = accent;
+        }
+        self
+    }
+
     /// The theme currently installed on `ctx`.
     pub fn current(ctx: &egui::Context) -> Arc<Self> {
         ctx.data(|data| data.get_temp::<Arc<Self>>(egui::Id::unique(THEME_ID)))
@@ -218,7 +229,10 @@ impl Theme {
             warning: convert::color(theme.defaults.warning_color),
             link: convert::color(theme.defaults.link_color),
             selection: convert::color(theme.defaults.selection_background),
-            selection_text: convert::color(theme.defaults.selection_text_color),
+            selection_text: convert::selection_text(
+                theme.defaults.selection_text_color,
+                theme.defaults.selection_background,
+            ),
             border: convert::color(theme.defaults.border.color),
             title_bar: convert::color(theme.window.title_bar_background),
             title_text: convert::color(theme.window.title_bar_font.color),
@@ -459,7 +473,7 @@ fn tooltip(response: egui::Response, text: egui::WidgetText, at_pointer: bool) -
 
 #[cfg(test)]
 mod tests {
-    use super::{Role, Theme, desk, scope};
+    use super::{Role, Theme, convert::contrast, desk, scope};
     use eframe::egui::{self, Color32, ThemePreference};
 
     #[test]
@@ -519,26 +533,69 @@ mod tests {
         );
     }
 
-    /// The WCAG contrast ratio of two opaque colours.
-    fn contrast(a: Color32, b: Color32) -> f32 {
-        fn luminance(colour: Color32) -> f32 {
-            let channel = |value: u8| {
-                let value = value as f32 / 255.0;
-                if value <= 0.04045 {
-                    value / 12.92
-                } else {
-                    ((value + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * channel(colour.r())
-                + 0.7152 * channel(colour.g())
-                + 0.0722 * channel(colour.b())
-        }
-        let (dark, light) = {
-            let (a, b) = (luminance(a), luminance(b));
-            if a < b { (a, b) } else { (b, a) }
+    const MODES: [egui::Theme; 2] = [egui::Theme::Light, egui::Theme::Dark];
+
+    /// The selection's fill and text wherever the theme gives them: the
+    /// global style, the sidebar's and the palette.
+    fn selections(theme: &Theme, mode: egui::Theme) -> [(Color32, Color32); 3] {
+        let global = theme.style(mode);
+        let mut sidebar = global.clone();
+        theme.apply_role(mode, &mut sidebar, Role::Sidebar);
+        let of = |style: &egui::Style| {
+            let selection = style.visuals.selection;
+            (selection.bg_fill, selection.stroke.color)
         };
-        (light + 0.05) / (dark + 0.05)
+        let palette = theme.palette(mode);
+        [
+            of(&global),
+            of(&sidebar),
+            (palette.selection, palette.selection_text),
+        ]
+    }
+
+    /// macOS 15's selection backgrounds, light and dark, by accent, and the
+    /// text that goes on them; macOS itself gives white for all. KDE
+    /// Breeze's blue, white at 2.49, is the closest under the limit.
+    #[test]
+    fn selection_text_turns_black_only_where_white_cannot_be_read() {
+        let (white, black) = (Color32::WHITE, Color32::BLACK);
+        for (accent, light, dark, text) in [
+            ("yellow", (0xe1, 0xac, 0x15), (0xd1, 0x9e, 0x00), black),
+            ("breeze", (0x3d, 0xae, 0xe9), (0x3d, 0xae, 0xe9), black),
+            ("green", (0x4d, 0xa0, 0x33), (0x43, 0x93, 0x2a), white),
+            ("orange", (0xd9, 0x6b, 0x0a), (0xc9, 0x60, 0x03), white),
+            ("blue", (0x00, 0x64, 0xe1), (0x00, 0x59, 0xd1), white),
+        ] {
+            let rgba = |(r, g, b)| native_theme::Rgba::rgb(r, g, b);
+            let theme = Theme::preset("macos-tahoe")
+                .expect("macos-tahoe")
+                .with_accent(rgba(light), rgba(dark));
+            for (mode, (r, g, b)) in MODES.into_iter().zip([light, dark]) {
+                let fill = Color32::from_rgb(r, g, b);
+                for (place, drawn) in ["global", "sidebar", "palette"]
+                    .into_iter()
+                    .zip(selections(&theme, mode))
+                {
+                    assert_eq!(drawn, (fill, text), "{accent}, {mode:?}, {place}");
+                }
+            }
+        }
+    }
+
+    /// Dark text on a dark accent is no better in black: it stays.
+    #[test]
+    fn selection_text_black_would_not_help_is_kept() {
+        let mut theme = Theme::preset("adwaita").expect("adwaita");
+        let (fill, text) = (
+            native_theme::Rgba::rgb(0x20, 0x20, 0x20),
+            native_theme::Rgba::rgb(0x50, 0x50, 0x50),
+        );
+        theme = theme.with_accent(fill, fill);
+        theme.light.defaults.selection_text_color = text;
+        assert_eq!(
+            theme.palette(egui::Theme::Light).selection_text,
+            Color32::from_rgb(0x50, 0x50, 0x50)
+        );
     }
 
     #[test]
