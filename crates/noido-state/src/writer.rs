@@ -12,13 +12,17 @@ use std::thread::JoinHandle;
 /// One piece of work for the writer.
 #[derive(Clone)]
 pub(crate) enum Job {
-    /// Replaces `target` with `text` by way of `temp`.
+    /// Replaces `target` with `text` by way of `temp`. An `entry` is a
+    /// document's file: a damaged one is copied first, see
+    /// [`keep_damaged`].
     Write {
         target: PathBuf,
         temp: PathBuf,
         text: String,
+        entry: bool,
     },
-    /// Moves a file; best effort, as a missing one is fine.
+    /// Moves a document's file; best effort, as a missing one is fine.
+    /// Damaged files on either end are copied first.
     Rename { from: PathBuf, to: PathBuf },
     /// Panics: for the tests of a job that goes wrong.
     #[cfg(test)]
@@ -37,13 +41,30 @@ impl Job {
 
     fn run(&self) -> io::Result<()> {
         match self {
-            Job::Write { target, temp, text } => {
+            Job::Write {
+                target,
+                temp,
+                text,
+                entry,
+            } => {
                 if let Some(dir) = target.parent() {
                     fs::create_dir_all(dir)?;
+                }
+                if *entry {
+                    keep_damaged(target, target)?;
                 }
                 write_atomically(target, temp, text)
             }
             Job::Rename { from, to } => {
+                if !from.exists() {
+                    return Ok(());
+                }
+                // Without its copy a file stays where it is: the next save
+                // under the new name goes by the same rule.
+                if let Err(e) = keep_damaged(to, to).and_then(|()| keep_damaged(from, to)) {
+                    eprintln!("noido: not moving {}: {e}", from.display());
+                    return Ok(());
+                }
                 let _ = fs::rename(from, to);
                 Ok(())
             }
@@ -274,6 +295,72 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<()>) {
     }
 }
 
+/// Copies `file`, a document's entry, if annotations in it may not have
+/// been read: what comes next replaces or moves it. The copy is named for
+/// `beside`: `<beside>.damaged`, or `<beside>.damaged.2` and on where other
+/// copies have the names. A copy with the same contents will do; none is
+/// ever replaced. An error means that there is no copy, and the file must
+/// be left alone.
+fn keep_damaged(file: &Path, beside: &Path) -> io::Result<()> {
+    let bytes = match fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(no_copy(&e)),
+    };
+    if !crate::loses_annotations(&bytes) {
+        return Ok(());
+    }
+    if let Some(copy) = copy_aside(&bytes, beside).map_err(|e| no_copy(&e))? {
+        eprintln!(
+            "noido: could not read all of {}; it is kept as it was in {}",
+            file.display(),
+            copy.display()
+        );
+    }
+    Ok(())
+}
+
+fn no_copy(e: &io::Error) -> io::Error {
+    io::Error::new(
+        e.kind(),
+        format!("the file there may be damaged, and cannot be copied first: {e}"),
+    )
+}
+
+/// Writes `bytes` to the first free name for a copy beside `file`, and
+/// gives that name; `None` when a copy before it holds the same.
+fn copy_aside(bytes: &[u8], file: &Path) -> io::Result<Option<PathBuf>> {
+    let mut number = 1;
+    loop {
+        let mut name = file.as_os_str().to_owned();
+        name.push(".damaged");
+        if number > 1 {
+            name.push(format!(".{number}"));
+        }
+        let copy = PathBuf::from(name);
+        match fs::File::create_new(&copy) {
+            Ok(mut new) => {
+                // On disk before the original goes. Half a copy is taken
+                // away again: it is this call's own.
+                return new
+                    .write_all(bytes)
+                    .and_then(|()| new.sync_data())
+                    .inspect_err(|_| {
+                        let _ = fs::remove_file(&copy);
+                    })
+                    .map(|()| Some(copy));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if fs::read(&copy).is_ok_and(|kept| kept == bytes) {
+                    return Ok(None);
+                }
+                number += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Writes `text` to `target` by way of `temp`, so a reader sees the old
 /// file or the new one and never a half-written one. The new copy is
 /// flushed before the rename: without that, a crash can record the rename
@@ -310,6 +397,7 @@ mod tests {
             target: target.clone(),
             temp: dir.path().join("after.toml.tmp-1"),
             text: "written".into(),
+            entry: false,
         });
         // A flush that hung would hang the quit: the deadline only guards
         // against that, so it is generous.
