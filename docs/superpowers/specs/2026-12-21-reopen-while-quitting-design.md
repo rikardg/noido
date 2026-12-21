@@ -46,7 +46,13 @@ starts a new one.
   as quitting and answers `Quitting` to all that wait. A request arriving
   later is answered `Quitting` by the thread that read it. One lock for
   both, so none falls between.
-- `Shell::shut_down` calls `quit()` first, then answers `Quitting` to the
+- `Requests::send` calls `quit()` when the request is `Quit` (Ctrl-C, a
+  termination signal, the quit key), before it is queued. The shell carries
+  it out in the root's next pass, which takes in launches first: one for a
+  file already open would be told that its window came forward, and the
+  window would go with the app.
+- `Shell::shut_down` calls `quit()` too, for a quit that comes straight from
+  AppKit (the menu, the Dock, logging out), then answers `Quitting` to the
   launches waiting for a document still loading. The document stays in the
   open list, as now. `shut_down` runs twice on some quits; the second time
   there is nobody left to answer.
@@ -97,11 +103,15 @@ Each written first and seen to fail. None asserts how long anything takes.
 - `instance`: an overlong request is not reported as `Quitting`.
 - `shell`: `shut_down` answers a queued request and one whose document is
   loading, and keeps the loading one in the open list.
+- `shell`: a launch for an open file, still waiting when a quit is asked
+  for, is answered `Quitting` and not sent to the window.
 - `main`: the loop asks again until the claim is `First`, stops at its
   limit, and counts from the first claim that says quitting. The loop is
   given its clock, so the tests wait for nothing.
 
-By hand: `noido a.pdf`, Cmd+Q, and at once `noido b.pdf`.
+By hand: `noido a.pdf`, Cmd+Q, and at once `noido b.pdf`. The same with
+`noido a.pdf` again, and with `kill -INT` in place of Cmd+Q: each time the
+file ends up open.
 
 ## Left out
 

@@ -80,16 +80,27 @@ pub type TakeMenu = Box<dyn FnMut() -> Vec<MenuCommand>>;
 pub struct Requests {
     tx: mpsc::Sender<Request>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    /// Launches handing their file over, told when a quit is asked for.
+    app_requests: Option<AppRequests>,
 }
 
 impl Requests {
     pub fn new(tx: mpsc::Sender<Request>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-        Self { tx, wake }
+        Self {
+            tx,
+            wake,
+            app_requests: None,
+        }
     }
 
     /// Sends `request` and wakes the shell. A shell that has gone is
-    /// not an error: the window is going too.
+    /// not an error: the window is going too. A quit turns launches away
+    /// from here on, not once the shell gets to it: until then it would
+    /// send them to a window about to go.
     pub fn send(&self, request: Request) {
+        if let (Request::Quit, Some(launches)) = (&request, &self.app_requests) {
+            launches.quit();
+        }
         let _ = self.tx.send(request);
         (self.wake)();
     }
@@ -256,8 +267,6 @@ pub struct Shell {
     incoming: Option<Incoming>,
     /// The native menu's commands.
     menu: Option<TakeMenu>,
-    /// Launches handing their file over.
-    app_requests: Option<AppRequests>,
     theme: Option<crate::theme::Live>,
     /// Root frames run so far, up to [`HIDE_FRAMES`].
     frames: u32,
@@ -299,7 +308,6 @@ impl Shell {
             windows: Windows::new(),
             incoming: None,
             menu: None,
-            app_requests: None,
             theme: None,
             frames: 0,
             open_at_quit: None,
@@ -346,9 +354,10 @@ impl Shell {
         self
     }
 
-    /// Opens what later launches hand over.
+    /// Opens what later launches hand over. Before [`Shell::requests`] is
+    /// asked for or a window made: those keep a copy.
     pub fn with_app_requests(mut self, requests: AppRequests) -> Self {
-        self.app_requests = Some(requests);
+        self.requests.app_requests = Some(requests);
         self
     }
 
@@ -662,7 +671,7 @@ impl Shell {
     /// loading counts as open. Then waits for the writes to land: the
     /// process may end as soon as this returns. Some quits come here twice.
     fn shut_down(&mut self) {
-        if let Some(requests) = &self.app_requests {
+        if let Some(requests) = &self.requests.app_requests {
             requests.quit();
         }
         let waiting = self.loading.iter_mut().flat_map(|(_, l)| &mut l.waiting);
@@ -751,7 +760,7 @@ impl Shell {
         for command in commands {
             self.menu(ctx, command);
         }
-        if let Some(requests) = &self.app_requests {
+        if let Some(requests) = &self.requests.app_requests {
             for (request, reply) in requests.take() {
                 arrived.push(Request::Open {
                     path: request.path,
@@ -1389,9 +1398,15 @@ mod tests {
         );
     }
 
+    /// A launch that has handed `path` over, not yet taken in: where it
+    /// waits for the shell, and what it is told.
     #[cfg(unix)]
-    #[test]
-    fn quitting_answers_a_launch_not_yet_taken_in() {
+    fn waiting_launch(
+        path: PathBuf,
+    ) -> (
+        AppRequests,
+        std::thread::JoinHandle<crate::instance::AppClaim>,
+    ) {
         use crate::instance::{AppClaim, OpenRequest, claim_app_at};
 
         const LONG: Duration = Duration::from_secs(30);
@@ -1404,21 +1419,43 @@ mod tests {
         let requests = listener.serve(Arc::new(move || {
             let _ = tx.send(());
         }));
-        let ctx = egui::Context::default();
-        let mut shell = shell_with(&ctx, None).with_app_requests(requests);
         let launch = std::thread::spawn(move || {
-            let request = OpenRequest {
-                path: fixture("text.pdf"),
-                target: None,
-            };
+            let request = OpenRequest { path, target: None };
             claim_app_at(&address, LONG, LONG, Some(&request))
         });
         arrived.recv_timeout(LONG).unwrap();
+        (requests, launch)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quitting_answers_a_launch_not_yet_taken_in() {
+        let ctx = egui::Context::default();
+        let (requests, launch) = waiting_launch(fixture("text.pdf"));
+        let mut shell = shell_with(&ctx, None).with_app_requests(requests);
         shell.handle(&ctx, Request::Quit);
-        assert!(matches!(
-            launch.join().unwrap(),
-            AppClaim::Running(Some(Answer::Quitting))
-        ));
+        let told = launch.join().unwrap();
+        assert!(matches!(told, crate::instance::AppClaim::Quitting));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_is_not_sent_to_a_window_about_to_quit() {
+        use crate::instance::AppClaim;
+
+        let ctx = egui::Context::default();
+        let path = fixture("text.pdf");
+        let (requests, launch) = waiting_launch(path.clone());
+        let mut shell = shell_with(&ctx, None).with_app_requests(requests);
+        shell.open_now(&ctx, &path, None).unwrap();
+        // Asked for, and carried out in the pass that takes the launch in.
+        shell.requests().send(Request::Quit);
+        shell.receive(&ctx);
+        match launch.join().unwrap() {
+            AppClaim::Quitting => {}
+            AppClaim::Running(answer) => panic!("told {answer:?}"),
+            AppClaim::First(_) | AppClaim::Unavailable => panic!("not handed over"),
+        }
     }
 
     #[test]
