@@ -613,9 +613,7 @@ fn read_entry(path: &Path) -> Option<Entry> {
 
 /// The entry `text` holds, if it is one this build reads.
 fn read_text(text: &str) -> Option<Entry> {
-    let mut entry = parse_entry(text)?;
-    entry.raw = toml::from_str(text).ok();
-    (entry.version == VERSION).then_some(entry)
+    parse_entry(text).filter(|entry| entry.version == VERSION)
 }
 
 /// Whether `bytes`, a document's file, may hold annotations that reading
@@ -630,36 +628,51 @@ fn loses_annotations(bytes: &[u8]) -> bool {
 }
 
 /// The entry `text` holds: the entry as it stands, or else the entry with
-/// the page rows and history entries that can't be read dropped. One hand
-/// edit gone wrong then costs a page's turn or a step of Back, not the
-/// document's highlights and place.
+/// the rows of its lists that can't be read dropped. One hand edit gone
+/// wrong then costs a highlight, a page's turn or a step of Back, not the
+/// document's other annotations and place.
 fn parse_entry(text: &str) -> Option<Entry> {
-    if let Ok(entry) = toml::from_str::<Entry>(text) {
+    if let Ok(mut entry) = toml::from_str::<Entry>(text) {
+        entry.raw = toml::from_str(text).ok();
         return Some(entry);
     }
-    let mut value: toml::Value = toml::from_str(text).ok()?;
+    let mut raw: toml::Table = toml::from_str(text).ok()?;
     // Not `||`: every list is mended, not just the first that needs it.
-    let dropped = [
-        drop_unreadable::<StoredPage>(&mut value, "pages"),
-        drop_unreadable::<StoredPlace>(&mut value, "back"),
-        drop_unreadable::<StoredPlace>(&mut value, "forward"),
-    ];
+    let annotations = [
+        drop_unreadable::<StoredHighlight>(&mut raw, "highlights"),
+        drop_unreadable::<StoredNote>(&mut raw, "notes"),
+        drop_unreadable::<StoredPin>(&mut raw, "pins"),
+    ]
+    .contains(&true);
+    let others = [
+        drop_unreadable::<StoredPage>(&mut raw, "pages"),
+        drop_unreadable::<StoredPlace>(&mut raw, "back"),
+        drop_unreadable::<StoredPlace>(&mut raw, "forward"),
+    ]
+    .contains(&true);
     // The lists are not what the entry tripped on.
-    if !dropped.contains(&true) {
+    if !annotations && !others {
         return None;
     }
-    value.try_into().ok()
+    let mut entry: Entry = raw.clone().try_into().ok()?;
+    entry.raw = Some(raw);
+    entry.dropped = annotations;
+    Some(entry)
 }
 
-/// Drops the rows of the list `key` in `value` that don't read as a `T`;
-/// whether any were dropped.
-fn drop_unreadable<T: serde::de::DeserializeOwned>(value: &mut toml::Value, key: &str) -> bool {
-    let Some(rows) = value.get_mut(key).and_then(toml::Value::as_array_mut) else {
+/// Drops the rows of the list `key` in `entry` that don't read as a `T`,
+/// and the list itself if that leaves none; whether any were dropped.
+fn drop_unreadable<T: serde::de::DeserializeOwned>(entry: &mut toml::Table, key: &str) -> bool {
+    let Some(rows) = entry.get_mut(key).and_then(toml::Value::as_array_mut) else {
         return false;
     };
     let count = rows.len();
     rows.retain(|row| row.clone().try_into::<T>().is_ok());
-    rows.len() != count
+    let (dropped, empty) = (rows.len() != count, rows.is_empty());
+    if dropped && empty {
+        entry.remove(key);
+    }
+    dropped
 }
 
 /// The TOML form of a list of paths: the open documents, or the recent
@@ -717,9 +730,15 @@ struct Entry {
     // last: an array of tables ends the file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pages: Vec<StoredPage>,
-    /// The entry as read, for what a newer build wrote into it.
+    /// The entry as read, for what a newer build wrote into it; without
+    /// the rows that were dropped, so its rows pair with the lists above
+    /// and no damage is written back. `None` when a number in it is too
+    /// big for a table.
     #[serde(skip)]
     raw: Option<toml::Table>,
+    /// Whether rows of `highlights`, `notes` or `pins` were dropped.
+    #[serde(skip)]
+    dropped: bool,
 }
 
 /// The TOML form of a page's transform: its rotation in degrees.
@@ -1071,15 +1090,19 @@ impl Entry {
                 })
                 .collect(),
             raw: None,
+            dropped: false,
         }
     }
 
     /// Whether some of the entry's annotations are missing from its
     /// [`state`](Self::state). A note of a newer build's kind isn't lost:
-    /// the next save writes it back.
+    /// the next save writes it back, unless there is no `raw` to take it
+    /// from.
     fn loses_annotations(&self) -> bool {
         let spots = self.notes.iter().filter(|note| note.is_spot()).count();
-        self.state().annotations.len() < self.highlights.len() + spots
+        self.dropped
+            || self.raw.is_none()
+            || self.state().annotations.len() < self.highlights.len() + spots
     }
 
     fn state(&self) -> DocState {
