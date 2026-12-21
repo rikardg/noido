@@ -220,17 +220,10 @@ fn exit_code(result: Result<(), LaunchError>) -> ExitCode {
 /// From a terminal, says when the installed noido.app is another version.
 #[cfg(target_os = "macos")]
 fn hint_if_stale() {
-    let Ok(exe) = std::env::current_exe() else {
+    let (Ok(exe), Some(home)) = (std::env::current_exe(), std::env::home_dir()) else {
         return;
     };
-    if app_bundle::bundle_of(&exe).is_some() {
-        return;
-    }
-    let Some(home) = std::env::home_dir() else {
-        return;
-    };
-    let installed = app_bundle::read_identity(&home.join("Applications/noido.app"));
-    if let Some(hint) = app_bundle::stale_hint(installed.as_ref(), env!("NOIDO_VERSION")) {
+    if let Some(hint) = app_bundle::hint_if_stale(&exe, &home, env!("NOIDO_VERSION")) {
         eprintln!("noido: {hint}");
     }
 }
