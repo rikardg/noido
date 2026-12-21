@@ -162,35 +162,45 @@ fn bind(name: Name<'_>, timeout: Duration) -> Option<interprocess::local_socket:
         .ok()
 }
 
+/// How an exchange with a running noido ended.
+enum Asked<T> {
+    Answered(T),
+    /// The connection closed first: that noido is ending, or has.
+    Closed,
+    /// It said nothing in time, or nothing that can be read.
+    Unanswered,
+}
+
 /// Writes `request` as a line to `stream` and reads the answer line,
-/// which `parse` reads; `None` if it doesn't answer within `timeout`. The
-/// exchange runs on a thread of its own, since named pipes on Windows
-/// have no read timeout. A peer that never answers leaves the thread
-/// waiting until this launch exits, moments later.
+/// which `parse` reads, waiting for it up to `timeout`. The exchange runs
+/// on a thread of its own, since named pipes on Windows have no read
+/// timeout. A peer that never answers leaves the thread waiting until this
+/// launch exits, moments later.
 fn ask<T: Send + 'static>(
     stream: Stream,
     request: String,
     timeout: Duration,
     parse: fn(&str) -> Option<T>,
-) -> Option<T> {
+) -> Asked<T> {
     let (answered_tx, answered) = mpsc::channel();
     let exchange = move || {
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
-        let answer = if writeln!(reader.get_mut(), "{request}").is_ok()
-            && reader.read_line(&mut line).is_ok()
-        {
-            parse(line.trim_end())
-        } else {
-            None
+        let sent = writeln!(reader.get_mut(), "{request}");
+        let answer = match sent.and_then(|()| reader.read_line(&mut line)) {
+            Ok(0) | Err(_) => Asked::Closed,
+            Ok(_) => match parse(line.trim_end()) {
+                Some(answer) => Asked::Answered(answer),
+                None => Asked::Unanswered,
+            },
         };
         let _ = answered_tx.send(answer);
     };
-    thread::Builder::new()
+    // Without the thread, the channel closes at once: unanswered.
+    let _ = thread::Builder::new()
         .name("noido-hand-over".into())
-        .spawn(exchange)
-        .ok()?;
-    answered.recv_timeout(timeout).unwrap_or(None)
+        .spawn(exchange);
+    answered.recv_timeout(timeout).unwrap_or(Asked::Unanswered)
 }
 
 /// Accepts connections on `listener` on a thread of its own, handing each
@@ -236,7 +246,10 @@ fn hand_over(stream: Stream, timeout: Duration, target: Option<&Target>) -> Opti
         Some(target) => format!("{ACTIVATE} {}", to_fragment(target)),
         None => ACTIVATE.to_owned(),
     };
-    ask(stream, request, timeout, parse_answer)
+    match ask(stream, request, timeout, parse_answer) {
+        Asked::Answered(()) => Some(()),
+        Asked::Closed | Asked::Unanswered => None,
+    }
 }
 
 /// Whether `line` is an answer: `ok`, or `ok 123` from the versions that
@@ -329,6 +342,9 @@ pub enum Answer {
 pub enum AppClaim {
     /// It does. `None`: it answered nothing in time.
     Running(Option<Answer>),
+    /// It does, but not for long: it is quitting, or it closed the
+    /// connection without an answer, as a process that ends does.
+    Quitting,
     /// It doesn't; this launch listens for later ones.
     First(AppListener),
     /// No socket could be had.
@@ -484,7 +500,8 @@ fn app_name(exe: &Path) -> String {
 
 /// Hands `request` to the app of `exe` if one runs, and waits for its
 /// answer. With no `request` it only checks, answering `Running(None)` if
-/// one runs. Otherwise this launch becomes the app's listener.
+/// one runs, quitting or not. Otherwise this launch becomes the app's
+/// listener.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn claim_app(exe: &Path, request: Option<&OpenRequest>) -> AppClaim {
     match app_address(exe) {
@@ -516,7 +533,11 @@ pub(crate) fn claim_app_at(
         Stream::connect(name.clone()).map_err(|_| bind(name, timeout))
     };
     match claimed {
-        Ok(stream) => AppClaim::Running(request.and_then(|r| exchange(stream, r, answer_timeout))),
+        Ok(stream) => match request.map(|r| exchange(stream, r, answer_timeout)) {
+            Some(Asked::Answered(Answer::Quitting) | Asked::Closed) => AppClaim::Quitting,
+            Some(Asked::Answered(answer)) => AppClaim::Running(Some(answer)),
+            Some(Asked::Unanswered) | None => AppClaim::Running(None),
+        },
         Err(Some(listener)) => AppClaim::First(AppListener(listener)),
         Err(None) => AppClaim::Unavailable,
     }
@@ -552,7 +573,8 @@ fn claim_lock(_address: &Address, _timeout: Duration) -> Option<()> {
 }
 
 /// Hands `request` to the app of `exe`, which must run already: never
-/// binds. `None` when none listens, or none answers.
+/// binds. `None` when none listens, or none answers but to say that it is
+/// quitting.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn send(exe: &Path, request: &OpenRequest) -> Option<Answer> {
     send_at(&app_address(exe)?, request, ANSWER_TIMEOUT)
@@ -561,15 +583,19 @@ pub fn send(exe: &Path, request: &OpenRequest) -> Option<Answer> {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn send_at(address: &Address, request: &OpenRequest, answer_timeout: Duration) -> Option<Answer> {
     let stream = Stream::connect(to_name(address).ok()?).ok()?;
-    exchange(stream, request, answer_timeout)
+    match exchange(stream, request, answer_timeout) {
+        Asked::Answered(Answer::Quitting) | Asked::Closed | Asked::Unanswered => None,
+        Asked::Answered(answer) => Some(answer),
+    }
 }
 
-/// Writes `request` to `stream` and reads the answer.
+/// Writes `request` to `stream` and reads the answer. One the app would
+/// not read is not sent, so that it is not taken for an app that ends.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn exchange(stream: Stream, request: &OpenRequest, answer_timeout: Duration) -> Option<Answer> {
+fn exchange(stream: Stream, request: &OpenRequest, answer_timeout: Duration) -> Asked<Answer> {
     let line = app_request_line(request);
     if line.len() >= MAX_APP_REQUEST || line.contains(['\r', '\n']) {
-        return None;
+        return Asked::Unanswered;
     }
     ask(stream, line, answer_timeout, parse_app_answer)
 }
@@ -1222,7 +1248,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_reply_leaves_the_sender_without_an_answer() {
+    fn a_connection_closed_without_an_answer_is_an_app_that_ends() {
         let dir = tempfile::TempDir::new().unwrap();
         let address = dir.path().join("a.sock");
         let requests = first_app(&address).serve(no_waker());
@@ -1239,8 +1265,31 @@ mod tests {
             ANSWER_TIMEOUT,
             Some(&request("/a.pdf", None)),
         );
-        assert!(matches!(claim, AppClaim::Running(None)));
+        assert!(matches!(claim, AppClaim::Quitting));
         dropper.join().unwrap();
+    }
+
+    #[test]
+    fn an_app_that_is_quitting_is_claimed_as_such() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let address = dir.path().join("a.sock");
+        let requests = first_app(&address).serve(no_waker());
+        requests.quit();
+        let sent = request("/a.pdf", None);
+        let claim = claim_app_at(&address, TIMEOUT, ANSWER_TIMEOUT, Some(&sent));
+        assert!(matches!(claim, AppClaim::Quitting));
+        // To a launch waiting for the app it started, nobody has answered.
+        assert_eq!(send_at(&address, &sent, ANSWER_TIMEOUT), None);
+    }
+
+    #[test]
+    fn a_request_too_long_to_send_is_not_an_app_that_ends() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let address = dir.path().join("a.sock");
+        let _requests = first_app(&address).serve(no_waker());
+        let sent = request(&format!("/{}", "a".repeat(MAX_APP_REQUEST)), None);
+        let claim = claim_app_at(&address, TIMEOUT, ANSWER_TIMEOUT, Some(&sent));
+        assert!(matches!(claim, AppClaim::Running(None)));
     }
 
     #[test]

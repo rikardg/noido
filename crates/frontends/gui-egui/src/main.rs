@@ -55,9 +55,17 @@ const WHEEL_SCROLL_SPEED: f32 = 125.0;
 #[cfg(target_os = "macos")]
 const START_WAIT: Duration = Duration::from_secs(5);
 
-/// How often it checks.
+/// How long a launch waits for a quitting app to end.
+#[cfg(target_os = "macos")]
+const QUIT_WAIT: Duration = Duration::from_secs(10);
+
+/// How often it checks, in either wait.
 #[cfg(target_os = "macos")]
 const START_POLL: Duration = Duration::from_millis(50);
+
+/// What a launch says when the app has not ended by then.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const STILL_QUITTING: &str = "noido is still quitting; try again";
 
 #[derive(Parser)]
 #[command(
@@ -257,7 +265,8 @@ pub(crate) fn configure_wheel_zoom(ctx: &egui::Context) {
 
 /// On macOS: hands the file to this executable's running app, or starts
 /// that app in the background and hands it over; with `foreground`, this
-/// launch becomes the app, a hidden root with a window per document.
+/// launch becomes the app, a hidden root with a window per document. An
+/// app that is quitting is waited for, and counts as none running.
 #[cfg(target_os = "macos")]
 fn run(opening: Option<Opening>, foreground: bool) -> Result<(), String> {
     use instance::{AppClaim, OpenRequest};
@@ -268,7 +277,13 @@ fn run(opening: Option<Opening>, foreground: bool) -> Result<(), String> {
         path: std::path::absolute(&opening.path).unwrap_or(opening.path),
         target: opening.target,
     });
-    let listener = match instance::claim_app(&exe, request.as_ref()) {
+    let claim = outwait_quit(
+        || instance::claim_app(&exe, request.as_ref()),
+        std::time::Instant::now,
+        QUIT_WAIT,
+        START_POLL,
+    );
+    let listener = match claim {
         AppClaim::Running(answer) => {
             let Some(request) = request else {
                 eprintln!("noido: noido is running already");
@@ -276,6 +291,7 @@ fn run(opening: Option<Opening>, foreground: bool) -> Result<(), String> {
             };
             return handed_to_app(&request, answer);
         }
+        AppClaim::Quitting => return Err(STILL_QUITTING.into()),
         AppClaim::First(listener) => Some(listener),
         // No socket to hand over through: this launch is the app.
         AppClaim::Unavailable => None,
@@ -291,6 +307,32 @@ fn run(opening: Option<Opening>, foreground: bool) -> Result<(), String> {
     }
 }
 
+/// What `claim` comes to once the app it finds is no longer quitting:
+/// asked again every `poll`, for up to `wait` by the clock `now`. That
+/// counts from the first claim that found the app quitting: before it, the
+/// app may have spent long loading the file. `Quitting` if the app outlasts
+/// it.
+#[cfg(target_os = "macos")]
+fn outwait_quit(
+    mut claim: impl FnMut() -> instance::AppClaim,
+    mut now: impl FnMut() -> std::time::Instant,
+    wait: Duration,
+    poll: Duration,
+) -> instance::AppClaim {
+    let mut since = None;
+    loop {
+        let claimed = claim();
+        if !matches!(claimed, instance::AppClaim::Quitting) {
+            return claimed;
+        }
+        let now = now();
+        if now.duration_since(*since.get_or_insert(now)) >= wait {
+            return claimed;
+        }
+        std::thread::sleep(poll);
+    }
+}
+
 /// Started by Finder: noido.app opened by itself, or for documents, which
 /// come as Apple events once the app runs. This launch becomes the app,
 /// unless this executable's app runs already (Launch Services normally
@@ -300,7 +342,7 @@ fn run_from_finder(exe: &Path) -> Result<(), String> {
     use instance::AppClaim;
 
     let listener = match instance::claim_app(exe, None) {
-        AppClaim::Running(_) => return Ok(()),
+        AppClaim::Running(_) | AppClaim::Quitting => return Ok(()),
         AppClaim::First(listener) => Some(listener),
         AppClaim::Unavailable => None,
     };
@@ -532,7 +574,7 @@ fn answered(path: &Path, target: Option<&Target>, answer: &instance::Answer) -> 
             format!("noido: {path} is already open; brought its window forward{at}")
         }
         Answer::Failed(message) => message.clone(),
-        Answer::Quitting => "noido is still quitting; try again".into(),
+        Answer::Quitting => STILL_QUITTING.into(),
     }
 }
 
@@ -1005,6 +1047,58 @@ mod tests {
     /// never reached: it keeps a hang from lasting forever.
     #[cfg(target_os = "macos")]
     const LAUNCH_WAIT: Duration = Duration::from_secs(30);
+
+    /// A listener of its own, as a claim gets once no app runs.
+    #[cfg(target_os = "macos")]
+    fn first_claim() -> instance::AppClaim {
+        let dir = tempfile::TempDir::new().unwrap();
+        let address = dir.path().join("a.sock");
+        instance::claim_app_at(&address, LAUNCH_WAIT, LAUNCH_WAIT, None)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_launch_asks_again_until_the_quitting_app_is_gone() {
+        use instance::AppClaim;
+        let mut claims = 0;
+        let claim = outwait_quit(
+            || {
+                claims += 1;
+                match claims {
+                    1 | 2 => AppClaim::Quitting,
+                    _ => first_claim(),
+                }
+            },
+            std::time::Instant::now,
+            LAUNCH_WAIT,
+            Duration::ZERO,
+        );
+        assert!(matches!(claim, AppClaim::First(_)));
+        assert_eq!(claims, 3);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_launch_gives_up_on_an_app_that_goes_on_quitting() {
+        use instance::AppClaim;
+        // Each claim takes a second by this clock, the first one an hour:
+        // the app was loading the file when it quit.
+        let start = std::time::Instant::now();
+        let seconds = std::cell::Cell::new(3600);
+        let mut claims = 0;
+        let claim = outwait_quit(
+            || {
+                claims += 1;
+                seconds.set(seconds.get() + 1);
+                AppClaim::Quitting
+            },
+            || start + Duration::from_secs(seconds.get()),
+            Duration::from_secs(3),
+            Duration::ZERO,
+        );
+        assert!(matches!(claim, AppClaim::Quitting));
+        assert_eq!(claims, 4, "the first, and three seconds of others");
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
