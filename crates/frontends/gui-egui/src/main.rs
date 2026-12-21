@@ -35,7 +35,9 @@ mod watch;
 mod windows;
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(target_os = "macos", test))]
+use std::path::PathBuf;
 use std::process::ExitCode;
 #[cfg(target_os = "macos")]
 use std::time::Duration;
@@ -85,28 +87,32 @@ struct Args {
     )]
     #[cfg_attr(
         not(target_os = "macos"),
-        arg(required_unless_present_any = ["install", "uninstall", "app_bundle"])
+        arg(required_unless_present_any = ["install", "uninstall"])
     )]
     path: Option<OsString>,
     /// Page to open at, from 1
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..),
-          conflicts_with_all = ["install", "uninstall", "app_bundle"])]
+          conflicts_with_all = ["install", "uninstall"])]
     page: Option<u32>,
     /// Add noido to the desktop's apps for PDFs and comics
-    #[arg(long, conflicts_with_all = ["path", "uninstall", "app_bundle"])]
+    #[arg(long, conflicts_with_all = ["path", "uninstall"])]
     install: bool,
     /// Remove what --install added
-    #[arg(long, conflicts_with_all = ["path", "app_bundle"])]
+    #[arg(long, conflicts_with = "path")]
     uninstall: bool,
     /// Don't ask for confirmation
     #[arg(short, long, requires = "install_or_uninstall")]
     yes: bool,
-    /// Build an ad-hoc signed noido.app in DIR (macOS)
-    #[arg(long, value_name = "DIR", conflicts_with = "path")]
+    /// Build an ad-hoc signed noido.app in DIR
+    // Its conflicts are all here: clap applies them both ways, and the other
+    // arguments can't name one that isn't there off macOS.
+    #[cfg(target_os = "macos")]
+    #[arg(long, value_name = "DIR",
+          conflicts_with_all = ["path", "page", "install", "uninstall", "foreground"])]
     app_bundle: Option<PathBuf>,
     /// Run in this terminal, which Ctrl-C quits, instead of in the
     /// background (macOS; elsewhere noido always does)
-    #[arg(long, conflicts_with_all = ["install", "uninstall", "app_bundle"])]
+    #[arg(long, conflicts_with_all = ["install", "uninstall"])]
     foreground: bool,
 }
 
@@ -148,10 +154,11 @@ fn main() -> ExitCode {
         return exit_code(run_from_finder(&exe));
     }
     let args = Args::parse_from(args);
+    #[cfg(target_os = "macos")]
+    if let Some(dir) = &args.app_bundle {
+        return exit_code(app_bundle::app_bundle(dir).map_err(Into::into));
+    }
     let result = match &args.path {
-        _ if args.app_bundle.is_some() => {
-            build_app_bundle(args.app_bundle.as_deref().unwrap()).map_err(Into::into)
-        }
         #[cfg(target_os = "macos")]
         _ if args.install => app_bundle::install(args.yes).map_err(Into::into),
         #[cfg(target_os = "macos")]
@@ -226,16 +233,6 @@ fn hint_if_stale() {
     if let Some(hint) = app_bundle::hint_if_stale(&exe, &home, env!("NOIDO_VERSION")) {
         eprintln!("noido: {hint}");
     }
-}
-
-#[cfg(target_os = "macos")]
-fn build_app_bundle(dir: &Path) -> Result<(), String> {
-    app_bundle::app_bundle(dir)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn build_app_bundle(_dir: &Path) -> Result<(), String> {
-    Err("--app-bundle is for macOS only".into())
 }
 
 /// What the command line asks to open: `--page` wins over a link's target.
@@ -888,12 +885,36 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn app_bundle_takes_a_dir_and_no_file() {
+    fn app_bundle_takes_a_dir_and_nothing_else() {
         let a = Args::try_parse_from(["noido", "--app-bundle", "out"]).unwrap();
         assert_eq!(a.app_bundle, Some(PathBuf::from("out")));
-        assert!(Args::try_parse_from(["noido", "--app-bundle", "out", "a.pdf"]).is_err());
-        assert!(Args::try_parse_from(["noido", "--app-bundle", "out", "--install"]).is_err());
+        for other in [
+            &["a.pdf"][..],
+            &["--page", "3"],
+            &["--install"],
+            &["--uninstall"],
+            &["--foreground"],
+        ] {
+            let args = [&["noido", "--app-bundle", "out"], other].concat();
+            let e = Args::try_parse_from(args).err().expect("a conflict");
+            assert_eq!(
+                e.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{other:?}"
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn app_bundle_is_unknown_off_macos() {
+        let e = Args::try_parse_from(["noido", "--app-bundle", "out"]).err();
+        assert_eq!(
+            e.map(|e| e.kind()),
+            Some(clap::error::ErrorKind::UnknownArgument)
+        );
     }
 
     #[test]
@@ -927,6 +948,7 @@ mod tests {
         assert!(Args::try_parse_from(["noido", "-y"]).is_err());
         assert!(Args::try_parse_from(["noido", "-y", "a.pdf"]).is_err());
         // --app-bundle satisfies the file rule, so only `requires` rejects it.
+        #[cfg(target_os = "macos")]
         assert!(Args::try_parse_from(["noido", "--app-bundle", "out", "-y"]).is_err());
     }
 
