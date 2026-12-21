@@ -515,7 +515,7 @@ fn handed_to_app(
             eprintln!("{message}");
             Ok(())
         }
-        Answer::Failed(_) => Err(message),
+        Answer::Failed(_) | Answer::Quitting => Err(message),
     }
 }
 
@@ -532,6 +532,7 @@ fn answered(path: &Path, target: Option<&Target>, answer: &instance::Answer) -> 
             format!("noido: {path} is already open; brought its window forward{at}")
         }
         Answer::Failed(message) => message.clone(),
+        Answer::Quitting => "noido is still quitting; try again".into(),
     }
 }
 
@@ -917,6 +918,10 @@ mod tests {
                 &Answer::Failed("cannot read papers/a.pdf".into())
             ),
             "cannot read papers/a.pdf"
+        );
+        assert_eq!(
+            answered(path, page, &Answer::Quitting),
+            "noido is still quitting; try again"
         );
     }
 

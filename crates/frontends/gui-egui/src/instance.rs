@@ -300,6 +300,10 @@ const MAX_APP_REQUEST: usize = 4096;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// What a quitting app answers.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const QUITTING: &str = "quitting";
+
 /// A request to open a file, with the place to go to.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenRequest {
@@ -307,7 +311,7 @@ pub struct OpenRequest {
     pub target: Option<Target>,
 }
 
-/// What the app answers once it has tried the file.
+/// What the app answers: once it has tried the file, or when it quits.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
     /// A new window was opened; `pid` is the app's process.
@@ -316,6 +320,8 @@ pub enum Answer {
     Forward { pid: Option<u32> },
     /// The file could not be opened.
     Failed(String),
+    /// The app is quitting, and did not open the file.
+    Quitting,
 }
 
 /// The outcome of asking whether this executable's app runs already.
@@ -351,6 +357,7 @@ impl Reply {
             Answer::Opened { .. } => format!("opened {pid}"),
             Answer::Forward { .. } => format!("forward {pid}"),
             Answer::Failed(message) => format!("failed {}", one_line(&message)),
+            Answer::Quitting => QUITTING.to_owned(),
         };
         let _ = writeln!(self.0, "{line}");
     }
@@ -363,12 +370,51 @@ fn one_line(text: &str) -> String {
 
 /// What has arrived at an [`AppListener`] since it was last asked.
 #[derive(Clone, Default)]
-pub struct AppRequests(Arc<Mutex<Vec<(OpenRequest, Reply)>>>);
+pub struct AppRequests(Arc<Mutex<Arrived>>);
+
+/// Both under one lock, so a request is either there for the quit to
+/// answer or finds the app quitting.
+#[derive(Default)]
+struct Arrived {
+    waiting: Vec<(OpenRequest, Reply)>,
+    quitting: bool,
+}
 
 impl AppRequests {
     /// Everything that arrived since the last call, oldest first.
     pub fn take(&self) -> Vec<(OpenRequest, Reply)> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+        std::mem::take(&mut self.lock().waiting)
+    }
+
+    /// Says that the app is quitting: to every request waiting, and from
+    /// now on to each as it arrives.
+    pub fn quit(&self) {
+        let waiting = {
+            let mut arrived = self.lock();
+            arrived.quitting = true;
+            std::mem::take(&mut arrived.waiting)
+        };
+        for (_, reply) in waiting {
+            reply.send(Answer::Quitting);
+        }
+    }
+
+    /// Adds a request for the app to take, unless it is quitting: then the
+    /// request is answered here. Whether it was added.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn add(&self, request: OpenRequest, reply: Reply) -> bool {
+        let mut arrived = self.lock();
+        if arrived.quitting {
+            drop(arrived);
+            reply.send(Answer::Quitting);
+            return false;
+        }
+        arrived.waiting.push((request, reply));
+        true
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Arrived> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -411,6 +457,9 @@ fn parse_app_answer(line: &str) -> Option<Answer> {
     if let Some(rest) = line.strip_prefix("forward") {
         return Some(Answer::Forward { pid: pid(rest)? });
     }
+    if line == QUITTING {
+        return Some(Answer::Quitting);
+    }
     let message = line.strip_prefix("failed")?;
     match message {
         "" => Some(Answer::Failed(String::new())),
@@ -446,7 +495,7 @@ pub fn claim_app(exe: &Path, request: Option<&OpenRequest>) -> AppClaim {
 
 /// [`claim_app`] for the socket at `address`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn claim_app_at(
+pub(crate) fn claim_app_at(
     address: &Address,
     timeout: Duration,
     answer_timeout: Duration,
@@ -527,18 +576,16 @@ fn exchange(stream: Stream, request: &OpenRequest, answer_timeout: Duration) -> 
 
 impl AppListener {
     /// Collects requests on a thread of its own, calling `waker` after
-    /// each arrival. They are answered through their [`Reply`].
+    /// each arrival. They are answered through their [`Reply`], or here
+    /// once the app is quitting.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn serve(self, waker: Waker) -> AppRequests {
         let requests = AppRequests::default();
         let arrived = requests.clone();
         accept_loop(self.0, "noido-app", move |stream| {
-            if let Some(received) = read_app_request(stream) {
-                arrived
-                    .0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(received);
+            if let Some((request, reply)) = read_app_request(stream)
+                && arrived.add(request, reply)
+            {
                 waker();
             }
         });
@@ -1125,6 +1172,55 @@ mod tests {
         assert!(requests.take().is_empty());
     }
 
+    /// A waker that says on the channel when a request has arrived.
+    fn arrivals() -> (Waker, mpsc::Receiver<()>) {
+        let (tx, arrived) = mpsc::channel();
+        let waker: Waker = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        (waker, arrived)
+    }
+
+    /// What the app at `address` writes back to a request for a file, as
+    /// it stands on the wire.
+    fn raw_answer(address: &Address) -> String {
+        let name = address.as_path().to_fs_name::<GenericFilePath>().unwrap();
+        let mut reader = BufReader::new(Stream::connect(name).unwrap());
+        reader
+            .get_mut()
+            .set_recv_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        writeln!(reader.get_mut(), "open - /a.pdf").unwrap();
+        let mut answer = String::new();
+        let _ = reader.read_line(&mut answer);
+        answer
+    }
+
+    #[test]
+    fn a_request_waiting_when_the_app_quits_is_told_so() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let address = dir.path().join("a.sock");
+        let (waker, arrived) = arrivals();
+        let requests = first_app(&address).serve(waker);
+        let asker = thread::spawn(move || raw_answer(&address));
+        arrived.recv_timeout(Duration::from_secs(30)).unwrap();
+        requests.quit();
+        assert_eq!(asker.join().unwrap(), "quitting\n");
+        assert!(requests.take().is_empty());
+    }
+
+    #[test]
+    fn a_request_arriving_after_the_app_quit_is_told_so() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let address = dir.path().join("a.sock");
+        let (waker, arrived) = arrivals();
+        let requests = first_app(&address).serve(waker);
+        requests.quit();
+        assert_eq!(raw_answer(&address), "quitting\n");
+        assert!(requests.take().is_empty());
+        assert!(arrived.try_recv().is_err(), "woke an app that is quitting");
+    }
+
     #[test]
     fn a_dropped_reply_leaves_the_sender_without_an_answer() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1246,6 +1342,8 @@ mod tests {
         assert!(
             matches!(parse_app_answer("failed bad file"), Some(Answer::Failed(m)) if m == "bad file")
         );
+        assert_eq!(parse_app_answer("quitting"), Some(Answer::Quitting));
+        assert!(parse_app_answer("quittingx").is_none());
         assert!(parse_app_answer("openedx").is_none());
         assert!(parse_app_answer("").is_none());
     }
