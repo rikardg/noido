@@ -175,10 +175,25 @@ pub fn read_identity(app: &Path) -> Option<Identity> {
 pub fn stale_hint(installed: Option<&Identity>, this_version: &str) -> Option<String> {
     let installed =
         installed.filter(|i| i.identifier == IDENTIFIER && i.version != this_version)?;
+    // Without a commit: from before the bundle carried its full version.
+    let which = if installed.version.contains('+') {
+        format!("version {}", installed.version)
+    } else {
+        format!("an older build ({})", installed.version)
+    };
     Some(format!(
-        "noido.app in ~/Applications is version {}, this is {this_version}; noido --install updates it",
-        installed.version
+        "noido.app in ~/Applications is {which}, this is {this_version}; noido --install updates it"
     ))
+}
+
+/// The hint for a launch of `exe`, noido `version`, by a user whose home is
+/// `home`: none for noido.app itself, which is no terminal launch.
+pub fn hint_if_stale(exe: &Path, home: &Path, version: &str) -> Option<String> {
+    if bundle_of(exe).is_some() {
+        return None;
+    }
+    let installed = read_identity(&home.join("Applications").join(APP_NAME));
+    stale_hint(installed.as_ref(), version)
 }
 
 /// Writes the bundle at `app`, replacing whatever is there: the plist, the
@@ -283,6 +298,17 @@ fn runs_from(exe: &Path, app: &Path) -> bool {
     exe.starts_with(app)
 }
 
+/// An error when `exe` runs from `app`.
+fn refuse_running_app(exe: &Path, app: &Path) -> Result<(), String> {
+    if runs_from(exe, app) {
+        return Err(format!(
+            "cannot replace {}, the app it is running from",
+            app.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Builds `dir/noido.app` from the running binary and signs it.
 #[cfg(target_os = "macos")]
 pub fn app_bundle(dir: &Path) -> Result<(), String> {
@@ -295,14 +321,9 @@ pub fn app_bundle(dir: &Path) -> Result<(), String> {
     let exe = std::env::current_exe()
         .and_then(|e| e.canonicalize())
         .map_err(|e| format!("cannot find the running binary: {e}"))?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let app = dir.join(APP_NAME);
-    if runs_from(&exe, &app) {
-        return Err(format!(
-            "cannot replace {}, the app it is running from",
-            app.display()
-        ));
-    }
+    refuse_running_app(&exe, &app)?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     write_bundle(&exe, &app, env!("NOIDO_VERSION"))?;
     sign(&app)?;
     println!("{}", app.display());
@@ -499,16 +520,21 @@ impl Places {
     }
 }
 
-/// Shows the steps, asks unless `yes`, and carries them out on a yes;
-/// `true` when done.
+/// What `plan` says before its steps are listed.
+fn first_words(plan: &Plan, intro: &str) -> String {
+    match plan {
+        Plan::Nothing(why) => format!("{why}. Nothing to do."),
+        Plan::Steps(_) => intro.to_owned(),
+    }
+}
+
+/// Says what `plan` is, with `intro` when it has steps; shows them, asks
+/// unless `yes`, and carries them out on a yes; `true` when done.
 #[cfg(target_os = "macos")]
-fn proceed(plan: Plan, yes: bool) -> Result<bool, String> {
-    let steps = match plan {
-        Plan::Nothing(why) => {
-            println!("{why}. Nothing to do.");
-            return Ok(false);
-        }
-        Plan::Steps(steps) => steps,
+fn proceed(plan: Plan, intro: &str, yes: bool) -> Result<bool, String> {
+    println!("{}", first_words(&plan, intro));
+    let Plan::Steps(steps) = plan else {
+        return Ok(false);
     };
     let lines: Vec<String> = steps.iter().map(describe).collect();
     if yes {
@@ -528,11 +554,11 @@ fn proceed(plan: Plan, yes: bool) -> Result<bool, String> {
 #[cfg(target_os = "macos")]
 pub fn install(yes: bool) -> Result<(), String> {
     let places = Places::here()?;
-    println!(
+    let intro = format!(
         "This builds noido.app in ~/Applications from {}, so Finder offers noido for PDFs, comics, EPUB and markdown. Your default apps stay as they are.",
         places.exe.display()
     );
-    if proceed(plan_install(&places)?, yes)? {
+    if proceed(plan_install(&places)?, &intro, yes)? {
         println!();
         println!(
             "To open one of these with noido by default: select a file of that kind in Finder, Get Info, Open With: noido, Change All\u{2026}"
@@ -545,8 +571,8 @@ pub fn install(yes: bool) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 pub fn uninstall(yes: bool) -> Result<(), String> {
     let places = Places::here()?;
-    println!("This removes noido.app from ~/Applications.");
-    proceed(plan_uninstall(&places), yes).map(|_| ())
+    let intro = "This removes noido.app from ~/Applications.";
+    proceed(plan_uninstall(&places), intro, yes).map(|_| ())
 }
 
 #[cfg(test)]
@@ -588,9 +614,9 @@ mod tests {
             None
         );
         assert_eq!(
-            stale_hint(Some(&id(IDENTIFIER, "0.0.1")), "0.2.0").as_deref(),
+            stale_hint(Some(&id(IDENTIFIER, "0.0.1+aaaaaaaa")), "0.2.0").as_deref(),
             Some(
-                "noido.app in ~/Applications is version 0.0.1, this is 0.2.0; noido --install updates it"
+                "noido.app in ~/Applications is version 0.0.1+aaaaaaaa, this is 0.2.0; noido --install updates it"
             )
         );
     }
@@ -606,10 +632,62 @@ mod tests {
 
     #[test]
     fn the_running_app_is_not_replaced() {
-        let dir = std::env::current_dir().unwrap();
-        let app = dir.join("Cargo.toml");
-        assert!(runs_from(&app.join("Contents/MacOS/noido"), &app));
-        assert!(!runs_from(&dir.join("target/noido"), &app));
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("noido");
+        std::fs::write(&exe, b"x").unwrap();
+        let app = dir.path().join(APP_NAME);
+        write_bundle(&exe, &app, "1.2.3").unwrap();
+        // The running binary's path is a canonical one.
+        let inside = app.join("Contents/MacOS/noido").canonicalize().unwrap();
+        assert_eq!(
+            refuse_running_app(&inside, &app),
+            Err(format!(
+                "cannot replace {}, the app it is running from",
+                app.display()
+            ))
+        );
+        assert_eq!(
+            refuse_running_app(&exe.canonicalize().unwrap(), &app),
+            Ok(())
+        );
+        // No app there yet.
+        assert_eq!(
+            refuse_running_app(&inside, &dir.path().join("new/noido.app")),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_intro_comes_only_with_steps() {
+        let nothing = Plan::Nothing("Already installed: /U/noido.app".into());
+        assert_eq!(
+            first_words(&nothing, "This builds it."),
+            "Already installed: /U/noido.app. Nothing to do."
+        );
+        let steps = Plan::Steps(vec![Step::Sign("/U/noido.app".into())]);
+        assert_eq!(first_words(&steps, "This builds it."), "This builds it.");
+    }
+
+    #[test]
+    fn a_terminal_launch_hints_at_an_app_of_another_version() {
+        let home = tempfile::tempdir().unwrap();
+        let exe = home.path().join("noido");
+        std::fs::write(&exe, b"x").unwrap();
+        let hint = |exe: &Path, version| hint_if_stale(exe, home.path(), version);
+        assert_eq!(hint(&exe, "2.0.0+bbbbbbbb"), None);
+        let app = home.path().join("Applications/noido.app");
+        write_bundle(&exe, &app, "2.0.0+aaaaaaaa").unwrap();
+        assert_eq!(
+            hint(&exe, "2.0.0+bbbbbbbb").as_deref(),
+            Some(
+                "noido.app in ~/Applications is version 2.0.0+aaaaaaaa, this is 2.0.0+bbbbbbbb; noido --install updates it"
+            )
+        );
+        assert_eq!(hint(&exe, "2.0.0+aaaaaaaa"), None);
+        assert_eq!(
+            hint(&app.join("Contents/MacOS/noido"), "2.0.0+bbbbbbbb"),
+            None
+        );
     }
 
     #[test]
@@ -736,7 +814,12 @@ mod tests {
         );
         let installed = identity(&old).unwrap();
         assert_eq!(installed.version, "0.1.0");
-        assert!(stale_hint(Some(&installed), "0.1.0+abcdef12").is_some());
+        assert_eq!(
+            stale_hint(Some(&installed), "0.1.0+abcdef12").as_deref(),
+            Some(
+                "noido.app in ~/Applications is an older build (0.1.0), this is 0.1.0+abcdef12; noido --install updates it"
+            )
+        );
     }
 
     #[test]
@@ -1259,6 +1342,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(notes.len(), 2, "{notes:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_lsregister_that_exits_with_an_error_is_a_note_too() {
+        let app = PathBuf::from("/U/noido.app");
+        let notes = carry_out(
+            &[Step::Register(app.clone()), Step::Unregister(app)],
+            "false",
+        );
+        let notes = notes.unwrap();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(
+            notes.iter().all(|n| n.starts_with("lsregister failed")),
+            "{notes:?}"
+        );
     }
 
     #[test]
