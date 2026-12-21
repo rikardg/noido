@@ -3131,7 +3131,7 @@ impl NoidoApp {
                                     .circle_stroke(centre, select::SWATCH_RADIUS, stroke);
                             }
                             if selected.is_some_and(|h| h.colour == Some(colour)) {
-                                let ring = ui.visuals().selection.stroke;
+                                let ring = Stroke::new(1.0, ui.visuals().text_color());
                                 ui.painter().circle_stroke(
                                     centre,
                                     select::SWATCH_RADIUS + 2.0,
@@ -3819,7 +3819,7 @@ impl NoidoApp {
                                     select::swatch_colour(swatch),
                                 );
                                 if colour == Some(swatch) {
-                                    let ring = ui.visuals().selection.stroke;
+                                    let ring = Stroke::new(1.0, ui.visuals().text_color());
                                     ui.painter().circle_stroke(rect.center(), 8.0, ring);
                                 }
                                 if response.clicked() {
@@ -22317,13 +22317,16 @@ pub(crate) mod tests {
     #[test]
     fn the_bar_rings_the_swatch_of_the_selected_colour() {
         let (mut h, _) = selecting();
+        // The light theme's selection text is as white as the bar: the ring
+        // is in the text's own colour.
+        h.ctx.set_theme(egui::ThemePreference::Light);
         // Not Yellow: the first swatch, which a bar that always rings the
         // first one would still get right.
         highlight_the_cat_in(&mut h, HighlightColour::Blue);
         click_the_highlight(&mut h);
         // The bar fades in; let it reach full strength before reading it.
         h.frames(20, vec![]);
-        let ring = h.ctx.global_style().visuals.selection.stroke.color;
+        let ring = h.ctx.global_style().visuals.text_color();
         let ringed = |h: &Harness, colour: HighlightColour| {
             let index = HighlightColour::ALL
                 .iter()
@@ -25542,6 +25545,30 @@ pub(crate) mod tests {
             Some(HighlightColour::Pink)
         );
         assert!(h.app.cards.open.contains(&index), "the card stays open");
+    }
+
+    #[test]
+    fn a_card_rings_its_colour_in_the_text_colour() {
+        let (mut h, _) = selecting();
+        h.ctx.set_theme(egui::ThemePreference::Light);
+        let index = add_spot(&mut h, 0, 7, "pink");
+        open_card(&mut h, index);
+        let pink = HighlightColour::ALL
+            .iter()
+            .position(|c| *c == HighlightColour::Pink)
+            .unwrap();
+        let at = controls_of(&h, index).swatches[pink].center();
+        h.click(at);
+        // The card may fade in; let it reach full strength.
+        h.frames(20, vec![]);
+        let ring = h.ctx.global_style().visuals.text_color();
+        let circles = stroked_circles(&h, ring);
+        for (i, swatch) in controls_of(&h, index).swatches.iter().enumerate() {
+            let ringed = circles
+                .iter()
+                .any(|(centre, _)| centre.distance(swatch.center()) < 0.5);
+            assert_eq!(ringed, i == pink, "swatch {i}: {circles:?}");
+        }
     }
 
     #[test]
