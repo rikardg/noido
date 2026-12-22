@@ -384,6 +384,11 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>) {
     }
 }
 
+/// How many times one job keeps what is in the file that it replaces. Each
+/// time past the first takes a save by another process within the few
+/// milliseconds of the copy before it.
+const KEEP_ROUNDS: usize = 4;
+
 /// Copies `file`, a document's entry, if replacing it with `new`, which is
 /// by `document`, may lose annotations in it: see [`crate::at_risk`].
 /// `owner` is the last one recorded for the file, if any; it counts only
@@ -393,30 +398,55 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>) {
 /// is ever replaced. A file that can't be read can't be judged or copied:
 /// it is itself moved to such a name. An error means that neither could be
 /// done, and the file must be left alone.
+///
+/// Writing a copy takes a while, and another process may save to the file
+/// meanwhile, so it is looked at again after, until it holds what was just
+/// kept. The last of [`KEEP_ROUNDS`] moves the file aside in place of a
+/// copy: that takes along whatever is there by then, and the job goes ahead.
+/// To go ahead after one more copy would lose what landed during it, and to
+/// fail the job would leave this document's annotations unsaved for as long
+/// as the other goes on. The first rounds copy all the same: from the move
+/// until the job is done, a document that opens, or a crash, finds no file.
 fn keep_at_risk(file: &Path, owner: Option<Owner>, document: DocId, new: &[u8]) -> io::Result<()> {
-    let bytes = match fs::read(file) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            let aside = move_aside(file).map_err(|e| not_kept(&e))?;
-            eprintln!(
-                "noido: {} could not be read ({e}); it is now {}",
-                file.display(),
-                aside.display()
-            );
+    let mut kept = None;
+    for round in 1..=KEEP_ROUNDS {
+        let bytes = match fs::read(file) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                let aside = move_aside(file).map_err(|e| not_kept(&e))?;
+                eprintln!(
+                    "noido: {} could not be read ({e}); it is now {}",
+                    file.display(),
+                    aside.display()
+                );
+                #[cfg(test)]
+                tests::after_keep();
+                continue;
+            }
+        };
+        if kept.as_ref() == Some(&bytes) {
             return Ok(());
         }
-    };
-    let own = owner.is_some_and(|owner| owner.is(document, &bytes));
-    let Some(why) = crate::at_risk(&bytes, own, new) else {
-        return Ok(());
-    };
-    if let Some(copy) = copy_aside(&bytes, file).map_err(|e| not_kept(&e))? {
-        eprintln!(
-            "noido: {} {why}; it is kept as it was in {}",
-            file.display(),
-            copy.display()
-        );
+        let own = owner.is_some_and(|owner| owner.is(document, &bytes));
+        let Some(why) = crate::at_risk(&bytes, own, new) else {
+            return Ok(());
+        };
+        let copy = if round < KEEP_ROUNDS {
+            copy_aside(&bytes, file)
+        } else {
+            move_aside(file).map(Some)
+        };
+        if let Some(copy) = copy.map_err(|e| not_kept(&e))? {
+            eprintln!(
+                "noido: {} {why}; it is kept as it was in {}",
+                file.display(),
+                copy.display()
+            );
+        }
+        kept = Some(bytes);
+        #[cfg(test)]
+        tests::after_keep();
     }
     Ok(())
 }
@@ -522,14 +552,30 @@ fn write_atomically(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
     use std::fs;
     use std::path::Path;
+    use std::rc::Rc;
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
     use tempfile::TempDir;
 
     use super::{DocId, Job, Writer};
+
+    thread_local! {
+        /// What a job run on this thread is to do each time it has kept a
+        /// file, before it goes on: what another process may do then.
+        static AFTER_KEEP: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn after_keep() {
+        AFTER_KEEP.with_borrow_mut(|run| {
+            if let Some(run) = run {
+                run();
+            }
+        });
+    }
 
     #[test]
     fn a_job_that_panics_leaves_the_writer_working() {
@@ -675,6 +721,102 @@ mod tests {
                 assert!(write_fails(&writer, &to, "new"), "{text}");
                 assert_eq!(fs::read_to_string(&from).unwrap(), "moved");
                 assert_eq!(fs::read_to_string(&to).unwrap(), text);
+            }
+        }
+    }
+
+    fn pinned(pin: usize) -> String {
+        HEALTHY.replace("[3]", &format!("[{pin}]"))
+    }
+
+    /// A job by [`DOCUMENT`] that puts an entry with pin 1 in `target`: a
+    /// save, or a move.
+    fn replacing(target: &Path, moves: bool) -> Job {
+        if moves {
+            let from = target.with_file_name("from");
+            fs::write(&from, pinned(1)).unwrap();
+            return Job::Rename {
+                from,
+                to: target.to_path_buf(),
+                document: DOCUMENT,
+            };
+        }
+        Job::Write {
+            target: target.to_path_buf(),
+            temp: target.with_file_name("temp"),
+            text: pinned(1),
+            document: Some(DOCUMENT),
+        }
+    }
+
+    /// Writing the copy takes long enough for a save by another process.
+    /// The jobs run on the test's own thread, as the hook does.
+    #[test]
+    fn a_save_that_lands_while_a_file_is_kept_is_kept_too() {
+        for (moves, unreadable) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("moves: {moves}, unreadable: {unreadable}");
+            let dir = TempDir::new().unwrap();
+            let target = dir.path().join("a.toml");
+            fs::write(&target, pinned(4)).unwrap();
+            #[cfg(unix)]
+            if unreadable && !lock(&target) {
+                continue;
+            }
+            if unreadable && cfg!(not(unix)) {
+                continue;
+            }
+            let job = replacing(&target, moves);
+            let (file, mut landed) = (target.clone(), false);
+            AFTER_KEEP.set(Some(Box::new(move || {
+                if !std::mem::replace(&mut landed, true) {
+                    // By way of a rename, as noido saves.
+                    let temp = file.with_file_name("other");
+                    fs::write(&temp, pinned(6)).unwrap();
+                    fs::rename(&temp, &file).unwrap();
+                }
+            })));
+            let done = job.run(|_| None);
+            AFTER_KEEP.set(None);
+            assert!(done.is_ok(), "{case}");
+            assert_eq!(fs::read_to_string(&target).unwrap(), pinned(1), "{case}");
+            let kept = fs::read_to_string(dir.path().join("a.toml.damaged.2"));
+            assert_eq!(kept.ok(), Some(pinned(6)), "{case}: the save was lost");
+            // The two that were kept, and what replaced them.
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3, "{case}");
+        }
+    }
+
+    /// Another process that saves without pause doesn't hold a save up for
+    /// ever, and loses nothing up to the moment its file is moved away.
+    #[test]
+    fn a_file_that_never_stops_changing_is_moved_aside_in_the_end() {
+        for moves in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let target = dir.path().join("a.toml");
+            fs::write(&target, pinned(100)).unwrap();
+            let job = replacing(&target, moves);
+            let (file, last) = (target.clone(), Rc::new(Cell::new(100)));
+            let pin = last.clone();
+            AFTER_KEEP.set(Some(Box::new(move || {
+                // Once it is moved, only the job's own rename is left, and
+                // what lands before that is the gap that stays.
+                if file.exists() {
+                    pin.set(pin.get() + 1);
+                    assert!(pin.get() < 200, "the save is held for ever");
+                    fs::write(&file, pinned(pin.get())).unwrap();
+                }
+            })));
+            let done = job.run(|_| None);
+            AFTER_KEEP.set(None);
+            assert!(done.is_ok(), "moves: {moves}");
+            assert_eq!(fs::read_to_string(&target).unwrap(), pinned(1));
+            assert!(
+                last.get() > 101,
+                "moves: {moves}: looked again once at most"
+            );
+            for (number, pin) in (1..).zip(100..=last.get()) {
+                let kept = fs::read_to_string(super::kept_name(&target, number));
+                assert_eq!(kept.ok(), Some(pinned(pin)), "moves: {moves}: lost");
             }
         }
     }
