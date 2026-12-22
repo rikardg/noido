@@ -63,6 +63,17 @@ fn family_of(face: FaceId) -> &'static str {
     noido_fonts::faces()[usize::from(face.0)].family
 }
 
+/// The width of `c` in the first face of `family`, in ems.
+fn advance_em(faces: &[Arc<Vec<u8>>], family: &str, c: char) -> Option<f32> {
+    let at = noido_fonts::faces()
+        .iter()
+        .position(|f| f.family == family)?;
+    let font = FontRef::new(&faces[at]).ok()?;
+    let id = font.charmap().map(c)?;
+    font.glyph_metrics(Size::new(1.0), LocationRef::default())
+        .advance_width(id)
+}
+
 /// Whether `face` is the emoji font's.
 pub(crate) fn is_emoji(face: FaceId) -> bool {
     family_of(face) == EMOJI
@@ -73,6 +84,9 @@ pub(crate) fn is_emoji(face: FaceId) -> bool {
 pub(crate) struct Fonts {
     collection: Collection,
     faces: Vec<Arc<Vec<u8>>>,
+    /// The share of its size at which an emoji is two columns of code wide,
+    /// as in a terminal.
+    pub(crate) code_emoji: f32,
 }
 
 impl Fonts {
@@ -91,7 +105,18 @@ impl Fonts {
             collection.register_fonts(Blob::new(data.clone()), None);
             faces.push(data);
         }
-        Fonts { collection, faces }
+        // Every glyph of the emoji font that takes room takes the same.
+        let column = advance_em(&faces, Family::Code.first(), '0');
+        let emoji = advance_em(&faces, EMOJI, '\u{2705}');
+        let code_emoji = match (column, emoji) {
+            (Some(column), Some(emoji)) if emoji > 0.0 => 2.0 * column / emoji,
+            _ => 1.0,
+        };
+        Fonts {
+            collection,
+            faces,
+            code_emoji,
+        }
     }
 
     /// A parley font context that knows the bundled fonts only. It starts

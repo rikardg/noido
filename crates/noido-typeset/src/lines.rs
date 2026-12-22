@@ -172,7 +172,7 @@ impl Shaper {
     pub(crate) fn want(&mut self, para: &Para, notes: &Notes, _lang: hypher::Lang) -> Want {
         let shape = Shape::new(para, notes);
         let layout = self.shape(&shape, para, Face::of(&para.role));
-        let atoms = atoms_of(&layout, &shape.text);
+        let atoms = atoms_of(&layout, &shape, &para.role);
         let (mut min, mut max, mut wraps) = (0.0f32, 0.0f32, false);
         for segment in segments(&atoms) {
             let atoms = &atoms[segment];
@@ -267,7 +267,7 @@ impl Shaper {
             Role::Cell { size, .. } => Metrics::in_box(extent, size, spacing(size).leading),
             _ => Metrics::of(extent, size),
         };
-        let mut atoms = atoms_of(&layout, &shape.text);
+        let mut atoms = atoms_of(&layout, &shape, &para.role);
         // An image in the line: one glyph at the text's height at most.
         for inline in &shape.inline {
             let Some(atom) = atoms.iter_mut().find(|a| a.range.start == inline.at) else {
@@ -651,6 +651,18 @@ struct Atom {
     image: Option<(ImageId, f32, String)>,
 }
 
+impl Atom {
+    /// Sets it at the share `by` of its size.
+    fn scale(&mut self, by: f32) {
+        self.size *= by;
+        self.advance *= by;
+        for (_, x, advance) in &mut self.glyphs {
+            *x *= by;
+            *advance *= by;
+        }
+    }
+}
+
 /// The text of an image with nothing better to read.
 pub(crate) const IMAGE_TEXT: &str = "[image]";
 
@@ -762,7 +774,8 @@ fn glyph_id(id: u32) -> u16 {
     u16::try_from(id).unwrap_or(0)
 }
 
-fn atoms_of(layout: &parley::Layout<()>, text: &str) -> Vec<Atom> {
+fn atoms_of(layout: &parley::Layout<()>, shape: &Shape, role: &Role) -> Vec<Atom> {
+    let text = &shape.text;
     let mut atoms: Vec<Atom> = Vec::new();
     for line in layout.lines() {
         for run in line.runs() {
@@ -805,6 +818,12 @@ fn atoms_of(layout: &parley::Layout<()>, text: &str) -> Vec<Atom> {
                     image: None,
                 });
             }
+        }
+    }
+    let emoji = atoms.iter_mut().filter(|a| is_emoji(a.face));
+    for atom in emoji {
+        if *role == Role::Code || shape.code_at(atom.range.start).is_some() {
+            atom.scale(fonts().code_emoji);
         }
     }
     atoms
@@ -3808,5 +3827,61 @@ mod tests {
                 .collect();
             assert_eq!(emoji, ["2\u{fe0f}\u{20e3}"], "{md}");
         }
+    }
+
+    #[test]
+    fn an_emoji_in_code_takes_two_columns() {
+        for (open, close) in [("`", "`"), ("```\n", "\n```")] {
+            // Where the bar is, in columns.
+            let column = |text: &str| {
+                let lines = set_md(&format!("{open}{text}|{close}"));
+                let bar = lines[0].glyphs.iter().find(|g| g.text == "|").unwrap();
+                bar.x / bar.advance
+            };
+            assert!((column("ab") - 2.0).abs() < 1e-3);
+            for (sign, columns) in [
+                ("\u{2705}", 2.0),
+                ("\u{26a0}\u{fe0f}", 1.0),
+                ("\u{2764}\u{fe0f}", 2.0),
+                ("\u{27a1}", 2.0),
+                // Those the code font has as well, one column wide.
+                ("\u{1f512}", 2.0),
+                ("\u{2b50}", 2.0),
+                ("\u{2b05}", 2.0),
+                ("\u{23f8}", 2.0),
+                ("\u{23fa}\u{fe0f}", 2.0),
+                ("\u{1f170}\u{fe0f}", 2.0),
+                // Neither a sign nor an emoji for a selector alone.
+                ("\u{2713}", 1.0),
+                ("a \u{fe0f}b", 3.0),
+                ("a1\u{fe0f}", 2.0),
+                ("1\u{fe0f}\u{20e3}", 2.0),
+                ("\u{1f1f8}\u{1f1ea}", 2.0),
+                ("\u{1f469}\u{200d}\u{1f680}", 2.0),
+                ("\u{2705}\u{274c}", 4.0),
+                // No ligature: a rocket and a cat are two glyphs.
+                ("\u{1f680}\u{200d}\u{1f408}", 4.0),
+            ] {
+                let at = column(sign);
+                assert!((at - columns).abs() < 1e-3, "{sign} in {open:?}: {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_atom_of_letters_is_not_looked_for_among_the_code_spans() {
+        // The run of code is, once, by its font.
+        assert_eq!(span_tests("`b`"), span_tests("`bcdefgh`"));
+        // An emoji is by its run and by its atom.
+        assert_eq!(span_tests("`b` \u{2705}"), 3 * span_tests("`b`"));
+    }
+
+    #[test]
+    fn a_cell_with_an_emoji_in_code_is_as_wide_as_it_is_set() {
+        let md = "`a\u{2705}\u{2705}b`";
+        let (paras, notes) = paragraphs(&parse(md), &mut no_images, &mut Shaper::new());
+        let mut shaper = Shaper::new();
+        let want = shaper.want(&paras[0], &notes, Lang::English);
+        assert!((want.max - end_of(&set_md(md)[0])).abs() < 1e-3);
     }
 }
