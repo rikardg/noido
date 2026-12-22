@@ -108,9 +108,10 @@ fn view_mode_row(ui: &mut egui::Ui, current: ViewMode) -> Option<ViewMode> {
             let response = crate::icons::button_with_glyph(
                 ui,
                 view_mode_button_id(mode),
+                view_mode_hint(mode),
                 VIEW_MODE_BUTTON,
                 VIEW_MODE_GLYPH,
-                mode == current,
+                Some(mode == current),
                 |painter, rect, colour| {
                     crate::icons::paint_view_mode_icon(painter, rect, colour, mode);
                 },

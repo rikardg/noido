@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::scroll_area::{DragScroll, ScrollSource};
-use eframe::egui::{self, Color32, Rect, ScrollArea, Sense, Stroke, Vec2, pos2, vec2};
+use eframe::egui::{self, Color32, Rect, ScrollArea, Sense, Stroke, Vec2, WidgetInfo, pos2, vec2};
 use noido_core::{
     Action, Annotation, Annotations, Defaults, Direction, DragKind, HighlightColour, History, Keep,
     Key, KeyPress, Keymap, OFFSET_EPSILON, PageRect, PageTextState, Pins, RenderTracker,
@@ -3109,11 +3109,15 @@ impl NoidoApp {
                                 Vec2::splat(select::SWATCH_SIZE),
                                 Sense::click(),
                             );
+                            let name = select::colour_name(colour);
+                            let chosen = selected.is_some_and(|h| h.colour == Some(colour));
+                            response.widget_info(|| {
+                                WidgetInfo::selected(egui::Role::RadioButton, true, chosen, name)
+                            });
                             // Above the bar, not just above the swatch: the
                             // swatch sits centred in the bar's taller row, so
                             // the tooltip lifts by the frame's padding and the
                             // row's slack, and by the bar's own gap.
-                            let name = select::colour_name(colour);
                             let slack = (row - select::SWATCH_SIZE) / 2.0;
                             let gap = f32::from(margins.top) + slack + SELECTION_BAR_GAP;
                             let mut tip = egui::Tooltip::for_enabled(&response);
@@ -3130,7 +3134,7 @@ impl NoidoApp {
                                 ui.painter()
                                     .circle_stroke(centre, select::SWATCH_RADIUS, stroke);
                             }
-                            if selected.is_some_and(|h| h.colour == Some(colour)) {
+                            if chosen {
                                 let ring = Stroke::new(1.0, ui.visuals().text_color());
                                 ui.painter().circle_stroke(
                                     centre,
@@ -3781,11 +3785,12 @@ impl NoidoApp {
                         // own clicks: a drag anywhere else on it moves it.
                         if movable {
                             let row = Rect::from_min_size(ui.cursor().min, vec2(inner, 20.0));
-                            header = Some(ui.interact(
-                                row,
-                                ui.scope_id().with("note-header"),
-                                Sense::drag(),
-                            ));
+                            let response =
+                                ui.interact(row, ui.scope_id().with("note-header"), Sense::drag());
+                            response.widget_info(|| {
+                                WidgetInfo::labeled(egui::Role::TitleBar, true, "Move note")
+                            });
+                            header = Some(response);
                         }
                         let mut swatches = [Rect::NOTHING; 5];
                         let (mut delete_rect, mut close_rect) = (Rect::NOTHING, Rect::NOTHING);
@@ -3793,7 +3798,7 @@ impl NoidoApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    let response = ui.button("×");
+                                    let response = ui.button("×").accessible_name("Close note");
                                     close = response.clicked();
                                     close_rect = response.rect;
                                     let response = ui.button("Delete");
@@ -3802,7 +3807,8 @@ impl NoidoApp {
                                     if with_auto {
                                         let response = ui
                                             .add(egui::Button::new("A").selected(auto_lit))
-                                            .on_hover_text("Place automatically");
+                                            .on_hover_text("Place automatically")
+                                            .accessible_name("Place automatically");
                                         to_auto = response.clicked();
                                         auto = Some((response.rect, auto_lit));
                                     }
@@ -3813,6 +3819,14 @@ impl NoidoApp {
                             for (i, swatch) in HighlightColour::ALL.into_iter().enumerate() {
                                 let (rect, response) =
                                     ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                                response.widget_info(|| {
+                                    WidgetInfo::selected(
+                                        egui::Role::RadioButton,
+                                        true,
+                                        colour == Some(swatch),
+                                        select::colour_name(swatch),
+                                    )
+                                });
                                 ui.painter().circle_filled(
                                     rect.center(),
                                     6.0,
@@ -3853,13 +3867,15 @@ impl NoidoApp {
                             .min_scrolled_height(room.min(64.0))
                             .auto_shrink([false, !exact])
                             .show(ui, |ui| {
-                                let response = ui.add(
-                                    egui::TextEdit::multiline(&mut text)
-                                        .id(text_id)
-                                        .frame(egui::Frame::NONE)
-                                        .desired_rows(2)
-                                        .desired_width(f32::INFINITY),
-                                );
+                                let response = ui
+                                    .add(
+                                        egui::TextEdit::multiline(&mut text)
+                                            .id(text_id)
+                                            .frame(egui::Frame::NONE)
+                                            .desired_rows(2)
+                                            .desired_width(f32::INFINITY),
+                                    )
+                                    .accessible_name("Note");
                                 field = Some(response);
                             });
                         scrolls = text_area.content_size.y > text_area.inner_rect.height() + 0.5;
@@ -3872,6 +3888,8 @@ impl NoidoApp {
                 let corner = ui.min_rect().max;
                 let rect = Rect::from_min_max(corner - Vec2::splat(notes::GRIP_SIZE), corner);
                 let response = ui.interact(rect, ui.scope_id().with("note-grip"), Sense::drag());
+                response
+                    .widget_info(|| WidgetInfo::labeled(egui::Role::Splitter, true, "Resize note"));
                 let ink = ui.visuals().weak_text_color();
                 for k in [4.0, 8.0] {
                     ui.painter().line_segment(
@@ -4257,7 +4275,10 @@ impl NoidoApp {
         let min = (PAGELET_MIN.x - 2.0 * PAGELET_PADDING)
             .max((PAGELET_MIN.y - 2.0 * PAGELET_PADDING) * aspect);
         let bounds = self.pagelet_area(ctx);
-        let window = egui::Window::new("pagelet")
+        let window = egui::Window::new("Preview")
+            // The title is only heard: the id stays the one it had as
+            // "pagelet", which egui hashes as an `Option`.
+            .id(egui::Id::unique(Some("pagelet")))
             .title_bar(false)
             .resizable(false)
             .movable(true)
@@ -4343,6 +4364,8 @@ impl NoidoApp {
                 );
                 let response =
                     ui.interact(chip, ui.scope_id().with("pagelet-close"), Sense::click());
+                response
+                    .widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, "Close preview"));
                 close = response.clicked();
                 if response.hovered() {
                     ui.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -5865,6 +5888,9 @@ pub(crate) mod tests {
         max_texture_side: usize,
         /// Whether the window has the desktop's focus.
         focused: bool,
+        /// What a screen reader was told in the last frame, once
+        /// [`Harness::nodes`] has turned that on.
+        tree: Option<egui::accesskit::TreeUpdate>,
     }
 
     impl Harness {
@@ -6034,6 +6060,7 @@ pub(crate) mod tests {
                 sent_modifiers: Modifiers::NONE,
                 max_texture_side,
                 focused: true,
+                tree: None,
             }
         }
 
@@ -6129,6 +6156,7 @@ pub(crate) mod tests {
                         _ => {}
                     }
                 }
+                self.tree = output.platform_output.accesskit_update.clone();
                 output.drop_without_applying_deltas();
             }
         }
@@ -27495,5 +27523,242 @@ pub(crate) mod tests {
         write_and_leave(&mut h, "x");
         assert_eq!(h.app.annotations.items().len(), 1);
         h.until(|h| h.app.annotations.items()[0].quote.is_some());
+    }
+
+    // ---- What a screen reader is told ----
+
+    use egui::accesskit::{Action as Request, Node, NodeId, Toggled};
+
+    impl Harness {
+        /// The nodes a screen reader is given, in a frame of their own.
+        fn nodes(&mut self) -> Vec<(NodeId, Node)> {
+            self.ctx.enable_accesskit();
+            self.frames(1, vec![]);
+            self.tree.take().expect("no accessibility tree").nodes
+        }
+
+        /// The one node with `role` that is called `name`.
+        fn node(&mut self, role: egui::Role, name: &str) -> Node {
+            let nodes = self.nodes();
+            let mut found = nodes
+                .iter()
+                .filter(|(_, n)| n.role() == role && spoken(&nodes, n) == name);
+            let Some((_, node)) = found.next() else {
+                let names: Vec<_> = nodes.iter().map(|(_, n)| spoken(&nodes, n)).collect();
+                panic!("no {role:?} {name:?} in {names:?}");
+            };
+            assert!(found.next().is_none(), "more than one {role:?} {name:?}");
+            node.clone()
+        }
+
+        /// Whether the toggle, or one of a set, called `name` is on.
+        fn is_on(&mut self, role: egui::Role, name: &str) -> bool {
+            match self.node(role, name).toggled() {
+                Some(Toggled::True) => true,
+                Some(Toggled::False) => false,
+                other => panic!("{name:?} says neither on nor off: {other:?}"),
+            }
+        }
+    }
+
+    /// What `node` is called: its own name, or the text of what labels it.
+    fn spoken(nodes: &[(NodeId, Node)], node: &Node) -> String {
+        // Plain text is its own name.
+        let own = |node: &Node| match node.role() {
+            egui::Role::Label => node.value().map(str::to_owned),
+            _ => node.label().map(str::to_owned),
+        };
+        own(node).unwrap_or_else(|| {
+            let labels = node.labelled_by().iter();
+            labels
+                .filter_map(|id| own(&nodes.iter().find(|(other, _)| other == id)?.1))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+    }
+
+    /// The controls in `h` that have no name, or one no voice can say, such
+    /// as "×". All but the scroll bars: those are egui's own, with a role
+    /// that says what they are and no name.
+    fn unnamed(h: &mut Harness) -> Vec<String> {
+        let nodes = h.nodes();
+        let controls: Vec<&Node> = nodes
+            .iter()
+            .map(|(_, n)| n)
+            .filter(|n| n.supports_action(Request::Click) || n.supports_action(Request::Focus))
+            .filter(|n| n.role() != egui::Role::ScrollBar)
+            .collect();
+        assert!(!controls.is_empty(), "no controls at all");
+        controls
+            .into_iter()
+            .map(|n| (n, spoken(&nodes, n)))
+            .filter(|(_, name)| !name.chars().any(char::is_alphanumeric))
+            .map(|(n, name)| format!("{:?} {name:?} at {:?}", n.role(), n.bounds()))
+            .collect()
+    }
+
+    /// Whatever the window shows, every control in it has a name.
+    #[test]
+    fn every_control_has_a_name() {
+        let mut states: Vec<(&str, Harness)> = vec![("the window", Harness::new())];
+        let mut h = Harness::new();
+        open_menu(&mut h);
+        states.push(("the menu", h));
+        let mut h = Harness::new();
+        h.right_click(screen_pos(&h, 0, 306.0, 400.0));
+        open_rotation(&mut h);
+        states.push(("the page menu", h));
+        // The arrow shows on the card under the pointer.
+        let mut h = sidebar_on(Arc::new(BlankEngine));
+        let card = thumb_rect(&h, 1);
+        h.frames(1, vec![Event::PointerMoved(card.center())]);
+        states.push(("the Pages tab", h));
+        states.push(("the Pins tab", pinned_on(&[0, 2])));
+        states.push(("the Outline tab", outline_ready(&outline_engine())));
+        let mut h = searching(&TextEngine::cats());
+        search_for(&mut h, "cat");
+        h.frames(2, vec![]);
+        assert!(!h.app.sidebar_view.result_rows().is_empty(), "no results");
+        states.push(("the Search tab", h));
+        let mut h = pinned_on(&[5]);
+        open_pagelet(&mut h, 5);
+        states.push(("the pagelet", h));
+        let mut h = Harness::new();
+        open_settings(&mut h);
+        states.push(("the settings", h));
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = info_with_settings(dir.path(), Arc::default());
+        show_info(&mut h);
+        states.push(("document info", h));
+        let (mut h, _) = selecting();
+        select_the_cat(&mut h);
+        h.frames(1, vec![]);
+        assert!(h.app.select.bar_rect.is_some(), "no bar");
+        states.push(("the selection's bar", h));
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "a note");
+        open_card(&mut h, index);
+        states.push(("a note's card", h));
+
+        let mut missing = Vec::new();
+        for (state, h) in &mut states {
+            missing.extend(unnamed(h).iter().map(|n| format!("{state}: {n}")));
+        }
+        assert!(missing.is_empty(), "no name:\n{}", missing.join("\n"));
+    }
+
+    #[test]
+    fn the_title_bars_buttons_say_what_they_are() {
+        let mut h = Harness::new();
+        assert!(!h.is_on(egui::Role::Button, "Sidebar"));
+        h.press(egui::Key::F9, Modifiers::NONE);
+        assert!(h.is_on(egui::Role::Button, "Sidebar"));
+        // Not a toggle, so neither on nor off.
+        assert_eq!(h.node(egui::Role::Button, "Menu").toggled(), None);
+        h.node(egui::Role::TextInput, "Search");
+    }
+
+    #[test]
+    fn the_view_modes_say_which_is_on() {
+        let mut h = Harness::new();
+        h.right_click(screen_pos(&h, 0, 306.0, 400.0));
+        assert!(h.is_on(egui::Role::Button, "Single page, continuous scrolling"));
+        assert!(!h.is_on(egui::Role::Button, "Spread, continuous scrolling"));
+    }
+
+    #[test]
+    fn the_sidebars_tabs_say_which_is_shown() {
+        let mut h = sidebar_on(Arc::new(BlankEngine));
+        let selected = |h: &mut Harness, tab| h.node(egui::Role::Tab, tab).is_selected();
+        assert_eq!(selected(&mut h, "Pages"), Some(true));
+        assert_eq!(selected(&mut h, "Outline"), Some(false));
+        click_tab(&mut h, SidebarTab::Outline);
+        assert_eq!(selected(&mut h, "Pages"), Some(false));
+        assert_eq!(selected(&mut h, "Outline"), Some(true));
+    }
+
+    #[test]
+    fn a_cards_pin_and_arrow_say_their_page_and_whether_they_are_on() {
+        let mut h = pinned_on(&[5]);
+        click_tab(&mut h, SidebarTab::Thumbnails);
+        open_pagelet(&mut h, 0);
+        h.node(egui::Role::Button, "Page 1");
+        assert!(!h.is_on(egui::Role::Button, "Pin page 1"));
+        assert!(h.is_on(egui::Role::Button, "Preview page 1"));
+        h.node(egui::Role::Button, "Close preview");
+        click_tab(&mut h, SidebarTab::Pins);
+        assert!(h.is_on(egui::Role::Button, "Pin page 6"));
+    }
+
+    /// The pagelet is announced in the window's words, and is still the
+    /// window egui knew by its old title.
+    #[test]
+    fn the_pagelet_is_called_preview() {
+        let mut h = pinned_on(&[5]);
+        open_pagelet(&mut h, 5);
+        // egui makes a window's id from its title, as an `Option`.
+        let id = egui::Id::unique(Some("pagelet"));
+        let known = h.ctx.memory(|m| m.area_rect(id));
+        assert!(known.is_some(), "the pagelet has another id");
+        h.node(egui::Role::Window, "Preview");
+    }
+
+    #[test]
+    fn an_outline_entry_says_whether_it_is_unfolded_and_goes_anywhere() {
+        let mut h = outline_ready(&outline_engine());
+        assert!(h.is_on(egui::Role::Button, "Unfold Part One"));
+        assert!(!h.is_on(egui::Role::Button, "Unfold Chapter 1"));
+        assert!(!h.node(egui::Role::Button, "Preface").is_disabled());
+        assert!(h.node(egui::Role::Button, "Void").is_disabled());
+    }
+
+    #[test]
+    fn a_search_card_says_its_page_and_its_text() {
+        let mut h = searching(&TextEngine::cats());
+        search_for(&mut h, "cat");
+        h.frames(2, vec![]);
+        let nodes = h.nodes();
+        let names: Vec<_> = nodes.iter().map(|(_, n)| spoken(&nodes, n)).collect();
+        let card = names.iter().find(|name| name.contains(" hit"));
+        assert!(
+            card.is_some_and(|name| name.starts_with("Page ") && name.contains("cat")),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn highlight_colours_say_which_is_chosen() {
+        let (mut h, _) = selecting();
+        select_the_cat(&mut h);
+        h.frames(1, vec![]);
+        assert!(!h.is_on(egui::Role::RadioButton, "Yellow"));
+        let (mut h, _) = selecting();
+        highlight_the_cat(&mut h);
+        assert!(h.is_on(egui::Role::RadioButton, "Yellow"));
+        assert!(!h.is_on(egui::Role::RadioButton, "Green"));
+    }
+
+    #[test]
+    fn a_notes_card_names_its_controls() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "a note");
+        open_card(&mut h, index);
+        assert!(h.is_on(egui::Role::Button, "Place automatically"));
+        let swatch = controls_of(&h, index).swatches[1];
+        h.click(swatch.center());
+        h.frames(1, vec![]);
+        assert!(h.is_on(egui::Role::RadioButton, "Green"));
+        assert!(!h.is_on(egui::Role::RadioButton, "Yellow"));
+        h.node(egui::Role::Button, "Close note");
+        h.node(egui::Role::MultilineTextInput, "Note");
+        h.node(egui::Role::TitleBar, "Move note");
+        h.node(egui::Role::Splitter, "Resize note");
+    }
+
+    #[test]
+    fn the_fixed_zooms_field_is_named_by_its_choice() {
+        let mut h = Harness::new();
+        open_settings(&mut h);
+        h.node(egui::Role::SpinButton, "Fixed");
     }
 }

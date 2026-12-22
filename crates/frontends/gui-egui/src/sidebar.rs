@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use eframe::egui::scroll_area::{DragScroll, ScrollSource};
 use eframe::egui::text::{LayoutJob, TextFormat};
-use eframe::egui::{self, Color32, Rect, ScrollArea, Sense, Stroke, vec2};
+use eframe::egui::{self, Color32, Rect, Role, ScrollArea, Sense, Stroke, WidgetInfo, vec2};
 use noido_core::{
     Action, Annotation, Column, Eased, Hits, Keep, Keymap, Layout, OutlineRow, OutlineTree, Pace,
     PageNumber, PageNumbers, PageTextState, Pins, RenderTracker, SIDEBAR_MIN_WIDTH, SidebarState,
@@ -541,6 +541,9 @@ impl SidebarView {
                 Rect::from_min_size(row.min + vec2(i as f32 * width, 0.0), vec2(width, height));
             self.tabs.push((tab, rect));
             let response = ui.interact(rect, ui.scope_id().with(("tab", i)), Sense::click());
+            response.widget_info(|| WidgetInfo::labeled(Role::Tab, true, label));
+            ui.ctx()
+                .accesskit_node_builder(response.id, |node| node.set_selected(tab == active));
             if response.clicked() {
                 clicked = Some(tab);
             }
@@ -715,6 +718,8 @@ impl SidebarView {
         let acts = goes || row.has_children;
         let id = ui.scope_id().with(("outline", row.entry));
         let response = ui.interact(rect, id, Sense::click());
+        let title = tree.title(row.entry);
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, acts, title));
         let mut click = RowClick::None;
         let indent = (row.depth as f32 * OUTLINE_INDENT).min(rect.width() * OUTLINE_MAX_INDENT);
         let chevron = Rect::from_min_size(
@@ -724,6 +729,10 @@ impl SidebarView {
         if row.has_children {
             // Over the row: a press on it folds and doesn't jump.
             let toggle = ui.interact(chevron, id.with("chevron"), Sense::click());
+            toggle.widget_info(|| {
+                let label = format!("Unfold {title}");
+                WidgetInfo::selected(Role::Button, true, row.open, label)
+            });
             if toggle.clicked() {
                 click = RowClick::Toggle;
             }
@@ -792,7 +801,6 @@ impl SidebarView {
             right -= OUTLINE_GAP;
         }
         let left = chevron.max.x + 2.0;
-        let title = tree.title(row.entry);
         let mut job = LayoutJob::simple_singleline(title.to_owned(), drawn.font.clone(), text);
         job.wrap = egui::text::TextWrapping::truncate_at_width((right - left).max(0.0));
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
@@ -990,6 +998,10 @@ impl SidebarView {
             let with_label = rect.with_max_y(rect.max.y + label.height);
             let id = ui.scope_id().with(("thumbnail", page));
             let thumb = ui.interact(with_label, id, Sense::click());
+            let spoken = || input.numbers.both(page).text();
+            thumb.widget_info(|| {
+                WidgetInfo::labeled(Role::Button, true, format!("Page {}", spoken()))
+            });
             if thumb.clicked() {
                 clicked = Some(page);
             }
@@ -1082,6 +1094,9 @@ impl SidebarView {
             let pin = pin_rect(rect);
             let pinned = input.pins.contains(page, input.locations);
             let response = ui.interact(pin, id.with("pin"), Sense::click());
+            response.widget_info(|| {
+                WidgetInfo::selected(Role::Button, true, pinned, format!("Pin page {}", spoken()))
+            });
             if response.clicked() {
                 toggled = Some(page);
             }
@@ -1103,6 +1118,11 @@ impl SidebarView {
             if ui.rect_contains_pointer(rect) || input.preview == Some(page) {
                 let strip = arrow_rect(rect);
                 let response = ui.interact(strip, id.with("arrow"), Sense::click());
+                response.widget_info(|| {
+                    let shown = input.preview == Some(page);
+                    let label = format!("Preview page {}", spoken());
+                    WidgetInfo::selected(Role::Button, true, shown, label)
+                });
                 if response.clicked() {
                     pagelet = Some(page);
                 }
@@ -1379,7 +1399,11 @@ impl SidebarView {
                         vec2(area.width(), card),
                     );
                     let id = ui.scope_id().with(("match", index));
-                    if ui.interact(row, id, Sense::click()).clicked() {
+                    let response = ui.interact(row, id, Sense::click());
+                    response.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, result_name(results, index))
+                    });
+                    if response.clicked() {
                         clicked = Some(index);
                     }
                     self.result_card(ui, row, results, index, current == Some(index));
@@ -1935,6 +1959,18 @@ fn hits_text(number: usize, count: usize) -> String {
     } else {
         format!("{number}/{count} hits")
     }
+}
+
+/// What a screen reader calls the match at `index`: its card's text.
+fn result_name(results: &Results, index: usize) -> String {
+    let hits = results.hits;
+    let Some(hit) = hits.get(index) else {
+        return String::new();
+    };
+    let first = hits.first_on(hit.page).unwrap_or(index);
+    let hits = hits_text(index - first + 1, hits.on_page(hit.page).len());
+    let page = results.numbers.both(hit.page).text();
+    format!("Page {page}, {hits}: {}", hit.text.context.text)
 }
 
 /// `visible` widened by [`MARGIN`] pages each side, within `page_count`.

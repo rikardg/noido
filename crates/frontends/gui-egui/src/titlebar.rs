@@ -224,7 +224,7 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
         }
         let toggle =
             theme::hover_text(
-            icon_button(ui, bar.sidebar.open, paint_sidebar_icon),
+            icon_button(ui, "Sidebar", Some(bar.sidebar.open), paint_sidebar_icon),
             "Sidebar (F9)",
         );
         output.rects.sidebar = toggle.rect;
@@ -249,6 +249,7 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
                     .min_size(vec2(0.0, SEARCH_HEIGHT))
                     .align(Align2::LEFT_CENTER),
             )
+            .accessible_name("Search")
         });
         let (enter, escape, shift) = ui.input(|i| {
             (
@@ -289,7 +290,7 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
                 output.rects.close = window_buttons(ui, maximized);
                 ui.add_space(ui.spacing().item_spacing.x * 2.0);
             }
-            let menu_button = theme::hover_text(icon_button(ui, false, paint_menu_icon), "Menu");
+            let menu_button = theme::hover_text(icon_button(ui, "Menu", None, paint_menu_icon), "Menu");
             output.rects.menu = menu_button.rect;
             let menu_theme = theme::Theme::current(ui.ctx());
             let mode = ui.ctx().theme();
@@ -514,7 +515,7 @@ fn paint_title(ui: &egui::Ui, rect: Rect, centre: f32, name: &str, status: &str)
 /// Minimise, maximise or restore, and close, right to left from the bar's
 /// right end; returns the close button's rect.
 fn window_buttons(ui: &mut egui::Ui, maximized: bool) -> Rect {
-    let close = theme::hover_text(icon_button(ui, false, paint_close_icon), "Close");
+    let close = theme::hover_text(icon_button(ui, "Close", None, paint_close_icon), "Close");
     let palette = theme::Theme::current(ui.ctx()).palette(ui.ctx().theme());
     if close.hovered() {
         // Redrawn in the danger colour over the plain hover.
@@ -533,24 +534,31 @@ fn window_buttons(ui: &mut egui::Ui, maximized: bool) -> Rect {
     } else {
         (paint_maximise_icon, "Maximise")
     };
-    if theme::hover_text(icon_button(ui, false, paint), hint).clicked() {
+    if theme::hover_text(icon_button(ui, hint, None, paint), hint).clicked() {
         ui.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
     }
-    if theme::hover_text(icon_button(ui, false, paint_minimise_icon), "Minimise").clicked() {
+    if theme::hover_text(
+        icon_button(ui, "Minimise", None, paint_minimise_icon),
+        "Minimise",
+    )
+    .clicked()
+    {
         ui.send_viewport_cmd(ViewportCommand::Minimized(true));
     }
     close.rect
 }
 
-/// A square button with a painted icon, highlighted while `selected`, as
-/// wide as the bar's own buttons. A drag that starts on one isn't passed
-/// on to the bar underneath, which would move the window.
+/// A square button with a painted icon, as wide as the bar's own buttons,
+/// with `label` and `on` as [`crate::icons::button`] takes them. A drag
+/// that starts on one isn't passed on to the bar underneath, which would
+/// move the window.
 fn icon_button(
     ui: &mut egui::Ui,
-    selected: bool,
+    label: &str,
+    on: Option<bool>,
     paint: impl FnOnce(&Painter, Rect, Color32),
 ) -> Response {
-    crate::icons::button(ui, ui.next_auto_id(), ICON_BUTTON, selected, paint)
+    crate::icons::button(ui, ui.next_auto_id(), label, ICON_BUTTON, on, paint)
 }
 
 /// A panel outline with a bar down its left side.

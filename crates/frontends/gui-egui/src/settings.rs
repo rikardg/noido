@@ -115,13 +115,15 @@ pub fn show(
                 ui.radio_value(&mut new.zoom, StartZoom::FitWidth, "Fit width");
                 ui.radio_value(&mut new.zoom, StartZoom::FitPage, "Fit page");
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut new.zoom, StartZoom::Fixed, "Fixed");
-                    let field = ui.add_enabled(
-                        new.zoom == StartZoom::Fixed,
-                        egui::DragValue::new(&mut new.zoom_percent)
-                            .range(MIN_ZOOM_PERCENT..=MAX_ZOOM_PERCENT)
-                            .suffix(" %"),
-                    );
+                    let fixed = ui.radio_value(&mut new.zoom, StartZoom::Fixed, "Fixed");
+                    let field = ui
+                        .add_enabled(
+                            new.zoom == StartZoom::Fixed,
+                            egui::DragValue::new(&mut new.zoom_percent)
+                                .range(MIN_ZOOM_PERCENT..=MAX_ZOOM_PERCENT)
+                                .suffix(" %"),
+                        )
+                        .labelled_by(fixed.id);
                     editing = field.dragged() || field.has_focus();
                 });
             });
