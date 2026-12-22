@@ -42,6 +42,10 @@ pub(crate) struct Params {
     pub(crate) line_penalty: f64,
     pub(crate) flagged_demerits: f64,
     pub(crate) fitness_demerits: f64,
+    /// Ragged text's stretch at the end of each line, as TeX's
+    /// `\rightskip` (0 for justified text). Used only when the lines
+    /// cannot be set within tolerance by their own spaces.
+    pub(crate) right_stretch: f32,
 }
 
 impl Default for Params {
@@ -51,6 +55,7 @@ impl Default for Params {
             line_penalty: 10.0,
             flagged_demerits: 3000.0,
             fitness_demerits: 100.0,
+            right_stretch: 0.0,
         }
     }
 }
@@ -61,8 +66,11 @@ impl Default for Params {
 ///
 /// A paragraph with no good breaks is still set: the tolerance is relaxed
 /// step by step, and the last pass accepts any line, overfull ones too,
-/// taking the least bad.
+/// taking the least bad. Ragged text gets its lines' right stretch before
+/// that last pass, so that a line of one word is a short line and not an
+/// impossible one.
 ///
+/// The ratios are of the lines' own spaces, the right stretch left out.
 /// A ratio is never below -1: a line that cannot shrink enough overflows
 /// the measure instead, and the glue is not squeezed past its shrink. Large
 /// positive ratios are returned as they are; only the demerits cap them.
@@ -74,8 +82,16 @@ pub(crate) fn breaks(items: &[Item], line_width: f32, params: &Params) -> Vec<(u
         matches!(items[items.len() - 1], Item::Penalty { penalty, .. } if penalty == -INFINITY),
         "a paragraph ends with a forced break"
     );
-    for tolerance in [params.tolerance, 4.0, 20.0, f32::INFINITY] {
-        if let Some(b) = try_breaks(items, line_width, params, tolerance) {
+    let tolerances = [params.tolerance, 4.0, 20.0];
+    let right = params.right_stretch;
+    let own = tolerances.map(|t| (t, 0.0));
+    let ragged = tolerances.map(|t| (t, right));
+    let passes = own
+        .into_iter()
+        .chain(ragged.into_iter().filter(|_| right > 0.0))
+        .chain([(f32::INFINITY, right)]);
+    for (tolerance, right) in passes {
+        if let Some(b) = try_breaks(items, line_width, params, tolerance, right) {
             return b;
         }
     }
@@ -89,6 +105,7 @@ fn try_breaks(
     line_width: f32,
     params: &Params,
     tolerance: f32,
+    right_stretch: f32,
 ) -> Option<Vec<(usize, f32)>> {
     // The last pass takes any line, overfull ones too.
     let anything = tolerance.is_infinite();
@@ -122,7 +139,7 @@ fn try_breaks(
                 let node = nodes[a];
                 let length = w - node.width + pwidth;
                 let ratio = if length < line_width {
-                    let s = y - node.stretch;
+                    let s = y - node.stretch + right_stretch;
                     if s > 0.0 {
                         (line_width - length) / s
                     } else {
@@ -540,5 +557,45 @@ mod tests {
         );
         assert!(max(&first_fit) > 4.0, "{first_fit:?}");
         assert!(max(&got) <= 1.0, "{got:?}");
+    }
+
+    #[test]
+    fn ragged_text_its_own_spaces_can_set_does_not_use_the_right_stretch() {
+        // The first line ends in a hyphen (item 5) or, much shorter, at the
+        // space before that word (item 3). Its own spaces reach only the
+        // hyphen, each case at the next tolerance: ratios 0.25, 3 and 10.
+        // With right stretch the short line is good, and has no hyphen.
+        // The rest is too wide for all of it to fit on one line.
+        for [first, second, part] in [[26.0, 20.0, 2.0], [20.0, 15.0, 2.0], [4.0, 4.0, 1.0]] {
+            let mut items = vec![b(first), g(), b(second), g(), b(part), pen(3.0, 50, true)];
+            items.push(b(50.0));
+            end(&mut items);
+            let ragged = Params {
+                right_stretch: 60.0,
+                ..Params::default()
+            };
+            let got = breaks(&items, 60.0, &ragged);
+            assert_eq!(got, breaks(&items, 60.0, &Params::default()));
+            assert_eq!(got[0].0, 5, "{got:?}");
+            let stretched = try_breaks(&items, 60.0, &ragged, 2.0, 60.0).unwrap();
+            assert_eq!(stretched[0].0, 3, "{stretched:?}");
+        }
+    }
+
+    #[test]
+    fn a_short_ragged_line_is_preferred_to_one_slightly_too_long() {
+        // On one line the words are 0.07 too long with the space shrunk;
+        // broken, the first line is at ratio 3 of the right stretch. The
+        // last pass weighs the two and takes the long line; a pass that
+        // allows no overflow has to come before it.
+        let items = words(&[30.0, 27.4]);
+        let ragged = Params {
+            right_stretch: 10.0,
+            ..Params::default()
+        };
+        let at = |got: Vec<(usize, f32)>| got.iter().map(|b| b.0).collect::<Vec<_>>();
+        let last = try_breaks(&items, 60.0, &ragged, f32::INFINITY, 10.0).unwrap();
+        assert_eq!(at(last), [4]);
+        assert_eq!(at(breaks(&items, 60.0, &ragged)), [1, 4]);
     }
 }

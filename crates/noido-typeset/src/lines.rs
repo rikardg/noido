@@ -68,8 +68,11 @@ const MIN_HYPHENATED: usize = 5;
 /// The cost of breaking inside a word wider than the measure (R17):
 /// more than any ordinary break, below a forbidden one.
 const EMERGENCY_PENALTY: i32 = 5000;
-/// The slack, per cluster, the breaker sees in such a word.
+/// The slack, per cluster, the breaker sees in such a word in justified
+/// text.
 const EMERGENCY_STRETCH: f32 = 1.0;
+/// The stretch at the end of a ragged line, in ems: TeX's `\raggedright`.
+const RAGGED_EM: f32 = 2.0;
 
 /// The shaping contexts for one layout pass: keep one and set every
 /// paragraph with it, so that parley's caches are shared.
@@ -1189,10 +1192,15 @@ impl Ctx<'_> {
                 None,
             );
         }
-        // A word wider than the measure gets slack throughout, so that a
-        // line ending after one of its dashes can be short; it breaks
-        // anywhere only within a piece between dashes that is too wide.
-        let overlong = self.overlong_boundaries(&atoms[..end], lead, false);
+        // In justified text, a word wider than the measure gets slack
+        // throughout, so that a line ending after one of its dashes can be
+        // short (a ragged line can be anyway); it breaks anywhere only
+        // within a piece between dashes that is too wide.
+        let overlong = if ragged {
+            HashSet::new()
+        } else {
+            self.overlong_boundaries(&atoms[..end], lead, false)
+        };
         let emergency = self.overlong_boundaries(&atoms[..end], lead, true);
         let mut hyphen_cache: HashMap<(u16, u32, u32), Option<(u16, f32)>> = HashMap::new();
         for (n, atom) in atoms[..end].iter().enumerate() {
@@ -1303,7 +1311,18 @@ impl Ctx<'_> {
             None,
         );
 
-        let breaks = kp::breaks(&items, self.width, &kp::Params::default());
+        let params = kp::Params {
+            // At least a twentieth of the measure, so that the breaker's
+            // widest tolerance takes a line however short, and a line
+            // overflows only when it cannot be broken.
+            right_stretch: if ragged {
+                (RAGGED_EM * self.size).max(self.width / 20.0)
+            } else {
+                0.0
+            },
+            ..kp::Params::default()
+        };
+        let breaks = kp::breaks(&items, self.width, &params);
         // The spaces in inline code: the breaker counts them as any
         // space, but they are set at their own width.
         let code = self.code_ranges();
@@ -2524,6 +2543,74 @@ mod tests {
                 .any(|l| l.glyphs.last().is_some_and(|g| g.text == "\u{ad}")),
             "{lines:#?}"
         );
+    }
+
+    #[test]
+    fn a_ragged_line_of_one_word_breaks_rather_than_overflows() {
+        // At the width of its longest word, a cell's narrowest.
+        let text = "flag (yes)";
+        let heading = Para {
+            role: Role::Heading(2),
+            ..cell(text, false, 11.0)
+        };
+        for (para, width) in [(cell(text, false, 11.0), 32.0), (heading, 45.0)] {
+            assert!(natural(&para) > width + 5.0, "it doesn't fit on one line");
+            assert_eq!(line_texts(&para, width), ["flag", "(yes)"]);
+        }
+    }
+
+    #[test]
+    fn ragged_text_stays_in_any_measure_its_words_fit() {
+        let notes = Notes(HashMap::new());
+        for text in [
+            "flag (yes)",
+            "a (yes) an extraordinary o",
+            "I representation a b c wonderfully",
+            "one-two three-four--five (six) seven",
+        ] {
+            let whole = cell(text, false, 11.0);
+            let heading = Para {
+                role: Role::Heading(3),
+                ..whole.clone()
+            };
+            for para in [whole, heading] {
+                let want = Shaper::new().want(&para, &notes, Lang::English);
+                let mut width = want.min + 0.5;
+                while width < want.max + 1.0 {
+                    let lines = Shaper::new().set_at(&para, &notes, Lang::English, width);
+                    for line in &lines {
+                        assert!(
+                            ink_end(line) <= width + 0.01,
+                            "{text} at {width}: {}",
+                            text_of(line)
+                        );
+                    }
+                    width += 1.0;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_ragged_word_wider_than_the_measure_breaks_where_it_reads_best() {
+        // After its dashes and at its hyphenation points, rather than
+        // anywhere; the short word before it is not left with a piece.
+        let texts = line_texts(&cell("Internationalization", false, 11.0), 34.0);
+        assert_eq!(
+            texts,
+            [
+                "Inter\u{ad}",
+                "na\u{ad}",
+                "tion\u{ad}",
+                "aliza\u{ad}",
+                "tion"
+            ]
+        );
+        let para = cell("x aaaaaaaaaaaaaaaaaaaaaaaa y", false, 11.0);
+        let texts = line_texts(&para, 41.0);
+        assert_eq!(texts[0], "x", "{texts:?}");
+        assert_eq!(texts.last().unwrap(), "y", "{texts:?}");
+        assert_eq!(texts.concat().matches('a').count(), 24, "{texts:?}");
     }
 
     #[test]
