@@ -19,7 +19,7 @@ pub const APP_NAME: &str = "noido.app";
 /// from `assets/noido.svg`.
 const ICON_FILE: &str = "noido.icns";
 const ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/noido.icns"));
-/// noido's licence and the notices its libraries' licences ask a binary
+/// noido's licence and the notices its libraries and fonts ask a binary
 /// to carry, as `Contents/Resources/LICENSE` and `THIRD-PARTY.md`.
 const LICENCE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../LICENSE"));
 const NOTICES: &str = include_str!(concat!(
