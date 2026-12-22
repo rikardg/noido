@@ -97,10 +97,13 @@ struct PinPreview {
     page_rect: Rect,
     /// The page's size: the panel keeps the page's aspect.
     page_size: Vec2,
-    /// How opaque it is drawn: 1 on the pointer, 0.5 off it.
+    /// How opaque it is drawn: 1 under the pointer or while its close chip
+    /// has focus, 0.5 otherwise.
     opacity: f32,
     /// Whether a resize handle is being dragged.
     resizing: bool,
+    /// Whether the close chip has the keyboard's focus.
+    close_focused: bool,
 }
 
 /// What egui's scroll area reported at the end of the last frame.
@@ -4182,6 +4185,7 @@ impl NoidoApp {
             page_size,
             opacity,
             resizing: false,
+            close_focused: false,
         });
     }
 
@@ -4224,7 +4228,9 @@ impl NoidoApp {
         let paper = self.paper_tint(ctx);
         let now = ctx.input(|i| i.time);
         // Opaque under the pointer and while the pointer is in the sidebar,
-        // where the pins are read; half over the rest of the pages.
+        // where the pins are read, and while its close chip has focus, whose
+        // ring is hard to see on a faded page; half over the rest of the
+        // pages.
         let pointer = ctx.input(|i| i.pointer.hover_pos());
         let in_sidebar = self.sidebar.open
             && pointer.is_some_and(|at| {
@@ -4233,12 +4239,15 @@ impl NoidoApp {
                     .map_or_else(|| ctx.content_rect(), |last| last.inner);
                 at.x < view.min.x && at.y >= view.min.y
             });
-        let target =
-            if preview.resizing || pointer.is_some_and(|at| rect.contains(at)) || in_sidebar {
-                1.0
-            } else {
-                0.5
-            };
+        let target = if preview.resizing
+            || preview.close_focused
+            || pointer.is_some_and(|at| rect.contains(at))
+            || in_sidebar
+        {
+            1.0
+        } else {
+            0.5
+        };
         let reduce = crate::theme::Theme::current(ctx).reduce_motion();
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
         let opacity = if reduce {
@@ -4270,6 +4279,7 @@ impl NoidoApp {
         let mut follow = None;
         let mut resized = None;
         let mut resizing = false;
+        let mut close_focused = false;
         // The page's size is the panel's: a drag keeps its aspect.
         let aspect = size.width / size.height;
         let min = (PAGELET_MIN.x - 2.0 * PAGELET_PADDING)
@@ -4371,6 +4381,17 @@ impl NoidoApp {
                     ui.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 paint_close(ui, chip, response.hovered(), opacity);
+                close_focused = response.has_focus();
+                if close_focused {
+                    // Never dimmed, also while the pagelet eases to opaque.
+                    let palette = theme.palette(ui.ctx().theme());
+                    ui.painter().rect_stroke(
+                        chip,
+                        PAGELET_CLOSE / 4.0,
+                        palette.focus_ring,
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 // The grip marks the bottom-right corner.
                 paint_grip(
                     ui,
@@ -4434,6 +4455,11 @@ impl NoidoApp {
             preview.page_rect = fitted;
             preview.opacity = opacity;
             preview.resizing = resizing;
+            if preview.close_focused != close_focused {
+                preview.close_focused = close_focused;
+                // The fade starts with the next frame.
+                ctx.request_repaint();
+            }
             self.pagelet = Some(Pagelet {
                 x: preview.rect.min.x,
                 y: preview.rect.min.y,
@@ -14996,6 +15022,72 @@ pub(crate) mod tests {
         h.click(chip);
         h.frames(2, vec![]);
         assert!(h.app.pin_preview.is_none(), "the chip did not close it");
+    }
+
+    /// The chip is the one control that closes the pagelet whatever the
+    /// sidebar shows, so Tab reaches it, and shows that it has: with a
+    /// ring, on a pagelet that is opaque as long as the chip has focus.
+    /// Closed with Enter, it leaves the arrow keys to the pages again.
+    #[test]
+    fn the_close_chip_reached_with_tab_is_ringed_and_closes_with_enter() {
+        let mut h = pinned_on(&[5]);
+        open_pagelet(&mut h, 5);
+        let page = h.app.pagelet_page_rect().unwrap();
+        let chip = Rect::from_min_size(
+            pos2(page.max.x - PAGELET_CLOSE, page.min.y),
+            Vec2::splat(PAGELET_CLOSE),
+        );
+        // Off the pagelet, which fades to half.
+        let opacity = |h: &Harness| h.app.pin_preview.as_ref().unwrap().opacity;
+        h.frames(60, vec![Event::PointerMoved(pos2(600.0, 990.0))]);
+        assert!(opacity(&h) < 0.6);
+        let ring = h.theme().palette(egui::Theme::Dark).focus_ring;
+        let ringed = |h: &Harness| {
+            h.shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Rect(r)
+                    if r.stroke == ring && r.rect == chip && clipped.clip_rect.contains_rect(chip))
+            })
+        };
+        assert!(!ringed(&h), "a ring before it has focus");
+        let focused = |h: &Harness| {
+            let id = h.ctx.memory(|m| m.focused());
+            id.and_then(|id| h.ctx.read_response(id)).map(|r| r.rect) == Some(chip)
+        };
+        for _ in 0..40 {
+            if focused(&h) {
+                break;
+            }
+            h.press(egui::Key::Tab, Modifiers::NONE);
+        }
+        assert!(focused(&h), "Tab never reached the chip");
+        h.frames(1, vec![]);
+        assert!(ringed(&h), "no ring on the focused chip");
+        h.frames(2, vec![]);
+        assert!(
+            (0.55..0.95).contains(&opacity(&h)),
+            "no easing: {}",
+            opacity(&h)
+        );
+        assert_eq!(h.repaint_delay, Duration::ZERO, "nothing drives the fade");
+        h.frames(60, vec![]);
+        assert!(opacity(&h) > 0.99, "faded under the ring: {}", opacity(&h));
+
+        // It fades again once the focus is elsewhere.
+        h.press(egui::Key::Tab, Modifiers::NONE);
+        assert!(!focused(&h), "Tab stayed on the chip");
+        h.frames(60, vec![]);
+        assert!(opacity(&h) < 0.6, "still opaque: {}", opacity(&h));
+        h.press(egui::Key::Tab, Modifiers::SHIFT);
+        h.frames(1, vec![]);
+        assert!(ringed(&h), "Shift+Tab did not go back to the chip");
+
+        h.press(egui::Key::Enter, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert!(h.app.pin_preview.is_none(), "Enter did not close it");
+        let before = h.app.view.offset();
+        h.press(egui::Key::ArrowDown, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert_ne!(h.app.view.offset(), before, "the arrows don't scroll");
     }
 
     #[test]
