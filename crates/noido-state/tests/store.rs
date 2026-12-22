@@ -2648,3 +2648,71 @@ fn a_damaged_file_mended_while_its_document_is_open_is_copied() {
     store.flush();
     assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), mended);
 }
+
+/// `cp final.pdf draft.pdf` while the draft is open: its state moves to
+/// the hash that final.pdf's annotations are under.
+#[test]
+fn another_documents_entry_is_copied_before_a_move_replaces_it() {
+    let draft = |bytes: &[u8]| DocKey::new(bytes, Path::new("/papers/draft.pdf"));
+    // Without a save the draft has no file to move, and its first one lands
+    // on the other's.
+    for saved in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let last = DocKey::new(b"final", Path::new("/papers/final.pdf"));
+        store.save(&slot(&store, &last), &annotated(3)).unwrap();
+        store.flush();
+        let original = fs::read(file_of(&dir, &last)).unwrap();
+        let mut slot = slot(&store, &draft(b"draft"));
+        if saved {
+            store.save(&slot, &annotated(5)).unwrap();
+        }
+        store.rekey(&mut slot, draft(b"final"));
+        for page in [6, 7] {
+            store.save(&slot, &annotated(page)).unwrap();
+            store.flush();
+        }
+        assert_eq!(copies(&dir).len(), 1, "{saved}: {:?}", copies(&dir));
+        assert_eq!(fs::read(copy_of(&dir, &last)).unwrap(), original, "{saved}");
+        assert_eq!(loaded(&store, &last), Some(annotated(7)), "{saved}");
+    }
+}
+
+#[test]
+fn an_entry_with_nothing_to_lose_is_replaced_without_a_copy() {
+    let draft = |bytes: &[u8]| DocKey::new(bytes, Path::new("/papers/draft.pdf"));
+    for (what, path, held) in [
+        ("its own older entry", "/papers/draft.pdf", annotated(3)),
+        ("no annotations", "/papers/final.pdf", state(3)),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let mut slot = slot(&store, &draft(b"draft"));
+        store.save(&slot, &annotated(5)).unwrap();
+        store.flush();
+        plant(&dir, &DocKey::new(b"final", Path::new(path)), &held);
+        store.rekey(&mut slot, draft(b"final"));
+        store.save(&slot, &annotated(6)).unwrap();
+        store.flush();
+        assert!(copies(&dir).is_empty(), "{what}: {:?}", copies(&dir));
+        assert_eq!(loaded(&store, &draft(b"final")), Some(annotated(6)));
+    }
+}
+
+/// Found by its hash, an entry is the document's own, whatever its path.
+#[test]
+fn a_renamed_documents_entry_is_not_copied() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let before = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let after = DocKey::new(b"pdf a", Path::new("/papers/b.pdf"));
+    store.save(&slot(&store, &before), &annotated(3)).unwrap();
+    let (mut slot, loaded) = store.load(after.clone());
+    assert_eq!(loaded, Some(annotated(3)));
+    // Written anew with the same contents, it moves nowhere.
+    store.rekey(&mut slot, after.clone());
+    store.save(&slot, &annotated(4)).unwrap();
+    store.flush();
+    assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
+    assert_eq!(store.load(after).1, Some(annotated(4)));
+}

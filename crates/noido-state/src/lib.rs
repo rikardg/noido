@@ -289,6 +289,7 @@ impl Store {
                 self.writer.push(Job::Rename {
                     from: self.docs.join(format!("{old_hex}{STATE_SUFFIX}")),
                     to: self.state_file(&key),
+                    document: key.path.clone(),
                 });
             }),
         };
@@ -472,9 +473,14 @@ impl Store {
     /// effort: a state file that can't be moved is written anew under `key`
     /// at the next save.
     pub fn rekey(&self, slot: &mut Slot, key: DocKey) {
+        if key.hash == slot.key.hash {
+            slot.key = key;
+            return;
+        }
         self.writer.push(Job::Rename {
             from: self.state_file(&slot.key),
             to: self.state_file(&key),
+            document: key.path.clone(),
         });
         // What a newer build wrote goes with the file.
         if let Ok(mut kept) = self.unknown.lock()
@@ -499,12 +505,8 @@ impl Store {
         for (hex, _) in entries.iter().skip(keep) {
             let state = self.docs.join(format!("{hex}{STATE_SUFFIX}"));
             // An entry that can't be read in full may hold annotations.
-            let bare = read_entry(&state).is_some_and(|entry| {
-                !entry.loses_annotations()
-                    && entry.highlights.is_empty()
-                    && entry.notes.is_empty()
-                    && entry.pins.is_empty()
-            });
+            let bare = read_entry(&state)
+                .is_some_and(|entry| !entry.loses_annotations() && !entry.has_annotations());
             if bare {
                 let _ = fs::remove_file(&state);
             }
@@ -637,16 +639,26 @@ fn read_text(text: &str) -> Option<Entry> {
     parse_entry(text).filter(|entry| entry.version == VERSION)
 }
 
-/// Whether replacing a document's file that holds `bytes` may lose
-/// annotations: it can't be read as an entry, or not all of its
-/// highlights, notes and pins can; or it is `unread`, so that what
-/// replaces it was made without it, and it has some. A lost page's turn or
-/// step of Back doesn't count.
-fn loses_annotations(bytes: &[u8], unread: bool) -> bool {
-    std::str::from_utf8(bytes)
-        .ok()
-        .and_then(read_text)
-        .is_none_or(|entry| entry.loses_annotations() || (unread && entry.has_annotations()))
+/// Why replacing a document's file that holds `bytes` may lose
+/// annotations, said of the file; `None` if it can't. It may when not all
+/// of its highlights, notes and pins can be read, and when it has some and
+/// what replaces it was made without them: the file is `unread`, or is not
+/// the entry of `moving_in`, the document whose entry is moved there. A
+/// lost page's turn or step of Back doesn't count.
+fn at_risk(bytes: &[u8], unread: bool, moving_in: Option<&Path>) -> Option<&'static str> {
+    let entry = std::str::from_utf8(bytes).ok().and_then(read_text);
+    match entry {
+        Some(entry) if !entry.loses_annotations() => {
+            if !entry.has_annotations() {
+                None
+            } else if moving_in.is_some_and(|path| entry.path != path.to_string_lossy()) {
+                Some("holds another document's annotations")
+            } else {
+                unread.then_some("holds annotations that were not read")
+            }
+        }
+        _ => Some("could not be read in full"),
+    }
 }
 
 /// The entry `text` holds: the entry as it stands, or else the entry with
