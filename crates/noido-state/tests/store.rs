@@ -2716,3 +2716,16 @@ fn a_renamed_documents_entry_is_not_copied() {
     assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
     assert_eq!(store.load(after).1, Some(annotated(4)));
 }
+
+/// A move loses nothing of the file it moves: the next save copies it.
+#[test]
+fn opening_an_edited_document_with_a_damaged_entry_makes_no_copy() {
+    let dir = TempDir::new().unwrap();
+    let before = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let (store, original) = damaged(&dir, &before, with_bad_rows);
+    let after = DocKey::new(b"pdf a, edited", Path::new("/papers/a.pdf"));
+    assert!(slot(&store, &after).edited());
+    store.flush();
+    assert_eq!(names(&docs(&dir)), [format!("{}.toml", after.hex())]);
+    assert_eq!(fs::read(file_of(&dir, &after)).unwrap(), original);
+}

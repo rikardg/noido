@@ -22,8 +22,9 @@ pub(crate) enum Job {
         entry: bool,
     },
     /// Moves the file of `document`, a path; best effort, as a missing one
-    /// is fine. Damaged files on either end are copied first, and so is
-    /// another document's at `to`.
+    /// is fine. A file at `to` that is damaged or another document's is
+    /// copied first; the one moved loses nothing, and needs no copy until
+    /// it is replaced in its turn.
     Rename {
         from: PathBuf,
         to: PathBuf,
@@ -68,7 +69,7 @@ impl Job {
                     fs::create_dir_all(dir)?;
                 }
                 if *entry {
-                    keep_at_risk(target, target, unread, None)?;
+                    keep_at_risk(target, unread, None)?;
                 }
                 write_atomically(target, temp, text)
             }
@@ -76,11 +77,10 @@ impl Job {
                 // Without its copy a file stays where it is: the next save
                 // under the new name goes by the same rule. That save is
                 // why there is a copy even with nothing to move.
-                keep_at_risk(to, to, unread, Some(document))?;
+                keep_at_risk(to, unread, Some(document))?;
                 if !from.exists() {
                     return Ok(());
                 }
-                keep_at_risk(from, to, false, None)?;
                 fs::rename(from, to)
             }
             #[cfg(test)]
@@ -346,17 +346,12 @@ fn finish(queue: &mut Queue, job: &Job, unread: bool, result: io::Result<()>) {
 }
 
 /// Copies `file`, a document's entry, if what comes next, which replaces
-/// or moves it, may lose annotations in it: see [`crate::at_risk`]. The copy is named for
-/// `beside`: `<beside>.damaged`, or `<beside>.damaged.2` and on where other
-/// copies have the names. A copy with the same contents will do; none is
+/// it, may lose annotations in it: see [`crate::at_risk`]. The copy is
+/// `<file>.damaged`, or `<file>.damaged.2` and on where other copies have
+/// the names. A copy with the same contents will do; none is
 /// ever replaced. An error means that there is no copy, and the file must
 /// be left alone.
-fn keep_at_risk(
-    file: &Path,
-    beside: &Path,
-    unread: bool,
-    moving_in: Option<&Path>,
-) -> io::Result<()> {
+fn keep_at_risk(file: &Path, unread: bool, moving_in: Option<&Path>) -> io::Result<()> {
     let bytes = match fs::read(file) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -365,7 +360,7 @@ fn keep_at_risk(
     let Some(why) = crate::at_risk(&bytes, unread, moving_in) else {
         return Ok(());
     };
-    if let Some(copy) = copy_aside(&bytes, beside).map_err(|e| no_copy(&e))? {
+    if let Some(copy) = copy_aside(&bytes, file).map_err(|e| no_copy(&e))? {
         eprintln!(
             "noido: {} {why}; it is kept as it was in {}",
             file.display(),
@@ -435,6 +430,8 @@ pub(crate) fn write_atomically(target: &Path, temp: &Path, text: &str) -> io::Re
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
@@ -467,5 +464,67 @@ mod tests {
             "the flush hung"
         );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "written");
+    }
+
+    /// A name with room for `.toml` or a temp file's ending, and none for a
+    /// copy's: 255 bytes is the limit nearly everywhere.
+    fn long_name() -> String {
+        "a".repeat(250)
+    }
+
+    /// Queues a write of `text` over `target`, a document's file, and says
+    /// whether it failed.
+    fn write_fails(writer: &Writer, target: &Path, text: &str) -> bool {
+        writer.push(Job::Write {
+            target: target.to_path_buf(),
+            temp: target.with_file_name("temp"),
+            text: text.into(),
+            entry: true,
+        });
+        writer.flush();
+        writer.take_failure(target)
+    }
+
+    #[test]
+    fn a_save_is_held_while_the_copy_cannot_be_written() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join(long_name());
+        let healthy = "version = 1\npath = \"/a.pdf\"\nsaved = 1\nzoom = \"custom\"\n\
+             scale = 1.0\ncontinuous = false\ndual = false\nodd_left = false\n\
+             page = 1\nx = 0.0\ny = 0.0\npins = [3]\n";
+        // Damaged, and in good order but never read. The mark for that
+        // outlives a save that fails: the second is held too.
+        for (text, unread) in [("not toml {{", false), (healthy, true)] {
+            fs::write(&target, text).unwrap();
+            let writer = Writer::default();
+            if unread {
+                writer.mark_unread(&target);
+            }
+            for _ in 0..2 {
+                assert!(write_fails(&writer, &target, "new"), "{text}");
+                assert_eq!(fs::read_to_string(&target).unwrap(), text);
+            }
+            let files = fs::read_dir(dir.path()).unwrap().count();
+            assert_eq!(files, 1, "{text}: something was left behind");
+        }
+        // The healthy one is replaced when it isn't marked.
+        assert!(!write_fails(&Writer::default(), &target, "new"));
+    }
+
+    #[test]
+    fn a_move_is_held_while_the_copy_cannot_be_written_and_so_is_the_save_after_it() {
+        let dir = TempDir::new().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join(long_name()));
+        fs::write(&from, "moved").unwrap();
+        fs::write(&to, "not toml {{").unwrap();
+        let writer = Writer::default();
+        writer.push(Job::Rename {
+            from: from.clone(),
+            to: to.clone(),
+            document: "/a.pdf".into(),
+        });
+        assert!(write_fails(&writer, &to, "new"));
+        assert_eq!(fs::read_to_string(&from).unwrap(), "moved");
+        assert_eq!(fs::read_to_string(&to).unwrap(), "not toml {{");
     }
 }

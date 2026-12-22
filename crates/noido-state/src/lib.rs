@@ -199,9 +199,10 @@ fn state_dir(
 ///
 /// Its files are written on a thread of its own, which the clones of a
 /// store share: a write returns before it reaches the disk, and writes
-/// land in the order they were made. A document's file that wasn't read
-/// in full is copied there before it is replaced or moved. Reads see them: a list reads as its
-/// queued write, and a document's entry is read once the queue is empty.
+/// land in the order they were made. A document's file with annotations
+/// that what replaces it was made without is kept there first, under
+/// another name. Reads see the writes: a list reads as its queued write,
+/// and a document's entry is read once the queue is empty.
 /// [`flush`](Self::flush) waits for the queue, and so does dropping the
 /// last clone.
 ///
