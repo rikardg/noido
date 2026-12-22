@@ -102,11 +102,12 @@ pub fn typeset_in(source: &str, folder: &Path) -> Book {
     typeset_markdown(source, Images::in_folder(folder.to_path_buf()))
 }
 
-fn typeset_markdown(source: &str, mut images: Images) -> Book {
+pub(crate) fn typeset_markdown(source: &str, mut images: Images) -> Book {
     let tree = parse(source);
     let front = front_matter(&tree, source);
     let lang = language(front.lang.as_deref());
     let set = set_parts(&[Content::Blocks(&tree, None)], lang, &mut images);
+    images.laid_out();
     let part = &set.parts[0];
     let marks = marks(
         &part.paras,
