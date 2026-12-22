@@ -3700,15 +3700,16 @@ impl NoidoApp {
         }
         // Moved from where it stands, and kept in view while moving; a laid
         // out card scrolls with its page, so it isn't held in view.
-        let at = if let Some(place) = place {
-            Rect::from_min_size(place.min + moved, size)
+        let (stands, at) = if let Some(place) = place {
+            (place.min, Rect::from_min_size(place.min + moved, size))
         } else {
             let placed = notes::card_rect(icon, size, offset, view);
-            if moved == Vec2::ZERO {
+            let at = if moved == Vec2::ZERO {
                 placed
             } else {
                 notes::card_rect(icon, size, Some(placed.min - icon.min + moved), view)
-            }
+            };
+            (placed.min, at)
         };
         // In a margin the layout places it, wherever it is dragged.
         let movable = !new && !in_margin && (self.cards.open.contains(&index) || place.is_some());
@@ -3889,7 +3890,12 @@ impl NoidoApp {
                 self.cards.dragging = None;
                 let stored_size = note.as_ref().and_then(|n| n.size);
                 let stored_offset = note.as_ref().and_then(|n| n.offset);
+                // A press alone is a drag too, and one can end where it
+                // began or push against the edge that holds the card: then
+                // the card keeps the place it was given, if any.
+                let still = (at.min - stands).abs().max_elem() < notes::CARD_MOVED;
                 match drag {
+                    notes::Drag::Move if still => {}
                     notes::Drag::Move => {
                         let offset = at.min - icon.min;
                         self.annotations
@@ -25637,6 +25643,141 @@ pub(crate) mod tests {
             (placed.min - moving.min).length() < 1.0,
             "jumped from {moving:?} to {placed:?}"
         );
+    }
+
+    /// Where `index`'s card is from its icon.
+    fn from_icon(h: &Harness, index: usize) -> Vec2 {
+        controls_of(h, index).card.min - icon_of(h, index).min
+    }
+
+    /// Makes the window `height` high, at the top of the document.
+    fn at_the_top(h: &mut Harness, height: f32) {
+        h.size.y = height;
+        h.frames(2, vec![]);
+        h.press(egui::Key::Home, Modifiers::NONE);
+        h.frames(2, vec![]);
+    }
+
+    /// Makes the window so low that `index`'s open card has no room where
+    /// it was, and is held at the bottom of the view.
+    fn hold_at_the_bottom(h: &mut Harness, index: usize) {
+        let before = from_icon(h, index).y;
+        let room = h.app.last_scroll.unwrap().inner.max.y - controls_of(h, index).card.max.y;
+        let height = h.size.y - room - 20.0;
+        at_the_top(h, height);
+        let held = from_icon(h, index).y;
+        assert!(held < before - 5.0, "not held: {before} to {held}");
+    }
+
+    #[test]
+    fn a_press_on_a_cards_header_leaves_it_placed_automatically() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "pressed");
+        open_card(&mut h, index);
+        let height = h.size.y;
+        let before = from_icon(&h, index);
+        hold_at_the_bottom(&mut h, index);
+        let at = header_of(&h, index);
+        h.click(at);
+        h.frames(1, vec![]);
+        assert_eq!(h.app.cards.dragging, None, "still dragged");
+        assert_eq!(card_of(&h, index).unwrap().offset, None, "a press moved it");
+        assert_eq!(controls_of(&h, index).auto.map(|(_, lit)| lit), Some(true));
+        // With room again it hangs below its icon, as before the press.
+        at_the_top(&mut h, height);
+        let after = from_icon(&h, index);
+        assert!((after - before).length() < 0.1, "{before:?} to {after:?}");
+    }
+
+    #[test]
+    fn a_press_on_a_laid_out_cards_header_leaves_it_to_the_layout() {
+        let mut h = three_notes(vec2(700.0, 1000.0), egui::Key::W);
+        showing(&mut h);
+        let before = cards_drawn(&h);
+        let at = header_of(&h, 1);
+        h.click(at);
+        h.frames(2, vec![]);
+        assert_eq!(card_of(&h, 1).unwrap().offset, None, "a press moved it");
+        assert_eq!(cards_drawn(&h), before);
+    }
+
+    /// The place a card was given is kept while the view has no room for
+    /// it there: a press on it held at the edge doesn't make that its place.
+    #[test]
+    fn a_press_on_a_moved_card_keeps_the_place_it_was_given() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "pressed");
+        open_card(&mut h, index);
+        let at = header_of(&h, index);
+        h.drag(at, vec2(30.0, 40.0));
+        h.frames(1, vec![]);
+        let offset = card_of(&h, index).unwrap().offset;
+        assert!(offset.is_some(), "not moved");
+        hold_at_the_bottom(&mut h, index);
+        let at = header_of(&h, index);
+        h.click(at);
+        h.frames(1, vec![]);
+        assert_eq!(card_of(&h, index).unwrap().offset, offset);
+    }
+
+    #[test]
+    fn a_card_dragged_out_and_back_is_not_moved() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "back");
+        open_card(&mut h, index);
+        let before = controls_of(&h, index).card;
+        let at = header_of(&h, index);
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frames(1, vec![Event::PointerMoved(at)]);
+        h.frames(1, vec![button(true)]);
+        // Steps that don't add up to exactly nothing.
+        for by in [vec2(20.1, 10.7), vec2(47.3, 33.3), vec2(0.7, 0.1)] {
+            h.frames(1, vec![Event::PointerMoved(at + by)]);
+        }
+        assert_ne!(controls_of(&h, index).card, before, "not dragged");
+        h.frames(1, vec![Event::PointerMoved(at)]);
+        h.frames(1, vec![button(false)]);
+        h.frames(1, vec![]);
+        assert_eq!(card_of(&h, index).unwrap().offset, None, "kept as moved");
+        assert_eq!(controls_of(&h, index).card, before);
+    }
+
+    #[test]
+    fn a_card_dragged_against_the_edge_that_holds_it_is_not_moved() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "pressed");
+        open_card(&mut h, index);
+        hold_at_the_bottom(&mut h, index);
+        let at = header_of(&h, index);
+        h.drag(at, vec2(0.0, 15.0));
+        h.frames(1, vec![]);
+        assert_eq!(card_of(&h, index).unwrap().offset, None, "it never moved");
+        // Along the edge it does move, and is kept where it was put.
+        let before = controls_of(&h, index).card;
+        h.drag(at, vec2(15.0, 15.0));
+        h.frames(1, vec![]);
+        assert!(card_of(&h, index).unwrap().offset.is_some(), "not kept");
+        let after = controls_of(&h, index).card;
+        assert!(
+            (after.min - before.min - vec2(15.0, 0.0)).length() < 1.0,
+            "{before:?} to {after:?}"
+        );
+    }
+
+    #[test]
+    fn a_card_dragged_by_one_point_is_kept_there() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "nudged");
+        open_card(&mut h, index);
+        let at = header_of(&h, index);
+        h.drag(at, vec2(1.0, 0.0));
+        h.frames(1, vec![]);
+        assert!(card_of(&h, index).unwrap().offset.is_some(), "not kept");
     }
 
     #[test]
