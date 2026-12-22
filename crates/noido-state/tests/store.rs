@@ -2979,3 +2979,84 @@ fn a_document_does_not_move_the_file_another_process_put_in_its_place() {
     assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
     assert_eq!(loaded(&store, &rebuilt), Some(annotated(3)));
 }
+
+/// Puts `line` at the top of `key`'s file, before its tables.
+fn prepend(dir: &TempDir, key: &DocKey, line: &str) -> Vec<u8> {
+    let text = fs::read_to_string(file_of(dir, key)).unwrap();
+    fs::write(file_of(dir, key), format!("{line}\n{text}")).unwrap();
+    fs::read(file_of(dir, key)).unwrap()
+}
+
+/// Whatever a newer noido keeps at the top of an entry may be the user's.
+#[test]
+fn what_a_newer_noido_wrote_is_copied_before_a_move_replaces_it() {
+    let draft = |bytes: &[u8]| DocKey::new(bytes, Path::new("/papers/draft.pdf"));
+    let last = DocKey::new(b"final", Path::new("/papers/final.pdf"));
+    // With all the annotations there are, none among them; and with the
+    // same key, of another value.
+    for (there, line) in [
+        (state(3), ""),
+        (annotated(5), ""),
+        (annotated(5), "drawings = [\"draft's\"]"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        plant(&dir, &draft(b"draft"), &annotated(5));
+        prepend(&dir, &draft(b"draft"), line);
+        plant(&dir, &last, &there);
+        let original = prepend(&dir, &last, "drawings = [\"final's\"]");
+        let store = Store::at(dir.path());
+        let mut slot = slot(&store, &draft(b"draft"));
+        store.rekey(&mut slot, draft(b"final"));
+        for page in [6, 7] {
+            let mut state = annotated(5);
+            state.view.centre.page = page;
+            store.save(&slot, &state).unwrap();
+            store.flush();
+        }
+        assert_eq!(copies(&dir).len(), 1, "{line}: {:?}", copies(&dir));
+        assert_eq!(fs::read(copy_of(&dir, &last)).unwrap(), original, "{line}");
+    }
+}
+
+#[test]
+fn what_a_newer_noido_wrote_needs_no_copy_when_the_new_entry_has_it() {
+    let dir = TempDir::new().unwrap();
+    let key = |path: &str| DocKey::new(b"pdf a", Path::new(path));
+    plant(&dir, &key("/papers/a.pdf"), &annotated(3));
+    // The empty lists are this build's own, which it leaves out.
+    prepend(
+        &dir,
+        &key("/papers/a.pdf"),
+        "drawings = [\"mine\"]\npins = []\nhighlights = []\npages = []\nscale_to_fit = false",
+    );
+    let store = Store::at(dir.path());
+    let slots = ["/papers/a.pdf", "/papers/b.pdf"].map(|path| slot(&store, &key(path)));
+    for slot in &slots {
+        let mut state = annotated(3);
+        state.pins = Pins::from_sorted([2]);
+        store.save(slot, &state).unwrap();
+        store.flush();
+    }
+    assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
+    let text = fs::read_to_string(file_of(&dir, &key("/papers/a.pdf"))).unwrap();
+    assert!(text.contains("drawings"), "{text}");
+}
+
+/// A key of this build's own that it leaves out when empty is nothing to
+/// lose.
+#[test]
+fn an_empty_list_in_a_file_is_replaced_without_a_copy() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let slot = slot(&store, &key);
+    plant(&dir, &key, &state(3));
+    prepend(
+        &dir,
+        &key,
+        "pins = []\nnotes = []\nhighlights = []\npages = []\nscale_to_fit = false",
+    );
+    store.save(&slot, &state(4)).unwrap();
+    store.flush();
+    assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
+}

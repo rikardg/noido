@@ -485,7 +485,7 @@ fn copy_aside(bytes: &[u8], file: &Path) -> io::Result<Option<PathBuf>> {
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 if fs::read(&copy)
-                    .is_ok_and(|kept| kept == bytes || crate::has_annotations_of(&kept, bytes))
+                    .is_ok_and(|kept| kept == bytes || crate::has_all_of(&kept, bytes))
                 {
                     return Ok(None);
                 }

@@ -16,6 +16,10 @@ const ALIASES: &[(&str, &str)] = &[("start_page", "start_part"), ("end_page", "e
 /// The note kinds this build reads.
 const KNOWN_KINDS: &[&str] = &["spot"];
 
+/// This build's own keys at the top of an entry that it leaves out when
+/// they are empty or off: there all the same, they are not unknown.
+const LEFT_OUT: &[&str] = &["scale_to_fit", "highlights", "notes", "pins", "pages"];
+
 /// A row's place, by the values of its naming fields, then how many rows
 /// before it had the same place.
 type RowId = (Vec<Option<toml::Value>>, usize);
@@ -35,7 +39,7 @@ impl Unknown {
     pub(crate) fn between(raw: &toml::Table, known: &toml::Table) -> Self {
         let top = raw
             .iter()
-            .filter(|(key, _)| !known.contains_key(*key))
+            .filter(|(key, _)| !known.contains_key(*key) && !LEFT_OUT.contains(&key.as_str()))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         let rows = |table: &toml::Table, name: &str| -> Vec<toml::Table> {
@@ -76,6 +80,11 @@ impl Unknown {
             notes,
             foreign_notes,
         }
+    }
+
+    /// The keys at the top of the entry, with their values.
+    pub(crate) fn top(&self) -> &toml::Table {
+        &self.top
     }
 
     pub(crate) fn is_empty(&self) -> bool {
