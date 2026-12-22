@@ -115,6 +115,13 @@ impl Links {
         }
     }
 
+    /// Shows a flash that started at `now`, as if the links thread had
+    /// said where.
+    #[cfg(test)]
+    pub fn show_flash(&mut self, page: usize, area: Rect, now: f64) {
+        self.flash = Some((page, area, now));
+    }
+
     /// Stops the flash showing, and forgets one asked for.
     pub fn stop_flash(&mut self) {
         self.flash = None;

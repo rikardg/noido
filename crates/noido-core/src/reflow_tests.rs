@@ -2,7 +2,9 @@
 
 use noido_engine::{Location, LocationMap, Run, Size};
 
-use crate::{Defaults, DocPoint, Place, StartZoom, View, ViewAnchor, ViewState};
+use crate::{
+    Action, Defaults, DocPoint, Place, StartZoom, Stop, View, ViewAnchor, ViewState, ZoomMode,
+};
 
 const MARGIN_Y: f32 = 36.0;
 const LINE: f32 = 20.0;
@@ -242,6 +244,203 @@ fn going_to_text_puts_its_line_at_the_top() {
     let (now, h) = v.first_in_view(&map).unwrap();
     assert_eq!(now, at(4 * 1300 + 7 * 50));
     assert!(h.abs() < 0.5, "{h}");
+}
+
+/// Three pages of a picture each, then a page of text, all at character 0.
+fn pictures() -> (Vec<Size>, LocationMap) {
+    let page = Size {
+        width: 400.0,
+        height: 600.0,
+    };
+    let run = |chars| Run {
+        start: at(0),
+        chars,
+        top: MARGIN_Y,
+        bottom: page.height - MARGIN_Y,
+    };
+    let pages = [0, 0, 0, 50].map(|chars| vec![run(chars)]);
+    (vec![page; 4], LocationMap::from_lines(pages.to_vec()))
+}
+
+#[test]
+fn a_jump_between_pictures_at_one_character_moves() {
+    let (sizes, map) = pictures();
+    for continuous in [true, false] {
+        let defaults = Defaults {
+            continuous,
+            ..Defaults::default()
+        };
+        let mut v = view_with(sizes.clone(), defaults);
+        assert!(v.moves(|v| v.go_to_page(1)));
+        let (stop, offset, spread) = (v.stop(&map).unwrap(), v.offset(), v.current_spread());
+        assert!(v.moves(|v| v.go_to_page(2)));
+        assert_eq!(v.here(&map), Some(stop.place), "one character");
+        assert!(!v.moves(|v| v.go_to_page(2)));
+        assert!(v.moves(|v| v.go_to_stop(&stop, &map)));
+        assert!((v.offset().1 - offset.1).abs() < 0.5);
+        assert_eq!(v.current_spread(), spread);
+    }
+}
+
+#[test]
+fn a_grid_step_of_the_frontend_is_no_move() {
+    let mut v = view(wide().0);
+    v.apply(Action::LastPage);
+    let (x, y) = v.offset();
+    v.scrolled_to(x, y - 1.0 / 32.0);
+    assert!(!v.moves(|v| v.apply(Action::LastPage)));
+    v.scrolled_to(x, y - 1.0);
+    assert!(v.moves(|v| v.apply(Action::LastPage)));
+}
+
+#[test]
+fn a_refit_at_the_same_offset_moves() {
+    let page = |width| Size {
+        width,
+        height: 250.0,
+    };
+    let map = LocationMap::identity();
+    let mut v = view(vec![page(400.0), page(800.0)]);
+    v.apply(Action::FitPage);
+    v.scrolled_to(0.0, 0.0);
+    assert_eq!(v.centre_page(), Some(0));
+    let scale = v.scale();
+    // Fitted to the narrow page; going to the wide one fits that, and both
+    // pages then have room in the view.
+    let there = Place::Point(DocPoint {
+        page: 1,
+        x: 400.0,
+        y: 100.0,
+    });
+    assert!(v.moves(|v| v.go_to_stop(&there.into(), &map)));
+    assert_eq!(v.offset(), (0.0, 0.0));
+    assert_ne!(v.scale(), scale);
+}
+
+/// Pages as high as `heights`, at 100% in one column, or in two with page 1
+/// on the left. The short ones are wide, so the centre is on them.
+fn column(heights: &[f32], dual: bool) -> View {
+    let sizes = heights.iter().map(|&height| Size {
+        width: if height < 1000.0 { 500.0 } else { 200.0 },
+        height,
+    });
+    let mut v = view(sizes.collect());
+    v.restore(&ViewState {
+        zoom: ZoomMode::Custom,
+        scale: 1.0,
+        continuous: true,
+        dual,
+        odd_left: true,
+        gapless: false,
+        centre: DocPoint {
+            page: 0,
+            x: 0.0,
+            y: 0.0,
+        },
+    });
+    v
+}
+
+/// Scrolls `v` until its centre is `y` down `page`, or past its end beside a
+/// higher one, and returns the stop there.
+fn stop_at(v: &mut View, page: usize, y: f32) -> Stop {
+    let rect = v.layout().page_rect(page).unwrap();
+    let height = v.viewport_size().1;
+    v.scrolled_to(0.0, rect.y + y - height / 2.0);
+    let place = v.place().unwrap();
+    assert_eq!(place.page, page);
+    assert!((place.y - y).abs() < 0.5, "at {place:?}");
+    v.stop(&LocationMap::identity()).unwrap()
+}
+
+/// Goes to `stop`, which must be where going to its saved place is.
+fn goes_to_the_place(v: &mut View, stop: &Stop) {
+    let map = LocationMap::identity();
+    v.go_to_place(&stop.place, &map);
+    let place = v.offset();
+    v.go_to_stop(stop, &map);
+    assert_eq!(v.offset(), place, "not where the place is");
+    let page = stop.place.page(&map).unwrap();
+    let (top, bottom) = (v.offset().1, v.offset().1 + v.viewport_size().1);
+    let rect = v.layout().page_rect(page).unwrap();
+    assert!(rect.y < bottom && rect.y + rect.height > top, "out of view");
+}
+
+#[test]
+fn back_after_the_pages_got_shorter_is_on_the_same_page() {
+    let stop = stop_at(&mut column(&[400.0; 12], false), 4, 201.0);
+    let mut v = column(&[150.0; 12], false);
+    goes_to_the_place(&mut v, &stop);
+    assert_eq!(v.centre_page(), Some(4));
+}
+
+#[test]
+fn back_beside_a_short_page_after_leaving_two_columns_is_on_the_same_page() {
+    let heights = [1000.0, 300.0, 1000.0, 1000.0];
+    let mut v = column(&heights, true);
+    let stop = stop_at(&mut v, 1, 404.0);
+    v.apply(Action::ToggleDual);
+    goes_to_the_place(&mut v, &stop);
+    assert_eq!(v.centre_page(), Some(1));
+}
+
+/// Beside a short page the reader sees the page next to it: with another
+/// page there, the same height on the short page is a spot never read.
+#[test]
+fn back_beside_a_short_page_with_a_new_neighbour_goes_to_the_page() {
+    let heights = [3000.0, 300.0, 3000.0, 3000.0, 3000.0];
+    let mut v = column(&heights, true);
+    let stop = stop_at(&mut v, 1, 1200.0);
+    let offset = v.offset();
+    v.apply(Action::ToggleOddLeft);
+    goes_to_the_place(&mut v, &stop);
+    // Paired as they were, the pages lie as they did: exact again.
+    v.apply(Action::ToggleOddLeft);
+    v.go_to_stop(&stop, &LocationMap::identity());
+    assert_eq!(v.offset(), offset);
+}
+
+#[test]
+fn back_beside_a_page_that_changed_size_goes_to_the_short_page() {
+    let mut v = column(&[3000.0, 300.0, 3000.0, 3000.0], true);
+    let stop = stop_at(&mut v, 1, 700.0);
+    let shorter = Size {
+        width: 200.0,
+        height: 2400.0,
+    };
+    v.set_page_size(0, shorter, |p| p);
+    goes_to_the_place(&mut v, &stop);
+}
+
+/// Pages elsewhere may change: the stop's own row is what it lies in.
+#[test]
+fn back_beside_a_short_page_is_exact_when_other_pages_changed() {
+    let mut v = column(&[1000.0, 300.0, 1000.0, 1000.0], true);
+    let stop = stop_at(&mut v, 1, 404.0);
+    let offset = v.offset();
+    let taller = Size {
+        width: 200.0,
+        height: 1200.0,
+    };
+    v.set_page_size(3, taller, |p| p);
+    v.go_to_page(3);
+    v.go_to_stop(&stop, &LocationMap::identity());
+    assert_eq!(v.offset(), offset);
+}
+
+#[test]
+fn without_a_viewport_a_waiting_place_is_the_move() {
+    let point = |page| {
+        Place::Point(DocPoint {
+            page,
+            x: 0.0,
+            y: 0.0,
+        })
+    };
+    let map = LocationMap::identity();
+    let mut v = View::new(wide().0);
+    assert!(v.moves(|v| v.go_to_place(&point(3), &map)));
+    assert!(!v.moves(|v| v.go_to_place(&point(3), &map)));
 }
 
 #[test]

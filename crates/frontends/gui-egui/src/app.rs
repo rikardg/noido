@@ -7,9 +7,9 @@ use eframe::egui::scroll_area::{DragScroll, ScrollSource};
 use eframe::egui::{self, Color32, Rect, ScrollArea, Sense, Stroke, Vec2, pos2, vec2};
 use noido_core::{
     Action, Annotation, Annotations, Defaults, Direction, DragKind, HighlightColour, History, Keep,
-    Key, KeyPress, Keymap, PageRect, PageTextState, Pins, RenderTracker, SidebarState, Spot,
-    THUMBNAIL_BUDGET, Target, View, ViewMode, ViewState, drag_kind, fit_page, page_point,
-    render_bytes, render_scale, render_side_limit, window_keep, window_order,
+    Key, KeyPress, Keymap, OFFSET_EPSILON, PageRect, PageTextState, Pins, RenderTracker,
+    SidebarState, Spot, Stop, THUMBNAIL_BUDGET, Target, View, ViewMode, ViewState, drag_kind,
+    fit_page, page_point, render_bytes, render_scale, render_side_limit, window_keep, window_order,
 };
 use noido_render::{DocumentInfo, RenderRequest, Renderer, TextSearcher, Thumbnailer};
 use noido_settings::{LoadError, Settings, SettingsFile};
@@ -57,8 +57,6 @@ const HISTORY_KEEP: usize = 1;
 /// Trackpad scroll distance, in UI points, that flips one page in paged mode
 /// (about one mouse wheel step).
 const TRACKPAD_FLIP_DISTANCE: f32 = 125.0;
-/// Offset difference, in UI points, below which egui's scroll position is left alone.
-const OFFSET_EPSILON: f32 = 0.5;
 
 /// Seconds the view must stay unchanged before its state is saved.
 const SAVE_DELAY: f64 = 2.0;
@@ -243,7 +241,7 @@ pub struct NoidoApp {
     /// frame for the same reason: the scrolling egui reports for the frame
     /// it was chosen in belongs to the old arrangement.
     pending_view_mode: Option<ViewMode>,
-    /// A hit was jumped to since the reader last moved: later hits, of this
+    /// A hit moved the view since the reader last did: later hits, of this
     /// search or a new one, add no history entry.
     searched_away: bool,
     thumbnails: Option<Thumbnails>,
@@ -784,13 +782,32 @@ impl NoidoApp {
         }
     }
 
-    /// Remembers the current place before a jump, for Back.
-    fn leave_here(&mut self) {
-        self.links.cancel_named();
-        self.drop_flashes();
-        if let Some(here) = self.here() {
-            self.history.leave(here);
+    /// Moves the view with `go`. If that moved it, returns where the reader
+    /// was; the screen edge and the flash marked that place, and go.
+    fn moved(&mut self, go: impl FnOnce(&mut View)) -> Option<Stop> {
+        let from = self.view.stop(&self.locations);
+        if !self.view.moves(go) {
+            return None;
         }
+        self.drop_flashes();
+        from
+    }
+
+    /// Moves the view with `go`, remembering the place left for Back if it
+    /// moved; returns whether it did.
+    fn jump(&mut self, go: impl FnOnce(&mut View)) -> bool {
+        let left = self.moved(go);
+        if let Some(from) = left {
+            self.history.leave(from);
+        }
+        left.is_some()
+    }
+
+    /// A [`Self::jump`] to a place the reader asked for: a named place
+    /// still being looked up is no longer wanted.
+    fn jump_to(&mut self, go: impl FnOnce(&mut View)) {
+        self.links.cancel_named();
+        self.jump(go);
     }
 
     /// Forgets the screen edge and the link flash, showing or to come:
@@ -800,26 +817,27 @@ impl NoidoApp {
         self.links.stop_flash();
     }
 
-    /// Where the reader is, for Back and Forward.
-    fn here(&self) -> Option<noido_core::Place> {
-        self.view.here(&self.locations)
-    }
-
     fn go_back(&mut self) {
-        if let Some(here) = self.here()
-            && let Some(to) = self.history.back(here)
-        {
-            self.view.go_to_place(&to, &self.locations);
-            self.drop_flashes();
-            self.reader_moved();
-        }
+        self.step_history(true);
     }
 
     fn go_forward(&mut self) {
-        if let Some(here) = self.here()
-            && let Some(to) = self.history.forward(here)
-        {
-            self.view.go_to_place(&to, &self.locations);
+        self.step_history(false);
+    }
+
+    /// Goes back or forward to the nearest place that moves the view.
+    fn step_history(&mut self, back: bool) {
+        let Some(here) = self.view.stop(&self.locations) else {
+            return;
+        };
+        let (view, locations) = (&mut self.view, &self.locations);
+        let go = |to: Stop| view.moves(|view| view.go_to_stop(&to, locations));
+        let moved = if back {
+            self.history.back(here, go)
+        } else {
+            self.history.forward(here, go)
+        };
+        if moved {
             self.drop_flashes();
             self.reader_moved();
         }
@@ -829,18 +847,10 @@ impl NoidoApp {
     /// [`HISTORY_KEEP`] keeps.
     fn nearest_history_targets(&self) -> Vec<noido_core::DocPoint> {
         self.history
-            .back_entries()
-            .iter()
-            .rev()
+            .back_stops()
             .take(HISTORY_KEEP)
-            .chain(
-                self.history
-                    .forward_entries()
-                    .iter()
-                    .rev()
-                    .take(HISTORY_KEEP),
-            )
-            .filter_map(|place| place.point(&self.locations))
+            .chain(self.history.forward_stops().take(HISTORY_KEEP))
+            .filter_map(|stop| stop.point(&self.locations))
             .collect()
     }
 
@@ -1021,19 +1031,14 @@ impl NoidoApp {
         let Some(hit) = self.search_state.hits.get(index) else {
             return;
         };
-        // A search is one jump: stepping from hit to hit, or searching
-        // again from a hit, adds nothing.
-        let before = self.here();
-        if !std::mem::replace(&mut self.searched_away, true)
-            && let Some(here) = before
+        let (page, rects) = (hit.page, hit.text.rects.clone());
+        // A hit already in view moves nothing. A search is one jump, its
+        // first hit that moves the view: stepping from hit to hit, or
+        // searching again from a hit, adds nothing.
+        if let Some(from) = self.moved(|view| view.reveal(page, &rects))
+            && !std::mem::replace(&mut self.searched_away, true)
         {
-            self.history.leave(here);
-        }
-        self.view.reveal(hit.page, &hit.text.rects);
-        // A hit already in view moves nothing: the line and the flash
-        // still mark the place shown.
-        if self.here() != before {
-            self.drop_flashes();
+            self.history.leave(from);
         }
         self.chosen = None;
         self.search_state.at_hit = true;
@@ -1254,11 +1259,12 @@ impl NoidoApp {
                 let Some(last) = self.view.layout().page_count().checked_sub(1) else {
                     return;
                 };
-                if leave {
-                    self.leave_here();
-                }
                 let page = page.min(last);
-                self.view.go_to_page(page);
+                if leave {
+                    self.jump_to(|view| view.go_to_page(page));
+                } else {
+                    self.view.go_to_page(page);
+                }
                 self.choose_page(page);
                 self.search_state.reader_moved();
             }
@@ -1274,9 +1280,10 @@ impl NoidoApp {
         match named {
             Named::Found(target) => {
                 if self.named_leaves {
-                    self.leave_here();
+                    self.jump_to(|view| view.go_to_target(&target));
+                } else {
+                    self.view.go_to_target(&target);
                 }
-                self.view.go_to_target(&target);
                 let last = self.view.layout().page_count().saturating_sub(1);
                 self.choose_page(target.page.min(last));
                 self.search_state.reader_moved();
@@ -1453,6 +1460,9 @@ impl NoidoApp {
             .collect();
         self.transforms.replace(fitted);
         self.engine_sizes = reload.info.engine_sizes;
+        if self.locations != reload.info.locations {
+            self.history.forget_centres();
+        }
         self.locations = reload.info.locations;
         self.layout_key = reload.info.layout_key;
         let old_sizes = self.view.layout().page_sizes().to_vec();
@@ -2170,13 +2180,7 @@ impl NoidoApp {
             // Jumps, like a thumbnail click: Back returns to where the reader
             // was; a press that moves nothing leaves no entry.
             Action::FirstPage | Action::LastPage => {
-                let before = self.here();
-                self.view.apply(action);
-                if self.here() != before {
-                    if let Some(here) = before {
-                        self.history.leave(here);
-                    }
-                    self.drop_flashes();
+                if self.jump(|view| view.apply(action)) {
                     self.reader_moved();
                 }
             }
@@ -4022,8 +4026,7 @@ impl NoidoApp {
     fn follow_target(&mut self, ctx: &egui::Context, target: noido_engine::LinkTarget) {
         match target {
             noido_engine::LinkTarget::Internal(target) => {
-                self.leave_here();
-                self.view.go_to_target(&target);
+                self.jump_to(|view| view.go_to_target(&target));
                 let last = self.view.layout().page_count().saturating_sub(1);
                 self.choose_page(target.page.min(last));
                 self.search_state.reader_moved();
@@ -4813,8 +4816,7 @@ impl NoidoApp {
                 ctx.request_repaint();
             }
             if let Some(page) = output.clicked {
-                self.leave_here();
-                self.view.go_to_page(page);
+                self.jump_to(|view| view.go_to_page(page));
                 self.choose_page(page);
                 self.search_state.reader_moved();
             }
@@ -5365,6 +5367,51 @@ pub(crate) mod tests {
                 bottom: 84.0,
             };
             noido_engine::LocationMap::from_lines((0..10).map(|page| vec![line(page)]).collect())
+        }
+    }
+
+    /// Like [`FlowEngine`], but pages 1 to 4 hold a picture each and no
+    /// text: all four are at the character that page 5 starts with.
+    struct PicturesEngine;
+    struct PicturesDocument;
+
+    impl PdfEngine for PicturesEngine {
+        fn open(&self, _bytes: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
+            Ok(Box::new(PicturesDocument))
+        }
+    }
+
+    impl Document for PicturesDocument {
+        fn page_count(&self) -> usize {
+            BlankDocument.page_count()
+        }
+        fn page_size(&self, page: usize) -> Result<Size, EngineError> {
+            BlankDocument.page_size(page)
+        }
+        fn render_tile(
+            &self,
+            page: usize,
+            s: f32,
+            r: PixelRect,
+        ) -> Result<Rgba8Image, EngineError> {
+            BlankDocument.render_tile(page, s, r)
+        }
+        fn locations(&self) -> noido_engine::LocationMap {
+            let run = |page: usize| {
+                let picture = (1..5).contains(&page);
+                let char = match page {
+                    0 => 0,
+                    1..5 => 100,
+                    _ => (page - 4) * 100,
+                };
+                noido_engine::Run {
+                    start: noido_engine::Location { part: 0, char },
+                    chars: if picture { 0 } else { 100 },
+                    top: 72.0,
+                    bottom: if picture { 700.0 } else { 84.0 },
+                }
+            };
+            noido_engine::LocationMap::from_lines((0..10).map(|page| vec![run(page)]).collect())
         }
     }
 
@@ -19219,6 +19266,295 @@ pub(crate) mod tests {
         assert_eq!(h.app.current_page(), Some(2));
     }
 
+    /// How many places Back has to go to.
+    fn back_count(h: &Harness) -> usize {
+        h.app.history.back_entries().len()
+    }
+
+    #[test]
+    fn a_thumbnail_click_that_moves_nothing_adds_no_entry() {
+        let mut h = sidebar_on(Arc::new(BlankEngine));
+        click_thumbnail(&mut h, 0);
+        assert_eq!(h.app.chosen, Some(0), "not clicked");
+        assert_eq!(back_count(&h), 0, "at its top already");
+        // From the middle of a page, its thumbnail goes to its top.
+        go_to(&mut h, 1);
+        h.press(egui::Key::ArrowDown, Modifiers::NONE);
+        let read_to = h.centre();
+        let page = h.app.current_page().unwrap();
+        click_thumbnail(&mut h, page);
+        assert!(h.distance_from_centre(read_to) > 1.0, "did not move");
+        assert_eq!(back_count(&h), 1);
+        click_thumbnail(&mut h, page);
+        click_thumbnail(&mut h, page);
+        assert_eq!(back_count(&h), 1);
+        h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+        assert!(h.distance_from_centre(read_to) < 1.0);
+        // Nor does it take Forward away.
+        let back_at = h.app.view.offset();
+        h.press(egui::Key::ArrowRight, Modifiers::ALT);
+        click_thumbnail(&mut h, page);
+        h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+        assert_eq!(h.app.view.offset(), back_at);
+        assert_eq!(h.app.history.forward_entries().len(), 1);
+    }
+
+    /// At the end of the document the last page's top can't reach the
+    /// view's top.
+    #[test]
+    fn repeated_clicks_on_the_last_thumbnail_are_one_entry() {
+        for width in [700.0, 733.3, 782.6, 823.9, 901.7, 1100.0] {
+            let mut h = sidebar_on(Arc::new(BlankEngine));
+            h.size = vec2(width, 787.7);
+            h.frames(3, vec![]);
+            wheel_sidebar(&mut h, -100_000.0);
+            for _ in 0..3 {
+                click_thumbnail(&mut h, 9);
+            }
+            assert_eq!(back_count(&h), 1, "at width {width}");
+        }
+    }
+
+    /// egui rounds the size of the pages to its grid, so the end it stops
+    /// at is not quite the view's.
+    #[test]
+    fn end_twice_is_one_entry() {
+        for (width, height, sidebar) in [(600.0, 901.1, false), (622.2, 787.7, true)] {
+            let mut h = Harness::new();
+            h.app.sidebar.open = sidebar;
+            h.size = vec2(width, height);
+            h.frames(3, vec![]);
+            for _ in 0..3 {
+                h.press(egui::Key::End, Modifiers::NONE);
+                h.frames(2, vec![]);
+            }
+            assert_eq!(back_count(&h), 1, "at {width} by {height}");
+        }
+    }
+
+    /// A thumbnail click on the page shown leaves the marks on it.
+    #[test]
+    fn a_jump_that_moves_nothing_keeps_the_marks() {
+        let mut h = linking(&link_engine());
+        h.app.sidebar.open = true;
+        h.frames(3, vec![]);
+        fading_edge(&mut h);
+        click_thumbnail(&mut h, 0);
+        assert_eq!(h.app.chosen, Some(0), "not clicked");
+        assert!(h.app.screen_edge.is_some(), "the line was dropped");
+        let area = noido_text::Rect {
+            x: 72.0,
+            y: 90.0,
+            width: 100.0,
+            height: 12.0,
+        };
+        h.app.links.show_flash(0, area, h.time);
+        click_thumbnail(&mut h, 0);
+        assert!(h.app.links.flash(h.time).is_some(), "the flash was dropped");
+        click_thumbnail(&mut h, 1);
+        assert!(h.app.screen_edge.is_none(), "the line stayed");
+        assert!(h.app.links.flash(h.time).is_none(), "the flash stayed");
+    }
+
+    /// A followed link flashes its target, whether or not the view moved.
+    #[test]
+    fn a_link_to_the_place_shown_flashes_again() {
+        let mut h = outline_ready(&outline_engine());
+        for _ in 0..2 {
+            click_row(&mut h, "Chapter 2");
+            h.until(|h| h.app.links.flash(h.time).is_some());
+            assert!(h.app.links.flash(h.time).is_some(), "no flash");
+            past_double_click(&mut h);
+            h.frames(70, vec![]);
+            assert!(h.app.links.flash(h.time).is_none(), "still running");
+        }
+        assert_eq!(back_count(&h), 1);
+    }
+
+    /// Where a spread's shorter page ends, the centre of the view is beside
+    /// it, and many views have the same point of the page nearest.
+    #[test]
+    fn a_jump_beside_a_short_page_comes_back() {
+        let size = |page: usize| Size {
+            width: 300.0 + 97.0 * (page % 4) as f32,
+            height: 420.0 + 130.3 * (page % 3) as f32,
+        };
+        let mut h = searching(&TextEngine {
+            sizes: Arc::new((0..10).map(size).collect()),
+            ..TextEngine::cats()
+        });
+        h.app.pending_view_mode = Some(ViewMode {
+            dual: true,
+            continuous: true,
+        });
+        h.size = vec2(723.6, 787.7);
+        h.frames(3, vec![]);
+        let mut seen = Vec::new();
+        for page in [1, 2, 3, 5, 9] {
+            let before = h.app.view.offset().1;
+            h.app.arrival = Some((Target::Page(page), true));
+            h.frames(3, vec![]);
+            if (h.app.view.offset().1 - before).abs() > 1.0 {
+                seen.push(before);
+            }
+        }
+        assert!(seen.len() >= 3, "{seen:?}");
+        while let Some(was) = seen.pop() {
+            h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+            h.frames(2, vec![]);
+            let now = h.app.view.offset().1;
+            assert!((now - was).abs() < 1.0, "back at {now}, not {was}");
+        }
+    }
+
+    /// Jumps to each of `pages` in turn, as a link from outside does.
+    fn jump_through(h: &mut Harness, pages: &[usize]) {
+        for &page in pages {
+            h.app.arrival = Some((Target::Page(page), true));
+            h.frames(3, vec![]);
+        }
+    }
+
+    #[test]
+    fn back_after_a_version_with_shorter_pages_is_on_the_same_page() {
+        let mut h = Harness::build_with(Arc::new(SizedEngine::letter(10)), |app| app);
+        jump_through(&mut h, &[4]);
+        let left = h.centre();
+        assert_eq!(left.page, 4);
+        assert!(left.y > 200.0, "{left:?}");
+        jump_through(&mut h, &[8]);
+        let short = Size {
+            width: 612.0,
+            height: 150.0,
+        };
+        h.reload(Arc::new(SizedEngine(10, short)), recompiled_key());
+        h.frames(2, vec![]);
+        h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+        h.frames(2, vec![]);
+        assert_eq!(h.app.current_page(), Some(4));
+    }
+
+    /// The characters are on the pages they were on: Back still tells
+    /// pictures at one character apart.
+    #[test]
+    fn back_after_a_version_with_the_same_text_is_exact() {
+        let mut h = Harness::build_with(Arc::new(PicturesEngine), |app| app);
+        jump_through(&mut h, &[3]);
+        let was = h.app.view.offset().1;
+        jump_through(&mut h, &[8]);
+        h.reload(Arc::new(PicturesEngine), recompiled_key());
+        h.frames(2, vec![]);
+        h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+        h.frames(2, vec![]);
+        let now = h.app.view.offset().1;
+        assert!((now - was).abs() < 1.0, "back at {now}, not {was}");
+    }
+
+    /// With every page in view Back has nowhere to go; zoomed in again it
+    /// has.
+    #[test]
+    fn back_with_all_pages_in_view_keeps_the_history() {
+        let mut h = Harness::build_with(Arc::new(SizedEngine::letter(4)), |app| app);
+        jump_through(&mut h, &[1, 3]);
+        assert_eq!(back_count(&h), 2);
+        let mut steps = 0;
+        while h.app.view.layout().content_height() > h.app.view.viewport_size().1 {
+            h.press(egui::Key::Minus, Modifiers::COMMAND);
+            h.frames(2, vec![]);
+            steps += 1;
+            assert!(steps < 50, "the pages never fit");
+        }
+        let was = h.app.history.clone();
+        h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+        h.press(egui::Key::ArrowRight, Modifiers::ALT);
+        assert_eq!(h.app.history, was);
+        for _ in 0..steps {
+            h.press(egui::Key::Plus, Modifiers::COMMAND);
+            h.frames(2, vec![]);
+        }
+        h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+        h.frames(2, vec![]);
+        assert_eq!(h.app.current_page(), Some(1));
+        assert_eq!(back_count(&h), 1);
+    }
+
+    /// The pages of a new version are others: Back finds the text it left.
+    #[test]
+    fn back_after_text_was_laid_out_anew_goes_to_its_character() {
+        let mut h = Harness::build_with(Arc::new(PicturesEngine), |app| app);
+        jump_through(&mut h, &[5, 8]);
+        h.reload(Arc::new(FlowEngine), recompiled_key());
+        h.frames(2, vec![]);
+        h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+        h.frames(2, vec![]);
+        // Character 100 began page 5; now it begins page 1.
+        let here = noido_engine::Location { part: 0, char: 100 };
+        assert_eq!(
+            h.app.view.here(&h.app.locations),
+            Some(noido_core::Place::Text(here))
+        );
+        assert_eq!(h.app.current_page(), Some(1));
+    }
+
+    #[test]
+    fn jumps_between_pages_of_pictures_come_back() {
+        let mut h = sidebar_on(Arc::new(PicturesEngine));
+        let ways: [fn(&mut Harness, usize); 2] = [click_thumbnail, |h, page| {
+            h.app.arrival = Some((Target::Page(page), true));
+            h.frames(3, vec![]);
+        }];
+        for go in ways {
+            // On, and back over the same pages: a character of text is the
+            // same on all of them.
+            let mut seen = Vec::new();
+            for page in [1, 2, 1] {
+                seen.push(h.app.view.offset().1);
+                go(&mut h, page);
+                assert_eq!(back_count(&h), seen.len(), "to page {page}");
+                go(&mut h, page);
+                assert_eq!(back_count(&h), seen.len(), "to page {page} again");
+            }
+            while let Some(was) = seen.pop() {
+                h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+                h.frames(2, vec![]);
+                let now = h.app.view.offset().1;
+                assert!((now - was).abs() < 1.0, "back at {now}, not {was}");
+            }
+            assert_eq!(back_count(&h), 0);
+        }
+    }
+
+    #[test]
+    fn a_link_to_the_place_shown_adds_no_entry() {
+        let mut h = outline_ready(&outline_engine());
+        for _ in 0..2 {
+            click_row(&mut h, "Chapter 2");
+            past_double_click(&mut h);
+        }
+        assert_eq!(h.app.chosen, Some(5));
+        assert_eq!(back_count(&h), 1);
+    }
+
+    #[test]
+    fn a_hit_already_in_view_adds_no_entry() {
+        let mut pages: Vec<&[&str]> = vec![&["a dog"]; 10];
+        pages[0] = &["the cat sat", "a cat"];
+        pages[7] = &["one cat"];
+        let mut h = searching(&TextEngine::new(&pages));
+        search_for(&mut h, "cat");
+        assert_eq!(h.app.view.offset().1, 0.0);
+        assert_eq!(back_count(&h), 0);
+        h.press(egui::Key::G, Modifiers::COMMAND);
+        assert_eq!(h.app.search_state.hits.current(), Some(1));
+        assert_eq!(back_count(&h), 0);
+        // The first hit that moves the view adds the search's one entry.
+        h.press(egui::Key::G, Modifiers::COMMAND);
+        assert_eq!(h.app.view.centre_page(), Some(7));
+        assert_eq!(back_count(&h), 1);
+        mouse_button(&mut h, egui::PointerButton::Extra1);
+        assert_eq!(h.app.view.offset().1, 0.0);
+    }
+
     #[test]
     fn home_and_end_jump_pages_and_come_back() {
         let mut h = Harness::new();
@@ -19498,6 +19834,23 @@ pub(crate) mod tests {
         engine.open_link_gate();
         h.until(|h| h.app.links.named_replies() > 0);
         assert_eq!(h.centre().page, page);
+    }
+
+    /// The answer would take the reader away from where they chose to go,
+    /// also when that is the page shown and nothing moves.
+    #[test]
+    fn a_thumbnail_click_drops_a_pending_named_place() {
+        for page in [0, 1] {
+            let (mut h, engine) = gated_named_place();
+            h.app.sidebar.open = true;
+            h.frames(3, vec![]);
+            click_thumbnail(&mut h, page);
+            assert_eq!(h.app.chosen, Some(page), "not clicked");
+            engine.open_link_gate();
+            h.until(|h| h.app.links.named_replies() > 0);
+            h.frames(1, vec![]);
+            assert_eq!(h.app.current_page(), Some(page));
+        }
     }
 
     #[test]
