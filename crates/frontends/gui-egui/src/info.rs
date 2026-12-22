@@ -370,8 +370,9 @@ fn settings_row(ui: &mut egui::Ui, path: &Path) -> Option<Asked> {
         let copy = icons::button(
             ui,
             egui::Id::unique(COPY_BUTTON),
+            "Copy path",
             BUTTON,
-            false,
+            None,
             icons::paint_copy_icon,
         );
         if crate::theme::hover_text(copy, "Copy path").clicked() {
@@ -380,8 +381,9 @@ fn settings_row(ui: &mut egui::Ui, path: &Path) -> Option<Asked> {
         let folder = icons::button(
             ui,
             egui::Id::unique(FOLDER_BUTTON),
+            "Open folder",
             BUTTON,
-            false,
+            None,
             icons::paint_folder_icon,
         );
         if crate::theme::hover_text(folder, "Open folder").clicked() {

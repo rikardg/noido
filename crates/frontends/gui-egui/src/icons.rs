@@ -5,17 +5,19 @@ use eframe::egui::{self, Color32, Painter, Rect, Stroke, pos2, vec2};
 use noido_core::ViewMode;
 
 /// A square button `side` points across, with `paint`'s icon in it,
-/// highlighted while `selected` or hovered. The response carries `id`, so
-/// a test can find the button.
+/// highlighted while on or hovered. `label` is its name for a screen
+/// reader. `on` is whether a toggle is on; `None` for a button that isn't
+/// one. The response carries `id`, so a test can find the button.
 pub fn button(
     ui: &mut egui::Ui,
     id: egui::Id,
+    label: &str,
     side: f32,
-    selected: bool,
+    on: Option<bool>,
     paint: impl FnOnce(&Painter, Rect, Color32),
 ) -> egui::Response {
     // The title bar's share of the button for its icon: 8 of 28 points.
-    button_with_glyph(ui, id, side, side * 12.0 / 28.0, selected, paint)
+    button_with_glyph(ui, id, label, side, side * 12.0 / 28.0, on, paint)
 }
 
 /// [`button`] with the icon in a `glyph`-point square at its centre, for
@@ -23,9 +25,10 @@ pub fn button(
 pub fn button_with_glyph(
     ui: &mut egui::Ui,
     id: egui::Id,
+    label: &str,
     side: f32,
     glyph: f32,
-    selected: bool,
+    on: Option<bool>,
     paint: impl FnOnce(&Painter, Rect, Color32),
 ) -> egui::Response {
     let (_, rect) = ui.allocate_space(vec2(side, side));
@@ -39,6 +42,12 @@ pub fn button_with_glyph(
     if response.clicked_by(egui::PointerButton::Primary) {
         response.surrender_focus();
     }
+    let enabled = ui.is_enabled();
+    response.widget_info(|| match on {
+        Some(on) => egui::WidgetInfo::selected(egui::Role::Button, enabled, on, label),
+        None => egui::WidgetInfo::labeled(egui::Role::Button, enabled, label),
+    });
+    let selected = on.unwrap_or(false);
     let visuals = ui.style().interact_selectable(&response, selected);
     if selected || response.hovered() || response.has_focus() {
         ui.painter()
