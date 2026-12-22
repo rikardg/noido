@@ -7,6 +7,8 @@ use std::sync::{Arc, OnceLock};
 use flate2::read::ZlibDecoder;
 use parley::FontContext;
 use parley::fontique::{Blob, Collection, CollectionOptions};
+use skrifa::instance::{LocationRef, Size};
+use skrifa::{FontRef, MetadataProvider};
 
 /// The families the house style sets, each with its fallbacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,19 +19,38 @@ pub(crate) enum Family {
 }
 
 impl Family {
-    /// The parley font stack, in CSS list syntax.
+    /// The parley font stack, in CSS list syntax. Text ends with the code
+    /// font, for the plain signs (✓ ☐ ⚠) no text font has.
     pub(crate) fn stack(self) -> &'static str {
         match self {
-            Family::Body => "Libron, Libertinus Serif, NewComputerModern",
-            Family::Heading => "Libertinus Sans, Libertinus Serif, NewComputerModern",
+            Family::Body => "Libron, Libertinus Serif, NewComputerModern, Monaspace Neon",
+            Family::Heading => {
+                "Libertinus Sans, Libertinus Serif, NewComputerModern, Monaspace Neon"
+            }
             Family::Code => "Monaspace Neon, NewComputerModern",
         }
+    }
+
+    /// The first family of the stack: the one letters are set in.
+    fn first(self) -> &'static str {
+        let stack = self.stack();
+        stack.split_once(',').map_or(stack, |(first, _)| first)
+    }
+
+    /// Whether this stack takes only signs from `face`, not text.
+    pub(crate) fn only_signs_from(self, face: FaceId) -> bool {
+        self != Family::Code && family_of(face) == Family::Code.first()
     }
 }
 
 /// An index into the unpacked faces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FaceId(pub u16);
+
+/// The name of a face's family.
+fn family_of(face: FaceId) -> &'static str {
+    noido_fonts::faces()[usize::from(face.0)].family
+}
 
 /// The bundled faces, inflated, and a font collection holding them and
 /// nothing else (no system fonts).
@@ -78,6 +99,18 @@ impl Fonts {
         Some(FaceId(i as u16))
     }
 
+    /// How far the letters of a stack reach above and below the baseline
+    /// at `size`, by its first family's own measure (its faces share it).
+    pub(crate) fn extent(&self, family: Family, size: f32) -> Option<(f32, f32)> {
+        let first = (0..self.faces.len() as u16)
+            .map(FaceId)
+            .find(|&f| family_of(f) == family.first())?;
+        let metrics = FontRef::new(self.data(first))
+            .ok()?
+            .metrics(Size::new(size), LocationRef::default());
+        Some((metrics.ascent.abs(), metrics.descent.abs()))
+    }
+
     /// The font file's bytes.
     pub(crate) fn data(&self, face: FaceId) -> &[u8] {
         &self.faces[usize::from(face.0)]
@@ -115,9 +148,7 @@ mod tests {
 
     /// The bundled family a font file belongs to.
     fn family_of(data: &[u8]) -> Option<&'static str> {
-        let f = fonts();
-        let i = (0..f.faces.len() as u16).find(|&i| f.data(FaceId(i)) == data)?;
-        Some(noido_fonts::faces()[usize::from(i)].family)
+        fonts().face_of(data).map(super::family_of)
     }
 
     #[test]
