@@ -2137,10 +2137,13 @@ impl NoidoApp {
             }
             Action::OpenDocument => {
                 // The dialog opens where the open document lives, if its
-                // path is known; otherwise the desktop's default.
+                // path is known; otherwise the desktop's default. On macOS
+                // always the default, where the panel was last, as ⌘O from
+                // the menu bar: they are one command there.
                 let directory = self
                     .link_path
                     .as_deref()
+                    .filter(|_| !cfg!(target_os = "macos"))
                     .and_then(std::path::Path::parent)
                     .map(std::path::Path::to_path_buf);
                 (self.pick)(parent, directory, self.open.clone());
@@ -9561,6 +9564,20 @@ pub(crate) mod tests {
         assert!(opened.lock().unwrap().is_empty());
     }
 
+    /// As ⌘O from the menu bar, which gives the panel no directory
+    /// either: AppKit then starts it where it was last.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_panel_starts_where_it_was_last() {
+        let mut h = Harness::build(|app| app.with_link_path("/docs/paper.pdf".into()));
+        let dirs: Arc<Mutex<Vec<Option<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = dirs.clone();
+        h.app.pick = Box::new(move |_, directory, _| seen.lock().unwrap().push(directory));
+        h.press(egui::Key::O, Modifiers::COMMAND);
+        assert_eq!(dirs.lock().unwrap().as_slice(), &[None]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn open_dialog_starts_in_the_documents_directory() {
         let mut h = Harness::build(|app| app.with_link_path("/docs/paper.pdf".into()));
