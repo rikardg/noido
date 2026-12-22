@@ -21,15 +21,11 @@ pub(crate) enum Job {
         text: String,
         entry: bool,
     },
-    /// Moves the file of `document`, a path; best effort, as a missing one
-    /// is fine. A file at `to` that is damaged or another document's is
-    /// copied first; the one moved loses nothing, and needs no copy until
-    /// it is replaced in its turn.
-    Rename {
-        from: PathBuf,
-        to: PathBuf,
-        document: PathBuf,
-    },
+    /// Moves a document's file; best effort, as a missing one is fine. A
+    /// file at `to` that is damaged or has annotations is copied first; the
+    /// one moved loses nothing, and needs no copy until it is replaced in
+    /// its turn.
+    Rename { from: PathBuf, to: PathBuf },
     /// Panics: for the tests of a job that goes wrong.
     #[cfg(test)]
     Panic,
@@ -70,16 +66,17 @@ impl Job {
                 }
                 write_atomically(target, temp, text, || {
                     if *entry {
-                        keep_at_risk(target, unread, None)?;
+                        keep_at_risk(target, unread)?;
                     }
                     Ok(())
                 })
             }
-            Job::Rename { from, to, document } => {
+            Job::Rename { from, to } => {
+                // The entry moved there was made without what is in this one.
                 // Without its copy a file stays where it is: the next save
                 // under the new name goes by the same rule. That save is
                 // why there is a copy even with nothing to move.
-                keep_at_risk(to, unread, Some(document))?;
+                keep_at_risk(to, true)?;
                 if !from.exists() {
                     return Ok(());
                 }
@@ -354,7 +351,7 @@ fn finish(queue: &mut Queue, job: &Job, unread: bool, result: io::Result<()>) {
 /// replaced. A file that can't be read can't be judged or copied: it is
 /// itself moved to such a name. An error means that neither could be done,
 /// and the file must be left alone.
-fn keep_at_risk(file: &Path, unread: bool, moving_in: Option<&Path>) -> io::Result<()> {
+fn keep_at_risk(file: &Path, unread: bool) -> io::Result<()> {
     let bytes = match fs::read(file) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -368,7 +365,7 @@ fn keep_at_risk(file: &Path, unread: bool, moving_in: Option<&Path>) -> io::Resu
             return Ok(());
         }
     };
-    let Some(why) = crate::at_risk(&bytes, unread, moving_in) else {
+    let Some(why) = crate::at_risk(&bytes, unread) else {
         return Ok(());
     };
     if let Some(copy) = copy_aside(&bytes, file).map_err(|e| not_kept(&e))? {
@@ -623,7 +620,6 @@ mod tests {
             writer.push(Job::Rename {
                 from: from.clone(),
                 to: to.clone(),
-                document: "/b.pdf".into(),
             });
             for _ in 0..2 {
                 assert!(write_fails(&writer, &to, "new"), "{text}");
