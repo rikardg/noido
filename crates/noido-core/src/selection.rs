@@ -235,20 +235,25 @@ impl Selection {
     }
 
     /// Moves the end nearer to `spot` there (Shift+click); the other end
-    /// becomes the anchor.
+    /// becomes the anchor. For a spot waiting for its page's text the page
+    /// decides; on the one page both ends are on it can't, and the focus
+    /// moves.
     pub fn extend_to(&mut self, spot: Spot) {
-        let (Some((start, end)), Spot::At(to)) = (self.carets(), spot) else {
+        let Some((start, end)) = self.carets() else {
             self.focus = spot;
             return;
         };
-        let nearer_start = if to <= start {
-            true
-        } else if to >= end {
-            false
-        } else if start.page == end.page {
-            to.char - start.char <= end.char - to.char
-        } else {
-            to.page - start.page <= end.page - to.page
+        let nearer_start = match spot {
+            Spot::At(to) if to <= start => true,
+            Spot::At(to) if to >= end => false,
+            Spot::At(to) if start.page == end.page => to.char - start.char <= end.char - to.char,
+            Spot::Waiting(p) if start.page == end.page && p.page == start.page => {
+                self.focus = spot;
+                return;
+            }
+            Spot::At(Caret { page, .. }) | Spot::Waiting(DocPoint { page, .. }) => {
+                page.abs_diff(start.page) <= page.abs_diff(end.page)
+            }
         };
         self.anchor = Spot::At(if nearer_start { end } else { start });
         self.focus = spot;
@@ -520,6 +525,45 @@ mod tests {
             s.carets(),
             Some((Caret { page: 0, char: 10 }, Caret { page: 0, char: 18 }))
         );
+    }
+
+    /// The selection from char 10 of page 2 to char 5 of page 5 after a
+    /// Shift+click on `page`, its text still to come.
+    fn extended_to_waiting(page: usize) -> Selection {
+        let mut s = selection(at(2, 10), at(5, 5));
+        s.extend_to(Spot::Waiting(point(page, 93.0, 97.0)));
+        s
+    }
+
+    #[test]
+    fn extend_to_a_waiting_page_moves_the_end_nearer_by_page() {
+        // Before, and from the start's page to halfway: the start moves.
+        for page in [0, 2, 3] {
+            assert_eq!(extended_to_waiting(page).anchor, at(5, 5), "page {page}");
+        }
+        for page in [4, 5, 9] {
+            assert_eq!(extended_to_waiting(page).anchor, at(2, 10), "page {page}");
+        }
+    }
+
+    #[test]
+    fn an_end_waiting_is_placed_when_the_text_comes() {
+        let t = texts();
+        let mut s = selection(at(2, 3), at(3, 2));
+        s.extend_to(Spot::Waiting(point(0, 93.0, 97.0)));
+        s.resolve(known(&t));
+        assert_eq!(
+            s.carets(),
+            Some((Caret { page: 0, char: 4 }, Caret { page: 3, char: 2 }))
+        );
+    }
+
+    #[test]
+    fn extend_to_a_waiting_spot_on_the_only_page_moves_the_focus() {
+        let waiting = Spot::Waiting(point(0, 93.0, 97.0));
+        let mut s = selection(at(0, 20), at(0, 10));
+        s.extend_to(waiting);
+        assert_eq!(s, selection(at(0, 20), waiting));
     }
 
     #[test]
