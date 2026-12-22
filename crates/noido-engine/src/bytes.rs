@@ -87,6 +87,18 @@ impl PdfBytes {
         matches!(self, Self::Mapped(_))
     }
 
+    /// Whether the bytes are fetched from the file itself as they are read:
+    /// from a share, that is over a line which one reader takes from another.
+    pub fn over_a_network(&self) -> bool {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Guarded(map) => map.over_a_network(),
+            #[cfg(feature = "test-util")]
+            Self::Breakable(..) => true,
+            _ => false,
+        }
+    }
+
     /// Says that the bytes are about to be read here and there, until what
     /// this gives is dropped. A guarded mapping then has the system fetch
     /// only what is asked for: it reads ahead otherwise, which on a share
@@ -448,6 +460,7 @@ mod tests {
             true => (Some(libc::MADV_RANDOM), Some(libc::MADV_NORMAL)),
             false => (None, None),
         };
+        assert!(!bytes.over_a_network(), "a file on this computer");
         assert_eq!(map.advised(), None);
         let first = bytes.scattered();
         let second = bytes.scattered();

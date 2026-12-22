@@ -39,12 +39,13 @@ impl Thumbnailer {
     ) -> Thumbnailer {
         let (focus, focus_rx) = mpsc::channel();
         let (result_tx, results) = mpsc::channel();
+        let waits = bytes.over_a_network();
         // Without a thread there are no thumbnails; pages fall back to white.
         let _ = thread::Builder::new()
             .name("noido-thumbnails".into())
             .spawn(move || {
                 if let Ok(document) = open_transformed(engine.as_ref(), bytes, &transforms) {
-                    run(&document, &focus_rx, &result_tx, &*waker);
+                    run(&document, waits, &focus_rx, &result_tx, &*waker);
                 }
             });
         Thumbnailer { focus, results }
@@ -61,6 +62,13 @@ impl Thumbnailer {
         let _ = self.focus.send(Message::Refresh(page));
     }
 
+    /// The pages the reader is waiting for; none once they are there. While
+    /// there are some, and the file is read where it is, only they get
+    /// thumbnails: the others would take the line from them.
+    pub fn set_loading(&self, pages: Vec<usize>) {
+        let _ = self.focus.send(Message::Loading(pages));
+    }
+
     pub fn try_recv(&self) -> Option<Thumbnail> {
         self.results.try_recv().ok()
     }
@@ -72,21 +80,27 @@ enum Message {
     Focus(usize, Direction),
     /// Render this page again.
     Refresh(usize),
+    /// The pages the reader is waiting for.
+    Loading(Vec<usize>),
 }
 
+/// With `waits`, the pages the reader is waiting for go before all others.
 fn run(
     document: &Transformed,
+    waits: bool,
     messages: &Receiver<Message>,
     results: &Sender<Thumbnail>,
     waker: &dyn Fn(),
 ) {
     let count = document.page_count();
     let mut delivered = vec![false; count];
+    let mut loading = Vec::new();
     // Waits for the first focus; refreshes before it change nothing.
     let mut focus = loop {
         match messages.recv() {
             Ok(Message::Focus(page, direction)) => break (page, direction),
             Ok(Message::Refresh(_)) => {}
+            Ok(Message::Loading(pages)) => loading = pages,
             Err(_) => return,
         }
     };
@@ -111,12 +125,17 @@ fn run(
                         }
                         newer = newer.or(Some(focus));
                     }
+                    Message::Loading(pages) => {
+                        loading = pages;
+                        newer = newer.or(Some(focus));
+                    }
                 }
             }
             if newer.is_some() {
                 break;
             }
-            if delivered[page] {
+            let held = waits && !loading.is_empty() && !loading.contains(&page);
+            if delivered[page] || held {
                 continue;
             }
             // Read before the render, so a turn under way stamps it old.
@@ -150,6 +169,10 @@ fn run(
                     if let Some(done) = delivered.get_mut(page) {
                         *done = false;
                     }
+                    focus
+                }
+                Ok(Message::Loading(pages)) => {
+                    loading = pages;
                     focus
                 }
                 Err(_) => return,
