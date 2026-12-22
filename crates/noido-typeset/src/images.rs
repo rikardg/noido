@@ -1,6 +1,7 @@
 //! The pictures of a book: where to find them and how big they are drawn.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use image::RgbaImage;
@@ -104,16 +105,24 @@ fn bytes_of(image: &RgbaImage) -> usize {
     image.width() as usize * image.height() as usize * 4
 }
 
+/// Where a document's images are.
+enum Source {
+    /// Nowhere: text opened without a folder.
+    None,
+    /// In the EPUB made of these bytes, by path in the archive.
+    Epub(PdfBytes),
+    /// In files, by path from the markdown file's folder.
+    Folder(PathBuf),
+}
+
 /// The images of a book. Sizes are read while it is laid out, the first
 /// time each is asked for; pixels when a page is drawn.
 pub(crate) struct Images {
-    /// The EPUB's bytes; none for markdown, which has no images.
-    bytes: Option<PdfBytes>,
-    /// By path in the archive; `None` for an image that cannot be read.
+    source: Source,
+    /// By path in the source; `None` for an image that cannot be read.
     known: HashMap<String, Option<Sized>>,
-    next: u32,
-    /// Where each image is, by id.
-    paths: Vec<String>,
+    /// Where each image is and its size in pixels, by id.
+    found: Vec<(String, (u32, u32))>,
     cache: Mutex<Cache>,
     /// Decodes made, for the tests.
     #[cfg(test)]
@@ -131,13 +140,26 @@ pub(crate) struct Images {
 type TestDecoder = Arc<dyn Fn(ImageId) -> Option<RgbaImage> + Send + Sync>;
 
 impl Images {
-    /// No images: markdown's.
+    /// No images: those of text opened without a folder.
     pub(crate) fn none() -> Self {
+        Self::of(Source::None)
+    }
+
+    /// The images of the EPUB made of `bytes`.
+    pub(crate) fn of_epub(bytes: PdfBytes) -> Self {
+        Self::of(Source::Epub(bytes))
+    }
+
+    /// The images of a markdown file in `folder`.
+    pub(crate) fn in_folder(folder: PathBuf) -> Self {
+        Self::of(Source::Folder(folder))
+    }
+
+    fn of(source: Source) -> Self {
         Images {
-            bytes: None,
+            source,
             known: HashMap::new(),
-            next: 0,
-            paths: Vec::new(),
+            found: Vec::new(),
             cache: Mutex::default(),
             #[cfg(test)]
             decodes: Default::default(),
@@ -148,34 +170,30 @@ impl Images {
         }
     }
 
-    /// The images of the EPUB made of `bytes`.
-    pub(crate) fn of_epub(bytes: PdfBytes) -> Self {
-        Images {
-            bytes: Some(bytes),
-            ..Self::none()
+    /// Whether the bytes images are read from still can be. Image files
+    /// are read each on its own, and one that can't be is only not drawn.
+    pub(crate) fn readable(&self) -> bool {
+        match &self.source {
+            Source::Epub(bytes) => bytes.readable(),
+            Source::None | Source::Folder(_) => true,
         }
     }
 
-    /// Whether the bytes images are read from still can be.
-    pub(crate) fn readable(&self) -> bool {
-        self.bytes.as_ref().is_none_or(PdfBytes::readable)
-    }
-
-    /// The image at `path` in the archive and its size in pixels; `None`
+    /// The image at `path` in the source and its size in pixels; `None`
     /// when there is none, or its header cannot be read.
     pub(crate) fn size(&mut self, path: &str) -> Option<Sized> {
         if let Some(known) = self.known.get(path) {
             return *known;
         }
-        let found = self
-            .bytes
-            .as_ref()
-            .and_then(|bytes| noido_epub::image_size(bytes, path))
-            .map(|size| {
-                self.paths.push(path.to_string());
-                self.next += 1;
-                (ImageId(self.next - 1), size)
-            });
+        let size = match &self.source {
+            Source::None => None,
+            Source::Epub(bytes) => noido_epub::image_size(bytes, path),
+            Source::Folder(folder) => noido_image::file_size(&folder.join(path)),
+        };
+        let found = size.map(|size| {
+            self.found.push((path.to_string(), size));
+            (ImageId(self.found.len() as u32 - 1), size)
+        });
         self.known.insert(path.to_string(), found);
         found
     }
@@ -245,9 +263,16 @@ impl Images {
                 return decoder(id);
             }
         }
-        let bytes = self.bytes.as_ref()?;
-        let data = noido_epub::image_data(bytes, self.paths.get(id.0 as usize)?)?;
-        noido_image::decode(&data).ok()
+        let (path, size) = self.found.get(id.0 as usize)?;
+        let data = match &self.source {
+            Source::None => return None,
+            Source::Epub(bytes) => noido_epub::image_data(bytes, path)?,
+            Source::Folder(folder) => noido_image::file_data(&folder.join(path))?,
+        };
+        let image = noido_image::decode(&data).ok()?;
+        // A file may have changed since the pages were laid out: one of
+        // another size would be drawn out of shape.
+        (image.dimensions() == *size).then_some(image)
     }
 }
 

@@ -140,7 +140,8 @@ pub(crate) struct Notes(pub HashMap<String, usize>);
 pub(crate) type Resolve<'a> =
     dyn FnMut(&str, Option<u32>, Option<u32>) -> Option<(ImageId, (f32, f32))> + 'a;
 
-/// A resolver for a source without images (markdown).
+/// A resolver for a source without images.
+#[cfg(test)]
 pub(crate) fn no_images(
     _src: &str,
     _width: Option<u32>,

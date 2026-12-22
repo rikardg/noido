@@ -132,6 +132,10 @@ comic-empty.cbz: ComicInfo and notes, no pages.
 comic-huge.cbz: an 8000x8000 IHDR with no page data.
 comic-bad-info.cbz: an unclosed ComicInfo title.
 
+images.md: pictures from pics/: a figure, one in the text, one in a link, one
+  by reference, a missing and a web one, and one in a table cell. In pics/,
+  "plate one.png" is 40x20 px, blue left and red right; dot.png is 8x8, black.
+
 not-a-pdf.txt: a plain text file with no PDF header anywhere, so opening it
   as a PDF fails the way any other non-PDF does.
 
@@ -1122,6 +1126,45 @@ def epub_encrypted(encrypted: str, font: bool) -> bytes:
     return epub_zip(files, "content.opf")
 
 
+def images_md() -> str:
+    """Markdown showing the pictures in pics/ in every way there is."""
+    return """# Pictures
+
+Before the figure.
+
+![A plate](pics/plate%20one.png)
+
+A ![small dot](pics/dot.png) dot in the text.
+
+[![A linked plate](<pics/plate one.png>)](https://example.org/)
+
+![A plate by reference][plate]
+
+![A missing one](pics/missing.png)
+
+![One on the web](https://example.org/a.png)
+
+| Cell |
+|------|
+| ![In a cell](pics/dot.png) |
+
+The end.
+
+[plate]: pics/plate%20one.png
+"""
+
+
+def plate_png() -> bytes:
+    """40x20 px, the left half blue and the right half red."""
+    row = b"\0" + bytes((0, 0, 200)) * 20 + bytes((200, 0, 0)) * 20
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + comic_png_chunk(b"IHDR", struct.pack(">IIBBBBB", 40, 20, 8, 2, 0, 0, 0))
+        + comic_png_chunk(b"IDAT", zlib.compress(row * 20))
+        + comic_png_chunk(b"IEND", b"")
+    )
+
+
 def sample_md() -> str:
     """Markdown using every construct the block tree knows."""
     lines = [
@@ -1226,6 +1269,10 @@ if __name__ == "__main__":
     (here / "encrypted-damaged.pdf").write_bytes(damaged_encryption_pdf())
     (here / "sample.md").write_bytes(sample_md().encode())
     (here / "tables.md").write_bytes(tables_md().encode())
+    (here / "images.md").write_bytes(images_md().encode())
+    (here / "pics").mkdir(exist_ok=True)
+    (here / "pics" / "plate one.png").write_bytes(plate_png())
+    (here / "pics" / "dot.png").write_bytes(comic_png(8, 8, (0, 0, 0)))
     (here / "outline.pdf").write_bytes(outline())
     (here / "outline-empty.pdf").write_bytes(outline_empty())
     (here / "outline-deep.pdf").write_bytes(outline_deep())

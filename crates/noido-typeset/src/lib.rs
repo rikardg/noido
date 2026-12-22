@@ -12,10 +12,11 @@ mod images;
 mod kp;
 mod lines;
 mod links;
+mod local;
 mod pages;
 mod paragraphs;
 mod runs;
 mod tables;
 
-pub use book::{Book, typeset, typeset_epub};
+pub use book::{Book, typeset, typeset_epub, typeset_in};
 pub use engine::TypesetEngine;
