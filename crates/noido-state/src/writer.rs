@@ -13,8 +13,8 @@ use std::thread::JoinHandle;
 #[derive(Clone)]
 pub(crate) enum Job {
     /// Replaces `target` with `text` by way of `temp`. An `entry` is a
-    /// document's file: a damaged one is copied first, see
-    /// [`keep_at_risk`].
+    /// document's file: one with annotations that `text` was made without
+    /// is kept first, see [`keep_at_risk`].
     Write {
         target: PathBuf,
         temp: PathBuf,
@@ -68,10 +68,12 @@ impl Job {
                 if let Some(dir) = target.parent() {
                     fs::create_dir_all(dir)?;
                 }
-                if *entry {
-                    keep_at_risk(target, unread, None)?;
-                }
-                write_atomically(target, temp, text)
+                write_atomically(target, temp, text, || {
+                    if *entry {
+                        keep_at_risk(target, unread, None)?;
+                    }
+                    Ok(())
+                })
             }
             Job::Rename { from, to, document } => {
                 // Without its copy a file stays where it is: the next save
@@ -348,19 +350,28 @@ fn finish(queue: &mut Queue, job: &Job, unread: bool, result: io::Result<()>) {
 /// Copies `file`, a document's entry, if what comes next, which replaces
 /// it, may lose annotations in it: see [`crate::at_risk`]. The copy is
 /// `<file>.damaged`, or `<file>.damaged.2` and on where other copies have
-/// the names. A copy with the same contents will do; none is
-/// ever replaced. An error means that there is no copy, and the file must
-/// be left alone.
+/// the names. A copy with the same contents will do; none is ever
+/// replaced. A file that can't be read can't be judged or copied: it is
+/// itself moved to such a name. An error means that neither could be done,
+/// and the file must be left alone.
 fn keep_at_risk(file: &Path, unread: bool, moving_in: Option<&Path>) -> io::Result<()> {
     let bytes = match fs::read(file) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(no_copy(&e)),
+        Err(e) => {
+            let aside = move_aside(file).map_err(|e| not_kept(&e))?;
+            eprintln!(
+                "noido: {} could not be read ({e}); it is now {}",
+                file.display(),
+                aside.display()
+            );
+            return Ok(());
+        }
     };
     let Some(why) = crate::at_risk(&bytes, unread, moving_in) else {
         return Ok(());
     };
-    if let Some(copy) = copy_aside(&bytes, file).map_err(|e| no_copy(&e))? {
+    if let Some(copy) = copy_aside(&bytes, file).map_err(|e| not_kept(&e))? {
         eprintln!(
             "noido: {} {why}; it is kept as it was in {}",
             file.display(),
@@ -370,11 +381,48 @@ fn keep_at_risk(file: &Path, unread: bool, moving_in: Option<&Path>) -> io::Resu
     Ok(())
 }
 
-fn no_copy(e: &io::Error) -> io::Error {
+fn not_kept(e: &io::Error) -> io::Error {
     io::Error::new(
         e.kind(),
-        format!("the file there may hold annotations of its own, and cannot be copied first: {e}"),
+        format!("the file there may hold annotations of its own, and cannot be kept first: {e}"),
     )
+}
+
+/// The `number`th name for what is kept of `file`, from 1.
+fn kept_name(file: &Path, number: u32) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".damaged");
+    if number > 1 {
+        name.push(format!(".{number}"));
+    }
+    PathBuf::from(name)
+}
+
+/// Moves `file` to the first free name beside it, and gives that name. A
+/// rename replaces what has the name, so the name is taken first, with an
+/// empty file that is this call's own: no other file can get there between
+/// a look and the rename.
+fn move_aside(file: &Path) -> io::Result<PathBuf> {
+    let mut number = 1;
+    loop {
+        let aside = kept_name(file, number);
+        // Closed again before the rename.
+        match fs::File::create_new(&aside).map(drop) {
+            Ok(()) => {
+                return fs::rename(file, &aside)
+                    .inspect_err(|_| {
+                        // Only the empty one: a rename over a network may
+                        // be done and still err.
+                        if fs::metadata(&aside).is_ok_and(|file| file.len() == 0) {
+                            let _ = fs::remove_file(&aside);
+                        }
+                    })
+                    .map(|()| aside);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => number += 1,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Writes `bytes` to the first free name for a copy beside `file`, and
@@ -382,12 +430,7 @@ fn no_copy(e: &io::Error) -> io::Error {
 fn copy_aside(bytes: &[u8], file: &Path) -> io::Result<Option<PathBuf>> {
     let mut number = 1;
     loop {
-        let mut name = file.as_os_str().to_owned();
-        name.push(".damaged");
-        if number > 1 {
-            name.push(format!(".{number}"));
-        }
-        let copy = PathBuf::from(name);
+        let copy = kept_name(file, number);
         match fs::File::create_new(&copy) {
             Ok(mut new) => {
                 // On disk before the original goes. Half a copy is taken
@@ -414,14 +457,21 @@ fn copy_aside(bytes: &[u8], file: &Path) -> io::Result<Option<PathBuf>> {
 /// Writes `text` to `target` by way of `temp`, so a reader sees the old
 /// file or the new one and never a half-written one. The new copy is
 /// flushed before the rename: without that, a crash can record the rename
-/// before the data, leaving an empty file where the entry was. A failure
-/// on any step takes the temp file with it.
-pub(crate) fn write_atomically(target: &Path, temp: &Path, text: &str) -> io::Result<()> {
+/// before the data, leaving an empty file where the entry was. `keep` sees
+/// to the old file in between, when the new one is safe: it may move it. A
+/// failure on any step takes the temp file with it.
+fn write_atomically(
+    target: &Path,
+    temp: &Path,
+    text: &str,
+    keep: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     fs::File::create(temp)
         .and_then(|mut file| {
             file.write_all(text.as_bytes())?;
             file.sync_data()
         })
+        .and_then(|()| keep())
         .and_then(|()| fs::rename(temp, target))
         .inspect_err(|_| {
             let _ = fs::remove_file(temp);
@@ -489,12 +539,9 @@ mod tests {
     fn a_save_is_held_while_the_copy_cannot_be_written() {
         let dir = TempDir::new().unwrap();
         let target = dir.path().join(long_name());
-        let healthy = "version = 1\npath = \"/a.pdf\"\nsaved = 1\nzoom = \"custom\"\n\
-             scale = 1.0\ncontinuous = false\ndual = false\nodd_left = false\n\
-             page = 1\nx = 0.0\ny = 0.0\npins = [3]\n";
         // Damaged, and in good order but never read. The mark for that
         // outlives a save that fails: the second is held too.
-        for (text, unread) in [("not toml {{", false), (healthy, true)] {
+        for (text, unread) in [("not toml {{", false), (HEALTHY, true)] {
             fs::write(&target, text).unwrap();
             let writer = Writer::default();
             if unread {
@@ -511,20 +558,78 @@ mod tests {
         assert!(!write_fails(&Writer::default(), &target, "new"));
     }
 
+    /// Makes `file` one that can't be read; `false` for root, who reads
+    /// anything.
+    #[cfg(unix)]
+    fn lock(file: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(file, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::read(file).is_err()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_is_held_while_a_file_can_be_neither_read_nor_moved_aside() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join(long_name());
+        fs::write(&target, "locked").unwrap();
+        if !lock(&target) {
+            return;
+        }
+        assert!(write_fails(&Writer::default(), &target, "new"));
+        assert_eq!(fs::metadata(&target).unwrap().len(), 6, "replaced");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// The file is all there is of the entry until the new text is on disk.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_stays_when_what_would_replace_it_cannot_be_written() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("a.toml");
+        fs::write(&target, "locked").unwrap();
+        if !lock(&target) {
+            return;
+        }
+        let writer = Writer::default();
+        writer.push(Job::Write {
+            target: target.clone(),
+            temp: dir.path().join("no such directory").join("temp"),
+            text: "new".into(),
+            entry: true,
+        });
+        writer.flush();
+        assert!(writer.take_failure(&target));
+        assert!(target.exists(), "moved aside for nothing");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// An entry in good order, with a pin to lose.
+    const HEALTHY: &str = "version = 1\npath = \"/a.pdf\"\nsaved = 1\nzoom = \"custom\"\n\
+         scale = 1.0\ncontinuous = false\ndual = false\nodd_left = false\n\
+         page = 1\nx = 0.0\ny = 0.0\npins = [3]\n";
+
     #[test]
     fn a_move_is_held_while_the_copy_cannot_be_written_and_so_is_the_save_after_it() {
-        let dir = TempDir::new().unwrap();
-        let (from, to) = (dir.path().join("from"), dir.path().join(long_name()));
-        fs::write(&from, "moved").unwrap();
-        fs::write(&to, "not toml {{").unwrap();
-        let writer = Writer::default();
-        writer.push(Job::Rename {
-            from: from.clone(),
-            to: to.clone(),
-            document: "/a.pdf".into(),
-        });
-        assert!(write_fails(&writer, &to, "new"));
-        assert_eq!(fs::read_to_string(&from).unwrap(), "moved");
-        assert_eq!(fs::read_to_string(&to).unwrap(), "not toml {{");
+        // Damaged, and in good order: a save would replace that one, but for
+        // the move that failed before it.
+        for text in ["not toml {{", HEALTHY] {
+            let dir = TempDir::new().unwrap();
+            let (from, to) = (dir.path().join("from"), dir.path().join(long_name()));
+            fs::write(&from, "moved").unwrap();
+            fs::write(&to, text).unwrap();
+            let writer = Writer::default();
+            writer.push(Job::Rename {
+                from: from.clone(),
+                to: to.clone(),
+                document: "/b.pdf".into(),
+            });
+            for _ in 0..2 {
+                assert!(write_fails(&writer, &to, "new"), "{text}");
+                assert_eq!(fs::read_to_string(&from).unwrap(), "moved");
+                assert_eq!(fs::read_to_string(&to).unwrap(), text);
+            }
+        }
     }
 }
