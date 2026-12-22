@@ -1096,3 +1096,28 @@ fn a_table_of_contents_nested_too_deep_is_an_outline_without_running_out_of_stac
     let want: Vec<String> = (0..n).map(|i| format!("E{i}")).collect();
     assert_eq!(titles, want);
 }
+
+/// How much of a glyph's box is dark, drawn at 4 pixels a point.
+fn darkness(book: &Book, page: usize, g: &noido_engine::Glyph) -> f32 {
+    let (x, y, w, h) = rect(g);
+    let px = |v: f32| (v * 4.0) as u32;
+    let tile = PixelRect {
+        x: px(x),
+        y: px(y),
+        width: px(w),
+        height: px(h),
+    };
+    let image = book.render_tile(page, 4.0, tile).unwrap();
+    let (pixels, _) = image.pixels().as_chunks::<4>();
+    pixels.iter().filter(|p| p[0] < 0x80).count() as f32 / pixels.len() as f32
+}
+
+#[test]
+fn a_check_mark_button_is_drawn() {
+    // White on a black square; an empty box is mostly white.
+    let book = book_of(&["<p>Done \u{2705} now</p>"]);
+    let glyphs = all_glyphs(&book);
+    let (page, sign) = glyphs.iter().find(|(_, g)| g.text == "\u{2705}").unwrap();
+    let dark = darkness(&book, *page, sign);
+    assert!((0.4..0.9).contains(&dark), "{dark}");
+}

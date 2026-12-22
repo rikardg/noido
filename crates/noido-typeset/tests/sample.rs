@@ -553,3 +553,32 @@ fn the_tables_fixture_reads_as_it_is_set() {
     let pages = page_text_and_runs_agree_on(&md, 10);
     assert!(pages >= 3, "{pages}");
 }
+
+#[test]
+fn emoji_keep_their_characters_and_their_places() {
+    let sequences = [
+        "\u{2705}",
+        "\u{26a0}\u{fe0f}",
+        "\u{260e}\u{fe0e}",
+        "\u{1f469}\u{200d}\u{1f680}",
+        "\u{1f44d}\u{1f3fd}",
+        "\u{1f1f8}\u{1f1ea}",
+        "1\u{fe0f}\u{20e3}",
+    ]
+    .join(" ");
+    let source = format!(
+        "# Head {sequences} end\n\nBody {sequences} end\n\n- [x] item {sequences} end\n\n\
+         `code {sequences} end`\n"
+    );
+    page_text_and_runs_agree_on(&source, 4);
+    let book = typeset(&source);
+    let text: String = (0..book.page_count())
+        .flat_map(|p| book.glyphs(p))
+        .map(|g| g.text)
+        .collect();
+    // An overlong line may break; what a break adds is not the text's.
+    let text = text.replace('\u{ad}', "");
+    for start in ["Head", "Body", "item", "code"] {
+        assert!(text.contains(&format!("{start} {sequences} end")), "{text}");
+    }
+}

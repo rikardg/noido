@@ -2925,8 +2925,8 @@ dependencies = [
 
 [[package]]
 name = "noido-fonts"
-version = "0.1.0"
-source = "git+https://github.com/rikardg/noido-fonts?tag=v0.1.0#68de375afaa13c4ad3e79d1128604faa4713546d"
+version = "0.2.0"
+source = "git+https://github.com/rikardg/noido-fonts?tag=v0.2.0#3bfa0ab96c94861403fa0bcdfc2dac7226fc5470"
 dependencies = [
  "flate2",
  "ttf-parser",
@@ -3003,6 +3003,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "hypher",
+ "icu_properties",
  "image",
  "noido-blocks",
  "noido-engine",
