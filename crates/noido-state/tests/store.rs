@@ -2786,3 +2786,106 @@ fn opening_an_edited_document_with_a_damaged_entry_makes_no_copy() {
     assert_eq!(names(&docs(&dir)), [format!("{}.toml", after.hex())]);
     assert_eq!(fs::read(file_of(&dir, &after)).unwrap(), original);
 }
+
+/// `cp final.pdf draft.pdf` with both open, noido holding annotations of
+/// each: the draft's entry has taken the place of final's. Both slots, and
+/// final's file as it was.
+fn draft_over_final(dir: &TempDir, store: &Store) -> (Slot, Slot, Vec<u8>) {
+    let last = DocKey::new(b"final", Path::new("/papers/final.pdf"));
+    let mut slots = [
+        slot(
+            store,
+            &DocKey::new(b"draft", Path::new("/papers/draft.pdf")),
+        ),
+        slot(store, &last),
+    ];
+    store.save(&slots[0], &annotated(5)).unwrap();
+    store.save(&slots[1], &annotated(3)).unwrap();
+    store.flush();
+    let original = fs::read(file_of(dir, &last)).unwrap();
+    let draft = DocKey::new(b"final", Path::new("/papers/draft.pdf"));
+    store.rekey(&mut slots[0], draft);
+    store.flush();
+    let [draft, last] = slots;
+    (draft, last, original)
+}
+
+#[test]
+fn a_document_does_not_move_the_file_another_open_one_put_in_its_place() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let (draft, mut last, _) = draft_over_final(&dir, &store);
+    // final.pdf is built anew. The draft has nothing left to save.
+    let rebuilt = DocKey::new(b"final, rebuilt", Path::new("/papers/final.pdf"));
+    store.rekey(&mut last, rebuilt.clone());
+    store.flush();
+    assert!(store.take_failure(&last), "not told to save under its key");
+    store.save(&last, &annotated(3)).unwrap();
+    store.flush();
+    let store = Store::at(dir.path());
+    assert_eq!(loaded(&store, draft.key()), Some(annotated(5)));
+    assert_eq!(loaded(&store, &rebuilt), Some(annotated(3)));
+}
+
+#[test]
+fn a_save_keeps_the_annotations_another_open_document_put_there() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let (draft, last, original) = draft_over_final(&dir, &store);
+    let drafts = fs::read(file_of(&dir, draft.key())).unwrap();
+    // Each goes on being read, and saved in turn: the copies there are will
+    // do for annotations that stay the same.
+    for page in 0..5 {
+        for (slot, held) in [(&last, 3), (&draft, 5)] {
+            let mut state = annotated(held);
+            state.view.centre.page = page;
+            store.save(slot, &state).unwrap();
+            store.flush();
+        }
+    }
+    let kept: Vec<_> = copies(&dir)
+        .iter()
+        .map(|name| fs::read(docs(&dir).join(name)).unwrap())
+        .collect();
+    assert_eq!(kept.len(), 2, "{:?}", copies(&dir));
+    assert!(kept == [original, drafts], "not the files as they were");
+}
+
+/// Two files with the same contents, both open on the one entry.
+#[test]
+fn two_documents_that_were_given_the_same_annotations_make_no_copy() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = |path: &str| DocKey::new(b"pdf a", Path::new(path));
+    plant(&dir, &key("/papers/a.pdf"), &annotated(3));
+    let slots = ["/papers/a.pdf", "/papers/b.pdf"].map(|path| slot(&store, &key(path)));
+    for page in 0..5 {
+        for slot in &slots {
+            let mut state = annotated(3);
+            state.view.centre.page = page;
+            store.save(slot, &state).unwrap();
+            store.flush();
+        }
+    }
+    assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
+}
+
+/// What a newer noido wrote goes with each document that was given it.
+#[test]
+fn unknown_fields_stay_when_another_open_document_moves_away() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = |bytes: &[u8], path: &str| DocKey::new(bytes, Path::new(path));
+    let shared = key(b"pdf a", "/papers/a.pdf");
+    plant(&dir, &shared, &annotated(3));
+    append(&dir, &shared, "[[notes]]\nkind = \"margin\"\npart = 1\n");
+    let a = slot(&store, &shared);
+    let mut b = slot(&store, &key(b"pdf a", "/papers/b.pdf"));
+    store.rekey(&mut b, key(b"pdf b", "/papers/b.pdf"));
+    for slot in [&a, &b] {
+        store.save(slot, &annotated(4)).unwrap();
+        store.flush();
+        let text = fs::read_to_string(file_of(&dir, slot.key())).unwrap();
+        assert!(text.contains("margin"), "{text}");
+    }
+}
