@@ -6,8 +6,8 @@
 use std::ffi::{c_int, c_void};
 use std::ops::Deref;
 use std::os::fd::AsRawFd;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Mutex, OnceLock};
 
 /// How many guarded mappings can be live at once: open documents and
 /// reloads in flight.
@@ -52,6 +52,10 @@ pub struct Guarded {
     ptr: usize,
     len: usize,
     slot: usize,
+    /// How many readers go through it here and there.
+    scattered: Mutex<usize>,
+    #[cfg(test)]
+    advised: Mutex<Option<c_int>>,
 }
 
 /// `file`'s first `len` bytes, mapped and guarded: `None` if the guard
@@ -91,6 +95,9 @@ pub(crate) fn map(file: &std::fs::File, len: usize) -> Option<Guarded> {
         ptr: ptr as usize,
         len,
         slot,
+        scattered: Mutex::new(0),
+        #[cfg(test)]
+        advised: Mutex::new(None),
     })
 }
 
@@ -98,6 +105,37 @@ impl Guarded {
     /// False once a fault hit the mapping: some of its bytes read as zeros.
     pub(crate) fn readable(&self) -> bool {
         !TABLE[self.slot].broken.load(SeqCst)
+    }
+
+    /// A reader that goes through the mapping here and there begins, or is
+    /// done. While there is one, macOS doesn't read ahead. Linux isn't told:
+    /// it would fetch 4 KB at a time, which may well cost more than it saves,
+    /// and maps local files this way too. To be measured first.
+    pub(crate) fn scatter(&self, begins: bool) {
+        let mut readers = self.scattered.lock().unwrap_or_else(|e| e.into_inner());
+        let advice = match (*readers, begins) {
+            (0, true) => Some(libc::MADV_RANDOM),
+            (1, false) => Some(libc::MADV_NORMAL),
+            _ => None,
+        }
+        .filter(|_| cfg!(target_os = "macos"));
+        *readers = if begins { *readers + 1 } else { *readers - 1 };
+        if let Some(advice) = advice {
+            // SAFETY: the mapping is ours; the advice only says how to
+            // fetch it, and one not taken changes nothing.
+            #[allow(unsafe_code)]
+            let _taken = unsafe { libc::madvise(self.ptr as *mut c_void, self.len, advice) } == 0;
+            #[cfg(test)]
+            if _taken {
+                *self.advised.lock().unwrap() = Some(advice);
+            }
+        }
+    }
+
+    /// The advice the system last took.
+    #[cfg(test)]
+    pub(crate) fn advised(&self) -> Option<c_int> {
+        *self.advised.lock().unwrap()
     }
 }
 

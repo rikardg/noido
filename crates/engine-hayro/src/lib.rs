@@ -29,10 +29,60 @@ pub struct HayroEngine;
 
 impl PdfEngine for HayroEngine {
     fn open(&self, bytes: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
+        // hayro looks at every page's entry, which are all over the file.
+        let _scattered = finds_table(&bytes).then(|| bytes.scattered());
         // Mapped or read, the bytes open alike: hayro only asks for a slice.
         let pdf = Pdf::new(std::sync::Arc::new(bytes)).map_err(open_error)?;
         Ok(Box::new(HayroDocument::new(pdf)))
     }
+}
+
+/// Whether hayro can open a PDF by its cross-reference table: the table is
+/// where the end says, and the first object it lists is where it says.
+/// Without that, hayro looks for the objects by reading the whole file. A
+/// file with only a later entry wrong passes, and is read whole all the same.
+fn finds_table(bytes: &[u8]) -> bool {
+    /// The object number at `at`, if an object starts there.
+    fn object(bytes: &[u8], at: usize) -> Option<u32> {
+        let head = bytes.get(at..)?;
+        if !head.first()?.is_ascii_digit() {
+            return None;
+        }
+        let head = String::from_utf8_lossy(&head[..head.len().min(32)]);
+        let mut words = head.split_ascii_whitespace();
+        let number = words.next()?.parse().ok()?;
+        words.next()?.parse::<u32>().ok()?;
+        words.next()?.starts_with("obj").then_some(number)
+    }
+    let listed = || {
+        let at = table_place(bytes)?;
+        let table = bytes.get(at..)?;
+        let head = String::from_utf8_lossy(&table[..table.len().min(4096)]);
+        let Some(sections) = head.strip_prefix("xref") else {
+            return Some(object(bytes, at).is_some() && head.contains("/XRef"));
+        };
+        let mut words = sections.split_ascii_whitespace();
+        loop {
+            let first = words.next()?.parse::<u32>().ok()?;
+            for number in (first..).take(words.next()?.parse().ok()?) {
+                let (place, _, kind) = (words.next()?, words.next()?, words.next()?);
+                if kind == "n" {
+                    return Some(object(bytes, place.parse().ok()?) == Some(number));
+                }
+            }
+        }
+    };
+    listed().unwrap_or(false)
+}
+
+/// Where the end of a PDF says its cross-reference table is. hayro reads the
+/// place as an `i32`.
+fn table_place(bytes: &[u8]) -> Option<usize> {
+    let end = &bytes[bytes.len().saturating_sub(1024)..];
+    let word = b"startxref";
+    let from = end.windows(word.len()).rposition(|w| w == word)? + word.len();
+    let end = str::from_utf8(end[from..].split(|&b| b == b'%').next()?).ok()?;
+    usize::try_from(end.trim().parse::<i32>().ok()?).ok()
 }
 
 /// What to tell the reader when a PDF can't be opened: a sentence for the
@@ -286,6 +336,64 @@ mod tests {
 
     fn open_bytes(bytes: PdfBytes) -> HayroDocument {
         HayroDocument::new(Pdf::new(std::sync::Arc::new(bytes)).unwrap())
+    }
+
+    /// Opening looks at each page's entry, all over the file. A damaged file
+    /// is read from end to end instead.
+    #[test]
+    fn a_pdf_is_opened_scattered_unless_it_is_damaged() {
+        let scattered = |bytes: Vec<u8>| {
+            let (bytes, breaker) = PdfBytes::breakable(bytes);
+            let _ = HayroEngine.open(bytes);
+            breaker.read_scattered()
+        };
+        let text = std::fs::read(fixture("text.pdf")).unwrap();
+        assert!(scattered(text.clone()));
+        assert!(!scattered(std::fs::read(fixture("truncated.pdf")).unwrap()));
+        // A web script's blank line first: the table is found, one byte
+        // late, and what it says of the objects is wrong.
+        assert!(!scattered([b"\n", &text[..]].concat()));
+    }
+
+    #[test]
+    fn a_table_is_found_where_the_end_says() {
+        // 9 is where the first line ends.
+        let file = |body: &str, at: &str| format!("%PDF-1.7\n{body}\nstartxref\n{at}\n%%EOF\n");
+        let found = |body: &str, at: &str| finds_table(file(body, at).as_bytes());
+        let free = "0000000000 65535 f \n";
+        // An object at 9, the table after it.
+        let table = |rest: &str| format!("4 0 obj\n<<>>\nendobj\nxref\n{rest}trailer");
+        let at = "29";
+        assert!(found(
+            &table(&format!("0 1\n{free}4 1\n0000000009 00000 n \n")),
+            at
+        ));
+        assert!(found(&table("4 1\n0000000009 00000 n \n"), at));
+        // Not that object, not there, none at all, cut short.
+        assert!(!found(&table("5 1\n0000000009 00000 n \n"), at));
+        assert!(!found(&table("4 1\n0000000010 00000 n \n"), at));
+        assert!(!found(&table("4 1\n0000999999 00000 n \n"), at));
+        assert!(!found(&table(&format!("0 1\n{free}")), at));
+        assert!(!found("xref\n0 9", "9"));
+        assert!(!found(&table("4 1\n0000000009 00000 n \n"), "28"));
+
+        let stream = "12 0 obj\n<</Type /XRef /W [1 2 1]>>";
+        assert!(found(stream, "9"));
+        assert!(!found(stream, "8"));
+        assert!(!found("12 0 obj\n<</Type /Page>>", "9"));
+        for at in ["900", "", "-9", "x"] {
+            assert!(!found(stream, at), "{at}");
+        }
+        assert!(!finds_table(b"%PDF-1.7"));
+        assert!(!finds_table(b""));
+    }
+
+    /// hayro reads the place as an `i32`, and gives up on a larger one.
+    #[test]
+    fn a_table_past_two_gigabytes_is_not_found() {
+        let end = |at: &str| format!("startxref\n{at}\n%%EOF");
+        assert_eq!(table_place(end("2147483647").as_bytes()), Some(2147483647));
+        assert_eq!(table_place(end("2147483648").as_bytes()), None);
     }
 
     #[test]

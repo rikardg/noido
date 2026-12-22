@@ -15,6 +15,7 @@ roxmltree.workspace = true
 self_cell.workspace = true
 
 [dev-dependencies]
+noido-engine = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 
 [lints]

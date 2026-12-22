@@ -27,13 +27,23 @@ pub enum PdfBytes {
 /// Makes [`PdfBytes::breakable`] bytes unreadable, as a broken guarded
 /// mapping is.
 #[cfg(feature = "test-util")]
-#[derive(Clone)]
-pub struct Breaker(Arc<std::sync::atomic::AtomicBool>);
+#[derive(Clone, Default)]
+pub struct Breaker {
+    broken: Arc<std::sync::atomic::AtomicBool>,
+    scattered: Arc<std::sync::atomic::AtomicUsize>,
+    read_scattered: Arc<std::sync::atomic::AtomicBool>,
+}
 
 #[cfg(feature = "test-util")]
 impl Breaker {
     pub fn break_now(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.broken.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the bytes were read while they were [`PdfBytes::scattered`].
+    pub fn read_scattered(&self) -> bool {
+        self.read_scattered
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -68,13 +78,32 @@ impl PdfBytes {
     /// Bytes in memory, and what makes them unreadable.
     #[cfg(feature = "test-util")]
     pub fn breakable(bytes: Vec<u8>) -> (Self, Breaker) {
-        let breaker = Breaker(Arc::default());
+        let breaker = Breaker::default();
         (Self::Breakable(Arc::new(bytes), breaker.clone()), breaker)
     }
 
     /// Whether these are a mapped clone rather than bytes read into memory.
     pub fn is_mapped(&self) -> bool {
         matches!(self, Self::Mapped(_))
+    }
+
+    /// Says that the bytes are about to be read here and there, until what
+    /// this gives is dropped. A guarded mapping then has the system fetch
+    /// only what is asked for: it reads ahead otherwise, which on a share
+    /// comes to about 100 KB for each few hundred bytes looked at.
+    pub fn scattered(&self) -> Scattered {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Guarded(map) => map.scatter(true),
+            #[cfg(feature = "test-util")]
+            Self::Breakable(_, breaker) => {
+                breaker
+                    .scattered
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            _ => {}
+        }
+        Scattered(self.clone())
     }
 
     /// False once some of the bytes could not be read and read as zeros:
@@ -85,10 +114,28 @@ impl PdfBytes {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Guarded(map) => map.readable(),
             #[cfg(feature = "test-util")]
-            Self::Breakable(_, Breaker(broken)) => {
-                !broken.load(std::sync::atomic::Ordering::SeqCst)
+            Self::Breakable(_, breaker) => {
+                !breaker.broken.load(std::sync::atomic::Ordering::SeqCst)
             }
             _ => true,
+        }
+    }
+}
+
+/// Bytes that are being read here and there: see [`PdfBytes::scattered`].
+pub struct Scattered(PdfBytes);
+
+impl Drop for Scattered {
+    fn drop(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let PdfBytes::Guarded(map) = &self.0 {
+            map.scatter(false);
+        }
+        #[cfg(feature = "test-util")]
+        if let PdfBytes::Breakable(_, breaker) = &self.0 {
+            breaker
+                .scattered
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }
@@ -223,7 +270,13 @@ impl Deref for PdfBytes {
             Self::Guarded(map) => map,
             Self::Memory(bytes) => bytes,
             #[cfg(feature = "test-util")]
-            Self::Breakable(bytes, _) => bytes,
+            Self::Breakable(bytes, breaker) => {
+                use std::sync::atomic::Ordering::SeqCst;
+                if breaker.scattered.load(SeqCst) > 0 {
+                    breaker.read_scattered.store(true, SeqCst);
+                }
+                bytes
+            }
         }
     }
 }
@@ -378,6 +431,33 @@ mod tests {
         assert!(bytes.ends_with(b"TAIL"));
         assert!(bytes.readable());
         assert!(!bytes.is_mapped());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_guarded_file_is_scattered_until_the_last_reader_is_done() {
+        let _lock = crate::guard::TABLE_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(dir.path(), "doc.pdf", 64 * 1024);
+        let bytes = PdfBytes::guarded(&path, 4).expect("a guarded mapping");
+        let PdfBytes::Guarded(map) = &bytes else {
+            unreachable!()
+        };
+        // Elsewhere it is not known to help.
+        let (random, normal) = match cfg!(target_os = "macos") {
+            true => (Some(libc::MADV_RANDOM), Some(libc::MADV_NORMAL)),
+            false => (None, None),
+        };
+        assert_eq!(map.advised(), None);
+        let first = bytes.scattered();
+        let second = bytes.scattered();
+        assert_eq!(map.advised(), random);
+        drop(first);
+        assert_eq!(map.advised(), random);
+        assert!(bytes.ends_with(b"TAIL"));
+        drop(second);
+        assert_eq!(map.advised(), normal);
+        assert!(bytes.ends_with(b"TAIL"));
     }
 
     #[test]
