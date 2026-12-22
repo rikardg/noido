@@ -122,9 +122,9 @@ struct Queue {
     jobs: VecDeque<Job>,
     /// The job under way: still pending, and what a read of its file sees.
     current: Option<Job>,
-    /// Files whose last write failed, or that nothing was moved to, until
-    /// that is taken.
-    failed: HashSet<PathBuf>,
+    /// Documents whose last write failed, or whose file was not moved,
+    /// until that is taken. Not by file: another document's may be the same.
+    failed: HashSet<DocId>,
     /// Files whose failure was printed, until a write of them lands.
     warned: HashSet<PathBuf>,
     /// The open document that each document's file is from: the last that
@@ -247,10 +247,10 @@ impl Writer {
         self.shared.lock().owners.remove(file);
     }
 
-    /// Whether the last write of `target` failed, or a move left nothing
-    /// there; told once.
-    pub(crate) fn take_failure(&self, target: &Path) -> bool {
-        self.shared.lock().failed.remove(target)
+    /// Whether the last write by `document` failed, or a move left it
+    /// without a file; told once.
+    pub(crate) fn take_failure(&self, document: DocId) -> bool {
+        self.shared.lock().failed.remove(&document)
     }
 
     #[cfg(test)]
@@ -334,10 +334,9 @@ fn work(shared: &Shared) {
 }
 
 /// Records how `job` went: a failed write is printed once and kept for
-/// [`Writer::take_failure`]; one that lands clears both. A move takes
-/// both along, so a failed write of a file that was then moved is told,
-/// and saved again, under its new name. A move that doesn't happen is told
-/// too: the document may have nothing new to save, and no file there.
+/// [`Writer::take_failure`]; one that lands clears both. That it was
+/// printed goes along with a move. A move that doesn't happen is told too:
+/// the document may have nothing new to save, and no file there.
 fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>) {
     #[cfg(test)]
     {
@@ -347,10 +346,7 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>) {
         Job::Write {
             target, document, ..
         } => (target, document),
-        Job::Rename { from, to, .. } => {
-            if queue.failed.remove(from) {
-                queue.failed.insert(to.clone());
-            }
+        Job::Rename { from, to, document } => {
             if queue.warned.remove(from) {
                 queue.warned.insert(to.clone());
             }
@@ -363,7 +359,7 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>) {
                     None => queue.owners.remove(to),
                 };
             } else {
-                queue.failed.insert(to.clone());
+                queue.failed.insert(*document);
             }
             return;
         }
@@ -372,9 +368,9 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>) {
     };
     match result {
         Ok(done) => {
-            queue.failed.remove(target);
             queue.warned.remove(target);
             if let (Some(document), Done::Written(Some(content))) = (*document, done) {
+                queue.failed.remove(&document);
                 let owner = Owner { document, content };
                 queue.owners.insert(target.clone(), owner);
             }
@@ -383,7 +379,7 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>) {
             if queue.warned.insert(target.clone()) {
                 eprintln!("noido: cannot save {}: {e}", target.display());
             }
-            queue.failed.insert(target.clone());
+            queue.failed.extend(*document);
         }
     }
 }
@@ -581,7 +577,7 @@ mod tests {
             document: Some(DOCUMENT),
         });
         writer.flush();
-        writer.take_failure(target)
+        writer.take_failure(DOCUMENT)
     }
 
     #[test]
@@ -651,7 +647,7 @@ mod tests {
             document: Some(DOCUMENT),
         });
         writer.flush();
-        assert!(writer.take_failure(&target));
+        assert!(writer.take_failure(DOCUMENT));
         assert!(target.exists(), "moved aside for nothing");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }

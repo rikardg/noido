@@ -236,9 +236,9 @@ impl Store {
 
     /// Whether `slot`'s state is to be saved again: its last write failed,
     /// or a [`rekey`](Self::rekey) found no file of its own to move. Told
-    /// once.
+    /// once, and only to the document whose save or move it was.
     pub fn take_failure(&self, slot: &Slot) -> bool {
-        self.writer.take_failure(&self.state_file(&slot.key))
+        self.writer.take_failure(slot.id)
     }
 
     /// Whether a write or move of `slot`'s state is queued or under way.
@@ -1692,6 +1692,43 @@ mod writer_tests {
         let _ = store.save(&slot, &state(1));
         store.flush();
         assert!(store.take_failure(&slot));
+        assert!(!store.take_failure(&slot));
+    }
+
+    /// Two files with the same contents, both open on the one entry.
+    #[test]
+    fn a_failed_write_is_told_to_the_document_that_made_it() {
+        let dir = TempDir::new().unwrap();
+        // A file where the `docs` directory belongs.
+        let docs = dir.path().join("docs");
+        fs::write(&docs, "not a directory").unwrap();
+        let store = Store::at(dir.path());
+        let [(first, _), (second, _)] = [store.load(key("a")), store.load(key("a"))];
+        store.save(&first, &state(1)).unwrap();
+        store.flush();
+        assert!(!store.take_failure(&second), "told to the other document");
+        // Nor does the other's save make up for it.
+        fs::remove_file(&docs).unwrap();
+        store.save(&second, &state(2)).unwrap();
+        store.flush();
+        assert!(store.take_failure(&first), "forgotten");
+        assert!(!store.take_failure(&second));
+    }
+
+    /// Its own later save does, also under another key.
+    #[test]
+    fn a_failed_write_is_forgotten_once_the_document_is_saved() {
+        let dir = TempDir::new().unwrap();
+        let docs = dir.path().join("docs");
+        fs::write(&docs, "not a directory").unwrap();
+        let store = Store::at(dir.path());
+        let (mut slot, _) = store.load(key("a"));
+        store.save(&slot, &state(1)).unwrap();
+        store.flush();
+        fs::remove_file(&docs).unwrap();
+        store.rekey(&mut slot, key("b"));
+        store.save(&slot, &state(1)).unwrap();
+        store.flush();
         assert!(!store.take_failure(&slot));
     }
 
