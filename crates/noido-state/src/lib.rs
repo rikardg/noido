@@ -314,19 +314,11 @@ impl Store {
                 document: id,
             });
         }
-        let unknown = entry
-            .raw
-            .as_ref()
-            .and_then(|raw| {
-                let known = toml::Table::try_from(&entry).ok()?;
-                Some(Unknown::between(raw, &known))
-            })
-            .unwrap_or_default();
         let slot = Slot {
             key,
             edited,
             id,
-            unknown,
+            unknown: entry.unknown(),
         };
         (slot, Some(entry.state()))
     }
@@ -649,21 +641,24 @@ fn read_text(text: &str) -> Option<Entry> {
 
 /// Why replacing a document's file that holds `bytes` with `new` may lose
 /// annotations, said of the file; `None` if it can't. It may when not all
-/// of its highlights, notes and pins can be read, and when `new` lacks some
-/// and isn't by the file's `own`er, which can have dropped them only on
-/// purpose. A lost page's turn or step of Back doesn't count.
+/// of its highlights, notes and pins can be read, and when `new` lacks some,
+/// or something a newer noido wrote, and isn't by the file's `own`er, which
+/// can have dropped them only on purpose. A lost page's turn or step of
+/// Back doesn't count.
 fn at_risk(bytes: &[u8], own: bool, new: &[u8]) -> Option<&'static str> {
     match std::str::from_utf8(bytes).ok().and_then(read_text) {
-        Some(entry) if !entry.loses_annotations() => (!own && !has_annotations_of(new, bytes))
-            .then_some("holds annotations that were not read"),
+        Some(entry) if !entry.loses_annotations() => {
+            (!own && !has_all_of(new, bytes)).then_some("holds annotations that were not read")
+        }
         _ => Some("could not be read in full"),
     }
 }
 
 /// Whether the entry in `bytes` has all the highlights, notes and pins of
-/// the one in `other`, row for row; not if either can't be read, or `other`
-/// not in full.
-fn has_annotations_of(bytes: &[u8], other: &[u8]) -> bool {
+/// the one in `other`, row for row, and each key at the top that this build
+/// doesn't know, with its value: that may be a newer noido's annotations.
+/// Not if either can't be read, or `other` not in full.
+fn has_all_of(bytes: &[u8], other: &[u8]) -> bool {
     let read = |bytes| std::str::from_utf8(bytes).ok().and_then(read_text);
     let rows = |entry: &Entry, list: &str| {
         let rows = entry.raw.as_ref().and_then(|raw| raw.get(list)?.as_array());
@@ -672,14 +667,18 @@ fn has_annotations_of(bytes: &[u8], other: &[u8]) -> bool {
     let Some(other) = read(other).filter(|other| !other.loses_annotations()) else {
         return false;
     };
-    if !other.has_annotations() {
+    let unknown = other.unknown();
+    if !other.has_annotations() && unknown.top().is_empty() {
         return true;
     }
     read(bytes).is_some_and(|entry| {
         ["highlights", "notes", "pins"].iter().all(|list| {
             let had = rows(&entry, list);
             rows(&other, list).iter().all(|row| had.contains(row))
-        })
+        }) && unknown
+            .top()
+            .iter()
+            .all(|(key, value)| entry.raw.as_ref().and_then(|raw| raw.get(key)) == Some(value))
     })
 }
 
@@ -1165,6 +1164,17 @@ impl Entry {
     /// kinds of notes among them.
     fn has_annotations(&self) -> bool {
         !(self.highlights.is_empty() && self.notes.is_empty() && self.pins.is_empty())
+    }
+
+    /// What a newer noido wrote into the entry.
+    fn unknown(&self) -> Unknown {
+        self.raw
+            .as_ref()
+            .and_then(|raw| {
+                let known = toml::Table::try_from(self).ok()?;
+                Some(Unknown::between(raw, &known))
+            })
+            .unwrap_or_default()
     }
 
     fn state(&self) -> DocState {
