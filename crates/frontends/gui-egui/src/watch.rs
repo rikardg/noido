@@ -247,10 +247,13 @@ pub struct Watcher {
     /// Whether the file was to be read when watching started.
     #[cfg(test)]
     changed: bool,
+    /// The folder watched.
+    #[cfg(test)]
+    pub dir: std::path::PathBuf,
 }
 
 impl Watcher {
-    /// Watches `path`, whose shown version is `current`, read from the file
+    /// Watches `path`, a real path, whose shown version is `current`, read from the file
     /// as stamped `before`. New versions are opened with `engine`, shown
     /// with the reader's `transforms`; `waker` is called when one is ready.
     pub fn start(
@@ -262,7 +265,7 @@ impl Watcher {
         transforms: Transforms,
         waker: Waker,
     ) -> Result<Watcher, String> {
-        let path = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+        let path = path.to_owned();
         let (dir, name) = match (path.parent(), path.file_name()) {
             (Some(dir), Some(name)) => (dir.to_path_buf(), name.to_owned()),
             _ => return Err("not a file".into()),
@@ -295,6 +298,8 @@ impl Watcher {
             newest,
             #[cfg(test)]
             changed,
+            #[cfg(test)]
+            dir,
         })
     }
 
@@ -310,6 +315,7 @@ impl Watcher {
             _watcher: None,
             newest: newest.clone(),
             changed: false,
+            dir: std::path::PathBuf::new(),
         };
         (newest, watcher)
     }

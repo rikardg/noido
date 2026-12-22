@@ -115,9 +115,12 @@ impl Requests {
 
 /// Builds a document's app for the window `viewport`; the message says
 /// why it couldn't. Production: [`crate::document::open`]; tests: fakes.
-/// It reads the file and keys it, so it runs on a worker thread.
+/// It reads the file and keys it, so it runs on a worker thread. The file
+/// comes by the path it was asked for, which it is shown by, and by its
+/// real path, so that nobody looks that up again: on a busy share it can
+/// take seconds each time.
 pub type OpenDoc =
-    Arc<dyn Fn(&Path, Option<Target>, ViewportId) -> Result<NoidoApp, String> + Send + Sync>;
+    Arc<dyn Fn(&Path, &Path, Option<Target>, ViewportId) -> Result<NoidoApp, String> + Send + Sync>;
 
 /// A load to run off the main thread.
 pub type Job = Box<dyn FnOnce() + Send>;
@@ -700,12 +703,17 @@ impl Shell {
         let path = path.to_path_buf();
         (self.spawn)(Box::new(move || {
             // Before the read, which takes longer.
-            if let Some(Ok(real)) = found.later.map(|later| later.recv())
-                && real != found.path
+            let mut real = found.path;
+            if let Some(Ok(found)) = found.later.map(|later| later.recv())
+                && found != real
             {
-                requests.send(Request::Resolved { load: id, real });
+                real = found.clone();
+                requests.send(Request::Resolved {
+                    load: id,
+                    real: found,
+                });
             }
-            let app = load_guarded(&open_doc, &path, target, window);
+            let app = load_guarded(&open_doc, &path, &real, target, window);
             requests.send(Request::Loaded(Box::new(Loaded { id, app })));
         }));
     }
@@ -1187,11 +1195,12 @@ pub fn name_of(path: &Path) -> String {
 pub fn load_guarded(
     open_doc: &OpenDoc,
     path: &Path,
+    real: &Path,
     target: Option<Target>,
     viewport: ViewportId,
 ) -> Result<NoidoApp, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        open_doc(path, target, viewport)
+        open_doc(path, real, target, viewport)
     }))
     .unwrap_or_else(|_| Err(format!("{}: cannot open the file", path.display())))
 }
@@ -1237,7 +1246,7 @@ mod tests {
     /// given; a file that doesn't exist fails to open. `loads` counts them.
     /// The windows share the one store, and its writer, as the app's do.
     fn fake_open_doc(store: Option<Store>, loads: Arc<AtomicUsize>) -> OpenDoc {
-        Arc::new(move |path, target, _id| {
+        Arc::new(move |path, real, target, _id| {
             loads.fetch_add(1, Ordering::SeqCst);
             if !path.exists() {
                 return Err(format!("{}: no such file", path.display()));
@@ -1247,7 +1256,7 @@ mod tests {
                 .opening_at(target);
             Ok(match &store {
                 Some(store) => {
-                    let (slot, restored) = store.load(DocKey::new(b"x", path));
+                    let (slot, restored) = store.load(DocKey::new(b"x", real));
                     app.with_persistence(store.clone(), slot, restored)
                 }
                 None => app,
@@ -1475,7 +1484,7 @@ mod tests {
     #[test]
     fn a_load_that_panics_answers_failed() {
         let ctx = egui::Context::default();
-        let open_doc: OpenDoc = Arc::new(|_, _, _| panic!("a broken file"));
+        let open_doc: OpenDoc = Arc::new(|_, _, _, _| panic!("a broken file"));
         let mut shell =
             Shell::new(&ctx, open_doc, mpsc::channel()).with_spawn(Box::new(|job| job()));
         let path = fixture("text.pdf");
@@ -2586,11 +2595,49 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_load_is_given_the_real_path_and_asks_for_it_once() {
+        for late in [false, true] {
+            let ctx = egui::Context::default();
+            let (mut shell, jobs, gate) = shell_on_a_busy_share(&ctx);
+            let (_dir, real, link) = linked();
+            let asked = Arc::new(AtomicUsize::new(0));
+            let look_up = shell.look_up.clone();
+            shell.look_up = Arc::new({
+                let asked = asked.clone();
+                move |path| {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    look_up(path)
+                }
+            });
+            let given = Arc::new(Mutex::new(Vec::new()));
+            shell.open_doc = Arc::new({
+                let given = given.clone();
+                move |path, real, _, _| {
+                    lock(&given).push((path.to_owned(), real.to_owned()));
+                    Err("not now".to_owned())
+                }
+            });
+            if late {
+                let busy = gate.lock().unwrap();
+                shell.open(&ctx, &link, None, None);
+                drop(busy);
+            } else {
+                shell.look_up_wait = Duration::from_secs(30);
+                shell.open(&ctx, &link, None, None);
+            }
+            finish(&jobs, 0);
+            assert_eq!(*lock(&given), [(link, real)], "late: {late}");
+            assert_eq!(asked.load(Ordering::SeqCst), 1, "late: {late}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_failed_window_opened_by_a_link_loads_again_as_itself() {
         let ctx = egui::Context::default();
         let (mut shell, jobs, gate) = shell_on_a_busy_share(&ctx);
         let (_dir, real, link) = linked();
-        shell.open_doc = Arc::new(|_, _, _| Err("not now".to_owned()));
+        shell.open_doc = Arc::new(|_, _, _, _| Err("not now".to_owned()));
         let busy = gate.lock().unwrap();
         shell.open(&ctx, &link, None, None);
         drop(busy);

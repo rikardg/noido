@@ -44,11 +44,10 @@ impl Recents {
         Some(Self::at(dirs.data_dir().join(FILE_NAME)))
     }
 
-    /// Noting `path` as opened now: its bookmark gains (or moves up with)
+    /// Noting `path`, a real path, as opened now: its bookmark gains (or moves up with)
     /// the `noido` application entry.
     pub fn note(&self, path: &Path) -> io::Result<()> {
-        let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let uri = Url::from_file_path(&path).map_err(|()| {
+        let uri = Url::from_file_path(path).map_err(|()| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("{} is not an absolute path", path.display()),
@@ -109,11 +108,11 @@ impl Recents {
                             insert_application(&mut edits, applications, &text, &now);
                         }
                     }
-                    None => add_metadata(&mut edits, bookmark, &text, &path, &now),
+                    None => add_metadata(&mut edits, bookmark, &text, path, &now),
                 }
             }
             None => {
-                let bookmark = new_bookmark(uri, &path, &now);
+                let bookmark = new_bookmark(uri, path, &now);
                 append_before_close(&mut edits, doc.root_element(), &text, &bookmark);
             }
         }
@@ -530,7 +529,7 @@ mod tests {
     fn a_file(dir: &Path, name: &str) -> PathBuf {
         let path = dir.join(name);
         fs::write(&path, b"document").unwrap();
-        path
+        fs::canonicalize(path).unwrap()
     }
 
     fn recents(dir: &Path) -> Recents {
@@ -546,7 +545,6 @@ mod tests {
     }
 
     fn href(path: &Path) -> String {
-        let path = fs::canonicalize(path).unwrap();
         Url::from_file_path(path).unwrap().to_string()
     }
 

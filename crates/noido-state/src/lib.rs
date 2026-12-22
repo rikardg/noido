@@ -37,7 +37,8 @@ const LEGACY_FRAME_SUFFIX: &str = ".frame.toml";
 const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// Identifies a document: the hash of its content, and its canonical path for
-/// finding the state of a file that was edited in place.
+/// finding the state of a file that was edited in place. The path is taken as
+/// given: looking it up can take seconds on a busy share.
 #[derive(Clone, Debug)]
 pub struct DocKey {
     hash: blake3::Hash,
@@ -78,7 +79,7 @@ impl DocKey {
     fn from_hash(hash: blake3::Hash, path: &Path) -> Self {
         Self {
             hash,
-            path: fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+            path: path.to_path_buf(),
         }
     }
 

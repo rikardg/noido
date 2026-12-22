@@ -11,6 +11,7 @@ use noido_core::Target;
 use crate::app::{NoidoApp, come_forward};
 use crate::pane::Pane;
 use crate::shell::{GIVEN_UP, OpenDoc, Spawn, load_guarded};
+use crate::windows::Windows;
 
 /// What the opened document's app gets before it takes the window.
 pub type Finish = Box<dyn FnOnce(NoidoApp) -> NoidoApp>;
@@ -71,7 +72,13 @@ impl Single {
         let ctx = ctx.clone();
         (self.spawn)(Box::new(move || {
             // The window may have closed meanwhile.
-            let _ = done.send(load_guarded(&open_doc, &path, target, ViewportId::ROOT));
+            let _ = done.send(load_guarded(
+                &open_doc,
+                &path,
+                &Windows::<()>::canonical(&path),
+                target,
+                ViewportId::ROOT,
+            ));
             ctx.request_repaint_of(ViewportId::ROOT);
         }));
     }
@@ -215,7 +222,7 @@ mod tests {
 
     /// Opens blank documents; fails, or panics, while `broken` says so.
     fn opens(broken: Arc<Mutex<Option<&'static str>>>) -> OpenDoc {
-        Arc::new(move |path, target, _| {
+        Arc::new(move |path, _, target, _| {
             let broken = *broken.lock().unwrap();
             match broken {
                 Some("panic") => panic!("a broken file"),
@@ -223,6 +230,30 @@ mod tests {
                 None => Ok(blank_app().opening_at(target)),
             }
         })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_load_is_given_the_path_as_given_and_the_real_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (real, link) = (dir.path().join("real.pdf"), dir.path().join("link.pdf"));
+        std::fs::write(&real, b"x").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let given = Arc::new(Mutex::new(Vec::new()));
+        let into = given.clone();
+        let mut held = Held::new(Arc::new(move |path, real, _, _| {
+            into.lock()
+                .unwrap()
+                .push((path.to_owned(), real.to_owned()));
+            Err("not now".to_owned())
+        }));
+        held.work();
+        held.single.path = link.clone();
+        let ctx = held.ctx.clone();
+        held.single.load(&ctx, None);
+        held.work();
+        let real = std::fs::canonicalize(real).unwrap();
+        assert_eq!(given.lock().unwrap().last(), Some(&(link, real)));
     }
 
     #[test]
@@ -290,7 +321,7 @@ mod tests {
         let store = noido_state::Store::at(dir.path());
         let key = noido_state::DocKey::new(b"x", std::path::Path::new("/books/x.pdf"));
         let (into, saved_as) = (store.clone(), key.clone());
-        let mut held = Held::new(Arc::new(move |_, _, _| {
+        let mut held = Held::new(Arc::new(move |_, _, _, _| {
             let (slot, restored) = into.load(saved_as.clone());
             Ok(blank_app().with_persistence(into.clone(), slot, restored))
         }));
