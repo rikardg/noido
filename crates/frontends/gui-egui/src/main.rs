@@ -18,6 +18,9 @@ mod links;
 mod load;
 mod notes;
 mod open;
+// The windows take it up in the commits that follow.
+#[allow(dead_code)]
+mod pane;
 mod rotation_menu;
 mod search;
 mod select;

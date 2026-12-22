@@ -28,7 +28,7 @@ use crate::settings;
 use crate::shrink::{self, Shrink};
 use crate::sidebar::{self, SidebarView};
 use crate::texts::Texts;
-use crate::titlebar::{self, TITLE_BAR_HEIGHT};
+use crate::titlebar;
 use crate::watch::{Reload, Watcher};
 
 /// Spreads (pages in single mode) rendered at full resolution around the
@@ -584,9 +584,13 @@ impl NoidoApp {
     /// Back returns to the remembered place, if there is one: call after
     /// [`NoidoApp::with_persistence`].
     pub fn opening_at(mut self, target: Option<Target>) -> Self {
+        self.arrive_at(target);
+        self
+    }
+
+    fn arrive_at(&mut self, target: Option<Target>) {
         let remembered = self.persistence.as_ref().is_some_and(|p| p.saved.is_some());
         self.arrival = target.map(|target| (target, remembered));
-        self
     }
 
     /// Links copied from the window point at `canonical`.
@@ -1088,6 +1092,16 @@ impl NoidoApp {
         self.renderer.render_cost_per_megapixel()
     }
 
+    /// Takes over a window that is up already, at the size and place the
+    /// reader has given it: it isn't maximized again. Goes to `target`, if
+    /// the document was asked for again while it opened.
+    pub(crate) fn take_over(&mut self, target: Option<Target>) {
+        self.maximized_pending = false;
+        if target.is_some() {
+            self.arrive_at(target);
+        }
+    }
+
     /// Follows the OS theme while the app runs.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn with_theme(mut self, live: crate::theme::Live) -> Self {
@@ -1215,18 +1229,12 @@ impl NoidoApp {
         self
     }
 
-    /// Brings the window forward if a later launch asked. On Wayland,
-    /// where an app can't raise itself, the request for attention is what
-    /// shows (on GNOME, a "noido is ready" notice).
+    /// Brings the window forward if a later launch asked.
     fn come_forward(&mut self, ctx: &egui::Context) {
         let Some(request) = self.activation.as_ref().and_then(Activation::take) else {
             return;
         };
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-            egui::UserAttentionType::Informational,
-        ));
+        come_forward(ctx);
         if let Some(target) = request.target {
             self.arrival = Some((target, true));
         }
@@ -1974,16 +1982,7 @@ impl NoidoApp {
             recent: &self.recent,
         };
         let focus = std::mem::take(&mut self.search_focus_requested);
-        let frame = crate::theme::Theme::current(ui.ctx()).frame(
-            ui.ctx().theme(),
-            crate::theme::Surface::TitleBar,
-            ui.style(),
-        );
-        let output = egui::Panel::top("titlebar")
-            .exact_size(TITLE_BAR_HEIGHT)
-            .frame(frame)
-            .show(ui, |ui| titlebar::show(ui, &bar, &mut self.search, focus))
-            .inner;
+        let output = titlebar::panel(ui, |ui| titlebar::show(ui, &bar, &mut self.search, focus));
         self.bar = output.rects;
         if let Some(forward) = output.step {
             self.step_hit(forward, ui.ctx().input(|i| i.time));
@@ -5172,8 +5171,19 @@ struct WheelStep {
     modifiers: egui::Modifiers,
 }
 
+/// Brings the window whose pass this is forward. On Wayland, where an app
+/// can't raise itself, the request for attention is what shows (on GNOME,
+/// a "noido is ready" notice).
+pub(crate) fn come_forward(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+        egui::UserAttentionType::Informational,
+    ));
+}
+
 /// The keys pressed this frame, each with whether it is a repeat.
-fn key_presses(ctx: &egui::Context) -> Vec<(KeyPress, bool)> {
+pub(crate) fn key_presses(ctx: &egui::Context) -> Vec<(KeyPress, bool)> {
     ctx.input(|i| {
         i.events
             .iter()
@@ -5270,6 +5280,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::image::paper_colour;
     use crate::search;
+    use crate::titlebar::TITLE_BAR_HEIGHT;
     use noido_core::MAX_RENDER_SIDE;
 
     /// Ten Letter pages that render as a single white pixel.
@@ -5658,6 +5669,12 @@ pub(crate) mod tests {
         )
         .unwrap();
         NoidoApp::new(renderer, info)
+    }
+
+    /// Where `app` is going once its window shows, for tests outside this
+    /// module.
+    pub(crate) fn arrival_of(app: &NoidoApp) -> Option<&Target> {
+        app.arrival.as_ref().map(|(target, _)| target)
     }
 
     /// The settings `app` shows, for tests outside this module.
