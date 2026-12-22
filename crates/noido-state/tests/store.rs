@@ -2696,25 +2696,64 @@ fn another_documents_entry_is_copied_before_a_move_replaces_it() {
     }
 }
 
+/// Final.pdf was copied over draft.pdf while noido was closed, so the draft
+/// opened with final's entry. Its old file put back, it moves onto its own
+/// entry, which it has not seen.
 #[test]
-fn an_entry_with_nothing_to_lose_is_replaced_without_a_copy() {
+fn a_documents_own_entry_that_it_was_not_given_is_copied_before_a_move() {
     let draft = |bytes: &[u8]| DocKey::new(bytes, Path::new("/papers/draft.pdf"));
-    for (what, path, held) in [
-        ("its own older entry", "/papers/draft.pdf", annotated(3)),
-        ("no annotations", "/papers/final.pdf", state(3)),
-    ] {
-        let dir = TempDir::new().unwrap();
-        let store = Store::at(dir.path());
-        let mut slot = slot(&store, &draft(b"draft"));
-        store.save(&slot, &annotated(5)).unwrap();
-        store.flush();
-        plant(&dir, &DocKey::new(b"final", Path::new(path)), &held);
-        store.rekey(&mut slot, draft(b"final"));
-        store.save(&slot, &annotated(6)).unwrap();
-        store.flush();
-        assert!(copies(&dir).is_empty(), "{what}: {:?}", copies(&dir));
-        assert_eq!(loaded(&store, &draft(b"final")), Some(annotated(6)));
+    let dir = TempDir::new().unwrap();
+    let original = plant(&dir, &draft(b"draft"), &annotated(3));
+    let last = DocKey::new(b"final", Path::new("/papers/final.pdf"));
+    plant(&dir, &last, &annotated(5));
+    let store = Store::at(dir.path());
+    let (mut slot, loaded) = store.load(draft(b"final"));
+    assert_eq!(loaded, Some(annotated(5)));
+    store.rekey(&mut slot, draft(b"draft"));
+    store.flush();
+    assert_eq!(copies(&dir).len(), 1, "{:?}", copies(&dir));
+    assert_eq!(fs::read(copy_of(&dir, &draft(b"draft"))).unwrap(), original);
+    assert_eq!(store.load(draft(b"draft")).1, Some(annotated(5)));
+}
+
+#[test]
+fn an_entry_without_annotations_is_replaced_without_a_copy() {
+    let draft = |bytes: &[u8]| DocKey::new(bytes, Path::new("/papers/draft.pdf"));
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let mut slot = slot(&store, &draft(b"draft"));
+    store.save(&slot, &annotated(5)).unwrap();
+    store.flush();
+    let last = DocKey::new(b"final", Path::new("/papers/final.pdf"));
+    plant(&dir, &last, &state(3));
+    store.rekey(&mut slot, draft(b"final"));
+    store.save(&slot, &annotated(6)).unwrap();
+    store.flush();
+    assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
+    assert_eq!(loaded(&store, &draft(b"final")), Some(annotated(6)));
+}
+
+/// LaTeX output built back and forth between the same contents.
+#[test]
+fn a_document_moving_between_the_same_contents_makes_no_copy() {
+    let dir = TempDir::new().unwrap();
+    let mut store = Store::at(dir.path());
+    let built = |n: usize| DocKey::new(&[b'a' + (n % 3) as u8], Path::new("/papers/a.pdf"));
+    let mut slot = slot(&store, &built(0));
+    for n in 0..12 {
+        store.save(&slot, &annotated(n)).unwrap();
+        if n % 4 == 3 {
+            // Built once more while noido is closed.
+            drop(store);
+            store = Store::at(dir.path());
+            slot = store.load(built(n + 1)).0;
+        } else {
+            store.rekey(&mut slot, built(n + 1));
+        }
     }
+    store.flush();
+    assert_eq!(names(&docs(&dir)), [format!("{}.toml", built(12).hex())]);
+    assert_eq!(loaded(&store, &built(12)), Some(annotated(11)));
 }
 
 /// Found by its hash, an entry is the document's own, whatever its path.
