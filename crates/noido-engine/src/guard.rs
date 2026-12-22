@@ -52,6 +52,7 @@ pub struct Guarded {
     ptr: usize,
     len: usize,
     slot: usize,
+    over_a_network: bool,
     /// How many readers go through it here and there.
     scattered: Mutex<usize>,
     #[cfg(test)]
@@ -95,13 +96,39 @@ pub(crate) fn map(file: &std::fs::File, len: usize) -> Option<Guarded> {
         ptr: ptr as usize,
         len,
         slot,
+        over_a_network: over_a_network(file),
         scattered: Mutex::new(0),
         #[cfg(test)]
         advised: Mutex::new(None),
     })
 }
 
+/// Whether `file` is on another computer, by the kind of its file system.
+fn over_a_network(file: &std::fs::File) -> bool {
+    let mut about = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the file is open, and `about` is read only once it is filled.
+    #[allow(unsafe_code)]
+    let about = unsafe {
+        if libc::fstatfs(file.as_raw_fd(), about.as_mut_ptr()) != 0 {
+            return false;
+        }
+        about.assume_init()
+    };
+    #[cfg(target_os = "macos")]
+    return about.f_flags & libc::MNT_LOCAL as u32 == 0;
+    // NFS, SMB (its three kinds) and FUSE, as GNOME mounts shares.
+    #[cfg(target_os = "linux")]
+    return matches!(
+        about.f_type as u32,
+        0x6969 | 0x517b | 0xff53_4d42 | 0xfe53_4d42 | 0x6573_5546
+    );
+}
+
 impl Guarded {
+    pub(crate) fn over_a_network(&self) -> bool {
+        self.over_a_network
+    }
+
     /// False once a fault hit the mapping: some of its bytes read as zeros.
     pub(crate) fn readable(&self) -> bool {
         !TABLE[self.slot].broken.load(SeqCst)

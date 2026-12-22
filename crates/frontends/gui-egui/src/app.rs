@@ -402,6 +402,8 @@ struct Thumbnails {
     textures: HashMap<usize, PageImage>,
     /// The page the thumbnailer was last pointed at.
     sent: Option<usize>,
+    /// The pages it was last told the reader is waiting for.
+    loading: Vec<usize>,
 }
 
 /// Saves the state of the open document.
@@ -658,6 +660,7 @@ impl NoidoApp {
             thumbnailer,
             textures: HashMap::new(),
             sent: None,
+            loading: Vec::new(),
         });
         self
     }
@@ -680,20 +683,12 @@ impl NoidoApp {
         self.focus = Some(page);
     }
 
-    /// Points the thumbnailer at the current page and takes in its thumbnails.
+    /// Takes in the thumbnails made.
     fn update_thumbnails(&mut self, ctx: &egui::Context) {
         let Some(thumbnails) = &mut self.thumbnails else {
             return;
         };
         let page_count = self.view.layout().page_count();
-        if let Some(page) = self.browse.or(self.focus)
-            && thumbnails.sent != Some(page)
-        {
-            thumbnails.sent = Some(page);
-            thumbnails.thumbnailer.set_focus(page, self.direction);
-            let keep = window_keep(page_count, page, THUMBNAIL_BUDGET);
-            thumbnails.textures.retain(|page, _| keep.contains(page));
-        }
         let keep = window_keep(page_count, thumbnails.sent.unwrap_or(0), THUMBNAIL_BUDGET);
         while let Some(thumbnail) = thumbnails.thumbnailer.try_recv() {
             // Made before the page last turned.
@@ -1498,6 +1493,7 @@ impl NoidoApp {
         if let Some(thumbnails) = &mut self.thumbnails {
             thumbnails.thumbnailer = reload.thumbnailer;
             thumbnails.sent = None;
+            thumbnails.loading.clear();
             // A thumbnail of a page whose size changed would be drawn
             // stretched over its new shape.
             let new_sizes = self.view.layout().page_sizes();
@@ -2576,6 +2572,26 @@ impl NoidoApp {
             }
         }
         self.tracker.forget_outside(keep.clone());
+        if let Some(thumbnails) = &mut self.thumbnails {
+            let loading: Vec<usize> = visible
+                .clone()
+                .chain(preview.map(|(page, _)| page))
+                .filter(|&page| self.tracker.loading(page))
+                .collect();
+            if thumbnails.loading != loading {
+                thumbnails.thumbnailer.set_loading(loading.clone());
+                thumbnails.loading = loading;
+            }
+            // After the pages waited for, so that none slips in before them.
+            if let Some(page) = self.browse.or(self.focus)
+                && thumbnails.sent != Some(page)
+            {
+                thumbnails.sent = Some(page);
+                thumbnails.thumbnailer.set_focus(page, self.direction);
+                let keep = window_keep(layout.page_count(), page, THUMBNAIL_BUDGET);
+                thumbnails.textures.retain(|page, _| keep.contains(page));
+            }
+        }
         // Also images kept from an earlier version, which the tracker never knew.
         self.textures.retain(|&page, _| keep.contains(page));
 
@@ -11516,6 +11532,40 @@ pub(crate) mod tests {
             Some(full.texture.id())
         );
         assert!(h.app.page_image(4).is_none());
+    }
+
+    /// The thumbnails of other pages would take the line from the page the
+    /// reader is waiting for.
+    #[test]
+    fn thumbnails_wait_for_the_pages_waited_for() {
+        let (gate, gate_rx) = std::sync::mpsc::channel::<()>();
+        let engine = Arc::new(GatedEngine(Arc::new(std::sync::Mutex::new(gate_rx))));
+        let made = RecordingEngine::default();
+        let mut h = Harness::build_with(engine, |app| {
+            let thumbnailer = Thumbnailer::start(
+                Arc::new(made.clone()),
+                PdfBytes::breakable(Vec::new()).0,
+                noido_render::Transforms::default(),
+                Box::new(|| {}),
+            );
+            app.with_thumbnails(thumbnailer)
+        });
+        let loading = |h: &Harness| h.app.thumbnails.as_ref().unwrap().loading.clone();
+        h.until(|h| h.app.thumbnail(0).is_some());
+        assert!(!loading(&h).contains(&9), "a page out of view");
+        // The page in the pagelet is waited for too.
+        h.press(egui::Key::F9, Modifiers::NONE);
+        h.app.pins = Pins::from_sorted([9]);
+        click_tab(&mut h, SidebarTab::Pins);
+        open_pagelet(&mut h, 9);
+        assert!(loading(&h).contains(&9));
+        h.until(|h| h.app.thumbnail(9).is_some());
+        let waited = loading(&h);
+        assert!(made.pages().iter().all(|page| waited.contains(page)));
+
+        drop(gate);
+        h.until(|h| h.app.textures.contains_key(&0) && loading(h).is_empty());
+        h.until(|h| h.app.thumbnail(5).is_some());
     }
 
     #[test]

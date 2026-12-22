@@ -83,6 +83,13 @@ impl RenderTracker {
             .is_some_and(|state| state.failed.is_some() && state.pending.is_none())
     }
 
+    /// Whether `page` is on its way and has no image yet.
+    pub fn loading(&self, page: usize) -> bool {
+        self.pages
+            .get(page)
+            .is_some_and(|state| state.pending.is_some() && state.ready.is_none())
+    }
+
     /// Forgets every page outside `keep` and returns those that had an image,
     /// so the caller can drop it.
     pub fn forget_outside(&mut self, keep: impl Into<Keep>) -> Vec<usize> {
@@ -127,6 +134,22 @@ impl From<Range<usize>> for Keep {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_is_loading_until_it_first_arrives() {
+        let mut tracker = RenderTracker::new(2);
+        assert!(!tracker.loading(0));
+        tracker.wanted(0..1, |_| 1.0);
+        assert!(tracker.loading(0) && !tracker.loading(1));
+        tracker.mark_ready(0, 1.0);
+        assert!(!tracker.loading(0));
+        // A sharper render is on its way, with something to show meanwhile.
+        tracker.wanted(0..1, |_| 2.0);
+        assert!(!tracker.loading(0));
+        tracker.wanted(1..2, |_| 1.0);
+        tracker.mark_failed(1, 1.0);
+        assert!(!tracker.loading(1) && !tracker.loading(9));
+    }
 
     #[test]
     fn requests_once() {

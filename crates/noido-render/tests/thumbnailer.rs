@@ -68,6 +68,15 @@ struct Setup {
 }
 
 fn start(pages: usize, gated: bool) -> Setup {
+    start_with(pages, gated, PdfBytes::default())
+}
+
+/// [`start`], for a file on a network.
+fn start_on_a_share(pages: usize, gated: bool) -> Setup {
+    start_with(pages, gated, PdfBytes::breakable(Vec::new()).0)
+}
+
+fn start_with(pages: usize, gated: bool, bytes: PdfBytes) -> Setup {
     let log = Arc::new(Mutex::new(vec![]));
     let (gate_tx, gate_rx) = mpsc::channel();
     let engine = LogEngine {
@@ -79,7 +88,7 @@ fn start(pages: usize, gated: bool) -> Setup {
     };
     let thumbnailer = Thumbnailer::start(
         Arc::new(engine),
-        PdfBytes::default(),
+        bytes,
         noido_render::Transforms::default(),
         Box::new(|| {}),
     );
@@ -333,4 +342,35 @@ fn thumbnail_refresh_renders_again_with_its_stamp() {
         stamps.len()
     );
     assert_eq!(stamps.last(), Some(&(1, Rotation::R90)));
+}
+
+#[test]
+fn only_the_pages_waited_for_until_they_are_there() {
+    let s = start_on_a_share(10, false);
+    s.thumbnailer.set_loading(vec![0, 7]);
+    s.thumbnailer.set_focus(0, Direction::Forward);
+    assert_eq!(wait_for(&s.log, 2), [0, 7]);
+    s.thumbnailer.set_loading(vec![]);
+    assert_eq!(wait_for(&s.log, 10)[..4], [0, 7, 1, 2]);
+}
+
+#[test]
+fn a_page_waited_for_meanwhile_is_next() {
+    let s = start_on_a_share(10, true);
+    s.thumbnailer.set_focus(0, Direction::Forward);
+    wait_for(&s.log, 1);
+    s.thumbnailer.set_loading(vec![8]);
+    drop(s.gate);
+    assert_eq!(wait_for(&s.log, 2), [0, 8]);
+    s.thumbnailer.set_loading(vec![]);
+    assert_eq!(wait_for(&s.log, 10)[..3], [0, 8, 1]);
+}
+
+/// There is no line to share: a page slow to draw holds up no others.
+#[test]
+fn a_file_in_memory_waits_for_no_page() {
+    let s = start(10, false);
+    s.thumbnailer.set_loading(vec![0]);
+    s.thumbnailer.set_focus(0, Direction::Forward);
+    assert_eq!(wait_for(&s.log, 10)[..3], [0, 1, 2]);
 }
