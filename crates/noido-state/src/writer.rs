@@ -12,6 +12,33 @@ use std::thread::JoinHandle;
 /// An open document: a number of its own for each time one is opened.
 pub(crate) type DocId = u64;
 
+/// Who a document's file is from.
+#[derive(Clone, Copy)]
+struct Owner {
+    document: DocId,
+    /// Of the bytes that `document` read or wrote. It owns the file only
+    /// while they are what is there: another process, a sync or an editor
+    /// may have replaced them, and says nothing of it here.
+    content: blake3::Hash,
+}
+
+impl Owner {
+    /// Whether the file, which holds `bytes`, is `document`'s own.
+    fn is(&self, document: DocId, bytes: &[u8]) -> bool {
+        self.document == document && self.content == blake3::hash(bytes)
+    }
+}
+
+/// What a job that didn't fail has done.
+enum Done {
+    /// The file written holds bytes with this hash; `None` for a file that
+    /// is no document's.
+    Written(Option<blake3::Hash>),
+    Moved,
+    /// There was no file of the document's own to move.
+    NotMoved,
+}
+
 /// One piece of work for the writer.
 #[derive(Clone)]
 pub(crate) enum Job {
@@ -24,10 +51,10 @@ pub(crate) enum Job {
         document: Option<DocId>,
     },
     /// Moves the file of `document`; best effort. A missing one is not
-    /// moved, nor one that another document put there since: that stays for
-    /// the other to find. A file at `to` is kept first if need be; the one
-    /// moved loses nothing, and needs no copy until it is replaced in its
-    /// turn.
+    /// moved, nor one that another document, or another process, put there
+    /// since: that stays for the other to find. A file at `to` is kept first
+    /// if need be; the one moved loses nothing, and needs no copy until it
+    /// is replaced in its turn.
     Rename {
         from: PathBuf,
         to: PathBuf,
@@ -48,9 +75,8 @@ impl Job {
         }
     }
 
-    /// Does the job; `owner` gives [`Queue::owners`]. Whether there was
-    /// anything to do: not for a move without a file of the document's own.
-    fn run(&self, owner: impl Fn(&Path) -> Option<DocId>) -> io::Result<bool> {
+    /// Does the job; `owner` gives [`Queue::owners`].
+    fn run(&self, owner: impl Fn(&Path) -> Option<Owner>) -> io::Result<Done> {
         match self {
             Job::Write {
                 target,
@@ -62,23 +88,28 @@ impl Job {
                     fs::create_dir_all(dir)?;
                 }
                 write_atomically(target, temp, text, || {
-                    if document.is_some() {
-                        keep_at_risk(target, owner(target) == *document, text.as_bytes())?;
-                    }
-                    Ok(())
+                    document.map_or(Ok(()), |document| {
+                        keep_at_risk(target, owner(target), document, text.as_bytes())
+                    })
                 })?;
-                Ok(true)
+                Ok(Done::Written(
+                    document.map(|_| blake3::hash(text.as_bytes())),
+                ))
             }
             Job::Rename { from, to, document } => {
-                if owner(from).is_some_and(|owner| owner != *document) || !from.exists() {
-                    return Ok(false);
+                if !from.exists() {
+                    return Ok(Done::NotMoved);
+                }
+                // One that can't be read now isn't known to be the owner's.
+                let moving_in = fs::read(from).unwrap_or_default();
+                if owner(from).is_some_and(|owner| !owner.is(*document, &moving_in)) {
+                    return Ok(Done::NotMoved);
                 }
                 // Without its copy a file stays where it is: the next save
                 // under the new name goes by the same rule.
-                let moving_in = fs::read(from).unwrap_or_default();
-                keep_at_risk(to, owner(to) == Some(*document), &moving_in)?;
+                keep_at_risk(to, owner(to), *document, &moving_in)?;
                 fs::rename(from, to)?;
-                Ok(true)
+                Ok(Done::Moved)
             }
             #[cfg(test)]
             Job::Panic => panic!("a job that goes wrong"),
@@ -98,8 +129,9 @@ struct Queue {
     warned: HashSet<PathBuf>,
     /// The open document that each document's file is from: the last that
     /// read it in full or wrote it. Only that one was made with all of the
-    /// annotations in it. The owner goes along when the file is moved.
-    owners: HashMap<PathBuf, DocId>,
+    /// annotations in it, and only in the bytes it read or wrote. The owner
+    /// goes along when the file is moved.
+    owners: HashMap<PathBuf, Owner>,
     /// The writer is being dropped: finish the queue, then stop.
     closing: bool,
     #[cfg(test)]
@@ -119,7 +151,7 @@ impl Shared {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn owner(&self, file: &Path) -> Option<DocId> {
+    fn owner(&self, file: &Path) -> Option<Owner> {
         self.lock().owners.get(file).copied()
     }
 
@@ -202,12 +234,11 @@ impl Writer {
             .any(|job| job.touches(path))
     }
 
-    /// Makes `document`, which was given all of `file`, its owner.
-    pub(crate) fn own(&self, file: &Path, document: DocId) {
-        self.shared
-            .lock()
-            .owners
-            .insert(file.to_path_buf(), document);
+    /// Makes `document` the owner of `file`, for as long as that holds what
+    /// the document was given all of: bytes with the hash `content`.
+    pub(crate) fn own(&self, file: &Path, document: DocId, content: blake3::Hash) {
+        let owner = Owner { document, content };
+        self.shared.lock().owners.insert(file.to_path_buf(), owner);
     }
 
     /// Leaves `file` without an owner: it wasn't given in full to the
@@ -307,7 +338,7 @@ fn work(shared: &Shared) {
 /// both along, so a failed write of a file that was then moved is told,
 /// and saved again, under its new name. A move that doesn't happen is told
 /// too: the document may have nothing new to save, and no file there.
-fn finish(queue: &mut Queue, job: &Job, result: io::Result<bool>) {
+fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>) {
     #[cfg(test)]
     {
         queue.finished += 1;
@@ -326,7 +357,7 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<bool>) {
             if let Err(e) = &result {
                 eprintln!("noido: not moving {}: {e}", from.display());
             }
-            if result.unwrap_or(false) {
+            if matches!(result, Ok(Done::Moved)) {
                 match queue.owners.remove(from) {
                     Some(owner) => queue.owners.insert(to.clone(), owner),
                     None => queue.owners.remove(to),
@@ -340,11 +371,12 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<bool>) {
         Job::Panic => return,
     };
     match result {
-        Ok(_) => {
+        Ok(done) => {
             queue.failed.remove(target);
             queue.warned.remove(target);
-            if let Some(document) = document {
-                queue.owners.insert(target.clone(), *document);
+            if let (Some(document), Done::Written(Some(content))) = (*document, done) {
+                let owner = Owner { document, content };
+                queue.owners.insert(target.clone(), owner);
             }
         }
         Err(e) => {
@@ -356,14 +388,16 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<bool>) {
     }
 }
 
-/// Copies `file`, a document's entry, if replacing it with `new` may lose
-/// annotations in it: see [`crate::at_risk`]. `own` says that `new` is by
-/// the file's owner. The copy is `<file>.damaged`, or `<file>.damaged.2`
-/// and on where other copies have the names. An earlier copy with the same
-/// annotations will do; none is ever replaced. A file that can't be read
-/// can't be judged or copied: it is itself moved to such a name. An error
-/// means that neither could be done, and the file must be left alone.
-fn keep_at_risk(file: &Path, own: bool, new: &[u8]) -> io::Result<()> {
+/// Copies `file`, a document's entry, if replacing it with `new`, which is
+/// by `document`, may lose annotations in it: see [`crate::at_risk`].
+/// `owner` is the last one recorded for the file, if any; it counts only
+/// while the file holds the very bytes that owner read or wrote. The copy
+/// is `<file>.damaged`, or `<file>.damaged.2` and on where other copies
+/// have the names. An earlier copy with the same annotations will do; none
+/// is ever replaced. A file that can't be read can't be judged or copied:
+/// it is itself moved to such a name. An error means that neither could be
+/// done, and the file must be left alone.
+fn keep_at_risk(file: &Path, owner: Option<Owner>, document: DocId, new: &[u8]) -> io::Result<()> {
     let bytes = match fs::read(file) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -377,6 +411,7 @@ fn keep_at_risk(file: &Path, own: bool, new: &[u8]) -> io::Result<()> {
             return Ok(());
         }
     };
+    let own = owner.is_some_and(|owner| owner.is(document, &bytes));
     let Some(why) = crate::at_risk(&bytes, own, new) else {
         return Ok(());
     };
@@ -559,7 +594,7 @@ mod tests {
             fs::write(&target, text).unwrap();
             let writer = Writer::default();
             if own {
-                writer.own(&target, DOCUMENT);
+                writer.own(&target, DOCUMENT, blake3::hash(text.as_bytes()));
             }
             for _ in 0..2 {
                 assert!(write_fails(&writer, &target, "new"), "{text}");
@@ -570,7 +605,7 @@ mod tests {
         }
         // The healthy one is replaced by the document that read it.
         let writer = Writer::default();
-        writer.own(&target, DOCUMENT);
+        writer.own(&target, DOCUMENT, blake3::hash(HEALTHY.as_bytes()));
         assert!(!write_fails(&writer, &target, "new"));
     }
 

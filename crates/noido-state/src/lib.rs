@@ -287,9 +287,11 @@ impl Store {
         static OPENED: AtomicU64 = AtomicU64::new(0);
         let id = OPENED.fetch_add(1, Ordering::Relaxed);
         let file = self.state_file(&key);
-        let by_hash = self.read_for_document(&file).map(|entry| (file, entry));
+        let by_hash = self
+            .read_for_document(&file)
+            .map(|(entry, content)| (file, entry, content));
         let edited = by_hash.is_none();
-        let Some((from, entry)) = by_hash.or_else(|| self.find_by_path(&key.path)) else {
+        let Some((from, entry, content)) = by_hash.or_else(|| self.find_by_path(&key.path)) else {
             let slot = Slot {
                 key,
                 edited: false,
@@ -298,8 +300,11 @@ impl Store {
             };
             return (slot, None);
         };
+        #[cfg(test)]
+        writer_tests::after_read();
         if !entry.loses_annotations() {
-            self.writer.own(&from, id);
+            // By what was read: another document's save may have landed since.
+            self.writer.own(&from, id, content);
         }
         if edited {
             // Best effort: the state is returned even if re-filing fails.
@@ -347,7 +352,7 @@ impl Store {
     pub fn frame_for(&self, path: &Path) -> Option<Frame> {
         self.flush();
         self.find_by_path(path)
-            .and_then(|(_, entry)| entry.state().frame)
+            .and_then(|(_, entry, _)| entry.state().frame)
             .or_else(|| self.last_frame())
     }
 
@@ -554,39 +559,46 @@ impl Store {
         self.docs.join(format!("{}{STATE_SUFFIX}", key.hex()))
     }
 
-    /// The entry in `file`, read to open a document. One that is there and
-    /// isn't given in full, whether damaged or out of reach just now, has no
-    /// owner from then on: the document is saved without those annotations,
-    /// so the writer keeps the file before it is replaced, however well it
-    /// reads by then.
-    fn read_for_document(&self, file: &Path) -> Option<Entry> {
+    /// The entry in `file`, read to open a document, and the hash of the
+    /// text it was read from. One that is there and isn't given in full,
+    /// whether damaged or out of reach just now, has no owner from then on:
+    /// the document is saved without those annotations, so the writer keeps
+    /// the file before it is replaced, however well it reads by then.
+    fn read_for_document(&self, file: &Path) -> Option<(Entry, blake3::Hash)> {
         let entry = match fs::read_to_string(file) {
-            Ok(text) => read_text(&text),
+            Ok(text) => read_text(&text).map(|entry| (entry, blake3::hash(text.as_bytes()))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
             Err(_) => None,
         };
-        if entry.as_ref().is_none_or(Entry::loses_annotations) {
+        if entry
+            .as_ref()
+            .is_none_or(|(entry, _)| entry.loses_annotations())
+        {
             self.writer.disown(file);
         }
         entry
     }
 
-    /// The newest readable entry for `path`, with its file. Entries saved
-    /// within the same second go by the file's finer modification time,
-    /// then by the greater hash, so the directory's order never decides.
-    fn find_by_path(&self, path: &Path) -> Option<(PathBuf, Entry)> {
+    /// The newest readable entry for `path`, with its file and the hash of
+    /// its text. Entries saved within the same second go by the file's
+    /// finer modification time, then by the greater hash, so the
+    /// directory's order never decides.
+    fn find_by_path(&self, path: &Path) -> Option<(PathBuf, Entry, blake3::Hash)> {
         let path = path.to_string_lossy();
         self.files_with(STATE_SUFFIX)
             .into_iter()
             .filter_map(|(hex, modified)| {
                 let file = self.docs.join(format!("{hex}{STATE_SUFFIX}"));
-                let entry = self.read_for_document(&file)?;
-                (entry.path == path).then_some((hex, modified, entry))
+                let (entry, content) = self.read_for_document(&file)?;
+                (entry.path == path).then_some((hex, modified, entry, content))
             })
-            .max_by(|(a_hex, a_modified, a), (b_hex, b_modified, b)| {
+            .max_by(|(a_hex, a_modified, a, _), (b_hex, b_modified, b, _)| {
                 (a.saved, a_modified, a_hex).cmp(&(b.saved, b_modified, b_hex))
             })
-            .map(|(hex, _, entry)| (self.docs.join(format!("{hex}{STATE_SUFFIX}")), entry))
+            .map(|(hex, _, entry, content)| {
+                let file = self.docs.join(format!("{hex}{STATE_SUFFIX}"));
+                (file, entry, content)
+            })
     }
 
     /// Hashes and modification times of the files in `docs/` ending in `suffix`.
@@ -1426,6 +1438,7 @@ impl StoredColour {
 
 #[cfg(test)]
 mod writer_tests {
+    use std::cell::RefCell;
     use std::fs;
     use std::path::Path;
 
@@ -1433,6 +1446,18 @@ mod writer_tests {
     use tempfile::TempDir;
 
     use super::{DocKey, DocState, Store};
+
+    thread_local! {
+        /// What the next load on this thread is to do between reading its
+        /// entry and owning the file: what another thread may do then.
+        static AFTER_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn after_read() {
+        if let Some(run) = AFTER_READ.take() {
+            run();
+        }
+    }
 
     fn state(page: usize) -> DocState {
         DocState {
@@ -1517,6 +1542,41 @@ mod writer_tests {
         let copy = format!("{}.damaged", store.state_path(&slots[0]).display());
         let kept = fs::read_to_string(copy).unwrap();
         assert!(kept.contains("pins = [4]"), "{kept}");
+    }
+
+    /// Another document's save lands as this one opens, by hash or by path
+    /// after an edit: the entry it was given is no longer the one there.
+    #[test]
+    fn a_save_that_lands_while_a_document_is_read_is_not_lost() {
+        let pinned = |pins: &[usize], page| DocState {
+            pins: Pins::from_sorted(pins.iter().copied()),
+            ..state(page)
+        };
+        for opened in ["a", "b"] {
+            let dir = TempDir::new().unwrap();
+            let store = Store::at(dir.path());
+            let (first, _) = store.load(key("a"));
+            store.save(&first, &pinned(&[4], 1)).unwrap();
+            store.flush();
+            let (other, file) = (store.clone(), store.state_path(&first));
+            AFTER_READ.set(Some(Box::new(move || {
+                other.save(&first, &pinned(&[4, 6], 1)).unwrap();
+                other.flush();
+            })));
+            let (second, given) = store.load(key(opened));
+            assert_eq!(given, Some(pinned(&[4], 1)), "{opened}");
+            store.save(&second, &pinned(&[4], 2)).unwrap();
+            store.flush();
+            // Kept in a copy, or where the first document finds it.
+            let kept = if opened == "a" {
+                file.with_extension("toml.damaged")
+            } else {
+                file
+            };
+            let kept = fs::read_to_string(kept).unwrap_or_default();
+            assert!(kept.contains("pins = [4, 6]"), "{opened}: {kept}");
+            assert_eq!(store.load(key(opened)).1, Some(pinned(&[4], 2)));
+        }
     }
 
     #[test]
