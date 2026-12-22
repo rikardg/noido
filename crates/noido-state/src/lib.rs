@@ -327,12 +327,12 @@ impl Store {
         })
     }
 
-    /// The frame a document at `path` opens with, before its content is
-    /// known: the one saved for the path, else the last window's size.
+    /// The frame a document at `path`, its canonical path, opens with
+    /// before its content is known: the one saved for the path, else the
+    /// last window's size.
     pub fn frame_for(&self, path: &Path) -> Option<Frame> {
         self.flush();
-        let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        self.find_by_path(&path)
+        self.find_by_path(path)
             .and_then(|(_, entry)| entry.state().frame)
             .or_else(|| self.last_frame())
     }
@@ -383,28 +383,30 @@ impl Store {
 
     /// Puts `path` at the front of the recently opened files, out of
     /// wherever it was, and drops the oldest beyond [`RECENT_LIMIT`]; the
-    /// file is replaced atomically, once the new copy is on disk. It is
-    /// remembered by its canonical path, so a document reached two ways is
-    /// one entry.
+    /// file is replaced atomically, once the new copy is on disk. Give the
+    /// canonical path, so that a document reached two ways is one entry.
     pub fn note_recent(&self, path: &Path) -> io::Result<()> {
-        let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let mut paths = self.read_list(RECENT_FILE);
-        paths.retain(|known| known != &path);
-        paths.insert(0, path);
+        paths.retain(|known| known != path);
+        paths.insert(0, path.to_path_buf());
         paths.truncate(RECENT_LIMIT);
         self.save_list(RECENT_FILE, &paths)
     }
 
-    /// The recently opened files, newest first, without the ones that have
-    /// gone from disk; at most [`RECENT_LIMIT`], whatever the file says.
-    /// The file itself catches up at the next write.
-    pub fn load_recent(&self) -> Vec<PathBuf> {
-        let mut recent: Vec<PathBuf> = self
-            .read_list(RECENT_FILE)
-            .into_iter()
-            .filter(|path| path.exists())
-            .collect();
+    /// The recently opened files, newest first, also the ones that have
+    /// gone from disk since; at most [`RECENT_LIMIT`], whatever the file
+    /// says.
+    pub fn recent(&self) -> Vec<PathBuf> {
+        let mut recent = self.read_list(RECENT_FILE);
         recent.truncate(RECENT_LIMIT);
+        recent
+    }
+
+    /// [`recent`](Self::recent) without the files that have gone. It looks
+    /// for each, which can take seconds on a share: not for a UI thread.
+    pub fn load_recent(&self) -> Vec<PathBuf> {
+        let mut recent = self.recent();
+        recent.retain(|path| path.exists());
         recent
     }
 
@@ -1395,10 +1397,7 @@ mod writer_tests {
         assert_eq!(store.finished(), 0);
         let recent = store.load_recent();
         store.release();
-        assert_eq!(
-            recent,
-            vec![fs::canonicalize(&b).unwrap(), fs::canonicalize(&a).unwrap()]
-        );
+        assert_eq!(recent, vec![b, a]);
     }
 
     #[test]

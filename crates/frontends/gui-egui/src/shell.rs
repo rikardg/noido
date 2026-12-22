@@ -36,14 +36,17 @@ pub enum Request {
     Closed(ViewportId),
     /// The menu's "Clear recent" was chosen.
     ClearRecent,
+    /// The document of the load `load` turned out to be the file `real`,
+    /// not the one its window was opened under.
+    Resolved { load: u64, real: PathBuf },
     /// A document's load, done on a worker, has finished.
     Loaded(Box<Loaded>),
+    /// The recent files that the look `look` found gone from disk.
+    RecentGone { look: u64, gone: Vec<PathBuf> },
 }
 
 /// A finished load: the document's app, or why it couldn't be built.
 pub struct Loaded {
-    /// The file, as the shell keys its windows.
-    canonical: PathBuf,
     /// Which [`Loading`] it finishes: one given up may still end, after the
     /// file was opened again.
     id: u64,
@@ -53,7 +56,7 @@ pub struct Loaded {
 impl std::fmt::Debug for Loaded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Loaded")
-            .field("canonical", &self.canonical)
+            .field("id", &self.id)
             .field("app", &self.app.as_ref().map(|_| "NoidoApp"))
             .finish()
     }
@@ -136,9 +139,27 @@ pub fn on_a_thread() -> Spawn {
 /// or the app quits.
 pub type Answerer = Box<dyn FnMut(Answer)>;
 
+/// Finds a file's real path; tests: one that takes its time.
+type LookUp = Arc<dyn Fn(&Path) -> PathBuf + Send + Sync>;
+
+/// How long an open waits for the file's real path before its window comes
+/// up without it. A share that is busy or asleep takes seconds to answer.
+const LOOK_UP_WAIT: Duration = Duration::from_millis(if cfg!(test) { 30_000 } else { 100 });
+
+/// Where a file is, as far as is known when its window comes up.
+struct Found {
+    /// Its real path, or the one it was asked for by.
+    path: PathBuf,
+    /// Where its real path will come in, if it isn't known yet.
+    later: Option<mpsc::Receiver<PathBuf>>,
+}
+
 /// A document being loaded, and who asked for it.
 struct Loading {
     id: u64,
+    /// Its window, or the one it will get.
+    window: ViewportId,
+    target: Option<Target>,
     /// Where to answer every open asked while it loads, the one that
     /// started it first.
     waiting: Vec<Option<Answerer>>,
@@ -165,24 +186,6 @@ fn recent_entries(paths: &[PathBuf]) -> Vec<(String, PathBuf)> {
         .into_iter()
         .map(|entry| (entry.label, entry.path))
         .collect()
-}
-
-/// The documents to open at the start: the ones left open at the last
-/// quit when the system keeps windows (`keeps`), then the one the launch
-/// `named`, unless it is among them already.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn to_open(restored: Vec<PathBuf>, keeps: bool, named: Option<&Path>) -> Vec<PathBuf> {
-    let mut paths = if keeps { restored } else { Vec::new() };
-    if let Some(named) = named {
-        let canonical = Windows::<Window>::canonical(named);
-        if !paths
-            .iter()
-            .any(|p| Windows::<Window>::canonical(p) == canonical)
-        {
-            paths.push(named.to_path_buf());
-        }
-    }
-    paths
 }
 
 /// How long after launching the shell still waits for documents before
@@ -299,7 +302,9 @@ impl Window {
 pub struct Shell {
     open_doc: OpenDoc,
     spawn: Spawn,
-    /// Documents loading on workers, by canonical path, oldest first.
+    look_up: LookUp,
+    look_up_wait: Duration,
+    /// Documents loading on workers, by real path as far as it is known.
     loading: Vec<(PathBuf, Loading)>,
     /// Loads started so far, to tell them apart.
     loads: u64,
@@ -318,11 +323,15 @@ pub struct Shell {
     /// Where the open documents are kept, to reopen at the next start,
     /// and the recently opened ones.
     open_list: Option<noido_state::Store>,
-    /// The recently opened files, newest first.
+    /// The recently opened files, newest first, without the `gone` ones.
     recent: Vec<PathBuf>,
+    /// The recent files that weren't there when last looked for.
+    gone: Vec<PathBuf>,
+    /// How often they were looked for.
+    looks: u64,
     /// Whether to show the Open panel once launching has settled.
     start_panel: StartPanel,
-    /// The document asked for last (not restored), by canonical path:
+    /// The document asked for last (not restored), by path:
     /// restored windows stay behind it.
     requested: Option<PathBuf>,
 }
@@ -340,6 +349,8 @@ impl Shell {
         Shell {
             open_doc,
             spawn: on_a_thread(),
+            look_up: Arc::new(Windows::<Window>::canonical),
+            look_up_wait: LOOK_UP_WAIT,
             loading: Vec::new(),
             loads: 0,
             requests: Requests::new(tx, root_waker(ctx)),
@@ -352,6 +363,8 @@ impl Shell {
             open_at_quit: None,
             open_list: None,
             recent: Vec::new(),
+            gone: Vec::new(),
+            looks: 0,
             start_panel: StartPanel::default(),
             requested: None,
         }
@@ -386,8 +399,8 @@ impl Shell {
     /// Keeps the open documents in `store` at every quit, and the
     /// recently opened ones as they open.
     pub fn with_open_list(mut self, store: noido_state::Store) -> Self {
-        self.recent = store.load_recent();
         self.open_list = Some(store);
+        self.load_recent();
         #[cfg(target_os = "macos")]
         noido_macos::set_recent(&recent_entries(&self.recent));
         self
@@ -434,7 +447,16 @@ impl Shell {
                     reply.map(|mut reply| -> Answerer { Box::new(move |a| reply.send(a)) });
                 self.open(ctx, &path, target, answer);
             }
+            Request::Resolved { load, real } => self.resolved(ctx, load, real),
             Request::Loaded(loaded) => self.loaded(ctx, loaded),
+            // An earlier look may end after a later one.
+            Request::RecentGone { look, gone } => {
+                if look == self.looks {
+                    self.gone = gone;
+                    self.offer_recent();
+                    self.show_recent(ctx);
+                }
+            }
             Request::OpenPanel => {
                 let requests = self.requests.clone();
                 crate::open::pick_document(
@@ -492,7 +514,7 @@ impl Shell {
     /// was open, and says so to who waits for it. The read itself runs on;
     /// what comes of it is dropped.
     fn give_up(&mut self, id: ViewportId) {
-        let given_up = |(path, _): &(PathBuf, Loading)| Windows::<Window>::id_for(path) == id;
+        let given_up = |(_, loading): &(PathBuf, Loading)| loading.window == id;
         let Some(at) = self.loading.iter().position(given_up) else {
             return;
         };
@@ -543,15 +565,48 @@ impl Shell {
         ctx: &egui::Context,
         path: &Path,
         target: Option<Target>,
+        answer: Option<Answerer>,
+    ) {
+        let found = self.find_file(path);
+        self.open_found(ctx, path, found, target, answer);
+    }
+
+    /// Asks for the real path of `path`, off the main thread.
+    fn ask_real(&self, path: &Path) -> mpsc::Receiver<PathBuf> {
+        let (tx, real) = mpsc::channel();
+        let (look_up, path) = (self.look_up.clone(), path.to_path_buf());
+        std::thread::spawn(move || tx.send(look_up(&path)));
+        real
+    }
+
+    /// Where `path` is, waiting a moment for its real path.
+    fn find_file(&self, path: &Path) -> Found {
+        let real = self.ask_real(path);
+        match real.recv_timeout(self.look_up_wait) {
+            Ok(path) => Found { path, later: None },
+            Err(_) => Found {
+                path: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
+                later: Some(real),
+            },
+        }
+    }
+
+    /// [`Shell::open`] for a `path` already looked up.
+    fn open_found(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        found: Found,
+        target: Option<Target>,
         mut answer: Option<Answerer>,
     ) {
         // Counts from when the load starts: a big file doesn't let the
         // Open panel come up while it loads.
         self.start_panel.opened();
-        let canonical = Windows::<Window>::canonical(path);
-        self.requested = Some(canonical.clone());
-        let window = self.windows.find(&canonical);
-        if let Some((_, loading)) = self.loading.iter_mut().find(|(p, _)| *p == canonical) {
+        self.requested = Some(found.path.clone());
+        let window = self.windows.find(&found.path);
+        if let Some(at) = self.loading_at(&found.path) {
+            let loading = &mut self.loading[at].1;
             if let Some(answer) = &mut answer {
                 answer(Answer::Opening { pid: None });
             }
@@ -562,14 +617,19 @@ impl Shell {
             match window {
                 Some(id) => self.forward(ctx, id, target),
                 None => {
-                    let id = self.insert_opening(ctx, path, canonical);
+                    let (known, loading) = &self.loading[at];
+                    let (id, known) = (loading.window, known.clone());
+                    self.insert_opening(ctx, path, id, known);
                     self.request(id, target);
                 }
             }
             return;
         }
-        match window {
-            Some(id) if self.reopen(id) => self.forward(ctx, id, None),
+        let id = match window {
+            Some(id) if self.reopen(id) => {
+                self.forward(ctx, id, None);
+                id
+            }
             Some(id) => {
                 self.forward(ctx, id, target);
                 if let Some(mut answer) = answer {
@@ -578,13 +638,24 @@ impl Shell {
                 return;
             }
             None => {
-                self.insert_opening(ctx, path, canonical.clone());
+                let id = Windows::<Window>::id_for(&found.path);
+                self.insert_opening(ctx, path, id, found.path.clone());
+                id
             }
-        }
+        };
         if let Some(answer) = &mut answer {
             answer(Answer::Opening { pid: None });
         }
-        self.start_load(path, canonical, target, answer, None);
+        self.start_load(path, found, id, target, answer, None);
+    }
+
+    /// Which load is for the file at `path`.
+    fn loading_at(&self, path: &Path) -> Option<usize> {
+        let window = self.windows.find(path);
+        let window = window.unwrap_or_else(|| Windows::<Window>::id_for(path));
+        self.loading
+            .iter()
+            .position(|(p, loading)| p == path || loading.window == window)
     }
 
     /// Has the window `id` wait for its document again, if that couldn't
@@ -601,12 +672,13 @@ impl Shell {
         failed
     }
 
-    /// Starts loading `path` on a worker. `panel_before` is for a document
-    /// restored at the start.
+    /// Starts loading `path` on a worker, for the window `window`.
+    /// `panel_before` is for a document restored at the start.
     fn start_load(
         &mut self,
         path: &Path,
-        canonical: PathBuf,
+        found: Found,
+        window: ViewportId,
         target: Option<Target>,
         answer: Option<Answerer>,
         panel_before: Option<bool>,
@@ -614,9 +686,11 @@ impl Shell {
         self.loads += 1;
         let id = self.loads;
         self.loading.push((
-            canonical.clone(),
+            found.path.clone(),
             Loading {
                 id,
+                window,
+                target: target.clone(),
                 waiting: vec![answer],
                 panel_before,
             },
@@ -625,10 +699,64 @@ impl Shell {
         let requests = self.requests.clone();
         let path = path.to_path_buf();
         (self.spawn)(Box::new(move || {
-            let viewport = Windows::<Window>::id_for(&canonical);
-            let app = load_guarded(&open_doc, &path, target, viewport);
-            requests.send(Request::Loaded(Box::new(Loaded { canonical, id, app })));
+            // Before the read, which takes longer.
+            if let Some(Ok(real)) = found.later.map(|later| later.recv())
+                && real != found.path
+            {
+                requests.send(Request::Resolved { load: id, real });
+            }
+            let app = load_guarded(&open_doc, &path, target, window);
+            requests.send(Request::Loaded(Box::new(Loaded { id, app })));
         }));
+    }
+
+    /// The file of the load `load` turned out to be `real`. One that has a
+    /// window already, or is loading for one, comes forward there, and this
+    /// load is dropped; a window that couldn't open it gives way to this
+    /// one, and so does a restored document still without a window.
+    fn resolved(&mut self, ctx: &egui::Context, load: u64, real: PathBuf) {
+        let Some(at) = self.loading.iter().position(|(_, l)| l.id == load) else {
+            return;
+        };
+        let (_, mut ours) = self.loading.remove(at);
+        let shown = self.windows.iter().any(|(id, _)| id == ours.window);
+        let theirs = self.windows.find(&real).filter(|id| *id != ours.window);
+        let failed = theirs.filter(|id| {
+            let mut windows = self.windows.iter();
+            windows.any(|(i, w)| i == *id && lock(&w.pane).is_failed())
+        });
+        let loading = self.loading_at(&real);
+        if let Some(theirs) = theirs.filter(|_| failed.is_none()) {
+            if !shown {
+                return;
+            }
+            let window = self.windows.remove(ours.window);
+            paint_root(ctx);
+            let asked = window.and_then(|window| lock(&window.pane).wanted());
+            self.requested = Some(real);
+            self.forward(ctx, theirs, asked.or(ours.target));
+            match loading {
+                Some(at) => self.loading[at].1.waiting.append(&mut ours.waiting),
+                None => {
+                    for mut answer in ours.waiting.into_iter().flatten() {
+                        answer(Answer::Forward { pid: None });
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(failed) = failed {
+            self.windows.remove(failed);
+            paint_root(ctx);
+        }
+        if let Some(theirs) = loading {
+            if !shown {
+                return;
+            }
+            self.loading.remove(theirs);
+        }
+        self.windows.settle(ours.window, &real);
+        self.loading.push((real, ours));
     }
 
     /// Puts a finished load in its window, the document or why it can't be
@@ -638,18 +766,18 @@ impl Shell {
         let Some(at) = self.loading.iter().position(|(_, l)| l.id == loaded.id) else {
             return;
         };
-        let (canonical, loading) = self.loading.remove(at);
-        let window = self.windows.find(&canonical);
+        let (path, loading) = self.loading.remove(at);
+        let window = self.windows.find(&path);
         match loaded.app {
             Ok(app) => {
                 match window {
                     Some(id) => self.show_in(ctx, id, |pane, shell| pane.fill(shell.dressed(app))),
-                    None => self.insert_restored(ctx, canonical.clone(), app),
+                    None => self.insert_restored(ctx, loading.window, path.clone(), app),
                 }
                 // A document the reader opened, not one restored at the
                 // start: those were opened before.
                 if loading.panel_before.is_none() {
-                    self.note_recent(ctx, &canonical);
+                    self.note_recent(ctx, &path);
                 }
                 for (n, answer) in loading.waiting.into_iter().enumerate() {
                     if let Some(mut answer) = answer {
@@ -719,19 +847,14 @@ impl Shell {
             .map_or(Opens::InFront, Opens::Behind)
     }
 
-    /// Puts up the window of `path`, whose document is still to load, at
-    /// the place it had when the document was last open.
-    fn insert_opening(
-        &mut self,
-        ctx: &egui::Context,
-        path: &Path,
-        canonical: PathBuf,
-    ) -> ViewportId {
+    /// Puts up the window `id` of `path`, `found` there, whose document is
+    /// still to load, at the place it had when the document was last open.
+    fn insert_opening(&mut self, ctx: &egui::Context, path: &Path, id: ViewportId, found: PathBuf) {
         let name = name_of(path);
         let frame = self
             .open_list
             .as_ref()
-            .and_then(|store| store.frame_for(&canonical));
+            .and_then(|store| store.frame_for(&found));
         let activation = Activation::default();
         let pane = Pane::opening(
             name.clone(),
@@ -739,26 +862,26 @@ impl Shell {
             Some(self.requests.clone()),
             frame,
         );
-        self.insert(
-            ctx,
-            canonical,
-            Window::new(&name, pane, activation, frame, Opens::InFront),
-        )
+        let window = Window::new(&name, pane, activation, frame, Opens::InFront);
+        self.insert(ctx, id, found, window);
     }
 
     /// Puts `app`, a document restored at the start, in a new window.
-    fn insert_restored(&mut self, ctx: &egui::Context, canonical: PathBuf, app: NoidoApp) {
+    fn insert_restored(
+        &mut self,
+        ctx: &egui::Context,
+        id: ViewportId,
+        path: PathBuf,
+        app: NoidoApp,
+    ) {
         let opens = self.restored_opens();
         let frame = app.window_frame();
         let activation = Activation::default();
         let name = app.name().to_owned();
         let app = self.dressed(app).with_activation(activation.clone());
         let pane = Pane::document(app);
-        self.insert(
-            ctx,
-            canonical,
-            Window::new(&name, pane, activation, frame, opens),
-        );
+        let window = Window::new(&name, pane, activation, frame, opens);
+        self.insert(ctx, id, path, window);
     }
 
     /// `app` with what every document's window gets from the shell.
@@ -769,10 +892,9 @@ impl Shell {
     }
 
     /// Adds `window`, and has the root show it.
-    fn insert(&mut self, ctx: &egui::Context, canonical: PathBuf, window: Window) -> ViewportId {
-        let id = self.windows.insert(canonical, window);
+    fn insert(&mut self, ctx: &egui::Context, id: ViewportId, path: PathBuf, window: Window) {
+        self.windows.insert(id, path, window);
         paint_root(ctx);
-        id
     }
 
     /// Tells the launches waiting for an answer that the app is quitting,
@@ -820,10 +942,39 @@ impl Shell {
         if let Err(e) = store.note_recent(path) {
             eprintln!("noido: cannot save the recent files: {e}");
         }
-        self.recent = store.load_recent();
+        self.gone.retain(|gone| gone != path);
+        self.load_recent();
         self.show_recent(ctx);
         #[cfg(target_os = "macos")]
         noido_macos::note_recent(path);
+    }
+
+    /// Reads the recent files, and has a worker look for them: on a share
+    /// that takes a while.
+    fn load_recent(&mut self) {
+        self.offer_recent();
+        let Some(store) = &self.open_list else {
+            return;
+        };
+        let mut recent = store.recent();
+        if recent.is_empty() {
+            return;
+        }
+        self.looks += 1;
+        let look = self.looks;
+        let requests = self.requests.clone();
+        (self.spawn)(Box::new(move || {
+            recent.retain(|path| !path.exists());
+            requests.send(Request::RecentGone { look, gone: recent });
+        }));
+    }
+
+    /// Takes the recent files as last saved, without the ones gone.
+    fn offer_recent(&mut self) {
+        if let Some(store) = &self.open_list {
+            self.recent = store.recent();
+            self.recent.retain(|path| !self.gone.contains(path));
+        }
     }
 
     /// Hands the recent files to every window, and to the system on
@@ -849,20 +1000,46 @@ impl Shell {
         self.open_at_quit = Some(paths);
     }
 
+    /// Opens the documents left open at the last quit, `restored`, in the
+    /// order they were in, and the one the launch `named`: that one has its
+    /// window at once, and says there if it can't be opened.
+    pub fn open_at_start(
+        &mut self,
+        ctx: &egui::Context,
+        restored: Vec<PathBuf>,
+        named: Option<(PathBuf, Option<Target>, Answerer)>,
+    ) {
+        let mut named = named.map(|named| (self.find_file(&named.0), named));
+        for path in restored {
+            match named.take_if(|(found, _)| found.path == path) {
+                Some((found, (path, target, answer))) => {
+                    self.open_found(ctx, &path, found, target, Some(answer));
+                }
+                None => self.open_all_quietly(&[path]),
+            }
+        }
+        if let Some((found, (path, target, answer))) = named {
+            self.open_found(ctx, &path, found, target, Some(answer));
+        }
+    }
+
     /// Starts loading `paths`, as documents restored at the start; their
     /// windows come in the order they finish, behind a document asked
     /// for meanwhile (the one a launch names, Finder's). One that fails to open is
     /// reported and skipped. They count as opened for the Open panel
     /// while they load, and after only if one did open.
-    pub fn open_all_quietly(&mut self, paths: &[PathBuf]) {
+    fn open_all_quietly(&mut self, paths: &[PathBuf]) {
         let before = self.start_panel.wanted;
         for path in paths {
             self.start_panel.opened();
-            let canonical = Windows::<Window>::canonical(path);
-            if self.windows.find(&canonical).is_none()
-                && !self.loading.iter().any(|(p, _)| *p == canonical)
-            {
-                self.start_load(path, canonical, None, None, Some(before));
+            if self.windows.find(path).is_none() && self.loading_at(path).is_none() {
+                // Saved by its real path, which it most likely still has.
+                let found = Found {
+                    path: path.clone(),
+                    later: Some(self.ask_real(path)),
+                };
+                let window = Windows::<Window>::id_for(path);
+                self.start_load(path, found, window, None, None, Some(before));
             }
         }
     }
@@ -1052,9 +1229,8 @@ mod tests {
     use crate::app::tests::{blank_app, settings_of};
 
     fn fixture(name: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../fixtures")
-            .join(name)
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures");
+        std::fs::canonicalize(fixtures).unwrap().join(name)
     }
 
     /// Documents that are blank apps, each saving its state in `store` if
@@ -2253,26 +2429,323 @@ mod tests {
     }
 
     #[test]
-    fn restore_follows_the_setting() {
+    fn the_named_file_is_opened_once_in_its_restored_place() {
+        let ctx = egui::Context::default();
         let (a, b) = (fixture("text.pdf"), fixture("two-pages.pdf"));
+        // The same file by another spelling counts as the same.
+        let again = fixture("../fixtures/text.pdf");
+        for (restored, named, opened) in [
+            (vec![&a, &b], None, vec![&a, &b]),
+            (vec![], Some(&a), vec![&a]),
+            (vec![&a, &b], Some(&again), vec![&a, &b]),
+            (vec![&a], Some(&b), vec![&a, &b]),
+        ] {
+            let (mut shell, jobs, _) = held_shell(&ctx);
+            let named = named.map(|path| (path.clone(), None, recorder().0));
+            shell.open_at_start(&ctx, restored.into_iter().cloned().collect(), named);
+            assert_eq!(
+                shell.loading.iter().map(|(p, _)| p).collect::<Vec<_>>(),
+                opened
+            );
+            assert_eq!(jobs.lock().unwrap().len(), opened.len());
+        }
+    }
+
+    /// A shell whose loads wait for the test, and whose files' real paths
+    /// come late: not while the gate is locked. Lock it over the open, or
+    /// the path may be there at once.
+    fn shell_on_a_busy_share(ctx: &egui::Context) -> (Shell, Jobs, Arc<Mutex<()>>) {
+        let (mut shell, jobs, _) = held_shell(ctx);
+        let gate: Arc<Mutex<()>> = Arc::default();
+        let closed = gate.clone();
+        shell.look_up = Arc::new(move |path| {
+            drop(lock(&closed));
+            Windows::<Window>::canonical(path)
+        });
+        shell.look_up_wait = Duration::ZERO;
+        (shell, jobs, gate)
+    }
+
+    /// A file and a link to it, both by their whole paths.
+    #[cfg(unix)]
+    fn linked() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (dir, real) = absent("real.pdf");
+        std::fs::write(&real, b"x").unwrap();
+        let link = real.with_file_name("link.pdf");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        (dir, real, link)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_window_does_not_wait_for_its_files_real_path() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (shell, jobs, gate) = shell_on_a_busy_share(&ctx);
+        let mut shell = shell.with_open_list(store.clone());
+        let (_dir, real, link) = linked();
+        let busy = gate.lock().unwrap();
+        shell.open(&ctx, &link, None, None);
+        let (id, window) = shell.windows.iter().next().expect("no window");
+        assert_eq!(window.title, "link.pdf — noido");
+        assert!(lock(&window.pane).is_opening());
+        drop(busy);
+        finish(&jobs, 0);
+        shell.receive(&ctx);
+        // The same window from there on, for the real file.
+        assert_eq!(shell.open_paths(), vec![real.clone()]);
+        assert_eq!(store.recent(), vec![real.clone()]);
+        assert_eq!(shell.windows.find(&real), Some(id));
+        assert_eq!(shell.windows.find(&link), Some(id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_found_to_be_open_already_comes_forward_instead() {
+        let ctx = egui::Context::default();
+        let (mut shell, jobs, gate) = shell_on_a_busy_share(&ctx);
+        let (_dir, real, link) = linked();
+        shell.open(&ctx, &real, None, None);
+        finish(&jobs, 0);
+        shell.receive(&ctx);
+        let busy = gate.lock().unwrap();
+        let (answer, answers) = full_recorder();
+        shell.open(&ctx, &link, Some(Target::Page(1)), Some(answer));
+        assert_eq!(shell.windows.iter().count(), 2);
+        drop(busy);
+        finish(&jobs, 0);
+        shell.receive(&ctx);
+        assert_eq!(shell.windows.iter().count(), 1);
+        assert!(document(&shell, &real));
+        assert!(shell.loading.is_empty());
+        assert!(brought_forward(&shell, &ctx, &real));
         assert_eq!(
-            to_open(vec![a.clone(), b.clone()], true, None),
-            vec![a.clone(), b]
+            window_of(&shell, &real)
+                .unwrap()
+                .activation
+                .take()
+                .unwrap()
+                .target,
+            Some(Target::Page(1))
         );
-        assert_eq!(to_open(vec![a.clone()], false, None), Vec::<PathBuf>::new());
-        assert_eq!(to_open(vec![a.clone()], false, Some(&a)), vec![a]);
+        assert_eq!(
+            *answers.lock().unwrap(),
+            [Answer::Opening { pid: None }, Answer::Forward { pid: None }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_found_to_be_opening_already_waits_for_that_load() {
+        let ctx = egui::Context::default();
+        let (mut shell, jobs, gate) = shell_on_a_busy_share(&ctx);
+        let (_dir, real, link) = linked();
+        let (first, told_first) = recorder();
+        let (second, told_second) = recorder();
+        let busy = gate.lock().unwrap();
+        shell.open(&ctx, &real, None, Some(first));
+        shell.open(&ctx, &link, None, Some(second));
+        drop(busy);
+        // The second worker is the first to get anywhere.
+        finish(&jobs, 1);
+        shell.receive(&ctx);
+        assert_eq!(shell.windows.iter().count(), 1);
+        assert!(opening(&shell, &real));
+        assert!(told_second.lock().unwrap().is_empty());
+        finish(&jobs, 0);
+        shell.receive(&ctx);
+        assert!(document(&shell, &real));
+        assert_eq!(*told_first.lock().unwrap(), [Answer::Opened { pid: None }]);
+        assert_eq!(
+            *told_second.lock().unwrap(),
+            [Answer::Forward { pid: None }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_found_to_have_failed_before_replaces_that_window() {
+        let ctx = egui::Context::default();
+        let (mut shell, jobs, gate) = shell_on_a_busy_share(&ctx);
+        let (_dir, real, link) = linked();
+        std::fs::remove_file(&real).unwrap();
+        shell.open(&ctx, &real, None, None);
+        finish(&jobs, 0);
+        shell.receive(&ctx);
+        assert!(failed(&shell, &real));
+        std::fs::write(&real, b"back").unwrap();
+        let busy = gate.lock().unwrap();
+        shell.open(&ctx, &link, None, None);
+        drop(busy);
+        finish(&jobs, 0);
+        shell.receive(&ctx);
+        assert_eq!(shell.windows.iter().count(), 1);
+        assert_eq!(shell.open_paths(), vec![real]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_window_opened_by_a_link_loads_again_as_itself() {
+        let ctx = egui::Context::default();
+        let (mut shell, jobs, gate) = shell_on_a_busy_share(&ctx);
+        let (_dir, real, link) = linked();
+        shell.open_doc = Arc::new(|_, _, _| Err("not now".to_owned()));
+        let busy = gate.lock().unwrap();
+        shell.open(&ctx, &link, None, None);
+        drop(busy);
+        finish(&jobs, 0);
+        shell.receive(&ctx);
+        let (id, _) = shell.windows.iter().next().unwrap();
+        let (answer, answers) = recorder();
+        shell.open(&ctx, &real, None, Some(answer));
+        // Closed before it is open, it is given up.
+        shell.handle(&ctx, Request::Closed(id));
+        assert!(shell.loading.is_empty());
+        assert!(matches!(
+            &answers.lock().unwrap()[..],
+            [Answer::Failed(e)] if e.contains(GIVEN_UP)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_failed_opens_in_its_window_the_second_time() {
+        let ctx = egui::Context::default();
+        let (mut shell, jobs, gate) = shell_on_a_busy_share(&ctx);
+        let (_dir, real, link) = linked();
+        std::fs::remove_file(&real).unwrap();
+        // Known by its real path once tried, though it isn't there.
+        let known = real.clone();
+        let closed = gate.clone();
+        shell.look_up = Arc::new(move |_| {
+            drop(lock(&closed));
+            known.clone()
+        });
+        let busy = gate.lock().unwrap();
+        shell.open(&ctx, &link, None, None);
+        drop(busy);
+        finish(&jobs, 0);
+        shell.receive(&ctx);
+        assert!(lock(&shell.windows.iter().next().unwrap().1.pane).is_failed());
+        std::fs::write(&real, b"back").unwrap();
+        let (first, told_first) = recorder();
+        let (second, told_second) = recorder();
+        let busy = gate.lock().unwrap();
+        shell.open(&ctx, &link, None, Some(first));
+        drop(busy);
+        // Asked for by its real path meanwhile, it waits for the same load.
+        shell.look_up_wait = Duration::from_secs(30);
+        shell.open(&ctx, &real, None, Some(second));
+        assert!(told_second.lock().unwrap().is_empty());
+        finish(&jobs, 0);
+        shell.receive(&ctx);
+        assert_eq!(shell.windows.iter().count(), 1);
+        let (_, window) = shell.windows.iter().next().unwrap();
+        assert!(lock(&window.pane).app().is_some());
+        assert_eq!(*told_first.lock().unwrap(), [Answer::Opened { pid: None }]);
+        assert_eq!(
+            *told_second.lock().unwrap(),
+            [Answer::Forward { pid: None }]
+        );
+    }
+
+    /// The saved list can hold a link: noido quit before it knew better.
+    #[cfg(unix)]
+    #[test]
+    fn a_restored_link_asked_for_while_it_loads_has_one_window() {
+        let ctx = egui::Context::default();
+        let (mut shell, jobs, _) = held_shell(&ctx);
+        let (_dir, real, link) = linked();
+        // The worker's own word on the path is given by hand, before the open.
+        shell.look_up = Arc::new(Path::to_path_buf);
+        shell.open_all_quietly(std::slice::from_ref(&link));
+        let load = shell.loading[0].1.id;
+        shell.handle(
+            &ctx,
+            Request::Resolved {
+                load,
+                real: real.clone(),
+            },
+        );
+        shell.open(&ctx, &link, None, None);
+        finish(&jobs, 0);
+        shell.receive(&ctx);
+        assert_eq!(shell.windows.iter().count(), 1);
+        assert_eq!(shell.open_paths(), vec![real]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restored_file_found_to_be_the_named_one_is_opened_once() {
+        let ctx = egui::Context::default();
+        for named_first in [true, false] {
+            let (mut shell, jobs, gate) = shell_on_a_busy_share(&ctx);
+            let (_dir, real, link) = linked();
+            let (answer, answers) = recorder();
+            let busy = gate.lock().unwrap();
+            shell.open_at_start(&ctx, vec![real.clone()], Some((link, None, answer)));
+            drop(busy);
+            finish(&jobs, usize::from(named_first));
+            shell.receive(&ctx);
+            finish(&jobs, 0);
+            shell.receive(&ctx);
+            assert_eq!(shell.windows.iter().count(), 1, "{named_first}");
+            assert_eq!(shell.open_paths(), vec![real]);
+            assert_eq!(answers.lock().unwrap().len(), 1);
+        }
     }
 
     #[test]
-    fn the_named_file_is_added_once() {
-        let (a, b) = (fixture("text.pdf"), fixture("two-pages.pdf"));
-        // The same file by another spelling counts as the same.
-        let again = a.parent().unwrap().join("../fixtures").join("text.pdf");
-        assert_eq!(
-            to_open(vec![a.clone()], true, Some(&again)),
-            vec![a.clone()]
-        );
-        assert_eq!(to_open(vec![a.clone()], true, Some(&b)), vec![a, b]);
+    fn the_recent_files_are_offered_before_they_are_looked_for() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (_dir, gone) = absent("gone.pdf");
+        let there = fixture("text.pdf");
+        store.note_recent(&gone).unwrap();
+        store.note_recent(&there).unwrap();
+        let ctx = egui::Context::default();
+        let (shell, jobs, _) = held_shell(&ctx);
+        let mut shell = shell.with_open_list(store);
+        assert_eq!(shell.recent, vec![there.clone(), gone.clone()]);
+        assert_eq!(jobs.lock().unwrap().len(), 1, "looked for on the spot");
+        finish(&jobs, 0);
+        shell.receive(&ctx);
+        assert_eq!(shell.recent, vec![there.clone()]);
+        // Back again, and found at the next look, after an open.
+        std::fs::write(&gone, b"x").unwrap();
+        shell.open(&ctx, &there, None, None);
+        finish(&jobs, 0);
+        shell.receive(&ctx);
+        assert_eq!(shell.recent, vec![there.clone()], "not before it is found");
+        finish(&jobs, 0);
+        shell.receive(&ctx);
+        assert_eq!(shell.recent, vec![there, gone]);
+    }
+
+    #[test]
+    fn a_file_just_opened_is_offered_whatever_an_earlier_look_found() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (_dir, path) = absent("back.pdf");
+        store.note_recent(&path).unwrap();
+        let ctx = egui::Context::default();
+        let (shell, jobs, _) = held_shell(&ctx);
+        // Its share isn't mounted; the first look has yet to say so.
+        let mut shell = shell.with_open_list(store);
+        let slow = jobs.lock().unwrap().remove(0);
+        shell.handle(&ctx, Request::ClearRecent);
+        shell.gone = vec![path.clone()];
+        std::fs::write(&path, b"x").unwrap();
+        shell.open(&ctx, &path, None, None);
+        finish(&jobs, 0);
+        shell.receive(&ctx);
+        assert_eq!(shell.recent, vec![path.clone()], "still taken for gone");
+        // The first look, only now done, found it missing.
+        std::fs::remove_file(&path).unwrap();
+        slow();
+        shell.receive(&ctx);
+        assert_eq!(shell.recent, vec![path], "an old look counted");
     }
 
     #[test]

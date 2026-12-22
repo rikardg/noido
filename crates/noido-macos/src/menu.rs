@@ -361,6 +361,13 @@ thread_local! {
     static RECENT: RefCell<Option<RecentMenu>> = const { RefCell::new(None) };
 }
 
+/// The URL of the document at `path`. Not left to find out whether it is a
+/// folder: that would ask the file system, which can take seconds on a
+/// share.
+fn url_of(path: &Path) -> Retained<NSURL> {
+    NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&path.to_string_lossy()), false)
+}
+
 /// Fills the File menu's Open Recent submenu with `entries`, newest
 /// first, and `Clear Menu` last; with none, the item is disabled. Main
 /// thread only; before [`install_menu`] it does nothing.
@@ -387,7 +394,7 @@ pub fn set_recent(entries: &[(String, PathBuf)]) {
                     Some(sel!(noidoOpenRecent:)),
                     &NSString::from_str(""),
                 );
-                let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+                let url = url_of(path);
                 item.setRepresentedObject(Some(&url));
                 item.setTarget(Some(&menu.target));
                 item
@@ -423,7 +430,7 @@ pub fn note_recent(path: &Path) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    let url = url_of(path);
     NSDocumentController::sharedDocumentController(mtm).noteNewRecentDocumentURL(&url);
 }
 

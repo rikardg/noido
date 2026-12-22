@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::ViewportId;
 
-/// Open windows keyed by canonical path.
+/// Open windows, each known by the path it was opened under and by the
+/// file's real one.
 pub struct Windows<W> {
-    entries: Vec<(PathBuf, W)>,
+    entries: Vec<(ViewportId, PathBuf, W)>,
 }
 
 impl<W> Windows<W> {
@@ -16,44 +17,48 @@ impl<W> Windows<W> {
         }
     }
 
-    pub fn id_for(canonical: &Path) -> ViewportId {
-        ViewportId::from_hash_of(canonical)
+    /// The window opened under `path`, whatever its real path.
+    pub fn id_for(path: &Path) -> ViewportId {
+        ViewportId::from_hash_of(path)
     }
 
-    pub fn find(&self, canonical: &Path) -> Option<ViewportId> {
+    pub fn find(&self, path: &Path) -> Option<ViewportId> {
         self.entries
             .iter()
-            .any(|(p, _)| p == canonical)
-            .then(|| Self::id_for(canonical))
+            .find(|(id, real, _)| real == path || *id == Self::id_for(path))
+            .map(|(id, ..)| *id)
     }
 
-    pub fn insert(&mut self, canonical: PathBuf, window: W) -> ViewportId {
-        let id = Self::id_for(&canonical);
-        self.entries.push((canonical, window));
-        id
+    pub fn insert(&mut self, id: ViewportId, path: PathBuf, window: W) {
+        self.entries.push((id, path, window));
+    }
+
+    /// The file in the window `id` turned out to be `real`.
+    pub fn settle(&mut self, id: ViewportId, real: &Path) {
+        if let Some((_, path, _)) = self.entries.iter_mut().find(|(i, ..)| *i == id) {
+            *path = real.to_path_buf();
+        }
     }
 
     pub fn remove(&mut self, id: ViewportId) -> Option<W> {
-        let at = self
-            .entries
-            .iter()
-            .position(|(p, _)| Self::id_for(p) == id)?;
-        Some(self.entries.remove(at).1)
+        let at = self.entries.iter().position(|(i, ..)| *i == id)?;
+        Some(self.entries.remove(at).2)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (ViewportId, &W)> {
-        self.entries.iter().map(|(p, w)| (Self::id_for(p), w))
+        self.entries.iter().map(|(id, _, w)| (*id, w))
     }
 
     pub fn paths(&self) -> Vec<PathBuf> {
-        self.entries.iter().map(|(p, _)| p.clone()).collect()
+        self.entries.iter().map(|(_, p, _)| p.clone()).collect()
     }
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// The path as the list keys it: symlinks resolved, else made absolute.
+    /// The real path: symlinks resolved, else made absolute. It asks the file
+    /// system, which can take seconds on a share.
     pub fn canonical(path: &Path) -> PathBuf {
         std::fs::canonicalize(path)
             .or_else(|_| std::path::absolute(path))
@@ -69,10 +74,16 @@ mod tests {
         PathBuf::from(s)
     }
 
+    fn add(windows: &mut Windows<i32>, path: PathBuf, window: i32) -> ViewportId {
+        let id = Windows::<i32>::id_for(&path);
+        windows.insert(id, path, window);
+        id
+    }
+
     #[test]
     fn insert_then_find() {
         let mut w = Windows::new();
-        let id = w.insert(p("/a.pdf"), 1);
+        let id = add(&mut w, p("/a.pdf"), 1);
         assert_eq!(w.find(&p("/a.pdf")), Some(id));
         assert_eq!(id, Windows::<i32>::id_for(&p("/a.pdf")));
         assert!(!w.is_empty());
@@ -81,8 +92,8 @@ mod tests {
     #[test]
     fn a_second_path_is_another_window() {
         let mut w = Windows::new();
-        let a = w.insert(p("/a.pdf"), 1);
-        let b = w.insert(p("/b.pdf"), 2);
+        let a = add(&mut w, p("/a.pdf"), 1);
+        let b = add(&mut w, p("/b.pdf"), 2);
         assert_ne!(a, b);
         assert_eq!(w.find(&p("/b.pdf")), Some(b));
         assert_eq!(w.iter().count(), 2);
@@ -91,7 +102,7 @@ mod tests {
     #[test]
     fn remove_forgets_the_path() {
         let mut w = Windows::new();
-        let a = w.insert(p("/a.pdf"), 1);
+        let a = add(&mut w, p("/a.pdf"), 1);
         assert_eq!(w.remove(a), Some(1));
         assert_eq!(w.find(&p("/a.pdf")), None);
         assert!(w.is_empty());
@@ -99,11 +110,22 @@ mod tests {
     }
 
     #[test]
+    fn a_settled_window_is_found_by_both_paths() {
+        let mut w = Windows::new();
+        let id = add(&mut w, p("/link.pdf"), 1);
+        w.settle(id, &p("/a.pdf"));
+        assert_eq!(w.find(&p("/a.pdf")), Some(id));
+        assert_eq!(w.find(&p("/link.pdf")), Some(id));
+        assert_eq!(w.paths(), vec![p("/a.pdf")]);
+        assert_eq!(w.remove(id), Some(1));
+    }
+
+    #[test]
     fn paths_keep_the_open_order() {
         let mut w = Windows::new();
-        w.insert(p("/b.pdf"), 1);
-        w.insert(p("/a.pdf"), 2);
-        w.insert(p("/c.pdf"), 3);
+        add(&mut w, p("/b.pdf"), 1);
+        add(&mut w, p("/a.pdf"), 2);
+        add(&mut w, p("/c.pdf"), 3);
         assert_eq!(w.paths(), vec![p("/b.pdf"), p("/a.pdf"), p("/c.pdf")]);
         let a = Windows::<i32>::id_for(&p("/a.pdf"));
         w.remove(a);
@@ -120,7 +142,7 @@ mod tests {
         std::os::unix::fs::symlink(&file, &link).unwrap();
 
         let mut w = Windows::new();
-        let id = w.insert(Windows::<i32>::canonical(&file), 1);
+        let id = add(&mut w, Windows::<i32>::canonical(&file), 1);
         assert_eq!(w.find(&Windows::<i32>::canonical(&link)), Some(id));
 
         // A relative path to the same file.
