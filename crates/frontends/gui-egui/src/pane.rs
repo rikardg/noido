@@ -72,20 +72,49 @@ impl Pane {
         }
     }
 
+    /// A window that comes up with its document open.
+    pub fn document(app: NoidoApp) -> Pane {
+        Pane {
+            name: app.name().to_owned(),
+            activation: Activation::default(),
+            requests: None,
+            stage: Stage::Document(Box::new(app)),
+        }
+    }
+
     /// Hands the window to the document: the reader has the window as they
     /// want it, so it neither moves nor comes forward.
     pub fn fill(&mut self, mut app: NoidoApp) {
-        let target = match &mut self.stage {
-            Stage::Opening { target, .. } => target.take(),
-            Stage::Document(_) | Stage::Failed(_) => None,
-        };
-        app.take_over(target);
+        if let Stage::Opening {
+            maximize, target, ..
+        } = &mut self.stage
+        {
+            app.take_over(target.take(), *maximize);
+        }
+        let app = app.with_activation(self.activation.clone());
         self.stage = Stage::Document(Box::new(app));
     }
 
     /// Says why the document can't be opened.
     pub fn fail(&mut self, message: String) {
         self.stage = Stage::Failed(message);
+    }
+
+    /// The document is to be opened once more, in the same window.
+    pub fn reopen(&mut self) {
+        // Asked before it failed: that open is over.
+        self.activation.take();
+        self.stage = Stage::opening(false);
+    }
+
+    /// Whether the document is still to come.
+    pub fn is_opening(&self) -> bool {
+        matches!(self.stage, Stage::Opening { .. })
+    }
+
+    /// Whether the document couldn't be opened.
+    pub fn is_failed(&self) -> bool {
+        matches!(self.stage, Stage::Failed(_))
     }
 
     /// The document, once it is open.
@@ -481,6 +510,50 @@ mod tests {
             )
         };
         assert!(!screen.commands.iter().any(moved), "{:?}", screen.commands);
+    }
+
+    #[test]
+    fn a_target_asked_for_before_a_failure_is_not_kept() {
+        let mut screen = Screen::new();
+        screen.at(0.0);
+        screen.activation.request(Some(Target::Page(5)));
+        // It fails before the window has had a pass to see that.
+        screen.pane.fail("/books/x.pdf: no such file".to_owned());
+        screen.pane.reopen();
+        screen.at(0.1);
+        screen
+            .pane
+            .fill(blank_app().opening_at(Some(Target::Page(2))));
+        assert_eq!(
+            arrival_of(screen.pane.app().unwrap()),
+            Some(&Target::Page(2))
+        );
+    }
+
+    /// A local file's document is there before the window's first frame.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_document_there_before_the_first_frame_is_still_maximized() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = noido_state::Store::at(dir.path());
+        let frame = Frame {
+            maximized: true,
+            ..Frame::sized(700.0, 800.0)
+        };
+        let saved = noido_state::DocState {
+            frame: Some(frame),
+            ..crate::app::tests::remembered(0)
+        };
+        let key = noido_state::DocKey::new(b"x", std::path::Path::new("/x.pdf"));
+        let slot = store.load(key).0;
+        let mut screen = Screen::with(None, Some(frame));
+        screen
+            .pane
+            .fill(blank_app().with_persistence(store, slot, Some(saved)));
+        screen.at(0.0);
+        assert!(screen.sent(ViewportCommand::Maximized(true)));
+        let app = screen.pane.app().unwrap();
+        assert!(app.window_frame().unwrap().maximized);
     }
 
     /// Where the maximized state is reported live: not on macOS.

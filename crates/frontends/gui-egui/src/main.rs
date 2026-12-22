@@ -428,7 +428,7 @@ fn run_app(
     request: Option<instance::OpenRequest>,
     open_panel: bool,
 ) -> Result<(), String> {
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, OnceLock};
 
     use winit::platform::macos::EventLoopBuilderExtMacOS;
 
@@ -455,10 +455,7 @@ fn run_app(
     };
     noido_macos::install_open_urls(wake.clone());
     noido_macos::install_menu(wake);
-    // Why the shell could not start: eframe keeps its own error.
-    let failed: Arc<Mutex<Option<String>>> = Arc::default();
-    let creator_failed = failed.clone();
-    let create = move |ctx: &egui::Context| -> Result<shell::Shell, String> {
+    let create = move |ctx: &egui::Context| -> shell::Shell {
         let _ = woken.set(ctx.clone());
         let shared = Arc::new(document::Shared::load());
         let open_list = shared.store.clone();
@@ -505,39 +502,28 @@ fn run_app(
         if let Some(store) = open_list {
             shell = shell.with_open_list(store);
         }
-        // The file the launch named must open, or the launch fails; the
+        // In the order they were left open in. The file the launch named has
+        // its window at once, and says there if it can't be opened; the
         // restored ones that can't are skipped.
         let mut request = request;
         for path in to_open {
             let canonical = windows::Windows::<()>::canonical(&path);
             match request.take_if(|r| windows::Windows::<()>::canonical(&r.path) == canonical) {
-                Some(r) => {
-                    shell.open_now(ctx, &r.path, r.target)?;
-                }
-                None => shell.open_all_quietly(ctx, &[path]),
+                Some(r) => shell.open(ctx, &r.path, r.target, None),
+                None => shell.open_all_quietly(&[path]),
             }
         }
-        Ok(shell)
+        shell
     };
     let mut app = eframe::create_native(
         "noido",
         native_options(),
-        Box::new(move |cc| match create(&cc.egui_ctx) {
-            Ok(shell) => Ok(Box::new(shell)),
-            Err(message) => {
-                *creator_failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(message.clone());
-                Err(message.into())
-            }
-        }),
+        Box::new(move |cc| Ok(Box::new(create(&cc.egui_ctx)))),
         &event_loop,
     );
     event_loop
         .run_app(&mut app)
-        .map_err(|e| format!("cannot open window: {e}"))?;
-    match failed.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        Some(message) => Err(message),
-        None => Ok(()),
-    }
+        .map_err(|e| format!("cannot open window: {e}"))
 }
 
 /// What a launch that handed `request` to the running app says, from its

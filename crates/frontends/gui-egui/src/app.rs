@@ -1093,10 +1093,11 @@ impl NoidoApp {
     }
 
     /// Takes over a window that is up already, at the size and place the
-    /// reader has given it: it isn't maximized again. Goes to `target`, if
-    /// the document was asked for again while it opened.
-    pub(crate) fn take_over(&mut self, target: Option<Target>) {
-        self.maximized_pending = false;
+    /// reader has given it: it is maximized only if it is `unsettled`, not
+    /// having had a frame to do so in. Goes to `target`, if the document
+    /// was asked for again while it opened.
+    pub(crate) fn take_over(&mut self, target: Option<Target>, unsettled: bool) {
+        self.maximized_pending &= unsettled;
         if target.is_some() {
             self.arrive_at(target);
         }
