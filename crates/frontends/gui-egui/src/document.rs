@@ -32,8 +32,21 @@ pub(crate) struct AnyEngine {
 }
 
 impl AnyEngine {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// The engine for the document whose real path is `real`, its new
+    /// versions included: markdown finds its images from there. The path
+    /// is taken as given, as for the watcher: a symbolic link is where it
+    /// points.
+    pub(crate) fn for_document(real: &Path) -> Self {
+        Self {
+            typeset: real.parent().map_or_else(TypesetEngine::default, |dir| {
+                TypesetEngine::in_folder(dir.to_owned())
+            }),
+        }
     }
 }
 
@@ -146,7 +159,7 @@ pub fn open(
     );
 
     // One engine for every thread: a text file is laid out once.
-    let engine = Arc::new(AnyEngine::new());
+    let engine = Arc::new(AnyEngine::for_document(real));
     // Shares the document bytes with the renderer; opens it in the background.
     let thumbnailer = Thumbnailer::start(
         engine.clone(),
@@ -402,6 +415,39 @@ mod tests {
             "{}",
             Arc::strong_count(&engine)
         );
+    }
+
+    /// Whether the document at `path`, opened in a window, draws the image
+    /// whose alt text is "A plate": one glyph stands for it then.
+    fn draws_the_plate(path: &Path) -> bool {
+        let ctx = egui::Context::default();
+        let shared = Shared {
+            settings_file: None,
+            settings: Settings::default(),
+            store: None,
+        };
+        let real = std::fs::canonicalize(path).unwrap();
+        let opened = open(path, &real, None, &ctx, ViewportId::ROOT, &shared).unwrap();
+        let bytes = PdfBytes::from(std::fs::read(path).unwrap());
+        let document = opened.source_engine().unwrap().open(bytes).unwrap();
+        (0..document.page_count())
+            .flat_map(|page| document.text(page).unwrap())
+            .any(|glyph| glyph.text == "A plate")
+    }
+
+    #[test]
+    fn a_markdown_file_draws_the_images_beside_it() {
+        assert!(draws_the_plate(&fixture("images.md")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn images_are_found_beside_the_file_a_link_points_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link.md");
+        let file = std::fs::canonicalize(fixture("images.md")).unwrap();
+        std::os::unix::fs::symlink(file, &link).unwrap();
+        assert!(draws_the_plate(&link));
     }
 
     #[test]
