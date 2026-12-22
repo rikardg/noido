@@ -6,6 +6,10 @@ use std::io::{Cursor, Read};
 
 use image::ImageDecoder;
 
+mod files;
+
+pub use files::{file_data, file_size};
+
 // libjpeg-turbo reports a refused JPEG by unwinding; under abort, every
 // broken comic page would end the process.
 #[cfg(panic = "abort")]

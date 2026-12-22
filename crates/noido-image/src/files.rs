@@ -1,0 +1,186 @@
+//! Image files named by a document: any path at all, so only a regular
+//! file is opened, and none is read past its limit.
+
+use std::fs::{File, Metadata};
+use std::io::Read;
+use std::path::Path;
+
+use crate::{MAX_ENTRY_BYTES, MAX_PIXELS, read_header};
+
+/// The size as shown of the image file at `path`, read from its header
+/// alone. `None` when it is no regular file, is empty or over
+/// [`MAX_ENTRY_BYTES`], or when its header can't be read, or gives a side
+/// of 0 or more than [`MAX_PIXELS`] pixels.
+pub fn file_size(path: &Path) -> Option<(u32, u32)> {
+    let (_, size) = read_header(&mut open(path)?);
+    let (w, h) = size?;
+    (w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_PIXELS).then_some((w, h))
+}
+
+/// The whole of the image file at `path`, under the same limits, whatever
+/// is in it.
+pub fn file_data(path: &Path) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    // A file that grows while it is read is read no further.
+    open(path)?
+        .take(MAX_ENTRY_BYTES)
+        .read_to_end(&mut data)
+        .ok()?;
+    Some(data)
+}
+
+/// The file at `path`, if it may be read. Looked at before it is opened,
+/// since opening a device can do something, and after: it may be another
+/// file by then.
+fn open(path: &Path) -> Option<File> {
+    if !readable(&std::fs::metadata(path).ok()?) {
+        return None;
+    }
+    let file = open_at_once(path).ok()?;
+    readable(&file.metadata().ok()?).then_some(file)
+}
+
+/// A regular file with something in it, but not too much. One that says it
+/// is empty may be a kernel's, whose read waits.
+fn readable(meta: &Metadata) -> bool {
+    meta.is_file() && (1..=MAX_ENTRY_BYTES).contains(&meta.len())
+}
+
+/// Opens `path` without waiting, as for a FIFO's writer.
+fn open_at_once(path: &Path) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options.open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::{MAX_ENTRY_BYTES, MAX_PIXELS};
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Cursor::new(Vec::new());
+        image::RgbImage::new(width, height)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    }
+
+    fn file(dir: &tempfile::TempDir, name: &str, data: &[u8]) -> PathBuf {
+        let path = dir.path().join(name);
+        std::fs::write(&path, data).unwrap();
+        path
+    }
+
+    #[test]
+    fn an_image_file_gives_its_size_and_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = png(7, 5);
+        let path = file(&dir, "a.png", &data);
+        assert_eq!(file_size(&path), Some((7, 5)));
+        assert_eq!(file_data(&path), Some(data));
+    }
+
+    #[test]
+    fn a_missing_or_broken_file_has_no_size() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(file_size(&dir.path().join("no.png")), None);
+        assert_eq!(file_size(&file(&dir, "text.png", b"not a picture")), None);
+        assert_eq!(file_size(&file(&dir, "empty.png", b"")), None);
+        assert_eq!(file_data(&file(&dir, "empty2.png", b"")), None);
+    }
+
+    #[test]
+    fn an_image_of_too_many_pixels_has_no_size() {
+        // A BMP is a header and rows: a header alone gives its size.
+        let bmp = |width: i32, height: i32| {
+            let mut data = b"BM".to_vec();
+            for n in [54, 0, 54, 40, width, height, 1 | 24 << 16, 0, 0, 0, 0, 0, 0] {
+                data.extend(i32::to_le_bytes(n));
+            }
+            data
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let side = (MAX_PIXELS / 8192) as i32;
+        assert_eq!(
+            file_size(&file(&dir, "most.bmp", &bmp(8192, side))),
+            Some((8192, side as u32))
+        );
+        assert_eq!(
+            file_size(&file(&dir, "over.bmp", &bmp(8192, side + 1))),
+            None
+        );
+    }
+
+    #[test]
+    fn a_file_over_the_limit_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "big.png", &png(7, 5));
+        // Sparse: no such bytes are written.
+        let grown = File::options().write(true).open(&path).unwrap();
+        grown.set_len(MAX_ENTRY_BYTES + 1).unwrap();
+        assert_eq!(file_size(&path), None);
+        assert_eq!(file_data(&path), None);
+    }
+
+    #[test]
+    fn a_folder_is_not_an_image() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(file_size(dir.path()), None);
+        assert_eq!(file_data(dir.path()), None);
+    }
+
+    /// What `read` gives, from a thread of its own: a read that hangs fails
+    /// the test. The limit only stops a hang.
+    #[cfg(unix)]
+    fn in_time<T: Send + 'static>(read: impl FnOnce() -> T + Send + 'static) -> T {
+        let (told, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || told.send(read()));
+        answer
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the read hung")
+    }
+
+    #[cfg(unix)]
+    fn fifo(dir: &tempfile::TempDir) -> PathBuf {
+        let path = dir.path().join("fifo.png");
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_or_a_device_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fifo(&dir);
+        assert_eq!(
+            in_time(move || (file_size(&path), file_data(&path))),
+            (None, None)
+        );
+        let device = Path::new("/dev/zero");
+        assert_eq!(
+            in_time(|| (file_size(device), file_data(device))),
+            (None, None)
+        );
+    }
+
+    /// A FIFO put in a file's place after it was looked at: the open does
+    /// not wait for a writer, and what it opened is not readable.
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_fifo_does_not_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fifo(&dir);
+        let opened = in_time(move || open_at_once(&path)).unwrap();
+        assert!(!readable(&opened.metadata().unwrap()));
+    }
+}
