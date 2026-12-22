@@ -370,7 +370,7 @@ impl Search {
     /// The line above the results, for a document of `page_count` pages.
     pub fn status(&self, page_count: usize) -> String {
         status_text(
-            self.searched.as_ref().map(|_| self.pages_searched),
+            self.wanted().then_some(self.pages_searched),
             page_count,
             self.hits.len(),
             self.done,
@@ -389,6 +389,12 @@ impl Search {
 
     pub fn searched(&self) -> Option<&str> {
         self.searched.as_deref()
+    }
+
+    /// Whether there are results to show, or to come: a query was searched,
+    /// or the field has text that will be once it has rested.
+    pub fn wanted(&self) -> bool {
+        self.searched.is_some() || !self.text.trim().is_empty()
     }
 
     /// Whether the current query has been searched through.

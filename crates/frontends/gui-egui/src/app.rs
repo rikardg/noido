@@ -937,13 +937,21 @@ impl NoidoApp {
 
     /// Takes in the field's text at time `now`, as
     /// [`search::Search::edited`] does, and returns the seconds until it
-    /// is due to be searched. The first letter typed opens the sidebar;
-    /// later ones leave it be. Deciding that here, where the text is
+    /// is due to be searched. The first letter typed opens the sidebar and
+    /// shows the results list, its search still to come; later ones leave
+    /// them be. Deciding that here, where the text is
     /// taken in, keeps it right whichever comes first in a frame: a step
     /// or [`Self::update_search`].
     fn search_edited(&mut self, now: f64) -> Option<f64> {
         let was_empty = self.search_state.text().is_empty();
+        let was_wanted = self.search_state.wanted();
         let left = self.search_state.edited(&self.search, now);
+        // Text deleted before it was searched has no search to clear.
+        match (was_wanted, self.search_state.wanted()) {
+            (false, true) => self.sidebar.search_started(),
+            (true, false) => self.sidebar.search_cleared(),
+            _ => {}
+        }
         if was_empty && !self.search.is_empty() && !self.sidebar.open {
             self.sidebar.open = true;
             self.sidebar_opened_by_search = true;
@@ -4772,7 +4780,7 @@ impl NoidoApp {
                 current,
                 highlighted,
                 paper,
-                results: self.search_state.searched().map(|_| sidebar::Results {
+                results: self.search_state.wanted().then(|| sidebar::Results {
                     hits: &self.search_state.hits,
                     generation: self.search_state.generation(),
                     status: self.search_state.status(self.view.layout().page_count()),
@@ -17110,6 +17118,63 @@ pub(crate) mod tests {
         h.frames(2, vec![]);
         assert_eq!(h.app.sidebar.tab, SidebarTab::Outline);
         assert!(h.app.sidebar_view.result_rows().is_empty());
+    }
+
+    #[test]
+    fn the_first_letter_shows_the_results_list_at_once() {
+        let engine = more_cats().gated();
+        let mut h = searching(&engine);
+        h.press(egui::Key::F9, Modifiers::NONE);
+        assert!(!h.app.sidebar_view.drawn().is_empty(), "no thumbnails");
+        focus_search(&mut h);
+        h.typed("c");
+        let line = format!("Searching… page 0 of {}", h.app.view.layout().page_count());
+        let mut waited = 0;
+        // Through the typing delay and into the search, which finds
+        // nothing until the gate opens.
+        for _ in 0..30 {
+            waited += usize::from(h.app.search_state.searched().is_none());
+            assert_eq!(h.app.sidebar.tab, SidebarTab::Results);
+            assert!(h.app.sidebar_view.drawn().is_empty(), "thumbnails");
+            assert!(h.texts().contains(&line), "{:?}", h.texts());
+            h.frames(1, vec![]);
+        }
+        assert!(waited > 5, "searched at once");
+        assert_eq!(h.app.search_state.searched(), Some("c"));
+        engine.open_gate();
+        h.until(|h| !h.app.sidebar_view.result_rows().is_empty());
+    }
+
+    #[test]
+    fn a_letter_deleted_before_it_is_searched_returns_from_results() {
+        for left in ["", "  "] {
+            let mut h = searching(&more_cats());
+            h.press(egui::Key::F9, Modifiers::NONE);
+            click_tab(&mut h, SidebarTab::Outline);
+            focus_search(&mut h);
+            h.typed("c");
+            assert_eq!(h.app.sidebar.tab, SidebarTab::Results);
+            h.app.search = left.into();
+            h.frames(1, vec![]);
+            assert_eq!(h.app.search_state.searched(), None);
+            assert_eq!(h.app.sidebar.tab, SidebarTab::Outline, "{left:?}");
+            h.frames(20, vec![]);
+            assert_eq!(h.app.sidebar.tab, SidebarTab::Outline, "{left:?}");
+        }
+    }
+
+    #[test]
+    fn blank_text_never_shows_the_results_list() {
+        let mut h = searching(&more_cats());
+        h.press(egui::Key::F9, Modifiers::NONE);
+        focus_search(&mut h);
+        h.typed(" ");
+        for _ in 0..20 {
+            assert_eq!(h.app.sidebar.tab, SidebarTab::Thumbnails);
+            h.frames(1, vec![]);
+        }
+        h.typed("c");
+        assert_eq!(h.app.sidebar.tab, SidebarTab::Results);
     }
 
     #[test]
