@@ -3,8 +3,10 @@
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 use noido_engine::PdfBytes;
@@ -114,7 +116,91 @@ enum Source {
     /// In the EPUB made of these bytes, by path in the archive.
     Epub(PdfBytes),
     /// In files, by path from the markdown file's folder.
-    Folder(PathBuf),
+    Folder(Folder),
+}
+
+/// How long a window waits for image files in all, while their sizes are
+/// read: a disk that is gone or slow, or a network one that hangs, must
+/// not keep it from opening.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// Reads an image file's size.
+type ReadSize = Arc<dyn Fn(&Path) -> Option<(u32, u32)> + Send + Sync>;
+
+/// The clock.
+type Now = Box<dyn Fn() -> Instant + Send + Sync>;
+
+/// A file to read the size of, and where to tell it.
+type Question = (PathBuf, SyncSender<Option<(u32, u32)>>);
+
+/// A markdown file's folder, and how the images named there are read.
+struct Folder {
+    dir: PathBuf,
+    read_size: ReadSize,
+    now: Now,
+    /// What is left of the wait for all the files; none, and no more are
+    /// asked.
+    left: Duration,
+    /// Asks the thread that reads the sizes, from the first one on. The
+    /// thread ends when this is dropped.
+    reader: Option<Sender<Question>>,
+}
+
+impl Folder {
+    fn new(dir: PathBuf, read_size: ReadSize, now: Now) -> Self {
+        Folder {
+            dir,
+            read_size,
+            now,
+            left: PATIENCE,
+            reader: None,
+        }
+    }
+
+    fn size(&mut self, path: &str) -> Option<(u32, u32)> {
+        if self.left.is_zero() {
+            return None;
+        }
+        let reader = match self.reader.take() {
+            Some(reader) => reader,
+            None => start_reader(self.read_size.clone())?,
+        };
+        let (told, answer) = mpsc::sync_channel(1);
+        let asked = (self.now)();
+        reader.send((self.dir.join(path), told)).ok()?;
+        let answer = answer.recv_timeout(self.left);
+        let waited = (self.now)().saturating_duration_since(asked);
+        self.left = self.left.saturating_sub(waited);
+        match answer {
+            Ok(size) => {
+                self.reader = Some(reader);
+                size
+            }
+            // The reader is left behind, and ends when the disk answers.
+            Err(RecvTimeoutError::Timeout) => {
+                self.left = Duration::ZERO;
+                None
+            }
+            // The reader panicked: this image's failure alone. The next
+            // gets a new one.
+            Err(RecvTimeoutError::Disconnected) => None,
+        }
+    }
+}
+
+/// A thread that reads the sizes it is asked for, until nobody can ask.
+fn start_reader(read_size: ReadSize) -> Option<Sender<Question>> {
+    let (reader, questions) = mpsc::channel::<Question>();
+    std::thread::Builder::new()
+        .name("noido-image-size".into())
+        .spawn(move || {
+            for (path, told) in questions {
+                // Nobody waits any more for one that took too long.
+                let _ = told.send(read_size(&path));
+            }
+        })
+        .ok()?;
+    Some(reader)
 }
 
 /// The images of a book. Sizes are read while it is laid out, the first
@@ -154,7 +240,11 @@ impl Images {
 
     /// The images of a markdown file in `folder`.
     pub(crate) fn in_folder(folder: PathBuf) -> Self {
-        Self::of(Source::Folder(folder))
+        Self::of(Source::Folder(Folder::new(
+            folder,
+            Arc::new(noido_image::file_size),
+            Box::new(Instant::now),
+        )))
     }
 
     fn of(source: Source) -> Self {
@@ -187,10 +277,10 @@ impl Images {
         if let Some(known) = self.known.get(path) {
             return *known;
         }
-        let size = match &self.source {
+        let size = match &mut self.source {
             Source::None => None,
             Source::Epub(bytes) => noido_epub::image_size(bytes, path),
-            Source::Folder(folder) => noido_image::file_size(&folder.join(path)),
+            Source::Folder(folder) => folder.size(path),
         };
         let found = size.map(|size| {
             self.found.push((path.to_string(), size));
@@ -198,6 +288,13 @@ impl Images {
         });
         self.known.insert(path.to_string(), found);
         found
+    }
+
+    /// Every size has been asked for: the thread that read them ends.
+    pub(crate) fn laid_out(&mut self) {
+        if let Source::Folder(folder) = &mut self.source {
+            folder.reader = None;
+        }
     }
 
     /// A mark of the image files found and their sizes, for what is laid
@@ -282,7 +379,7 @@ impl Images {
         let data = match &self.source {
             Source::None => return None,
             Source::Epub(bytes) => noido_epub::image_data(bytes, path)?,
-            Source::Folder(folder) => noido_image::file_data(&folder.join(path))?,
+            Source::Folder(folder) => noido_image::file_data(&folder.dir.join(path))?,
         };
         let image = noido_image::decode(&data).ok()?;
         // A file may have changed since the pages were laid out: one of
@@ -387,6 +484,121 @@ mod tests {
         assert!(cache.get(key(3)).is_some());
         assert_eq!(cache.held.len(), 1);
         assert_eq!(cache.bytes, 400);
+    }
+
+    /// A folder whose files are read by `read_size`, on the real clock.
+    fn folder(read_size: impl Fn(&Path) -> Option<(u32, u32)> + Send + Sync + 'static) -> Folder {
+        Folder::new("/d".into(), Arc::new(read_size), Box::new(Instant::now))
+    }
+
+    #[test]
+    fn a_slow_disk_is_waited_for_within_one_budget() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // A clock that only reading a file moves, 5 minutes for each: so
+        // much that no wait on the real one comes near its end.
+        const EACH: u64 = 300;
+        let start = Instant::now();
+        let clock = Arc::new(AtomicU64::new(0));
+        let asked = Arc::new(AtomicU64::new(0));
+        let (reads, counted) = (clock.clone(), asked.clone());
+        let mut folder = Folder::new(
+            "/d".into(),
+            Arc::new(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                reads.fetch_add(EACH, Ordering::SeqCst);
+                Some((1, 2))
+            }),
+            Box::new(move || start + Duration::from_secs(clock.load(Ordering::SeqCst))),
+        );
+        folder.left = Duration::from_secs(10 * EACH);
+        let sizes: Vec<_> = (0..40).map(|n| folder.size(&format!("{n}.png"))).collect();
+        // Those that answered in time are drawn, the rest not asked for.
+        assert_eq!(asked.load(Ordering::SeqCst), 10);
+        assert_eq!(sizes[..10], [Some((1, 2)); 10]);
+        assert_eq!(sizes[10..], [None; 30]);
+    }
+
+    #[test]
+    fn a_file_that_does_not_answer_is_waited_for_once() {
+        use std::sync::mpsc::channel;
+        let (asked, was_asked) = channel();
+        let (_release, released) = channel::<()>();
+        let released = Mutex::new(released);
+        let mut folder = folder(move |path| {
+            let _ = asked.send(path.to_path_buf());
+            if path.ends_with("stuck.png") {
+                // Until the test ends.
+                let _ = released.lock().unwrap().recv();
+            }
+            Some((1, 2))
+        });
+        // Generous: only the stuck one takes all of it.
+        folder.left = Duration::from_secs(30);
+        assert_eq!(folder.size("a.png"), Some((1, 2)));
+        assert_eq!(was_asked.try_recv().unwrap(), Path::new("/d/a.png"));
+        folder.left = Duration::from_millis(10);
+        // In a thread of its own, so that waiting for good fails the test;
+        // the limit only stops a hang.
+        let (told, answer) = channel();
+        std::thread::spawn(move || {
+            let sizes = [folder.size("stuck.png"), folder.size("b.png")];
+            let _ = told.send(sizes);
+        });
+        let sizes = answer
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the layout waits for the file");
+        assert_eq!(sizes, [None, None]);
+        // Whether or not the first was asked before the wait ran out, the
+        // next was not.
+        assert!(was_asked.try_iter().all(|path| path.ends_with("stuck.png")));
+    }
+
+    #[test]
+    fn one_thread_reads_the_sizes_and_ends_with_the_layout() {
+        use std::cell::RefCell;
+        use std::sync::mpsc::channel;
+        /// Says when the thread it is kept in ends.
+        struct Ends(Sender<()>);
+        impl Drop for Ends {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        thread_local!(static ENDS: RefCell<Option<Ends>> = const { RefCell::new(None) });
+        let (ends, ended) = channel();
+        let (reads, reader) = channel();
+        let mut folder = folder(move |_| {
+            ENDS.with_borrow_mut(|kept| {
+                kept.get_or_insert_with(|| Ends(ends.clone()));
+            });
+            reads.send(std::thread::current().id()).unwrap();
+            Some((1, 2))
+        });
+        folder.left = Duration::from_secs(30);
+        let book = crate::book::typeset_markdown(
+            "![a](a.png)\n\n![b](b.png)\n\n![c](c.png)\n",
+            Images::of(Source::Folder(folder)),
+        );
+        let readers: Vec<_> = reader.try_iter().collect();
+        assert_eq!(readers, [readers[0]; 3]);
+        // The book lives on, the reader does not. The limit only stops a
+        // hang.
+        ended
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the reader outlives the layout");
+        drop(book);
+    }
+
+    #[test]
+    fn a_reader_that_panics_fails_one_image() {
+        let mut folder = folder(|path| {
+            assert!(!path.ends_with("bad.png"), "a panic for the test");
+            Some((1, 2))
+        });
+        folder.left = Duration::from_secs(30);
+        assert_eq!(folder.size("a.png"), Some((1, 2)));
+        assert_eq!(folder.size("bad.png"), None);
+        assert_eq!(folder.size("b.png"), Some((1, 2)));
     }
 
     fn side(n: u32) -> RgbaImage {
