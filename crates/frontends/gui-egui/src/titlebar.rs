@@ -113,18 +113,45 @@ pub fn status_text(numbers: &PageNumbers, page: usize, count: usize, scale: f32)
     format!("{position} · {} %", (scale * 100.0).round())
 }
 
-/// Draws the bar's contents into `ui`, the title bar panel. `focus` puts the
-/// cursor in the search field.
-pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> Output {
-    let mut output = Output {
-        actions: vec![],
-        step: None,
-        cancelled: false,
-        left: false,
-        focused: false,
-        recent: None,
-        rects: Rects::default(),
-    };
+/// The bar's panel along the window's top, with `contents` in it.
+pub fn panel<R>(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let frame = theme::Theme::current(ui.ctx()).frame(
+        ui.ctx().theme(),
+        theme::Surface::TitleBar,
+        ui.style(),
+    );
+    egui::Panel::top("titlebar")
+        .exact_size(TITLE_BAR_HEIGHT)
+        .frame(frame)
+        .show(ui, contents)
+        .inner
+}
+
+/// Draws the bar of a window with no document yet, or none to come: its
+/// `name`, and what moves, sizes and closes the window.
+pub fn show_plain(ui: &mut egui::Ui, name: &str) {
+    let full = ui.max_rect();
+    let (maximized, _) = background(ui);
+    let row = Rect::from_min_size(full.min, vec2(full.width(), TITLE_BAR_HEIGHT));
+    let row = egui::UiBuilder::new()
+        .max_rect(row)
+        .layout(Layout::right_to_left(Align::Center));
+    ui.scope_builder(row, |ui| {
+        if !cfg!(target_os = "macos") {
+            window_buttons(ui, maximized);
+        }
+        let mut rest = ui.available_rect_before_wrap();
+        if cfg!(target_os = "macos") {
+            rest.min.x += TRAFFIC_LIGHTS_INSET;
+        }
+        paint_title(ui, rest, full.center().x, name, "");
+    });
+}
+
+/// The bar under its controls, called before they are added: a drag moves
+/// the window, a double-click maximizes it. Whether the window is
+/// maximized, and fullscreen.
+fn background(ui: &mut egui::Ui) -> (bool, bool) {
     let full = ui.max_rect();
     let (maximized, fullscreen) = ui.input(|i| {
         let viewport = i.viewport();
@@ -161,6 +188,23 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
     if background.double_clicked() && !on_edge {
         ui.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
     }
+    (maximized, fullscreen)
+}
+
+/// Draws the bar's contents into `ui`, the title bar panel. `focus` puts the
+/// cursor in the search field.
+pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> Output {
+    let mut output = Output {
+        actions: vec![],
+        step: None,
+        cancelled: false,
+        left: false,
+        focused: false,
+        recent: None,
+        rects: Rects::default(),
+    };
+    let full = ui.max_rect();
+    let (maximized, fullscreen) = background(ui);
 
     // Centred in the whole bar, as macOS centres its window buttons: the
     // panel keeps its last point for the separator line below.
@@ -289,7 +333,7 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
                 });
 
             let rest = ui.available_rect_before_wrap();
-            paint_title(ui, rest, full.center().x, bar);
+            paint_title(ui, rest, full.center().x, bar.name, &bar.status);
         });
     });
     output
@@ -439,15 +483,15 @@ fn width_of(ui: &egui::Ui) -> impl Fn(&str) -> f32 + use<> {
 
 /// The name, elided to fit, followed by the muted page and zoom; centred on
 /// `centre` (the window's centre) where `rect` allows.
-fn paint_title(ui: &egui::Ui, rect: Rect, centre: f32, bar: &Bar) {
-    let status = WidgetText::from(RichText::new(&bar.status).weak()).into_galley(
+fn paint_title(ui: &egui::Ui, rect: Rect, centre: f32, name: &str, status: &str) {
+    let status = WidgetText::from(RichText::new(status).weak()).into_galley(
         ui,
         Some(TextWrapMode::Extend),
         f32::INFINITY,
         TextStyle::Body,
     );
     let name_width = (rect.width() - status.size().x - STATUS_GAP).max(0.0);
-    let name = WidgetText::from(bar.name).into_galley(
+    let name = WidgetText::from(name).into_galley(
         ui,
         Some(TextWrapMode::Truncate),
         name_width,

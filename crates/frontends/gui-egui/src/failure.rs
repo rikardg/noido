@@ -10,7 +10,7 @@ const WINDOW_SIZE: egui::Vec2 = egui::vec2(480.0, 200.0);
 const MARGIN: i8 = 16;
 
 /// The window's heading: what went wrong, above the document and reason.
-const HEADING: &str = "Cannot open";
+pub(crate) const HEADING: &str = "Cannot open";
 
 /// Shows `message` in a window of its own, and returns once it is closed.
 /// A window that can't be made is noted on stderr and nothing else: the
@@ -44,7 +44,7 @@ pub fn report(message: &str) {
 }
 
 /// Draws the window's contents; `true` when it is to be closed.
-fn show(ui: &mut egui::Ui, message: &str) -> bool {
+pub(crate) fn show(ui: &mut egui::Ui, message: &str) -> bool {
     let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
     // eframe clears a window in its own dark grey, which a light theme's
     // text would sit unreadable on: paint the theme's background instead.
