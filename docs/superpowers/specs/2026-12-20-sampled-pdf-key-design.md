@@ -57,6 +57,16 @@ in one read before it is hashed. 256 KiB hold about 2000 entries of a
 ZIP's central directory; in a larger archive a changed page is seen if a
 size changes. All keys of larger files change; no migration, as above.
 
+An open document no longer depends on the key to be reloaded (also
+2026-12-22). The watcher compares the file's length and modification
+time with those of the shown version, at every file event and every 3 s,
+and reloads if they differ, whatever the key says. That catches a change
+the key misses, and one made from another computer on a share, for which
+no event comes. Without an event it waits until two looks in a row agree,
+since a file still being copied can open with pages missing; a file that
+can't be read is tried again. A `touch` reloads the document too, and it keeps its
+place. The time is no part of the key: a copy would lose its state.
+
 ## Non-goals
 
 - Looking up by path before hashing, or a path index: the SQLite
