@@ -2189,6 +2189,9 @@ impl NoidoApp {
                     self.placing_from = ctx.cumulative_pass_nr();
                 }
             }
+            // Mod+I waits behind an open page, but the macOS menu's Cmd+I
+            // comes past it, repeating while held.
+            Action::ShowDocumentInfo if self.page_open() => {}
             Action::ShowDocumentInfo => {
                 if let Some(source) = &self.source {
                     // So Esc closes the page, not the search behind it.
@@ -9174,6 +9177,39 @@ pub(crate) mod tests {
         assert_eq!(h.app.keymap.key_for(Action::ShowDocumentInfo), Some(info));
         h.press(egui::Key::I, Modifiers::COMMAND);
         assert!(h.app.info_page.is_none());
+    }
+
+    #[test]
+    fn document_info_chosen_again_leaves_the_open_page_as_it_is() {
+        let mut h = with_info_source(b"Info Title");
+        show_info(&mut h);
+        // Cmd+I on macOS comes from the menu, past the open page, and a
+        // held one repeats: the page neither closes nor reads anew.
+        let ctx = h.ctx.clone();
+        h.app.apply(&ctx, None, Action::ShowDocumentInfo);
+        let page = h.app.info_page.as_ref().expect("the info page closed");
+        assert!(page.is_read(), "the info page was opened anew");
+    }
+
+    #[test]
+    fn document_info_from_the_native_menu_waits_behind_the_settings_page() {
+        let mut h = with_info_source(b"Info Title");
+        open_settings(&mut h);
+        // As Mod+I does there.
+        h.app.queue(Action::ShowDocumentInfo);
+        h.frames(2, vec![]);
+        assert!(h.app.settings_page.is_some());
+        assert!(h.app.info_page.is_none(), "shown over the settings page");
+    }
+
+    #[test]
+    fn document_info_from_the_native_menu_opens_from_the_search_field() {
+        let mut h = with_info_source(b"Info Title");
+        focus_search(&mut h);
+        h.app.queue(Action::ShowDocumentInfo);
+        h.frames(2, vec![]);
+        assert!(h.app.info_page.is_some());
+        assert!(!h.ctx.text_edit_focused(), "the field kept the keys");
     }
 
     #[test]

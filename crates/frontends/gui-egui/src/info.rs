@@ -68,6 +68,12 @@ impl Page {
         }
     }
 
+    /// Whether the properties have been read and taken in.
+    #[cfg(test)]
+    pub fn is_read(&self) -> bool {
+        self.read.is_some()
+    }
+
     fn receive(&mut self) {
         if self.read.is_some() || self.lost {
             return;

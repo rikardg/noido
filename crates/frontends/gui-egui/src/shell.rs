@@ -68,6 +68,8 @@ impl std::fmt::Debug for Loaded {
 pub enum MenuCommand {
     /// The focused window's settings.
     Settings,
+    /// The focused window's document info.
+    DocumentInfo,
     /// The Open panel.
     Open,
     /// The app was opened again with no window showing.
@@ -541,6 +543,7 @@ impl Shell {
                 return;
             }
             MenuCommand::Settings => noido_core::Action::OpenSettings,
+            MenuCommand::DocumentInfo => noido_core::Action::ShowDocumentInfo,
             MenuCommand::ClearRecent => {
                 self.handle(ctx, Request::ClearRecent);
                 return;
@@ -2386,7 +2389,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_go_to_the_focused_window() {
+    fn settings_and_document_info_go_to_the_focused_window() {
         use noido_core::Action;
         let ctx = egui::Context::default();
         let mut shell = shell_with(&ctx, None);
@@ -2395,18 +2398,24 @@ mod tests {
         handle_now(&mut shell, &ctx, open(b.clone(), None));
         focus(&ctx, Some(id_of(&b)));
         shell.menu(&ctx, MenuCommand::Settings);
-        assert_eq!(queued(&shell), vec![vec![], vec![Action::OpenSettings]]);
+        shell.menu(&ctx, MenuCommand::DocumentInfo);
+        assert_eq!(
+            queued(&shell),
+            vec![vec![], vec![Action::OpenSettings, Action::ShowDocumentInfo]]
+        );
         assert!(ctx.has_requested_repaint_for(&id_of(&b)));
     }
 
     #[test]
-    fn settings_with_no_focused_window_do_nothing() {
+    fn settings_and_document_info_with_no_focused_window_do_nothing() {
         let ctx = egui::Context::default();
         let mut shell = shell_with(&ctx, None);
         shell.menu(&ctx, MenuCommand::Settings);
+        shell.menu(&ctx, MenuCommand::DocumentInfo);
         handle_now(&mut shell, &ctx, open(fixture("text.pdf"), None));
         focus(&ctx, None);
         shell.menu(&ctx, MenuCommand::Settings);
+        shell.menu(&ctx, MenuCommand::DocumentInfo);
         assert_eq!(queued(&shell), vec![Vec::<noido_core::Action>::new()]);
         assert!(shell.received.try_recv().is_err());
     }
