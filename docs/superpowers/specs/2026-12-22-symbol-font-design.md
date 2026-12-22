@@ -72,8 +72,10 @@ layout key changes, and places are found again by their text.
 
 ## Licences
 
-`THIRD-PARTY.md`, which goes with the archives and the app bundle, gets
-Noto Emoji's copyright and the SIL OFL 1.1.
+`THIRD-PARTY.md`, which goes with the archives and the app bundle, names
+every font of noido-fonts that noido enables, with its copyright and its
+licence: the SIL OFL 1.1, and for New Computer Modern the GUST Font
+License with the LPPL 1.3c. A test goes through the enabled fonts.
 
 ## Limits
 

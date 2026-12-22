@@ -205,6 +205,7 @@ pub(crate) fn fonts() -> &'static Fonts {
 mod tests {
     use super::*;
     use parley::{FontFamily, LayoutContext, StyleProperty};
+    use skrifa::string::StringId;
 
     /// The font data of the first run of "a" shaped with `stack`.
     fn shape_a(stack: &str) -> Option<Vec<u8>> {
@@ -241,14 +242,74 @@ mod tests {
         }
     }
 
+    /// The copyright notice inside a font file.
+    fn copyright_in(face: FaceId) -> String {
+        let font = FontRef::new(fonts().data(face)).expect("a font");
+        font.localized_strings(StringId::COPYRIGHT_NOTICE)
+            .english_or_first()
+            .map(|s| s.to_string())
+            .unwrap_or_default()
+    }
+
+    /// `text` with one space for each run of blanks, and one kind of dash:
+    /// the copies of the OFL differ in both.
+    fn plain(text: &str) -> String {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        words.join(" ").replace(" -- ", " \u{2014} ")
+    }
+
     #[test]
-    fn the_notices_carry_the_emoji_fonts_licence() {
-        let notices = include_str!("../../../THIRD-PARTY.md").replace("\r\n", "\n");
-        let licence = noido_fonts::licences()
-            .iter()
-            .find(|l| l.family == "Noto Emoji")
-            .expect("bundled");
-        assert!(notices.contains(licence.text.replace("\r\n", "\n").trim()));
+    fn the_notices_carry_the_licence_of_every_bundled_font() {
+        const OFL: &str = "SIL OPEN FONT LICENSE Version 1.1";
+        const GPL: &str = "GNU GENERAL PUBLIC LICENSE";
+        let notices = include_str!("../../../THIRD-PARTY.md");
+        let all = plain(notices);
+        for (i, face) in noido_fonts::faces().iter().enumerate() {
+            let family = face.family;
+            let licence = noido_fonts::licences()
+                .iter()
+                .find(|l| l.family == family)
+                .unwrap_or_else(|| panic!("{family} has no licence"));
+            // Its own section: the heading may space the name.
+            let section = notices
+                .split("\n### ")
+                .skip(1)
+                .find(|s| {
+                    let heading = s.lines().next().unwrap_or_default();
+                    heading.replace(' ', "") == family.replace(' ', "")
+                })
+                .unwrap_or_else(|| panic!("THIRD-PARTY.md has no section on {family}"));
+            let section = plain(section);
+            let has = |text: &str| section.contains(plain(text).as_str());
+
+            if let Some(at) = licence.text.find(OFL) {
+                // The copyright and the reserved names are the font's own,
+                // the text after them is there once for all.
+                let (own, shared) = licence.text.split_at(at);
+                let own = own.trim_end().trim_end_matches('-');
+                assert!(own.contains("(c)") || own.contains('©') || own.contains("Copyright"));
+                assert!(has(own), "{family}: its copyright notice");
+                assert!(all.contains(&plain(shared)), "{family}: the OFL");
+            } else if copyright_in(FaceId(i as u16)).contains("GUST Font License") {
+                // Its file says which fonts have which licence, then quotes
+                // the GPL, which is for others than the bundled ones. The
+                // copyright is in the fonts.
+                let own = licence.text.split(GPL).next().unwrap_or_default();
+                assert!(has(own), "{family}: which licence it has");
+                let copyright = copyright_in(FaceId(i as u16));
+                assert!(has(&copyright), "{family}: {copyright}");
+                for part in [
+                    "of the GUST Font License.",
+                    "LPPL Version 1.3c 2008-05-04",
+                    "CONDITIONS ON DISTRIBUTION AND MODIFICATION",
+                    "There is no warranty for the Work.",
+                ] {
+                    assert!(all.contains(part), "{family}: {part}");
+                }
+            } else {
+                assert!(has(licence.text), "{family}: its licence");
+            }
+        }
     }
 
     #[test]
