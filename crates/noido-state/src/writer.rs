@@ -39,7 +39,19 @@ impl Job {
         }
     }
 
-    fn run(&self) -> io::Result<()> {
+    /// The file the job puts another in the place of.
+    fn replaces(&self) -> Option<&Path> {
+        match self {
+            Job::Write { target, .. } => Some(target),
+            Job::Rename { to, .. } => Some(to),
+            #[cfg(test)]
+            Job::Panic => None,
+        }
+    }
+
+    /// Does the job. `unread` says that the file it replaces is marked, see
+    /// [`Queue::unread`].
+    fn run(&self, unread: bool) -> io::Result<()> {
         match self {
             Job::Write {
                 target,
@@ -51,7 +63,7 @@ impl Job {
                     fs::create_dir_all(dir)?;
                 }
                 if *entry {
-                    keep_damaged(target, target)?;
+                    keep_damaged(target, target, unread)?;
                 }
                 write_atomically(target, temp, text)
             }
@@ -61,12 +73,9 @@ impl Job {
                 }
                 // Without its copy a file stays where it is: the next save
                 // under the new name goes by the same rule.
-                if let Err(e) = keep_damaged(to, to).and_then(|()| keep_damaged(from, to)) {
-                    eprintln!("noido: not moving {}: {e}", from.display());
-                    return Ok(());
-                }
-                let _ = fs::rename(from, to);
-                Ok(())
+                keep_damaged(to, to, unread)?;
+                keep_damaged(from, to, false)?;
+                fs::rename(from, to)
             }
             #[cfg(test)]
             Job::Panic => panic!("a job that goes wrong"),
@@ -83,6 +92,11 @@ struct Queue {
     failed: HashSet<PathBuf>,
     /// Files whose failure was printed, until a write of them lands.
     warned: HashSet<PathBuf>,
+    /// Documents' files that weren't given in full to the document they
+    /// were read for: what replaces them was made without some of their
+    /// annotations. A mark goes when a job replaces its file, and with the
+    /// file when that is moved.
+    unread: HashSet<PathBuf>,
     /// The writer is being dropped: finish the queue, then stop.
     closing: bool,
     #[cfg(test)]
@@ -120,8 +134,9 @@ impl Writer {
     pub(crate) fn push(&self, job: Job) {
         if !self.start() {
             // Without a thread, the job is done here: nothing is lost.
-            let result = job.run();
-            finish(&mut self.shared.lock(), &job, result);
+            let unread = take_mark(&mut self.shared.lock(), &job);
+            let result = job.run(unread);
+            finish(&mut self.shared.lock(), &job, unread, result);
             return;
         }
         let mut queue = self.shared.lock();
@@ -173,6 +188,11 @@ impl Writer {
             .iter()
             .chain(queue.current.iter())
             .any(|job| job.touches(path))
+    }
+
+    /// Marks `file` as not given in full to the document it was read for.
+    pub(crate) fn mark_unread(&self, file: &Path) {
+        self.shared.lock().unread.insert(file.to_path_buf());
     }
 
     /// Whether the last write of `target` failed; told once.
@@ -228,7 +248,7 @@ impl Drop for Writer {
 /// The writer thread: takes jobs until the writer closes with none left.
 fn work(shared: &Shared) {
     loop {
-        let job = {
+        let (unread, job) = {
             let mut queue = shared.lock();
             loop {
                 #[cfg(test)]
@@ -238,7 +258,7 @@ fn work(shared: &Shared) {
                 }
                 if let Some(job) = queue.jobs.pop_front() {
                     queue.current = Some(job.clone());
-                    break job;
+                    break (take_mark(&mut queue, &job), job);
                 }
                 if queue.closing {
                     return;
@@ -248,21 +268,29 @@ fn work(shared: &Shared) {
         };
         // A job that panics fails like one that errs: the thread carries
         // on, or every flush after it, the quit's too, would wait forever.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()))
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run(unread)))
             .unwrap_or_else(|_| Err(io::Error::other("the write panicked")));
         let mut queue = shared.lock();
         queue.current = None;
-        finish(&mut queue, &job, result);
+        finish(&mut queue, &job, unread, result);
         drop(queue);
         shared.changed.notify_all();
     }
 }
 
+/// Takes the mark of the file `job` is about to replace, and says whether
+/// there was one. [`finish`] puts it back if the job fails; one set while
+/// the job runs is for the file that comes after it, and stays.
+fn take_mark(queue: &mut Queue, job: &Job) -> bool {
+    job.replaces().is_some_and(|file| queue.unread.remove(file))
+}
+
 /// Records how `job` went: a failed write is printed once and kept for
 /// [`Writer::take_failure`]; one that lands clears both. A move takes
 /// both along, so a failed write of a file that was then moved is told,
-/// and saved again, under its new name.
-fn finish(queue: &mut Queue, job: &Job, result: io::Result<()>) {
+/// and saved again, under its new name. `unread` is what [`take_mark`]
+/// gave.
+fn finish(queue: &mut Queue, job: &Job, unread: bool, result: io::Result<()>) {
     #[cfg(test)]
     {
         queue.finished += 1;
@@ -276,6 +304,19 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<()>) {
             if queue.warned.remove(from) {
                 queue.warned.insert(to.clone());
             }
+            match result {
+                Ok(()) => {
+                    if queue.unread.remove(from) {
+                        queue.unread.insert(to.clone());
+                    }
+                }
+                Err(e) => {
+                    eprintln!("noido: not moving {}: {e}", from.display());
+                    // The document is saved there next, without having
+                    // read what is there.
+                    queue.unread.insert(to.clone());
+                }
+            }
             return;
         }
         #[cfg(test)]
@@ -287,6 +328,9 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<()>) {
             queue.warned.remove(target);
         }
         Err(e) => {
+            if unread {
+                queue.unread.insert(target.clone());
+            }
             if queue.warned.insert(target.clone()) {
                 eprintln!("noido: cannot save {}: {e}", target.display());
             }
@@ -296,18 +340,19 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<()>) {
 }
 
 /// Copies `file`, a document's entry, if annotations in it may not have
-/// been read: what comes next replaces or moves it. The copy is named for
+/// been read, now or, when it is `unread`, by the document that is saved
+/// there: what comes next replaces or moves it. The copy is named for
 /// `beside`: `<beside>.damaged`, or `<beside>.damaged.2` and on where other
 /// copies have the names. A copy with the same contents will do; none is
 /// ever replaced. An error means that there is no copy, and the file must
 /// be left alone.
-fn keep_damaged(file: &Path, beside: &Path) -> io::Result<()> {
+fn keep_damaged(file: &Path, beside: &Path, unread: bool) -> io::Result<()> {
     let bytes = match fs::read(file) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(no_copy(&e)),
     };
-    if !crate::loses_annotations(&bytes) {
+    if !crate::loses_annotations(&bytes, unread) {
         return Ok(());
     }
     if let Some(copy) = copy_aside(&bytes, beside).map_err(|e| no_copy(&e))? {
