@@ -124,6 +124,22 @@ fn is_finder_launch(args: &[OsString], exe: &Path) -> bool {
     args.len() == 1 && app_bundle::bundle_of(exe).is_some()
 }
 
+/// Why a launch failed.
+#[derive(Debug, PartialEq)]
+enum LaunchError {
+    /// Nobody has been told yet.
+    Untold(String),
+    /// The reader has seen why: only the exit status is left to give.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Told,
+}
+
+impl From<String> for LaunchError {
+    fn from(message: String) -> Self {
+        LaunchError::Untold(message)
+    }
+}
+
 fn main() -> ExitCode {
     let args = without_psn(std::env::args_os());
     #[cfg(target_os = "macos")]
@@ -134,15 +150,17 @@ fn main() -> ExitCode {
     }
     let args = Args::parse_from(args);
     let result = match &args.path {
-        _ if args.app_bundle.is_some() => build_app_bundle(args.app_bundle.as_deref().unwrap()),
+        _ if args.app_bundle.is_some() => {
+            build_app_bundle(args.app_bundle.as_deref().unwrap()).map_err(Into::into)
+        }
         #[cfg(target_os = "macos")]
-        _ if args.install => app_bundle::install(args.yes),
+        _ if args.install => app_bundle::install(args.yes).map_err(Into::into),
         #[cfg(target_os = "macos")]
-        _ if args.uninstall => app_bundle::uninstall(args.yes),
+        _ if args.uninstall => app_bundle::uninstall(args.yes).map_err(Into::into),
         #[cfg(not(target_os = "macos"))]
-        _ if args.install => desktop::install(args.yes),
+        _ if args.install => desktop::install(args.yes).map_err(Into::into),
         #[cfg(not(target_os = "macos"))]
-        _ if args.uninstall => desktop::uninstall(args.yes),
+        _ if args.uninstall => desktop::uninstall(args.yes).map_err(Into::into),
         #[cfg(target_os = "macos")]
         Some(_) => launch(&args),
         #[cfg(target_os = "macos")]
@@ -156,13 +174,13 @@ fn main() -> ExitCode {
 
 /// Opens what the launch names. A document it can't open is shown in a
 /// window as well as returned: from the desktop, stderr is nobody's to read.
-fn launch(args: &Args) -> Result<(), String> {
+fn launch(args: &Args) -> Result<(), LaunchError> {
     show_failure(open_launch(args), failure::report)
 }
 
 /// Opens the document `args` names, and goes to the page it asked for.
 #[cfg(target_os = "macos")]
-fn open_launch(args: &Args) -> Result<(), String> {
+fn open_launch(args: &Args) -> Result<(), LaunchError> {
     let opening = opening(args)?;
     hint_if_stale();
     run(Some(opening), args.foreground)
@@ -170,26 +188,31 @@ fn open_launch(args: &Args) -> Result<(), String> {
 
 /// Opens the document `args` names, in a process of its own.
 #[cfg(not(target_os = "macos"))]
-fn open_launch(args: &Args) -> Result<(), String> {
-    opening(args).and_then(run)
+fn open_launch(args: &Args) -> Result<(), LaunchError> {
+    run(opening(args)?)
 }
 
-/// `result`, with a launch's failure handed to `show` as well: a window
-/// of noido's own, `exit_code`'s line on stderr, and the failure's exit
-/// status.
-fn show_failure(result: Result<(), String>, show: impl FnOnce(&str)) -> Result<(), String> {
-    if let Err(message) = &result {
+/// `result`, with a launch's failure handed to `show` as well, unless it
+/// has been told: a window of noido's own, `exit_code`'s line on stderr,
+/// and the failure's exit status.
+fn show_failure(
+    result: Result<(), LaunchError>,
+    show: impl FnOnce(&str),
+) -> Result<(), LaunchError> {
+    if let Err(LaunchError::Untold(message)) = &result {
         show(message);
     }
     result
 }
 
-/// How noido exits after `result`, which it reports.
-fn exit_code(result: Result<(), String>) -> ExitCode {
+/// How noido exits after `result`, which it reports if nobody was told.
+fn exit_code(result: Result<(), LaunchError>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("noido: {message}");
+        Err(error) => {
+            if let LaunchError::Untold(message) = error {
+                eprintln!("noido: {message}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -271,7 +294,7 @@ pub(crate) fn configure_wheel_zoom(ctx: &egui::Context) {
 /// launch becomes the app, a hidden root with a window per document. An
 /// app that is quitting is waited for, and counts as none running.
 #[cfg(target_os = "macos")]
-fn run(opening: Option<Opening>, foreground: bool) -> Result<(), String> {
+fn run(opening: Option<Opening>, foreground: bool) -> Result<(), LaunchError> {
     use instance::{AppClaim, OpenRequest};
 
     let exe = std::env::current_exe().map_err(|e| format!("cannot find noido itself: {e}"))?;
@@ -294,7 +317,7 @@ fn run(opening: Option<Opening>, foreground: bool) -> Result<(), String> {
             };
             return handed_to_app(&request, answer);
         }
-        AppClaim::Quitting => return Err(STILL_QUITTING.into()),
+        AppClaim::Quitting => return Err(STILL_QUITTING.to_owned().into()),
         AppClaim::First(listener) => Some(listener),
         // No socket to hand over through: this launch is the app.
         AppClaim::Unavailable => None,
@@ -341,7 +364,7 @@ fn outwait_quit(
 /// unless this executable's app runs already (Launch Services normally
 /// hands everything to that one instead of starting another).
 #[cfg(target_os = "macos")]
-fn run_from_finder(exe: &Path) -> Result<(), String> {
+fn run_from_finder(exe: &Path) -> Result<(), LaunchError> {
     use instance::AppClaim;
 
     let listener = match instance::claim_app(exe, None) {
@@ -419,6 +442,35 @@ fn await_app(
     }
 }
 
+/// How the file a launch names fared in the app the launch became.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Default)]
+struct Outcome(std::rc::Rc<std::cell::Cell<bool>>);
+
+#[cfg(target_os = "macos")]
+impl Outcome {
+    /// Takes the shell's answer for the file: a failure is said on stderr
+    /// at once, its window being up already.
+    fn answerer(&self) -> shell::Answerer {
+        let failed = self.0.clone();
+        Box::new(move |answer| {
+            if let instance::Answer::Failed(message) = answer {
+                eprintln!("noido: {message}");
+                failed.set(true);
+            }
+        })
+    }
+
+    /// What the launch comes to when the app ends.
+    fn result(&self) -> Result<(), LaunchError> {
+        if self.0.get() {
+            Err(LaunchError::Told)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// Runs the app in this process: a hidden root with a window per
 /// document, opening `request` first. With `open_panel`, opened with no
 /// document, it shows the Open panel unless documents arrive as it starts.
@@ -427,7 +479,7 @@ fn run_app(
     listener: Option<instance::AppListener>,
     request: Option<instance::OpenRequest>,
     open_panel: bool,
-) -> Result<(), String> {
+) -> Result<(), LaunchError> {
     use std::sync::{Arc, OnceLock};
 
     use winit::platform::macos::EventLoopBuilderExtMacOS;
@@ -455,6 +507,8 @@ fn run_app(
     };
     noido_macos::install_open_urls(wake.clone());
     noido_macos::install_menu(wake);
+    let outcome = Outcome::default();
+    let named_outcome = outcome.clone();
     let create = move |ctx: &egui::Context| -> shell::Shell {
         let _ = woken.set(ctx.clone());
         let shared = Arc::new(document::Shared::load());
@@ -509,7 +563,7 @@ fn run_app(
         for path in to_open {
             let canonical = windows::Windows::<()>::canonical(&path);
             match request.take_if(|r| windows::Windows::<()>::canonical(&r.path) == canonical) {
-                Some(r) => shell.open(ctx, &r.path, r.target, None),
+                Some(r) => shell.open(ctx, &r.path, r.target, Some(named_outcome.answerer())),
                 None => shell.open_all_quietly(&[path]),
             }
         }
@@ -523,7 +577,8 @@ fn run_app(
     );
     event_loop
         .run_app(&mut app)
-        .map_err(|e| format!("cannot open window: {e}"))
+        .map_err(|e| format!("cannot open window: {e}"))?;
+    outcome.result()
 }
 
 /// What a launch that handed `request` to the running app says, from its
@@ -532,10 +587,12 @@ fn run_app(
 fn handed_to_app(
     request: &instance::OpenRequest,
     answer: Option<instance::Answer>,
-) -> Result<(), String> {
+) -> Result<(), LaunchError> {
     use instance::Answer;
     let Some(answer) = answer else {
-        return Err("the running noido did not answer".into());
+        // No window here: the app has one up that says it is opening.
+        eprintln!("noido: the running noido has not answered; it may still be opening the file");
+        return Err(LaunchError::Told);
     };
     if let Answer::Opened { pid: Some(pid) } | Answer::Forward { pid: Some(pid) } = answer {
         noido_macos::activate_pid(pid);
@@ -546,7 +603,12 @@ fn handed_to_app(
             eprintln!("{message}");
             Ok(())
         }
-        Answer::Failed(_) | Answer::Quitting => Err(message),
+        // The app has shown it in the file's window.
+        Answer::Failed(_) => {
+            eprintln!("noido: {message}");
+            Err(LaunchError::Told)
+        }
+        Answer::Quitting => Err(message.into()),
     }
 }
 
@@ -570,7 +632,7 @@ fn answered(path: &Path, target: Option<&Target>, answer: &instance::Answer) -> 
 /// Elsewhere: one process per document, handing over to the one that has
 /// the file open.
 #[cfg(not(target_os = "macos"))]
-fn run(opening: Opening) -> Result<(), String> {
+fn run(opening: Opening) -> Result<(), LaunchError> {
     use instance::{Activation, Claim};
 
     let path = opening.path.as_path();
@@ -638,7 +700,8 @@ fn run(opening: Opening) -> Result<(), String> {
         Some(ctx),
         Box::new(|_cc| Ok(Box::new(app))),
     )
-    .map_err(|e| format!("cannot open window: {e}"))
+    .map_err(|e| format!("cannot open window: {e}"))?;
+    Ok(())
 }
 
 /// `app` with the menu's recent files: `path` noted as opened now, and
@@ -872,11 +935,66 @@ mod tests {
     #[test]
     fn a_launch_that_could_not_open_its_document_is_shown_too() {
         let mut shown = Vec::new();
-        let result = show_failure(Err("a.pdf: no such file".to_owned()), |message| {
+        let result = show_failure(Err("a.pdf: no such file".to_owned().into()), |message| {
             shown.push(message.to_owned());
         });
-        assert_eq!(result, Err("a.pdf: no such file".to_owned()));
+        assert_eq!(
+            result,
+            Err(LaunchError::Untold("a.pdf: no such file".to_owned()))
+        );
         assert_eq!(shown, ["a.pdf: no such file"]);
+    }
+
+    #[test]
+    fn a_failure_already_told_is_only_the_exit_status() {
+        let result = show_failure(Err(LaunchError::Told), |message| panic!("showed {message}"));
+        assert_eq!(result, Err(LaunchError::Told));
+        assert_eq!(exit_code(result), ExitCode::FAILURE);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn handed(answer: Option<instance::Answer>) -> Result<(), LaunchError> {
+        let request = instance::OpenRequest {
+            path: PathBuf::from("a.pdf"),
+            target: None,
+        };
+        handed_to_app(&request, answer)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failure_the_app_has_shown_is_not_shown_again() {
+        let answer = instance::Answer::Failed("a.pdf: no such file".to_owned());
+        assert_eq!(handed(Some(answer)), Err(LaunchError::Told));
+    }
+
+    /// It may be opening a big file, and says so in its own window.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_that_has_not_answered_in_time_gets_no_window_beside_its_own() {
+        assert_eq!(handed(None), Err(LaunchError::Told));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_still_quitting_is_shown() {
+        assert_eq!(
+            handed(Some(instance::Answer::Quitting)),
+            Err(LaunchError::Untold(STILL_QUITTING.to_owned()))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_named_file_that_fails_fails_the_launch() {
+        use instance::Answer;
+        let outcome = Outcome::default();
+        outcome.answerer()(Answer::Opened { pid: None });
+        assert_eq!(outcome.result(), Ok(()));
+        outcome.answerer()(Answer::Quitting);
+        assert_eq!(outcome.result(), Ok(()));
+        outcome.answerer()(Answer::Failed("a.pdf: no such file".to_owned()));
+        assert_eq!(outcome.result(), Err(LaunchError::Told));
     }
 
     #[test]
