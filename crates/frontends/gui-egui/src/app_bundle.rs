@@ -196,24 +196,27 @@ pub fn hint_if_stale(exe: &Path, home: &Path, version: &str) -> Option<String> {
     stale_hint(installed.as_ref(), version)
 }
 
-/// Writes the bundle at `app`, replacing whatever is there: the plist, the
-/// icon, the licence and third-party notices, and a copy of `exe` (never a
-/// link) as `Contents/MacOS/noido`.
+/// Writes a bundle at `app`, where nothing is yet: the plist, the icon, the
+/// licence and third-party notices, and a copy of `exe` (never a link) as
+/// `Contents/MacOS/noido`.
 pub fn write_bundle(exe: &Path, app: &Path, version: &str) -> Result<(), String> {
     let fail =
         |what: &str, path: &Path, e: std::io::Error| format!("{what} {}: {e}", path.display());
-    if std::fs::symlink_metadata(app).is_ok() {
-        std::fs::remove_dir_all(app).map_err(|e| fail("cannot remove", app, e))?;
-    }
     let macos = app.join("Contents/MacOS");
     std::fs::create_dir_all(&macos).map_err(|e| fail("cannot create", &macos, e))?;
+    // First without a fingerprint, so an unfinished bundle is known for
+    // noido's own.
+    let plist = app.join("Contents/Info.plist");
+    let write_plist = |binary: &str| {
+        std::fs::write(&plist, info_plist(version, binary))
+            .map_err(|e| fail("cannot write", &plist, e))
+    };
+    write_plist("")?;
     let target = macos.join("noido");
     std::fs::copy(exe, &target)
         .map_err(|e| format!("cannot copy {} to {}: {e}", exe.display(), target.display()))?;
     // The copy's own bytes, before anything changes them.
-    let plist = app.join("Contents/Info.plist");
-    std::fs::write(&plist, info_plist(version, &fingerprint(&target)?))
-        .map_err(|e| fail("cannot write", &plist, e))?;
+    write_plist(&fingerprint(&target)?)?;
     let resources = app.join("Contents/Resources");
     std::fs::create_dir_all(&resources).map_err(|e| fail("cannot create", &resources, e))?;
     let icon = resources.join(ICON_FILE);
@@ -279,16 +282,87 @@ pub fn in_temp_dir(dir: &Path) -> bool {
 pub const CODESIGN: &str = "codesign";
 
 /// Signs `app` ad hoc: macOS won't run an unsigned arm64 binary.
-pub fn sign(app: &Path) -> Result<(), String> {
-    let status = std::process::Command::new(CODESIGN)
+pub fn sign(app: &Path, codesign: &str) -> Result<(), String> {
+    let signed = std::process::Command::new(codesign)
         .args(["-s", "-", "--force"])
         .arg(app)
-        .status()
-        .map_err(|e| format!("cannot run {CODESIGN}: {e}"))?;
-    if status.success() {
+        .output()
+        .map_err(|e| format!("cannot run {codesign}: {e}"))?;
+    if signed.status.success() {
         Ok(())
     } else {
-        Err(format!("{CODESIGN} failed: {status}"))
+        let why = String::from_utf8_lossy(&signed.stderr);
+        Err(format!(
+            "{codesign} failed ({}): {}",
+            signed.status,
+            why.trim()
+        ))
+    }
+}
+
+/// Where noido.app is built, beside its place: hidden, and no `.app`, so
+/// neither Finder nor Launch Services takes it for one.
+const STAGING: &str = ".noido-install";
+
+/// Builds and signs the bundle beside `app`, then puts it in place of
+/// whatever is there. On an error `app` is as it was, and nothing is left
+/// beside it. Returns notes on what went wrong once it was in place.
+pub fn replace_bundle(
+    exe: &Path,
+    app: &Path,
+    version: &str,
+    codesign: &str,
+) -> Result<Vec<String>, String> {
+    let new = app.with_file_name(STAGING);
+    match found(&new) {
+        Found::Missing => {}
+        // Left by an interrupted install.
+        Found::Ours(_) => std::fs::remove_dir_all(&new)
+            .map_err(|e| format!("cannot remove {}: {e}", new.display()))?,
+        Found::Foreign => {
+            return Err(format!(
+                "{} is in the way, perhaps from an interrupted install; remove it and try again",
+                new.display()
+            ));
+        }
+    }
+    let done = write_bundle(exe, &new, version)
+        .and_then(|()| sign(&new, codesign))
+        .and_then(|()| {
+            put_in_place(&new, app)
+                .map_err(|e| format!("cannot put the new {} in place: {e}", app.display()))
+        });
+    if let Err(e) = done {
+        // The error to report is the first one; the next install tries again.
+        let _ = std::fs::remove_dir_all(&new);
+        return Err(e);
+    }
+    // The old app is there now, if there was one.
+    match std::fs::remove_dir_all(&new) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Ok(vec![format!(
+            "The old app is left in {}: {e}",
+            new.display()
+        )]),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Moves `new` to `app`; what was at `app` changes places with it, in one
+/// step, so there is an app there all the time.
+fn put_in_place(new: &Path, app: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(app).is_err() {
+        return std::fs::rename(new, app);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        Ok(renameat_with(CWD, new, CWD, app, RenameFlags::EXCHANGE)?)
+    }
+    // Only tests come here.
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::remove_dir_all(app)?;
+        std::fs::rename(new, app)
     }
 }
 
@@ -324,8 +398,9 @@ pub fn app_bundle(dir: &Path) -> Result<(), String> {
     let app = dir.join(APP_NAME);
     refuse_running_app(&exe, &app)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    write_bundle(&exe, &app, env!("NOIDO_VERSION"))?;
-    sign(&app)?;
+    for note in replace_bundle(&exe, &app, env!("NOIDO_VERSION"), CODESIGN)? {
+        eprintln!("{note}");
+    }
     println!("{}", app.display());
     Ok(())
 }
@@ -349,15 +424,15 @@ pub enum Step {
     Remove {
         app: PathBuf,
         version: Option<String>,
-        /// Same version, but not this binary.
-        other_build: bool,
     },
+    /// Build the bundle, sign it and put it in place. `replaces` is the
+    /// version of the app there now; the same version is another binary's.
     Write {
         app: PathBuf,
         exe: PathBuf,
         version: String,
+        replaces: Option<String>,
     },
-    Sign(PathBuf),
     Register(PathBuf),
     Unregister(PathBuf),
 }
@@ -400,9 +475,8 @@ pub fn plan_install(places: &Places) -> Result<Plan, String> {
             app.display()
         )));
     }
-    let mut steps = Vec::new();
-    match found(&app) {
-        Found::Missing => {}
+    let replaces = match found(&app) {
+        Found::Missing => None,
         Found::Ours(installed) => {
             // The binary is hashed only when the version doesn't tell. Its
             // hash covers everything the bundle gets: the icon, the plist
@@ -415,22 +489,19 @@ pub fn plan_install(places: &Places) -> Result<Plan, String> {
                     installed.version
                 )));
             }
-            steps.push(Step::Remove {
-                app: app.clone(),
-                version: Some(installed.version),
-                other_build: same_version,
-            });
+            Some(installed.version)
         }
         Found::Foreign => return Ok(foreign(&app)),
-    }
-    steps.push(Step::Write {
-        app: app.clone(),
-        exe: places.exe.clone(),
-        version: places.version.clone(),
-    });
-    steps.push(Step::Sign(app.clone()));
-    steps.push(Step::Register(app));
-    Ok(Plan::Steps(steps))
+    };
+    Ok(Plan::Steps(vec![
+        Step::Write {
+            app: app.clone(),
+            exe: places.exe.clone(),
+            version: places.version.clone(),
+            replaces,
+        },
+        Step::Register(app),
+    ]))
 }
 
 pub fn plan_uninstall(places: &Places) -> Plan {
@@ -443,7 +514,6 @@ pub fn plan_uninstall(places: &Places) -> Plan {
             Step::Remove {
                 app,
                 version: Some(installed.version),
-                other_build: false,
             },
         ]),
     }
@@ -456,23 +526,36 @@ fn foreign(app: &Path) -> Plan {
 /// One line for the list shown before asking.
 pub fn describe(step: &Step) -> String {
     match step {
-        Step::Write { app, version, .. } => format!("Write {} (noido {version})", app.display()),
-        Step::Remove {
+        Step::Write {
             app,
-            version: Some(v),
-            other_build,
+            version,
+            replaces: None,
+            ..
+        } => format!(
+            "Write {} (noido {version}), signed ad hoc ({CODESIGN})",
+            app.display()
+        ),
+        Step::Write {
+            app,
+            version,
+            replaces: Some(old),
+            ..
         } => {
-            let why = if *other_build {
+            let why = if old == version {
                 "; a different build"
             } else {
                 ""
             };
-            format!("Remove {} (noido {v}{why})", app.display())
+            format!(
+                "Replace {} (noido {old}{why}) with noido {version}, signed ad hoc ({CODESIGN})",
+                app.display()
+            )
         }
         Step::Remove {
-            app, version: None, ..
-        } => format!("Remove {}", app.display()),
-        Step::Sign(app) => format!("Sign {} ad hoc ({CODESIGN})", app.display()),
+            app,
+            version: Some(v),
+        } => format!("Remove {} (noido {v})", app.display()),
+        Step::Remove { app, version: None } => format!("Remove {}", app.display()),
         Step::Register(_) => "Register it with Launch Services (lsregister)".into(),
         Step::Unregister(app) => format!("Unregister {} from Launch Services", app.display()),
     }
@@ -480,25 +563,26 @@ pub fn describe(step: &Step) -> String {
 
 /// Carries out the steps in order, stopping at the first failure. Launch
 /// Services steps that fail are notes: Finder finds the app anyway.
-pub fn carry_out(steps: &[Step], lsregister: &str) -> Result<Vec<String>, String> {
+pub fn carry_out(steps: &[Step], codesign: &str, lsregister: &str) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
-    let mut launch_services = |flag: &str, app: &Path| match std::process::Command::new(lsregister)
+    let launch_services = |flag: &str, app: &Path| match std::process::Command::new(lsregister)
         .arg(flag)
         .arg(app)
         .status()
     {
-        Ok(status) if status.success() => {}
-        Ok(status) => notes.push(format!("lsregister failed ({status})")),
-        Err(e) => notes.push(format!("Skipped lsregister: {e}")),
+        Ok(status) if status.success() => None,
+        Ok(status) => Some(format!("lsregister failed ({status})")),
+        Err(e) => Some(format!("Skipped lsregister: {e}")),
     };
     for step in steps {
         match step {
             Step::Remove { app, .. } => std::fs::remove_dir_all(app)
                 .map_err(|e| format!("cannot remove {}: {e}", app.display()))?,
-            Step::Write { app, exe, version } => write_bundle(exe, app, version)?,
-            Step::Sign(app) => sign(app)?,
-            Step::Register(app) => launch_services("-f", app),
-            Step::Unregister(app) => launch_services("-u", app),
+            Step::Write {
+                app, exe, version, ..
+            } => notes.extend(replace_bundle(exe, app, version, codesign)?),
+            Step::Register(app) => notes.extend(launch_services("-f", app)),
+            Step::Unregister(app) => notes.extend(launch_services("-u", app)),
         }
     }
     Ok(notes)
@@ -543,7 +627,7 @@ fn proceed(plan: Plan, intro: &str, yes: bool) -> Result<bool, String> {
         println!("Nothing changed.");
         return Ok(false);
     }
-    for note in carry_out(&steps, LSREGISTER)? {
+    for note in carry_out(&steps, CODESIGN, LSREGISTER)? {
         println!("{note}");
     }
     println!("Done.");
@@ -664,7 +748,7 @@ mod tests {
             first_words(&nothing, "This builds it."),
             "Already installed: /U/noido.app. Nothing to do."
         );
-        let steps = Plan::Steps(vec![Step::Sign("/U/noido.app".into())]);
+        let steps = Plan::Steps(vec![Step::Register("/U/noido.app".into())]);
         assert_eq!(first_words(&steps, "This builds it."), "This builds it.");
     }
 
@@ -906,17 +990,6 @@ mod tests {
         assert_eq!(at(512, 1020).alpha(), 0);
     }
 
-    /// The steps replacing an app of the same version.
-    fn other_build_steps(places: &Places) -> Vec<Step> {
-        let mut steps = vec![Step::Remove {
-            app: app_of(places),
-            version: Some(places.version.clone()),
-            other_build: true,
-        }];
-        steps.extend(fresh_steps(places));
-        steps
-    }
-
     #[test]
     fn install_same_version_with_another_binary_replaces() {
         let dir = tempfile::tempdir().unwrap();
@@ -925,7 +998,7 @@ mod tests {
         std::fs::write(&places.exe, b"rebuilt").unwrap();
         assert_eq!(
             plan_install(&places).unwrap(),
-            Plan::Steps(other_build_steps(&places))
+            Plan::Steps(steps(&places, Some("2.0.0")))
         );
     }
 
@@ -944,7 +1017,7 @@ mod tests {
         std::fs::write(&plist, without).unwrap();
         assert_eq!(
             plan_install(&places).unwrap(),
-            Plan::Steps(other_build_steps(&places))
+            Plan::Steps(steps(&places, Some("2.0.0")))
         );
     }
 
@@ -967,7 +1040,7 @@ mod tests {
         places.exe = "/usr/bin/true".into();
         let app = app_of(&places);
         write_bundle(&places.exe, &app, "2.0.0").unwrap();
-        sign(&app).unwrap();
+        sign(&app, CODESIGN).unwrap();
         assert_ne!(
             std::fs::read(app.join("Contents/MacOS/noido")).unwrap(),
             std::fs::read(&places.exe).unwrap()
@@ -994,13 +1067,10 @@ mod tests {
         let mut places = places(dir.path());
         places.version = "2.0.0+bbbbbbbb".into();
         install_at(&places, "2.0.0+aaaaaaaa");
-        let mut steps = vec![Step::Remove {
-            app: app_of(&places),
-            version: Some("2.0.0+aaaaaaaa".into()),
-            other_build: false,
-        }];
-        steps.extend(fresh_steps(&places));
-        assert_eq!(plan_install(&places).unwrap(), Plan::Steps(steps));
+        assert_eq!(
+            plan_install(&places).unwrap(),
+            Plan::Steps(steps(&places, Some("2.0.0+aaaaaaaa")))
+        );
     }
 
     #[test]
@@ -1092,21 +1162,6 @@ mod tests {
     }
 
     #[test]
-    fn rewriting_a_bundle_replaces_it_whole() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("fake-noido");
-        std::fs::write(&exe, b"x").unwrap();
-        let app = dir.path().join(APP_NAME);
-        write_bundle(&exe, &app, "1.0.0").unwrap();
-        let old = app.join("Contents/Resources/old");
-        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
-        std::fs::write(&old, b"old").unwrap();
-        write_bundle(&exe, &app, "1.2.3").unwrap();
-        assert!(!old.exists());
-        assert_eq!(read_identity(&app).unwrap().version, "1.2.3");
-    }
-
-    #[test]
     fn bundle_of_finds_the_app_by_its_path() {
         assert_eq!(
             bundle_of(Path::new("/A/noido.app/Contents/MacOS/noido")),
@@ -1143,15 +1198,16 @@ mod tests {
         places.user_apps.join(APP_NAME)
     }
 
-    fn fresh_steps(places: &Places) -> Vec<Step> {
+    /// The steps of an install, replacing an app of version `old`.
+    fn steps(places: &Places, old: Option<&str>) -> Vec<Step> {
         let app = app_of(places);
         vec![
             Step::Write {
                 app: app.clone(),
                 exe: places.exe.clone(),
                 version: places.version.clone(),
+                replaces: old.map(str::to_owned),
             },
-            Step::Sign(app.clone()),
             Step::Register(app),
         ]
     }
@@ -1162,7 +1218,7 @@ mod tests {
         let places = places(dir.path());
         assert_eq!(
             plan_install(&places).unwrap(),
-            Plan::Steps(fresh_steps(&places))
+            Plan::Steps(steps(&places, None))
         );
     }
 
@@ -1185,13 +1241,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let places = places(dir.path());
         install_at(&places, "1.0.0");
-        let mut steps = vec![Step::Remove {
-            app: app_of(&places),
-            version: Some("1.0.0".into()),
-            other_build: false,
-        }];
-        steps.extend(fresh_steps(&places));
-        assert_eq!(plan_install(&places).unwrap(), Plan::Steps(steps));
+        assert_eq!(
+            plan_install(&places).unwrap(),
+            Plan::Steps(steps(&places, Some("1.0.0")))
+        );
     }
 
     #[test]
@@ -1261,7 +1314,6 @@ mod tests {
                 Step::Remove {
                     app,
                     version: Some("1.0.0".into()),
-                    other_build: false,
                 }
             ])
         );
@@ -1294,33 +1346,32 @@ mod tests {
     #[test]
     fn describe_says_which_version_replaces_which() {
         let app = PathBuf::from("/U/noido.app");
-        assert_eq!(
-            describe(&Step::Remove {
-                app: app.clone(),
-                version: Some("1.0.0".into()),
-                other_build: false,
-            }),
-            "Remove /U/noido.app (noido 1.0.0)"
-        );
-        assert_eq!(
-            describe(&Step::Remove {
-                app: app.clone(),
-                version: Some("1.0.0".into()),
-                other_build: true,
-            }),
-            "Remove /U/noido.app (noido 1.0.0; a different build)"
-        );
-        assert_eq!(
+        let write = |replaces: Option<&str>| {
             describe(&Step::Write {
                 app: app.clone(),
                 exe: "/x".into(),
-                version: "2.0.0".into()
-            }),
-            "Write /U/noido.app (noido 2.0.0)"
+                version: "2.0.0".into(),
+                replaces: replaces.map(str::to_owned),
+            })
+        };
+        assert_eq!(
+            write(None),
+            "Write /U/noido.app (noido 2.0.0), signed ad hoc (codesign)"
         );
         assert_eq!(
-            describe(&Step::Sign(app.clone())),
-            "Sign /U/noido.app ad hoc (codesign)"
+            write(Some("1.0.0")),
+            "Replace /U/noido.app (noido 1.0.0) with noido 2.0.0, signed ad hoc (codesign)"
+        );
+        assert_eq!(
+            write(Some("2.0.0")),
+            "Replace /U/noido.app (noido 2.0.0; a different build) with noido 2.0.0, signed ad hoc (codesign)"
+        );
+        assert_eq!(
+            describe(&Step::Remove {
+                app: app.clone(),
+                version: Some("1.0.0".into()),
+            }),
+            "Remove /U/noido.app (noido 1.0.0)"
         );
         assert_eq!(
             describe(&Step::Register(app.clone())),
@@ -1338,6 +1389,7 @@ mod tests {
         let app = dir.path().join(APP_NAME);
         let notes = carry_out(
             &[Step::Register(app.clone()), Step::Unregister(app)],
+            CODESIGN,
             "noido-no-such-tool",
         )
         .unwrap();
@@ -1350,6 +1402,7 @@ mod tests {
         let app = PathBuf::from("/U/noido.app");
         let notes = carry_out(
             &[Step::Register(app.clone()), Step::Unregister(app)],
+            CODESIGN,
             "false",
         );
         let notes = notes.unwrap();
@@ -1360,26 +1413,181 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn carrying_out_writes_then_removes_the_bundle() {
         let dir = tempfile::tempdir().unwrap();
         let places = places(dir.path());
         std::fs::write(&places.exe, b"bin").unwrap();
         let app = app_of(&places);
-        // Skip signing and registering: only the file steps.
         let steps = [Step::Write {
             app: app.clone(),
             exe: places.exe.clone(),
             version: "2.0.0".into(),
+            replaces: None,
         }];
-        carry_out(&steps, "noido-no-such-tool").unwrap();
+        carry_out(&steps, "true", "noido-no-such-tool").unwrap();
         assert_eq!(read_identity(&app).unwrap().version, "2.0.0");
         let remove = [Step::Remove {
             app: app.clone(),
             version: None,
-            other_build: false,
         }];
-        carry_out(&remove, "noido-no-such-tool").unwrap();
+        carry_out(&remove, CODESIGN, "noido-no-such-tool").unwrap();
         assert!(!app.exists());
+    }
+
+    /// What is in the folder noido.app is installed in.
+    #[cfg(unix)]
+    fn installed_files(places: &Places) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&places.user_apps)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// `--install` on a yes, with `codesign` standing in for the signer.
+    #[cfg(unix)]
+    fn install_with(places: &Places, codesign: &str) -> Result<Vec<String>, String> {
+        let Plan::Steps(steps) = plan_install(places)? else {
+            panic!("nothing to install");
+        };
+        carry_out(&steps, codesign, "true")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_install_that_cannot_copy_the_binary_keeps_the_old_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let places = places(dir.path());
+        install_at(&places, "1.0.0");
+        std::fs::remove_file(&places.exe).unwrap();
+        let e = install_with(&places, "true").unwrap_err();
+        assert!(e.contains(places.exe.to_str().unwrap()), "{e}");
+        assert_eq!(installed_files(&places), [APP_NAME]);
+        let old = read_identity(&app_of(&places)).map(|i| i.version);
+        assert_eq!(old.as_deref(), Some("1.0.0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_install_that_cannot_sign_keeps_the_old_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let places = places(dir.path());
+        install_at(&places, "1.0.0");
+        let e = install_with(&places, "false").unwrap_err();
+        assert!(e.contains("false failed"), "{e}");
+        assert_eq!(installed_files(&places), [APP_NAME]);
+        let old = read_identity(&app_of(&places)).map(|i| i.version);
+        assert_eq!(old.as_deref(), Some("1.0.0"));
+        // The next one is not "Already installed".
+        assert_eq!(install_with(&places, "true"), Ok(vec![]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_first_install_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let places = places(dir.path());
+        std::fs::write(&places.exe, b"bin").unwrap();
+        install_with(&places, "false").unwrap_err();
+        assert_eq!(installed_files(&places), [""; 0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_install_replaces_the_app_whole_and_leaves_nothing_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let places = places(dir.path());
+        install_at(&places, "1.0.0");
+        let old = app_of(&places).join("Contents/Resources/old");
+        std::fs::write(&old, b"old").unwrap();
+        // What an interrupted install left.
+        write_bundle(&places.exe, &places.user_apps.join(STAGING), "1.5.0").unwrap();
+        assert_eq!(install_with(&places, "true"), Ok(vec![]));
+        assert_eq!(installed_files(&places), [APP_NAME]);
+        assert!(!old.exists());
+        assert_eq!(read_identity(&app_of(&places)).unwrap().version, "2.0.0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_install_leaves_what_is_not_noidos_in_its_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let places = places(dir.path());
+        install_at(&places, "1.0.0");
+        let theirs = places.user_apps.join(STAGING).join("file");
+        std::fs::create_dir(theirs.parent().unwrap()).unwrap();
+        std::fs::write(&theirs, b"theirs").unwrap();
+        let e = install_with(&places, "true").unwrap_err();
+        assert!(e.contains(STAGING), "{e}");
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs");
+        assert_eq!(read_identity(&app_of(&places)).unwrap().version, "1.0.0");
+    }
+
+    /// The new app is in place by then, and is still to be registered.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_old_app_that_cannot_be_removed_is_a_note() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let places = places(dir.path());
+        install_at(&places, "1.0.0");
+        let locked = "Contents/Resources";
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(&app_of(&places).join(locked), 0o555);
+        let done = install_with(&places, "true");
+        let left = places.user_apps.join(STAGING);
+        for app in [&left, &app_of(&places)] {
+            if app.exists() {
+                mode(&app.join(locked), 0o755);
+            }
+        }
+        let notes = done.unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains(left.to_str().unwrap()), "{notes:?}");
+        assert_eq!(read_identity(&app_of(&places)).unwrap().version, "2.0.0");
+    }
+
+    /// Signed beside its place under another name, then moved.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_installed_app_s_signature_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut places = places(dir.path());
+        install_at(&places, "1.0.0");
+        places.exe = "/usr/bin/true".into();
+        assert_eq!(install_with(&places, CODESIGN), Ok(vec![]));
+        let checked = std::process::Command::new(CODESIGN)
+            .args(["--verify", "--strict", "--verbose=2"])
+            .arg(app_of(&places))
+            .output()
+            .unwrap();
+        assert!(checked.status.success(), "{checked:?}");
+    }
+
+    /// So the next install knows it for noido's own.
+    #[test]
+    fn a_bundle_says_it_is_noidos_before_the_binary_is_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("unfinished");
+        write_bundle(&dir.path().join("missing"), &app, "2.0.0").unwrap_err();
+        let identity = read_identity(&app).expect("a plist");
+        assert_eq!(identity.identifier, IDENTIFIER);
+        assert_eq!(identity.binary, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_that_cannot_be_put_in_place_leaves_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let places = places(dir.path());
+        install_at(&places, "1.0.0");
+        let app = app_of(&places);
+        put_in_place(&dir.path().join("missing"), &app).unwrap_err();
+        assert_eq!(read_identity(&app).unwrap().version, "1.0.0");
     }
 }
