@@ -72,7 +72,7 @@ fn load_with(
         {
             return Ok(bytes);
         }
-        if let Some(bytes) = PdfBytes::guarded(path) {
+        if let Some(bytes) = PdfBytes::guarded(path, DocKey::SAMPLED_END) {
             return Ok(bytes);
         }
     }
@@ -167,7 +167,7 @@ mod tests {
     }
 
     #[test]
-    fn a_zip_or_pdf_key_sees_a_wide_tail_and_a_text_key_sees_the_middle() {
+    fn a_zip_or_pdf_key_sees_the_tail_and_a_text_key_sees_the_middle() {
         let path = Path::new("/papers/a");
         let key = |header: &[u8], at: usize, byte: u8| {
             let mut bytes = vec![b'a'; 8 * 1024 * 1024];
@@ -175,12 +175,13 @@ mod tests {
             bytes[at] = byte;
             doc_key(&PdfBytes::from(bytes), path).hex()
         };
-        // 2 MiB is outside the sampled ends; 5 MiB is inside the 4 MiB tail.
+        // 5 MiB is outside the sampled ends; the last byte is inside.
+        let last = (8 << 20) - 1;
         for header in [&b"PK\x03\x04"[..], b"%PDF-"] {
-            assert_eq!(key(header, 2 << 20, 0), key(header, 2 << 20, 1));
-            assert_ne!(key(header, 5 << 20, 0), key(header, 5 << 20, 1));
+            assert_eq!(key(header, 5 << 20, 0), key(header, 5 << 20, 1));
+            assert_ne!(key(header, last, 0), key(header, last, 1));
         }
-        assert_ne!(key(b"# A book", 2 << 20, 0), key(b"# A book", 2 << 20, 1));
+        assert_ne!(key(b"# A book", 5 << 20, 0), key(b"# A book", 5 << 20, 1));
     }
 
     #[test]

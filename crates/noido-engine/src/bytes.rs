@@ -47,17 +47,20 @@ impl PdfBytes {
     }
 
     /// The file at `path` mapped as it is, guarded: `None` where there is no
-    /// guard (Windows), and for anything else that goes wrong.
-    pub fn guarded(path: &Path) -> Option<Self> {
+    /// guard (Windows), and for anything else that goes wrong. Its last `end`
+    /// bytes are fetched at once.
+    pub fn guarded(path: &Path, end: usize) -> Option<Self> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let file = std::fs::File::open(path).ok()?;
+            let mut file = std::fs::File::open(path).ok()?;
             let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-            crate::guard::map(&file, len).map(|map| Self::Guarded(Arc::new(map)))
+            let map = crate::guard::map(&file, len)?;
+            fetch_end(&mut file, len, end);
+            Some(Self::Guarded(Arc::new(map)))
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = path;
+            let _ = (path, end);
             None
         }
     }
@@ -184,6 +187,18 @@ fn cloned(_path: &Path, _dir: &Path) -> Option<Mmap> {
     None
 }
 
+/// Reads the last `end` bytes of a file `len` long at once, for the system
+/// to keep: through a mapping they come a few pages at a time, each asked
+/// for when the last is there, which takes minutes on a busy share.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn fetch_end(file: &mut (impl std::io::Read + std::io::Seek), len: usize, end: usize) {
+    let end = end.min(len);
+    // What can't be read now is met again through the mapping.
+    let _ = file
+        .seek(std::io::SeekFrom::Start((len - end) as u64))
+        .and_then(|_| file.read_exact(&mut vec![0; end]));
+}
+
 impl std::fmt::Debug for PdfBytes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let kind = match self {
@@ -254,6 +269,34 @@ mod tests {
             }
         }
         tempfile::TempDir::new().unwrap()
+    }
+
+    /// Page by page, a busy share takes seconds for each.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_end_is_fetched_in_one_read() {
+        use std::io::{Read, Seek, SeekFrom};
+        struct Reads(std::io::Cursor<Vec<u8>>, Vec<(u64, usize)>);
+        impl Read for Reads {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let from = self.0.position();
+                let got = self.0.read(buf)?;
+                self.1.push((from, got));
+                Ok(got)
+            }
+        }
+        impl Seek for Reads {
+            fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+                self.0.seek(to)
+            }
+        }
+        let reads = |len: usize, end: usize| {
+            let mut file = Reads(std::io::Cursor::new(vec![0; len]), Vec::new());
+            fetch_end(&mut file, len, end);
+            file.1
+        };
+        assert_eq!(reads(1_000_000, 300_000), [(700_000, 300_000)]);
+        assert_eq!(reads(1000, 300_000), [(0, 1000)]);
     }
 
     /// A file of exactly `len` bytes, ending in a marker, in `dir`.
@@ -331,7 +374,7 @@ mod tests {
         let _lock = crate::guard::TABLE_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = file(dir.path(), "doc.pdf", 64 * 1024);
-        let bytes = PdfBytes::guarded(&path).expect("a guarded mapping");
+        let bytes = PdfBytes::guarded(&path, 4).expect("a guarded mapping");
         assert!(bytes.ends_with(b"TAIL"));
         assert!(bytes.readable());
         assert!(!bytes.is_mapped());

@@ -60,19 +60,22 @@ impl DocKey {
         Self::from_hash(hash, path)
     }
 
+    /// How much of the end [`DocKey::sampled`] reads: a few thousand entries
+    /// of a ZIP archive's central directory.
+    pub const SAMPLED_END: usize = 256 * 1024;
+
     /// A key from the bytes' length, their first four kilobytes and their last
-    /// four mebibytes. For a ZIP archive that is enough: its central directory
+    /// [`SAMPLED_END`](Self::SAMPLED_END). For a ZIP archive that is enough: its central directory
     /// at the end records every entry's CRC and size, so a changed page
     /// changes the key, while hashing the whole of a large book would read
     /// all of it. A PDF's edits nearly always reach its end too: an update is
     /// appended, a rewrite rebuilds the cross-reference table. Not for a
     /// format whose edits can leave both ends untouched.
     pub fn sampled(bytes: &[u8], path: &Path) -> Self {
-        const END: usize = 4 * 1024 * 1024;
         let mut hasher = blake3::Hasher::new();
         hasher.update(&(bytes.len() as u64).to_le_bytes());
         hasher.update(&bytes[..bytes.len().min(4096)]);
-        hasher.update(&bytes[bytes.len().saturating_sub(END)..]);
+        hasher.update(&bytes[bytes.len().saturating_sub(Self::SAMPLED_END)..]);
         Self::from_hash(hasher.finalize(), path)
     }
 
@@ -1540,39 +1543,25 @@ mod key_tests {
         );
     }
 
+    /// The ZIP trade: its central directory at the end changes with a page,
+    /// so what lies before the end is not read.
     #[test]
-    fn a_sampled_key_sees_the_ends_and_the_length() {
+    fn a_sampled_key_sees_the_ends_and_the_length_but_not_the_middle() {
         let path = Path::new("/papers/a.cbz");
-        let bytes = vec![0u8; 3 * 1024 * 1024];
+        let bytes = vec![0u8; 1024 * 1024];
         let key = DocKey::sampled(&bytes, path).hex();
-        let mut changed = bytes.clone();
-        changed[2 * 1024 * 1024 + 10] = 1;
-        assert_ne!(DocKey::sampled(&changed, path).hex(), key);
-        assert_ne!(DocKey::sampled(&[bytes, vec![0]].concat(), path).hex(), key);
-    }
-
-    #[test]
-    fn a_sampled_key_sees_a_wide_tail_but_not_the_middle() {
-        // The ZIP trade: its central directory at the end changes with a
-        // page, so the middle is not read. The first four mebibytes of the
-        // tail are read; a page inside the last one is not enough.
-        let path = Path::new("/papers/a.cbz");
-        let bytes = vec![0u8; 8 * 1024 * 1024];
-        let key = DocKey::sampled(&bytes, path).hex();
-
-        let mut middle = bytes.clone();
-        middle[2 * 1024 * 1024] = 1;
-        assert_eq!(DocKey::sampled(&middle, path).hex(), key);
-
-        let mut wide = bytes.clone();
-        wide[5 * 1024 * 1024] = 1;
-        assert_ne!(DocKey::sampled(&wide, path).hex(), key);
-
-        let mut tail = bytes.clone();
-        tail[7 * 1024 * 1024] = 1;
-        assert_ne!(DocKey::sampled(&tail, path).hex(), key);
-
-        assert_ne!(DocKey::sampled(&[bytes, vec![0]].concat(), path).hex(), key);
+        let with = |at: usize| {
+            let mut changed = bytes.clone();
+            changed[at] = 1;
+            DocKey::sampled(&changed, path).hex()
+        };
+        assert_ne!(with(4095), key);
+        assert_eq!(with(4096), key);
+        assert_eq!(with(768 * 1024 - 1), key);
+        assert_ne!(with(768 * 1024), key);
+        assert_ne!(with(1024 * 1024 - 1), key);
+        let longer = [&bytes[..], &[0]].concat();
+        assert_ne!(DocKey::sampled(&longer, path).hex(), key);
     }
 }
 
