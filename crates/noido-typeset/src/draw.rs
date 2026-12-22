@@ -68,6 +68,8 @@ pub(crate) struct ImageInk {
     pub(crate) y: f32,
     pub(crate) width: f32,
     pub(crate) height: f32,
+    /// On a turned page: drawn with its top at the rectangle's left.
+    pub(crate) turned: bool,
 }
 
 /// What a page shows: the images, the glyphs and the lines over them.
@@ -93,6 +95,7 @@ impl PageInk {
                     y: baseline - g.rise - height,
                     width: g.advance,
                     height,
+                    turned: false,
                 });
             }
         }
@@ -149,21 +152,22 @@ impl PageInk {
     }
 
     /// A line of a turned page's frame, its top at `top` in the frame:
-    /// its glyphs running up the page, its decorations turned with it, an
-    /// image as its frame.
+    /// its glyphs running up the page, its images and decorations turned
+    /// with it.
     pub(crate) fn add_line_turned(&mut self, line: &SetLine, top: f32) {
         let baseline = top + line.ascent;
         for g in &line.glyphs {
             let y = baseline - g.rise;
-            if let Some((_, height)) = g.image {
-                for (x0, x1, y0, y1) in [
-                    (g.x, g.x + g.advance, y - height, y - height + HAIRLINE),
-                    (g.x, g.x + g.advance, y - HAIRLINE, y),
-                    (g.x, g.x + HAIRLINE, y - height, y),
-                    (g.x + g.advance - HAIRLINE, g.x + g.advance, y - height, y),
-                ] {
-                    self.add_rule_turned(x0, x1, y0, y1 - y0);
-                }
+            if let Some((id, height)) = g.image {
+                let (x, top) = turn(LEFT + g.x + g.advance, y - height);
+                self.images.push(ImageInk {
+                    id,
+                    x,
+                    y: top,
+                    width: height,
+                    height: g.advance,
+                    turned: true,
+                });
                 continue;
             }
             let (x, y) = turn(LEFT + g.x, y);
@@ -392,18 +396,30 @@ impl Book {
         let pixels = if (w as u64) * (h as u64) > MAX_PIXELS {
             None
         } else {
-            self.images.pixels(image.id, w as u32, h as u32)
+            // Made upright: its own width runs up a turned page.
+            let (across, down) = if image.turned { (h, w) } else { (w, h) };
+            self.images.pixels(image.id, across as u32, down as u32)
         };
         let drawn = pixels
             .as_ref()
             .and_then(|p| PixmapRef::from_bytes(p.as_raw(), p.width(), p.height()));
         if let Some(drawn) = drawn {
+            // Turned by whole pixels, each drawn as it is: its x runs up
+            // the page from the rectangle's foot, its y to the right.
+            let ((x, y), turn) = if image.turned {
+                (
+                    (0.0, 0.0),
+                    Transform::from_row(0.0, -1.0, 1.0, 0.0, left, top + h),
+                )
+            } else {
+                ((left, top), Transform::identity())
+            };
             pixmap.draw_pixmap(
-                left as i32,
-                top as i32,
+                x as i32,
+                y as i32,
                 drawn,
                 &PixmapPaint::default(),
-                Transform::identity(),
+                turn,
                 None,
             );
             return;
@@ -850,6 +866,180 @@ mod tests {
         near_to(px, [228, 177, 152]);
     }
 
+    /// A book of a sideways table whose caption shows an 8 x 4 image,
+    /// twice as wide as tall so that its sides cannot be mixed up, its
+    /// corners red (top left), green (top right), blue (bottom left) and
+    /// half-transparent black (bottom right); with `broken`, a PNG cut
+    /// off after its header.
+    fn turned_book(broken: bool) -> Book {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_fn(8, 4, |x, y| {
+            image::Rgba(match (x < 4, y < 2) {
+                (true, true) => [255, 0, 0, 255],
+                (false, true) => [0, 255, 0, 255],
+                (true, false) => [0, 0, 255, 255],
+                (false, false) => [0, 0, 0, 128],
+            })
+        })
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+        let mut png = png.into_inner();
+        if broken {
+            // Up to the image data's length and name: the size reads.
+            let data = png.windows(4).position(|w| w == b"IDAT").unwrap();
+            png.truncate(data + 6);
+        }
+        let row = |tag: &str| {
+            let cells: String = (0..9)
+                .map(|i| format!("<{tag}>Column{i}</{tag}>"))
+                .collect();
+            format!("<tr>{cells}</tr>")
+        };
+        let page = format!(
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><table><caption>A <img src="i.png" alt="pic" width="24" height="12"/> mark</caption>{}{}</table></body></html>"#,
+            row("th"),
+            row("td")
+        );
+        let opf = r#"<package xmlns="http://www.idpf.org/2007/opf"><metadata/><manifest><item id="p" href="p.xhtml" media-type="application/xhtml+xml"/><item id="i" href="i.png" media-type="image/png"/></manifest><spine><itemref idref="p"/></spine></package>"#;
+        epub_of(&[
+            ("p.opf", opf.as_bytes()),
+            ("p.xhtml", page.as_bytes()),
+            ("i.png", &png),
+        ])
+    }
+
+    #[test]
+    fn an_image_on_a_turned_page_is_drawn_turned_with_it() {
+        let book = turned_book(false);
+        // Its rectangle on the page is its glyph's.
+        let glyph = book
+            .glyphs(0)
+            .into_iter()
+            .find(|g| g.text == "pic")
+            .unwrap();
+        let (min, max) = glyph.quad.bounds();
+        assert!((max.x - min.x - 9.0).abs() < 0.01, "{min:?} {max:?}");
+        assert!((max.y - min.y - 18.0).abs() < 0.01, "{min:?} {max:?}");
+        for scale in [3.3, 8.0] {
+            let image = page_at(&book, 0, scale);
+            let at = |across: f32, down: f32| {
+                let x = min.x + (max.x - min.x) * across;
+                let y = min.y + (max.y - min.y) * down;
+                pixel(&image, (x * scale) as u32, (y * scale) as u32)
+            };
+            // Counter-clockwise: the top is at the left, the right at
+            // the top.
+            near_to(at(0.2, 0.2), [0, 255, 0]);
+            near_to(at(0.2, 0.8), [255, 0, 0]);
+            near_to(at(0.8, 0.8), [0, 0, 255]);
+            // Half transparent: grey over white, give or take what the
+            // resizing rings by.
+            let [r, g, b, a] = at(0.8, 0.2);
+            assert!(r == g && g == b && a == 255, "{r} {g} {b} {a}");
+            assert!(r.abs_diff(127) <= 12, "{r}");
+        }
+        assert_eq!(
+            book.images
+                .decodes
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[test]
+    fn a_turned_image_is_the_upright_one_pixel_for_pixel() {
+        // As sharp: made at the size it covers, and only turned.
+        let book = turned_book(false);
+        let ink = &book.ink[0].images[0];
+        for scale in [1.0, 1.7, 8.0, 90.0] {
+            let edge = |v: f32| (v * scale).round() as u32;
+            let (x0, y0) = (edge(ink.x), edge(ink.y));
+            let (w, h) = (edge(ink.x + ink.width) - x0, edge(ink.y + ink.height) - y0);
+            let rect = PixelRect {
+                x: x0,
+                y: y0,
+                width: w,
+                height: h,
+            };
+            let tile = book.render_tile(0, scale, rect).unwrap();
+            let upright = book.images.pixels(ink.id, h, w).unwrap();
+            for (x, y, px) in upright.enumerate_pixels() {
+                // Premultiplied, over white.
+                let [r, g, b, a] = px.0;
+                let over = [r, g, b].map(|c| c.saturating_add(255 - a));
+                near_to(pixel(&tile, y, h - 1 - x), over);
+            }
+            assert!(upright.pixels().any(|p| p.0[3] < 255), "some see through");
+        }
+    }
+
+    #[test]
+    fn a_tile_through_a_turned_image_matches_the_page() {
+        let book = turned_book(false);
+        let glyph = book
+            .glyphs(0)
+            .into_iter()
+            .find(|g| g.text == "pic")
+            .unwrap();
+        let (min, _) = glyph.quad.bounds();
+        let scale = 3.3;
+        let whole = page_at(&book, 0, scale);
+        let (x0, y0) = ((min.x * scale) as u32 - 5, (min.y * scale) as u32 - 5);
+        let mut coloured = 0;
+        for (tx, ty) in (0..4).flat_map(|i| (0..7).map(move |j| (x0 + i * 11, y0 + j * 11))) {
+            let rect = PixelRect {
+                x: tx,
+                y: ty,
+                width: 11,
+                height: 11,
+            };
+            let tile = book.render_tile(0, scale, rect).unwrap();
+            for y in 0..11 {
+                for x in 0..11 {
+                    let px = pixel(&tile, x, y);
+                    assert_eq!(px, pixel(&whole, tx + x, ty + y), "tile {tx},{ty}");
+                    coloured += u32::from(px[0] != px[1] || px[1] != px[2]);
+                }
+            }
+        }
+        assert!(coloured > 800, "the tiles cross the image: {coloured}");
+    }
+
+    #[test]
+    fn a_turned_image_that_cannot_be_drawn_is_a_grey_frame() {
+        use std::sync::atomic::Ordering;
+        let frame = |book: &Book, scale: f32| {
+            let glyph = book
+                .glyphs(0)
+                .into_iter()
+                .find(|g| g.text == "pic")
+                .unwrap();
+            let (min, max) = glyph.quad.bounds();
+            let edge = |v: f32| (v * scale).round() as u32;
+            let tile = |x: u32, y: u32| {
+                let rect = PixelRect {
+                    x,
+                    y,
+                    width: 1,
+                    height: 1,
+                };
+                pixel(&book.render_tile(0, scale, rect).unwrap(), 0, 0)
+            };
+            let (cx, cy) = (edge((min.x + max.x) / 2.0), edge((min.y + max.y) / 2.0));
+            let grey = [FRAME, FRAME, FRAME, 255];
+            assert_eq!(tile(edge(min.x), cy), grey, "left");
+            assert_eq!(tile(edge(max.x) - 1, cy), grey, "right");
+            assert_eq!(tile(cx, edge(min.y)), grey, "top");
+            assert_eq!(tile(cx, edge(max.y) - 1), grey, "bottom");
+            assert!(is_white(&tile(cx, cy)), "nothing inside");
+        };
+        frame(&turned_book(true), 4.0);
+        // Over the cap at this scale: a frame, and never decoded.
+        let book = turned_book(false);
+        frame(&book, (MAX_PIXELS as f32 / 162.0).sqrt() * 1.1);
+        assert_eq!(book.images.decodes.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn an_image_is_decoded_once() {
         use std::sync::atomic::Ordering;
@@ -1022,6 +1212,7 @@ mod tests {
             y: 500.0,
             width: 300.0,
             height: 30.0,
+            turned: false,
         });
         assert!(!ink.free_between(510.0, 530.0), "an image in the band");
         assert!(ink.free_between(532.0, 550.0), "below the image");
@@ -1073,6 +1264,7 @@ mod tests {
             y: 500.0,
             width: 300.0,
             height: 40.0,
+            turned: false,
         });
         folio::add(&mut taken, 1, &mut Shaper::new());
         assert!(taken.glyphs.is_empty(), "the image keeps the number out");
@@ -1084,35 +1276,42 @@ mod tests {
             y: 100.0,
             width: 300.0,
             height: 40.0,
+            turned: false,
         });
         folio::add(&mut free, 1, &mut Shaper::new());
         assert_eq!(free.glyphs.len(), 1, "a clear margin gets its number");
     }
 
-    /// An EPUB whose one spine item is a cover image of `size` pixels.
-    fn cover_book(size: (u32, u32)) -> Book {
+    /// The book of an EPUB of `files`, its package `p.opf`.
+    fn epub_of(files: &[(&str, &[u8])]) -> Book {
         use std::io::{Cursor, Write};
         use zip::write::SimpleFileOptions;
         let container = r#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="p.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let container = [("META-INF/container.xml", container.as_bytes())];
+        for (name, data) in container.iter().chain(files) {
+            w.start_file(*name, SimpleFileOptions::default()).unwrap();
+            w.write_all(data).unwrap();
+        }
+        let bytes = w.finish().unwrap().into_inner();
+        let epub = noido_epub::open(&bytes, 8 << 20).unwrap();
+        typeset_epub(&epub, PdfBytes::from(bytes))
+    }
+
+    /// An EPUB whose one spine item is a cover image of `size` pixels.
+    fn cover_book(size: (u32, u32)) -> Book {
+        use std::io::Cursor;
         let opf = r#"<package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>t</dc:title></metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/><item id="i" href="c.png" media-type="image/png" properties="cover-image"/></manifest><spine><itemref idref="c"/></spine><guide><reference type="cover" href="c.xhtml"/></guide></package>"#;
         let page = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><div><img src="c.png" alt="Cover"/></div></body></html>"#;
         let mut png = Cursor::new(Vec::new());
         image::RgbImage::from_pixel(size.0, size.1, image::Rgb([200, 0, 0]))
             .write_to(&mut png, image::ImageFormat::Png)
             .unwrap();
-        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        for (name, data) in [
-            ("META-INF/container.xml", container.as_bytes()),
+        epub_of(&[
             ("p.opf", opf.as_bytes()),
             ("c.xhtml", page.as_bytes()),
-            ("c.png", png.get_ref().as_slice()),
-        ] {
-            w.start_file(name, SimpleFileOptions::default()).unwrap();
-            w.write_all(data).unwrap();
-        }
-        let bytes = w.finish().unwrap().into_inner();
-        let epub = noido_epub::open(&bytes, 8 << 20).unwrap();
-        typeset_epub(&epub, PdfBytes::from(bytes))
+            ("c.png", png.get_ref()),
+        ])
     }
 
     #[test]
