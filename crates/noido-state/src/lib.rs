@@ -647,9 +647,8 @@ fn read_text(text: &str) -> Option<Entry> {
 /// Back doesn't count.
 fn at_risk(bytes: &[u8], own: bool, new: &[u8]) -> Option<&'static str> {
     match std::str::from_utf8(bytes).ok().and_then(read_text) {
-        Some(entry) if !entry.loses_annotations() => {
-            (!own && !has_all_of(new, bytes)).then_some("holds annotations that were not read")
-        }
+        Some(entry) if !entry.loses_annotations() => (!own && !has_all_of(new, bytes))
+            .then_some("holds annotations that the new entry lacks"),
         _ => Some("could not be read in full"),
     }
 }
@@ -1455,7 +1454,7 @@ mod writer_tests {
     use noido_core::{DocPoint, History, PageTransforms, Pins, SidebarState, ViewState, ZoomMode};
     use tempfile::TempDir;
 
-    use super::{DocKey, DocState, Store};
+    use super::{DocKey, DocState, Entry, Store, at_risk};
 
     thread_local! {
         /// What the next load on this thread is to do between reading its
@@ -1587,6 +1586,25 @@ mod writer_tests {
             assert!(kept.contains("pins = [4, 6]"), "{opened}: {kept}");
             assert_eq!(store.load(key(opened)).1, Some(pinned(&[4], 2)));
         }
+    }
+
+    /// The line on stderr is all there is to say why a healthy file was
+    /// copied, whoever wrote it.
+    #[test]
+    fn the_reason_for_a_copy_fits_a_file_that_was_read() {
+        let entry = |pin| {
+            let state = DocState {
+                pins: Pins::from_sorted([pin]),
+                ..state(1)
+            };
+            toml::to_string(&Entry::new(Path::new("/papers/a.pdf"), &state)).unwrap()
+        };
+        let why = |own| at_risk(entry(4).as_bytes(), own, entry(6).as_bytes());
+        assert_eq!(why(true), None);
+        assert_eq!(
+            why(false),
+            Some("holds annotations that the new entry lacks")
+        );
     }
 
     #[test]
