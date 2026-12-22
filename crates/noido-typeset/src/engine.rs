@@ -256,11 +256,11 @@ mod tests {
     }
 
     #[test]
-    fn the_layout_key_names_tables() {
+    fn the_layout_key_names_what_moved_the_text() {
         let document = TypesetEngine::default().open(bytes("# Hi\n")).unwrap();
         assert_eq!(
             document.layout_key().as_deref(),
-            Some("b-format 11/14 images lists tables")
+            Some("b-format 11/14 images lists tables ragged")
         );
     }
 
