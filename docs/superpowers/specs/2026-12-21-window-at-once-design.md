@@ -74,7 +74,9 @@ not make it shorter.
   gone. A file's real path is looked up on a thread; if it takes longer
   than that, the window comes up under the path as given. If the file then
   turns out to be open under another name, that window comes forward and
-  the new one closes.
+  the new one closes. The load is given the real path: its key, its
+  watcher and its links used to look it up again, once each. The system's
+  file watching still looks up the folder.
 
 ## Launches from a terminal
 

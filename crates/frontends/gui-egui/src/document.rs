@@ -116,9 +116,11 @@ pub fn shared_waker(ctx: &egui::Context, viewport: egui::ViewportId) -> watch::W
     Arc::new(move || ctx.request_repaint_of(viewport))
 }
 
-/// Loads `path`, starts its threads and watcher, and builds its app.
+/// Loads `path`, whose real path is `real`, starts its threads and watcher,
+/// and builds its app.
 pub fn open(
     path: &Path,
+    real: &Path,
     target: Option<Target>,
     ctx: &egui::Context,
     viewport: egui::ViewportId,
@@ -127,7 +129,7 @@ pub fn open(
     // Before the read: see `FileStamp`.
     let stamp = watch::FileStamp::of(path);
     let bytes = load_document(path)?;
-    let key = crate::load::doc_key(&bytes, path);
+    let key = crate::load::doc_key(&bytes, real);
     // Read before the app is built: `with_persistence` takes the state.
     let session = shared.store.as_ref().map(|store| {
         let (slot, restored) = store.load(key.clone());
@@ -186,7 +188,7 @@ pub fn open(
     .map_err(|e| format!("{}: {e}", path.display()))?;
 
     let watcher = Watcher::start(
-        path,
+        real,
         key,
         source.bytes.clone(),
         stamp,
@@ -197,11 +199,10 @@ pub fn open(
     .inspect_err(|e| eprintln!("noido: cannot watch {}: {e}", path.display()))
     .ok();
 
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let app = NoidoApp::new(renderer, info)
         .with_transforms(transforms)
         .with_name(crate::shell::name_of(path))
-        .with_link_path(canonical)
+        .with_link_path(real.to_owned())
         .with_thumbnails(thumbnailer)
         .with_sidebar_renderer(sidebar_renderer)
         .with_searcher(searcher)
@@ -322,6 +323,39 @@ mod tests {
         assert_eq!(document.page_count(), 4);
     }
 
+    fn open_fixture(name: &str, ctx: &egui::Context, shared: &Shared) -> Result<NoidoApp, String> {
+        let path = fixture(name);
+        open(&path, &path, None, ctx, ViewportId::ROOT, shared)
+    }
+
+    /// Looking the real path up can take seconds on a busy share: it is
+    /// taken as given, here for a file that isn't there by that name.
+    #[test]
+    fn a_document_is_known_by_the_real_path_it_is_given() {
+        let ctx = egui::Context::default();
+        let state = tempfile::TempDir::new().unwrap();
+        let store = Store::at(state.path());
+        let shared = Shared {
+            settings_file: None,
+            settings: Settings::default(),
+            store: Some(store.clone()),
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("real.pdf");
+        // Saved before the file was edited, so only its path finds it.
+        let (slot, _) = store.load(noido_state::DocKey::new(b"before", &real));
+        store
+            .save(&slot, &crate::app::tests::remembered(0))
+            .unwrap();
+        let path = fixture("text.pdf");
+        let app = open(&path, &real, None, &ctx, ViewportId::ROOT, &shared).unwrap();
+        assert_eq!(app.name(), "text.pdf");
+        assert_eq!(
+            crate::app::tests::known_by(&app),
+            (Some(real.as_path()), Some(dir.path()), true)
+        );
+    }
+
     #[test]
     fn a_comic_opens_in_a_window() {
         let ctx = egui::Context::default();
@@ -330,7 +364,7 @@ mod tests {
             settings: Settings::default(),
             store: None,
         };
-        let opened = open(&fixture("comic.cbz"), None, &ctx, ViewportId::ROOT, &shared).unwrap();
+        let opened = open_fixture("comic.cbz", &ctx, &shared).unwrap();
         assert_eq!(opened.name(), "comic.cbz");
     }
 
@@ -345,7 +379,7 @@ mod tests {
             store: None,
         };
         let path = fixture("zero-pages.pdf");
-        let error = match open(&path, None, &ctx, ViewportId::ROOT, &shared) {
+        let error = match open(&path, &path, None, &ctx, ViewportId::ROOT, &shared) {
             Err(error) => error,
             Ok(_) => panic!("opened a document with no pages"),
         };
@@ -360,7 +394,7 @@ mod tests {
             settings: Settings::default(),
             store: None,
         };
-        let opened = open(&fixture("sample.md"), None, &ctx, ViewportId::ROOT, &shared).unwrap();
+        let opened = open_fixture("sample.md", &ctx, &shared).unwrap();
         let engine = opened.source_engine().unwrap();
         // This one, and at least the render and text threads' clones.
         assert!(
@@ -387,7 +421,7 @@ mod tests {
         saved.new_documents.gapless = !saved.new_documents.gapless;
         file.save(&saved).unwrap();
         let ctx = egui::Context::default();
-        let opened = open(&fixture("text.pdf"), None, &ctx, ViewportId::ROOT, &shared).unwrap();
+        let opened = open_fixture("text.pdf", &ctx, &shared).unwrap();
         assert_eq!(crate::app::tests::settings_of(&opened), saved);
     }
 }

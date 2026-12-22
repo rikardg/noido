@@ -5683,6 +5683,14 @@ pub(crate) mod tests {
         app.settings
     }
 
+    /// The path its links point at, the folder watched, and whether its state
+    /// was found by its path, saved before the file was edited.
+    pub fn known_by(app: &NoidoApp) -> (Option<&Path>, Option<&Path>, bool) {
+        let edited = app.persistence.as_ref().is_some_and(|p| p.slot.edited());
+        let watched = app.watcher.as_ref().map(|w| w.dir.as_path());
+        (app.link_path.as_deref(), watched, edited)
+    }
+
     /// The recent files `app`'s menu offers, for tests outside this
     /// module.
     pub(crate) fn recent_of(app: &NoidoApp) -> &[PathBuf] {

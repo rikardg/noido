@@ -516,8 +516,8 @@ fn run_app(
         let theme_live = theme::Live::start(ctx);
         let open_doc: shell::OpenDoc = {
             let ctx = ctx.clone();
-            Arc::new(move |path, target, viewport| {
-                document::open(path, target, &ctx, viewport, &shared)
+            Arc::new(move |path, real, target, viewport| {
+                document::open(path, real, target, &ctx, viewport, &shared)
             })
         };
         let mut shell = shell::Shell::new(ctx, open_doc, std::sync::mpsc::channel())
@@ -682,8 +682,8 @@ fn run(opening: Opening) -> Result<(), LaunchError> {
     let pane = pane::Pane::opening(name, activation, None, frame);
     let open_doc: shell::OpenDoc = {
         let ctx = ctx.clone();
-        Arc::new(move |path, target, viewport| {
-            let app = document::open(path, target, &ctx, viewport, &shared)?;
+        Arc::new(move |path, real, target, viewport| {
+            let app = document::open(path, real, target, &ctx, viewport, &shared)?;
             // Where the desktop keeps its own recent list, on Linux;
             // elsewhere noido has no list to note into.
             #[cfg(target_os = "linux")]
@@ -694,7 +694,7 @@ fn run(opening: Opening) -> Result<(), LaunchError> {
             Ok(with_recent(
                 app,
                 shared.store.as_ref(),
-                path,
+                real,
                 recents.as_ref(),
             ))
         })
@@ -716,9 +716,9 @@ fn run(opening: Opening) -> Result<(), LaunchError> {
     Ok(())
 }
 
-/// `app` with the menu's recent files: `path` noted as opened now, and
-/// the ones opened before, from `store`; and, when there is a desktop list,
-/// `path` noted there too.
+/// `app` with the menu's recent files: `path`, a real path, noted as
+/// opened now, and the ones opened before, from `store`; and, when there is
+/// a desktop list, `path` noted there too.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 fn with_recent(
     mut app: app::NoidoApp,
@@ -735,8 +735,7 @@ fn with_recent(
     let Some(store) = store else {
         return app;
     };
-    let real = windows::Windows::<()>::canonical(path);
-    if let Err(e) = store.note_recent(&real) {
+    if let Err(e) = store.note_recent(path) {
         eprintln!("noido: cannot save the recent files: {e}");
     }
     app.set_recent(store.load_recent());
@@ -837,7 +836,7 @@ mod tests {
         }
         let canonical = |path: &Path| std::fs::canonicalize(path).unwrap();
         store.note_recent(&canonical(&a)).unwrap();
-        let app = with_recent(app::tests::blank_app(), Some(&store), &b, None);
+        let app = with_recent(app::tests::blank_app(), Some(&store), &canonical(&b), None);
         assert_eq!(
             app::tests::recent_of(&app),
             [canonical(&b), canonical(&a)].as_slice()

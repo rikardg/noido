@@ -98,6 +98,26 @@ fn save_then_load() {
     assert_eq!(loaded(&store, &key), Some(state(3)));
 }
 
+/// Looking it up asks the file system, which can take seconds on a share.
+#[cfg(unix)]
+#[test]
+fn a_key_takes_its_path_as_given() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(&dir.path().join("state"));
+    let link = dir.path().join("link.pdf");
+    std::os::unix::fs::symlink(file(&dir, "real.pdf"), &link).unwrap();
+    let mut state = state(3);
+    // With a place: another document's window only lends its size.
+    state.frame = Some(Frame {
+        x: Some(10.0),
+        y: Some(20.0),
+        ..Frame::sized(700.0, 800.0)
+    });
+    let key = DocKey::new(b"pdf", &link);
+    store.save(&slot(&store, &key), &state).unwrap();
+    assert_eq!(store.frame_for(&link), state.frame);
+}
+
 #[test]
 fn a_sized_frame_equals_itself() {
     let frame = Frame::sized(700.0, 800.0);
