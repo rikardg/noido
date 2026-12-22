@@ -613,6 +613,43 @@ mod tests {
         );
     }
 
+    /// An image is no version of its own: it is read again with the next
+    /// one of the markdown file.
+    #[test]
+    fn a_new_version_shows_the_images_as_they_are_now() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.md");
+        let image = dir.path().join("a.bmp");
+        // A BMP's header and no rows: enough for its size.
+        let bmp = |width: i32, height: i32| {
+            let mut data = b"BM".to_vec();
+            for n in [54, 0, 54, 40, width, height, 1 | 24 << 16, 0, 0, 0, 0, 0, 0] {
+                data.extend(i32::to_le_bytes(n));
+            }
+            data
+        };
+        let engine: Arc<dyn PdfEngine> = Arc::new(crate::document::AnyEngine::for_document(&path));
+        let version = |source: &str, current: &DocKey| {
+            fs::write(&path, source).unwrap();
+            open_new(
+                &engine,
+                &Transforms::default(),
+                &path,
+                current,
+                false,
+                &no_waker(),
+            )
+        };
+        let text = "![alt](a.bmp)\n\n".repeat(20);
+        fs::write(&image, bmp(40, 20)).unwrap();
+        let first = version(&text, &DocKey::new(b"", &path)).unwrap();
+        fs::write(&image, bmp(40, 400)).unwrap();
+        assert_eq!(version(&text, &first.key).err(), Some(NoReload::Same));
+        let second = version(&format!("{text}More.\n"), &first.key).unwrap();
+        assert!(second.info.page_sizes.len() > first.info.page_sizes.len());
+        assert_ne!(second.info.layout_key, first.info.layout_key);
+    }
+
     /// While the window is hidden, versions wait unshown: only the newest
     /// is kept, each holding render threads and an open document.
     #[test]
