@@ -303,7 +303,7 @@ fn run(opening: Option<Opening>, foreground: bool) -> Result<(), LaunchError> {
         target: opening.target,
     });
     let claim = outwait_quit(
-        || instance::claim_app(&exe, request.as_ref()),
+        || instance::claim_app(&exe, request.as_ref(), &noido_macos::activate_pid),
         std::time::Instant::now,
         QUIT_WAIT,
         START_POLL,
@@ -366,7 +366,7 @@ fn outwait_quit(
 fn run_from_finder(exe: &Path) -> Result<(), LaunchError> {
     use instance::AppClaim;
 
-    let listener = match instance::claim_app(exe, None) {
+    let listener = match instance::claim_app(exe, None, &|_| {}) {
         AppClaim::Running(_) | AppClaim::Quitting => return Ok(()),
         AppClaim::First(listener) => Some(listener),
         AppClaim::Unavailable => None,
@@ -401,7 +401,7 @@ fn start_app(
         child = Some(started);
     }
     await_app(
-        || instance::send(exe, request),
+        || instance::send(exe, request, &noido_macos::activate_pid),
         || child.as_mut().and_then(|c| c.try_wait().ok().flatten()),
         START_WAIT,
         START_POLL,
@@ -589,9 +589,7 @@ fn handed_to_app(
 ) -> Result<(), LaunchError> {
     use instance::Answer;
     let Some(answer) = answer else {
-        // No window here: the app has one up that says it is opening.
-        eprintln!("noido: the running noido has not answered; it may still be opening the file");
-        return Err(LaunchError::Told);
+        return Err("the running noido did not answer".to_owned().into());
     };
     if let Answer::Opened { pid: Some(pid) } | Answer::Forward { pid: Some(pid) } = answer {
         noido_macos::activate_pid(pid);
@@ -602,9 +600,14 @@ fn handed_to_app(
             eprintln!("{message}");
             Ok(())
         }
-        // The app has shown it in the file's window.
+        // The app shows it in the file's window.
         Answer::Failed(_) => {
             eprintln!("noido: {message}");
+            Err(LaunchError::Told)
+        }
+        // As it does this, for longer than a launch waits.
+        Answer::Opening { .. } => {
+            eprintln!("{message}");
             Err(LaunchError::Told)
         }
         Answer::Quitting => Err(message.into()),
@@ -620,6 +623,9 @@ fn answered(path: &Path, target: Option<&Target>, answer: &instance::Answer) -> 
     let path = path.display();
     match answer {
         Answer::Opened { .. } => format!("noido: opened {path}{at} in the running noido"),
+        Answer::Opening { .. } => {
+            format!("noido: {path} is still opening in the running noido")
+        }
         Answer::Forward { .. } => {
             format!("noido: {path} is already open; brought its window forward{at}")
         }
@@ -982,11 +988,23 @@ mod tests {
         assert_eq!(handed(Some(answer)), Err(LaunchError::Told));
     }
 
-    /// It may be opening a big file, and says so in its own window.
     #[cfg(target_os = "macos")]
     #[test]
-    fn an_app_that_has_not_answered_in_time_gets_no_window_beside_its_own() {
-        assert_eq!(handed(None), Err(LaunchError::Told));
+    fn a_file_still_opening_after_the_wait_gets_no_window_beside_its_own() {
+        let answer = instance::Answer::Opening { pid: None };
+        assert_eq!(handed(Some(answer)), Err(LaunchError::Told));
+    }
+
+    /// It never listened, or was never asked: nothing of its own is up.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_that_says_nothing_at_all_is_shown() {
+        assert_eq!(
+            handed(None),
+            Err(LaunchError::Untold(
+                "the running noido did not answer".to_owned()
+            ))
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -1174,7 +1192,7 @@ mod tests {
     fn first_claim() -> instance::AppClaim {
         let dir = tempfile::TempDir::new().unwrap();
         let address = dir.path().join("a.sock");
-        instance::claim_app_at(&address, LAUNCH_WAIT, LAUNCH_WAIT, None)
+        instance::claim_app_at(&address, LAUNCH_WAIT, LAUNCH_WAIT, None, &|_| {})
     }
 
     #[cfg(target_os = "macos")]

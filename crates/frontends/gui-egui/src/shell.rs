@@ -132,8 +132,9 @@ pub fn on_a_thread() -> Spawn {
     })
 }
 
-/// Where to say how an open went, once the file was tried or the app quits.
-pub type Answerer = Box<dyn FnOnce(Answer)>;
+/// Where to say that a file is opening, and how it went: once it was tried,
+/// or the app quits.
+pub type Answerer = Box<dyn FnMut(Answer)>;
 
 /// A document being loaded, and who asked for it.
 struct Loading {
@@ -429,7 +430,8 @@ impl Shell {
                 target,
                 reply,
             } => {
-                let answer = reply.map(|reply| -> Answerer { Box::new(move |a| reply.send(a)) });
+                let answer =
+                    reply.map(|mut reply| -> Answerer { Box::new(move |a| reply.send(a)) });
                 self.open(ctx, &path, target, answer);
             }
             Request::Loaded(loaded) => self.loaded(ctx, loaded),
@@ -496,7 +498,7 @@ impl Shell {
         };
         let (path, loading) = self.loading.remove(at);
         let message = format!("{}: {GIVEN_UP}", path.display());
-        for answer in loading.waiting.into_iter().flatten() {
+        for mut answer in loading.waiting.into_iter().flatten() {
             answer(Answer::Failed(message.clone()));
         }
     }
@@ -534,14 +536,14 @@ impl Shell {
 
     /// Opens `path` in a new window, or brings forward the window that has
     /// it, and says how it went to `answer`. The window comes at once, and
-    /// the document loads on a worker; `answer` is told once it has loaded.
+    /// the document loads on a worker; `answer` is told both times.
     /// An open of a file still loading waits for that load.
     pub fn open(
         &mut self,
         ctx: &egui::Context,
         path: &Path,
         target: Option<Target>,
-        answer: Option<Answerer>,
+        mut answer: Option<Answerer>,
     ) {
         // Counts from when the load starts: a big file doesn't let the
         // Open panel come up while it loads.
@@ -550,6 +552,9 @@ impl Shell {
         self.requested = Some(canonical.clone());
         let window = self.windows.find(&canonical);
         if let Some((_, loading)) = self.loading.iter_mut().find(|(p, _)| *p == canonical) {
+            if let Some(answer) = &mut answer {
+                answer(Answer::Opening { pid: None });
+            }
             loading.waiting.push(answer);
             // One restored at the start is the reader's own from here on.
             loading.panel_before = None;
@@ -567,7 +572,7 @@ impl Shell {
             Some(id) if self.reopen(id) => self.forward(ctx, id, None),
             Some(id) => {
                 self.forward(ctx, id, target);
-                if let Some(answer) = answer {
+                if let Some(mut answer) = answer {
                     answer(Answer::Forward { pid: None });
                 }
                 return;
@@ -575,6 +580,9 @@ impl Shell {
             None => {
                 self.insert_opening(ctx, path, canonical.clone());
             }
+        }
+        if let Some(answer) = &mut answer {
+            answer(Answer::Opening { pid: None });
         }
         self.start_load(path, canonical, target, answer, None);
     }
@@ -644,7 +652,7 @@ impl Shell {
                     self.note_recent(ctx, &canonical);
                 }
                 for (n, answer) in loading.waiting.into_iter().enumerate() {
-                    if let Some(answer) = answer {
+                    if let Some(mut answer) = answer {
                         answer(match n {
                             0 => Answer::Opened { pid: None },
                             _ => Answer::Forward { pid: None },
@@ -656,7 +664,7 @@ impl Shell {
                 let mut unanswered = false;
                 for answer in loading.waiting {
                     match answer {
-                        Some(answer) => answer(Answer::Failed(e.clone())),
+                        Some(mut answer) => answer(Answer::Failed(e.clone())),
                         None => unanswered = true,
                     }
                 }
@@ -776,7 +784,7 @@ impl Shell {
             requests.quit();
         }
         let waiting = self.loading.iter_mut().flat_map(|(_, l)| &mut l.waiting);
-        for answer in waiting.filter_map(Option::take) {
+        for mut answer in waiting.filter_map(Option::take) {
             answer(Answer::Quitting);
         }
         for (_, window) in self.windows.iter() {
@@ -1097,8 +1105,20 @@ mod tests {
         job();
     }
 
-    /// Where to answer, and what was answered there.
+    /// Where to answer, and how the open went there: that it had begun is
+    /// left out.
     fn recorder() -> (Answerer, Arc<Mutex<Vec<Answer>>>) {
+        let (mut all, answers) = full_recorder();
+        let but_opening = move |answer| {
+            if !matches!(answer, Answer::Opening { .. }) {
+                all(answer);
+            }
+        };
+        (Box::new(but_opening), answers)
+    }
+
+    /// Where to answer, and everything that was answered there.
+    fn full_recorder() -> (Answerer, Arc<Mutex<Vec<Answer>>>) {
         let answers: Arc<Mutex<Vec<Answer>>> = Arc::default();
         let into = answers.clone();
         (
@@ -1338,6 +1358,36 @@ mod tests {
         assert_eq!(window.title, "text.pdf — noido");
         assert!(window.active);
         assert!(root_commands(&ctx).contains(&ViewportCommand::RequestPaintWhileHidden));
+    }
+
+    /// A launch brings the app forward then, and not once the document is
+    /// open: the reader may be elsewhere by that time.
+    #[test]
+    fn a_launch_is_told_once_the_window_is_up() {
+        const OPENING: Answer = Answer::Opening { pid: None };
+        const FORWARD: Answer = Answer::Forward { pid: None };
+        let ctx = egui::Context::default();
+        let (mut shell, jobs, _) = held_shell(&ctx);
+        let (_dir, path) = absent("late.pdf");
+        let (first, told_first) = full_recorder();
+        shell.open(&ctx, &path, None, Some(first));
+        assert_eq!(*told_first.lock().unwrap(), [OPENING]);
+        let (second, told_second) = full_recorder();
+        shell.open(&ctx, &path, None, Some(second));
+        assert_eq!(*told_second.lock().unwrap(), [OPENING]);
+        finish(&jobs, 0);
+        shell.receive(&ctx);
+        // The failed window waits for the document again.
+        std::fs::write(&path, b"here now").unwrap();
+        let (third, told_third) = full_recorder();
+        shell.open(&ctx, &path, None, Some(third));
+        assert_eq!(*told_third.lock().unwrap(), [OPENING]);
+        finish(&jobs, 0);
+        shell.receive(&ctx);
+        // Open already: nothing to wait for.
+        let (fourth, told_fourth) = full_recorder();
+        shell.open(&ctx, &path, None, Some(fourth));
+        assert_eq!(*told_fourth.lock().unwrap(), [FORWARD]);
     }
 
     #[test]
@@ -1785,7 +1835,7 @@ mod tests {
         const LONG: Duration = Duration::from_secs(30);
         let dir = tempfile::TempDir::new().unwrap();
         let address = dir.path().join("a.sock");
-        let AppClaim::First(listener) = claim_app_at(&address, LONG, LONG, None) else {
+        let AppClaim::First(listener) = claim_app_at(&address, LONG, LONG, None, &|_| {}) else {
             panic!("first claim");
         };
         let (tx, arrived) = mpsc::channel();
@@ -1794,7 +1844,7 @@ mod tests {
         }));
         let launch = std::thread::spawn(move || {
             let request = OpenRequest { path, target: None };
-            claim_app_at(&address, LONG, LONG, Some(&request))
+            claim_app_at(&address, LONG, LONG, Some(&request), &|_| {})
         });
         arrived.recv_timeout(LONG).unwrap();
         (requests, launch)

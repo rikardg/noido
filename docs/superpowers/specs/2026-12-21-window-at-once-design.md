@@ -72,6 +72,11 @@ not make it shorter.
 - Answers, messages and exit status stay as they are: a handed-over launch
   is told once the document is open or has failed, and a failure is exit
   status 1 with the reason on stderr.
+- Before that answer comes one saying that the file is opening, with the
+  app's pid, once its window is up: the launch brings noido forward then
+  (macOS lets no app do that itself), and not again when the document is
+  there. A launch whose wait ends first says that the file is still
+  opening, with no window of its own.
 - A failure is shown once. When the running macOS app has shown it, the
   launching process no longer puts up its own error window as well.
 - An open given up by closing the window is answered as a failure, "closed

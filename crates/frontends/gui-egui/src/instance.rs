@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use interprocess::local_socket::GenericFilePath;
@@ -171,8 +171,9 @@ enum Asked<T> {
     Unanswered,
 }
 
-/// Writes `request` as a line to `stream` and reads the answer line,
-/// which `parse` reads, waiting for it up to `timeout`. The exchange runs
+/// Writes `request` as a line to `stream` and reads the answer lines,
+/// which `parse` reads, up to the one that is the `last`, waiting for it
+/// up to `timeout`; without it, the one before stands. The exchange runs
 /// on a thread of its own, since named pipes on Windows have no read
 /// timeout. A peer that never answers leaves the thread waiting until this
 /// launch exits, moments later.
@@ -181,26 +182,43 @@ fn ask<T: Send + 'static>(
     request: String,
     timeout: Duration,
     parse: fn(&str) -> Option<T>,
+    mut last: impl FnMut(&T) -> bool,
 ) -> Asked<T> {
     let (answered_tx, answered) = mpsc::channel();
     let exchange = move || {
         let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        let sent = writeln!(reader.get_mut(), "{request}");
-        let answer = match sent.and_then(|()| reader.read_line(&mut line)) {
-            Ok(0) | Err(_) => Asked::Closed,
-            Ok(_) => match parse(line.trim_end()) {
-                Some(answer) => Asked::Answered(answer),
-                None => Asked::Unanswered,
-            },
-        };
-        let _ = answered_tx.send(answer);
+        let mut sent = writeln!(reader.get_mut(), "{request}");
+        loop {
+            let mut line = String::new();
+            let answer = match sent.and_then(|()| reader.read_line(&mut line)) {
+                Ok(0) | Err(_) => Asked::Closed,
+                Ok(_) => match parse(line.trim_end()) {
+                    Some(answer) => Asked::Answered(answer),
+                    None => Asked::Unanswered,
+                },
+            };
+            let more = matches!(answer, Asked::Answered(_));
+            // Nobody listens any more once the last answer is in.
+            if answered_tx.send(answer).is_err() || !more {
+                return;
+            }
+            sent = Ok(());
+        }
     };
     // Without the thread, the channel closes at once: unanswered.
     let _ = thread::Builder::new()
         .name("noido-hand-over".into())
         .spawn(exchange);
-    answered.recv_timeout(timeout).unwrap_or(Asked::Unanswered)
+    let start = Instant::now();
+    let mut so_far = Asked::Unanswered;
+    loop {
+        let left = timeout.saturating_sub(start.elapsed());
+        match answered.recv_timeout(left) {
+            Ok(Asked::Answered(answer)) if !last(&answer) => so_far = Asked::Answered(answer),
+            Ok(ended) => return ended,
+            Err(_) => return so_far,
+        }
+    }
 }
 
 /// Accepts connections on `listener` on a thread of its own, handing each
@@ -246,7 +264,7 @@ fn hand_over(stream: Stream, timeout: Duration, target: Option<&Target>) -> Opti
         Some(target) => format!("{ACTIVATE} {}", to_fragment(target)),
         None => ACTIVATE.to_owned(),
     };
-    match ask(stream, request, timeout, parse_answer) {
+    match ask(stream, request, timeout, parse_answer, |()| true) {
         Asked::Answered(()) => Some(()),
         Asked::Closed | Asked::Unanswered => None,
     }
@@ -327,6 +345,9 @@ pub struct OpenRequest {
 /// What the app answers: once it has tried the file, or when it quits.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
+    /// The file's window is up and its document is loading; another answer
+    /// follows. `pid` is the app's process.
+    Opening { pid: Option<u32> },
     /// A new window was opened; `pid` is the app's process.
     Opened { pid: Option<u32> },
     /// The file was open already, and its window was brought forward.
@@ -355,8 +376,8 @@ pub enum AppClaim {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct AppListener(interprocess::local_socket::Listener);
 
-/// The way to answer one request; dropped unanswered, it closes the
-/// connection and the sender sees no answer.
+/// The way to answer one request; dropped, it closes the connection, and
+/// a sender without its answer sees none.
 pub struct Reply(Stream);
 
 impl std::fmt::Debug for Reply {
@@ -367,9 +388,10 @@ impl std::fmt::Debug for Reply {
 
 impl Reply {
     /// Answers with `outcome`; its pid, if any, is this process.
-    pub fn send(mut self, outcome: Answer) {
+    pub fn send(&mut self, outcome: Answer) {
         let pid = std::process::id();
         let line = match outcome {
+            Answer::Opening { .. } => format!("opening {pid}"),
             Answer::Opened { .. } => format!("opened {pid}"),
             Answer::Forward { .. } => format!("forward {pid}"),
             Answer::Failed(message) => format!("failed {}", one_line(&message)),
@@ -410,7 +432,7 @@ impl AppRequests {
             arrived.quitting = true;
             std::mem::take(&mut arrived.waiting)
         };
-        for (_, reply) in waiting {
+        for (_, mut reply) in waiting {
             reply.send(Answer::Quitting);
         }
     }
@@ -418,7 +440,7 @@ impl AppRequests {
     /// Adds a request for the app to take, unless it is quitting: then the
     /// request is answered here. Whether it was added.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    fn add(&self, request: OpenRequest, reply: Reply) -> bool {
+    fn add(&self, request: OpenRequest, mut reply: Reply) -> bool {
         let mut arrived = self.lock();
         if arrived.quitting {
             drop(arrived);
@@ -467,6 +489,9 @@ fn parse_app_answer(line: &str) -> Option<Answer> {
         "" => Some(None),
         rest => rest.strip_prefix(' ')?.parse().ok().map(Some),
     };
+    if let Some(rest) = line.strip_prefix("opening") {
+        return Some(Answer::Opening { pid: pid(rest)? });
+    }
     if let Some(rest) = line.strip_prefix("opened") {
         return Some(Answer::Opened { pid: pid(rest)? });
     }
@@ -501,11 +526,12 @@ fn app_name(exe: &Path) -> String {
 /// Hands `request` to the app of `exe` if one runs, and waits for its
 /// answer. With no `request` it only checks, answering `Running(None)` if
 /// one runs, quitting or not. Otherwise this launch becomes the app's
-/// listener.
+/// listener. `opening` is called with the app's pid as soon as it has a
+/// window up for the file; the answer then names none.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn claim_app(exe: &Path, request: Option<&OpenRequest>) -> AppClaim {
+pub fn claim_app(exe: &Path, request: Option<&OpenRequest>, opening: &dyn Fn(u32)) -> AppClaim {
     match app_address(exe) {
-        Some(address) => claim_app_at(&address, TIMEOUT, ANSWER_TIMEOUT, request),
+        Some(address) => claim_app_at(&address, TIMEOUT, ANSWER_TIMEOUT, request, opening),
         None => AppClaim::Unavailable,
     }
 }
@@ -517,6 +543,7 @@ pub(crate) fn claim_app_at(
     timeout: Duration,
     answer_timeout: Duration,
     request: Option<&OpenRequest>,
+    opening: &dyn Fn(u32),
 ) -> AppClaim {
     let Ok(name) = to_name(address) else {
         return AppClaim::Unavailable;
@@ -533,7 +560,7 @@ pub(crate) fn claim_app_at(
         Stream::connect(name.clone()).map_err(|_| bind(name, timeout))
     };
     match claimed {
-        Ok(stream) => match request.map(|r| exchange(stream, r, answer_timeout)) {
+        Ok(stream) => match request.map(|r| exchange(stream, r, answer_timeout, opening)) {
             Some(Asked::Answered(Answer::Quitting) | Asked::Closed) => AppClaim::Quitting,
             Some(Asked::Answered(answer)) => AppClaim::Running(Some(answer)),
             Some(Asked::Unanswered) | None => AppClaim::Running(None),
@@ -574,16 +601,21 @@ fn claim_lock(_address: &Address, _timeout: Duration) -> Option<()> {
 
 /// Hands `request` to the app of `exe`, which must run already: never
 /// binds. `None` when none listens, or none answers but to say that it is
-/// quitting.
+/// quitting. `opening` is as for [`claim_app`].
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn send(exe: &Path, request: &OpenRequest) -> Option<Answer> {
-    send_at(&app_address(exe)?, request, ANSWER_TIMEOUT)
+pub fn send(exe: &Path, request: &OpenRequest, opening: &dyn Fn(u32)) -> Option<Answer> {
+    send_at(&app_address(exe)?, request, ANSWER_TIMEOUT, opening)
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn send_at(address: &Address, request: &OpenRequest, answer_timeout: Duration) -> Option<Answer> {
+fn send_at(
+    address: &Address,
+    request: &OpenRequest,
+    answer_timeout: Duration,
+    opening: &dyn Fn(u32),
+) -> Option<Answer> {
     let stream = Stream::connect(to_name(address).ok()?).ok()?;
-    match exchange(stream, request, answer_timeout) {
+    match exchange(stream, request, answer_timeout, opening) {
         Asked::Answered(Answer::Quitting) | Asked::Closed | Asked::Unanswered => None,
         Asked::Answered(answer) => Some(answer),
     }
@@ -592,12 +624,36 @@ fn send_at(address: &Address, request: &OpenRequest, answer_timeout: Duration) -
 /// Writes `request` to `stream` and reads the answer. One the app would
 /// not read is not sent, so that it is not taken for an app that ends.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn exchange(stream: Stream, request: &OpenRequest, answer_timeout: Duration) -> Asked<Answer> {
+fn exchange(
+    stream: Stream,
+    request: &OpenRequest,
+    answer_timeout: Duration,
+    opening: &dyn Fn(u32),
+) -> Asked<Answer> {
     let line = app_request_line(request);
     if line.len() >= MAX_APP_REQUEST || line.contains(['\r', '\n']) {
         return Asked::Unanswered;
     }
-    ask(stream, line, answer_timeout, parse_app_answer)
+    let mut told = false;
+    let last = |answer: &Answer| {
+        let Answer::Opening { pid } = answer else {
+            return true;
+        };
+        if let Some(pid) = pid {
+            opening(*pid);
+            told = true;
+        }
+        false
+    };
+    match ask(stream, line, answer_timeout, parse_app_answer, last) {
+        Asked::Answered(Answer::Opened { .. }) if told => {
+            Asked::Answered(Answer::Opened { pid: None })
+        }
+        Asked::Answered(Answer::Forward { .. }) if told => {
+            Asked::Answered(Answer::Forward { pid: None })
+        }
+        asked => asked,
+    }
 }
 
 impl AppListener {
@@ -1084,7 +1140,7 @@ mod tests {
         thread::spawn(move || {
             let start = Instant::now();
             loop {
-                if let Some((request, reply)) = requests.take().pop() {
+                if let Some((request, mut reply)) = requests.take().pop() {
                     reply.send(outcome);
                     return request;
                 }
@@ -1095,7 +1151,9 @@ mod tests {
     }
 
     fn first_app(address: &Address) -> AppListener {
-        let AppClaim::First(listener) = claim_app_at(address, TIMEOUT, ANSWER_TIMEOUT, None) else {
+        let AppClaim::First(listener) =
+            claim_app_at(address, TIMEOUT, ANSWER_TIMEOUT, None, &|_| {})
+        else {
             panic!("first claim");
         };
         listener
@@ -1113,7 +1171,7 @@ mod tests {
                     let (address, start) = (address.clone(), start.clone());
                     thread::spawn(move || {
                         start.wait();
-                        claim_app_at(&address, TIMEOUT, ANSWER_TIMEOUT, None)
+                        claim_app_at(&address, TIMEOUT, ANSWER_TIMEOUT, None, &|_| {})
                     })
                 })
                 .collect();
@@ -1137,7 +1195,7 @@ mod tests {
         let address = dir.path().join("a.sock");
         let served = serve_one(first_app(&address), Answer::Opened { pid: None });
         let sent = request("/papers/a.pdf", Some(Target::Page(4)));
-        let claim = claim_app_at(&address, TIMEOUT, ANSWER_TIMEOUT, Some(&sent));
+        let claim = claim_app_at(&address, TIMEOUT, ANSWER_TIMEOUT, Some(&sent), &|_| {});
         assert!(matches!(
             claim,
             AppClaim::Running(Some(Answer::Opened { pid: Some(p) })) if p == std::process::id()
@@ -1153,7 +1211,7 @@ mod tests {
         let address = dir.path().join("a.sock");
         let served = serve_one(first_app(&address), Answer::Forward { pid: None });
         let sent = request("/a.pdf", None);
-        let answer = send_at(&address, &sent, ANSWER_TIMEOUT);
+        let answer = send_at(&address, &sent, ANSWER_TIMEOUT, &|_| {});
         assert!(matches!(answer,
             Some(Answer::Forward { pid: Some(p) }) if p == std::process::id()));
         assert_eq!(served.join().unwrap().target, None);
@@ -1164,7 +1222,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let address = dir.path().join("a.sock");
         let served = serve_one(first_app(&address), Answer::Failed("no such file".into()));
-        let answer = send_at(&address, &request("/x.pdf", None), ANSWER_TIMEOUT);
+        let answer = send_at(&address, &request("/x.pdf", None), ANSWER_TIMEOUT, &|_| {});
         assert!(matches!(answer, Some(Answer::Failed(m)) if m == "no such file"));
         served.join().unwrap();
     }
@@ -1178,7 +1236,7 @@ mod tests {
             "/my papers/a b  c.pdf",
             Some(Target::Named("sec 2&b".into())),
         );
-        assert!(send_at(&address, &sent, ANSWER_TIMEOUT).is_some());
+        assert!(send_at(&address, &sent, ANSWER_TIMEOUT, &|_| {}).is_some());
         let got = served.join().unwrap();
         assert_eq!(got.path, PathBuf::from("/my papers/a b  c.pdf"));
         assert_eq!(got.target, Some(Target::Named("sec 2&b".into())));
@@ -1191,7 +1249,7 @@ mod tests {
         let listener = first_app(&address);
         let requests = listener.serve(no_waker());
         assert!(matches!(
-            claim_app_at(&address, TIMEOUT, ANSWER_TIMEOUT, None),
+            claim_app_at(&address, TIMEOUT, ANSWER_TIMEOUT, None, &|_| {}),
             AppClaim::Running(None)
         ));
         thread::sleep(Duration::from_millis(100));
@@ -1264,6 +1322,7 @@ mod tests {
             TIMEOUT,
             ANSWER_TIMEOUT,
             Some(&request("/a.pdf", None)),
+            &|_| {},
         );
         assert!(matches!(claim, AppClaim::Quitting));
         dropper.join().unwrap();
@@ -1276,10 +1335,10 @@ mod tests {
         let requests = first_app(&address).serve(no_waker());
         requests.quit();
         let sent = request("/a.pdf", None);
-        let claim = claim_app_at(&address, TIMEOUT, ANSWER_TIMEOUT, Some(&sent));
+        let claim = claim_app_at(&address, TIMEOUT, ANSWER_TIMEOUT, Some(&sent), &|_| {});
         assert!(matches!(claim, AppClaim::Quitting));
         // To a launch waiting for the app it started, nobody has answered.
-        assert_eq!(send_at(&address, &sent, ANSWER_TIMEOUT), None);
+        assert_eq!(send_at(&address, &sent, ANSWER_TIMEOUT, &|_| {}), None);
     }
 
     #[test]
@@ -1288,7 +1347,7 @@ mod tests {
         let address = dir.path().join("a.sock");
         let _requests = first_app(&address).serve(no_waker());
         let sent = request(&format!("/{}", "a".repeat(MAX_APP_REQUEST)), None);
-        let claim = claim_app_at(&address, TIMEOUT, ANSWER_TIMEOUT, Some(&sent));
+        let claim = claim_app_at(&address, TIMEOUT, ANSWER_TIMEOUT, Some(&sent), &|_| {});
         assert!(matches!(claim, AppClaim::Running(None)));
     }
 
@@ -1306,6 +1365,7 @@ mod tests {
             &address,
             &request("/a.pdf", None),
             Duration::from_millis(200),
+            &|_| {},
         );
         assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(requests.take().len(), 1);
@@ -1326,7 +1386,7 @@ mod tests {
     fn send_without_an_app_is_none() {
         let dir = tempfile::TempDir::new().unwrap();
         let address = dir.path().join("none.sock");
-        assert!(send_at(&address, &request("/a.pdf", None), ANSWER_TIMEOUT).is_none());
+        assert!(send_at(&address, &request("/a.pdf", None), ANSWER_TIMEOUT, &|_| {}).is_none());
         assert!(!address.exists(), "send must not bind");
     }
 
@@ -1335,7 +1395,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let address = dir.path().join("a.sock");
         std::fs::write(&address, "").unwrap();
-        let claim = claim_app_at(&address, TIMEOUT, ANSWER_TIMEOUT, None);
+        let claim = claim_app_at(&address, TIMEOUT, ANSWER_TIMEOUT, None, &|_| {});
         assert!(matches!(claim, AppClaim::First(_)));
     }
 
@@ -1357,6 +1417,59 @@ mod tests {
         assert!(requests.take().is_empty());
     }
 
+    /// Answers one request with each of `outcomes`, a moment apart, and
+    /// then holds the connection for as long as the test runs.
+    fn serve_in_turn(listener: AppListener, outcomes: Vec<Answer>) -> mpsc::Receiver<Reply> {
+        let (waker, arrived) = arrivals();
+        let requests = listener.serve(waker);
+        let (held, holds) = mpsc::channel();
+        thread::spawn(move || {
+            arrived.recv_timeout(Duration::from_secs(30)).unwrap();
+            let (_, mut reply) = requests.take().pop().unwrap();
+            for outcome in outcomes {
+                reply.send(outcome);
+            }
+            let _ = held.send(reply);
+        });
+        holds
+    }
+
+    #[test]
+    fn a_launch_hears_that_its_file_is_opening_before_it_is_open() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let address = dir.path().join("a.sock");
+        let _held = serve_in_turn(
+            first_app(&address),
+            vec![Answer::Opening { pid: None }, Answer::Opened { pid: None }],
+        );
+        let heard = std::cell::RefCell::new(Vec::new());
+        let answer = send_at(&address, &request("/a.pdf", None), ANSWER_TIMEOUT, &|pid| {
+            heard.borrow_mut().push(pid)
+        });
+        assert_eq!(*heard.borrow(), [std::process::id()]);
+        // No pid: the app came forward already, and the reader may have
+        // gone elsewhere since.
+        assert_eq!(answer, Some(Answer::Opened { pid: None }));
+    }
+
+    #[test]
+    fn a_file_still_opening_when_the_wait_ends_is_answered_so() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let address = dir.path().join("a.sock");
+        let _held = serve_in_turn(first_app(&address), vec![Answer::Opening { pid: None }]);
+        let claim = claim_app_at(
+            &address,
+            TIMEOUT,
+            Duration::from_secs(1),
+            Some(&request("/a.pdf", None)),
+            &|_| {},
+        );
+        assert!(matches!(
+            claim,
+            AppClaim::Running(Some(Answer::Opening { .. }))
+        ));
+    }
+
     #[test]
     fn a_silent_app_gives_no_answer_in_time() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1369,6 +1482,7 @@ mod tests {
             TIMEOUT,
             Duration::from_millis(200),
             Some(&request("/a.pdf", None)),
+            &|_| {},
         );
         assert!(matches!(claim, AppClaim::Running(None)));
         assert!(start.elapsed() < Duration::from_secs(1));
@@ -1390,6 +1504,10 @@ mod tests {
         ));
         assert!(
             matches!(parse_app_answer("failed bad file"), Some(Answer::Failed(m)) if m == "bad file")
+        );
+        assert_eq!(
+            parse_app_answer("opening 7"),
+            Some(Answer::Opening { pid: Some(7) })
         );
         assert_eq!(parse_app_answer("quitting"), Some(Answer::Quitting));
         assert!(parse_app_answer("quittingx").is_none());
