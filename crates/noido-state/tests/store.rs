@@ -2889,3 +2889,93 @@ fn unknown_fields_stay_when_another_open_document_moves_away() {
         assert!(text.contains("margin"), "{text}");
     }
 }
+
+/// What is in `dir`, copies too: every file under `docs`, end to end.
+fn all_kept(dir: &TempDir) -> String {
+    names(&docs(dir))
+        .iter()
+        .map(|name| fs::read_to_string(docs(dir).join(name)).unwrap())
+        .collect()
+}
+
+/// `cp final.pdf draft.pdf` with each open in a noido of its own: a store
+/// knows nothing of what the other wrote.
+#[test]
+fn a_save_keeps_the_annotations_another_process_put_there() {
+    let dir = TempDir::new().unwrap();
+    let (drafts, finals) = (Store::at(dir.path()), Store::at(dir.path()));
+    let last_key = DocKey::new(b"final", Path::new("/papers/final.pdf"));
+    let mut draft = slot(
+        &drafts,
+        &DocKey::new(b"draft", Path::new("/papers/draft.pdf")),
+    );
+    let last = slot(&finals, &last_key);
+    drafts.save(&draft, &annotated(5)).unwrap();
+    finals.save(&last, &annotated(3)).unwrap();
+    drafts.flush();
+    finals.flush();
+    drafts.rekey(
+        &mut draft,
+        DocKey::new(b"final", Path::new("/papers/draft.pdf")),
+    );
+    drafts.flush();
+    let moved = fs::read(file_of(&dir, &last_key)).unwrap();
+    let mut scrolled = annotated(3);
+    scrolled.view.centre.page = 9;
+    finals.save(&last, &scrolled).unwrap();
+    finals.flush();
+    let kept: Vec<_> = copies(&dir)
+        .iter()
+        .map(|name| fs::read(docs(&dir).join(name)).unwrap())
+        .collect();
+    assert!(kept.contains(&moved), "{}", all_kept(&dir));
+}
+
+#[test]
+fn a_file_changed_from_outside_is_copied_before_a_save() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    // Written by the document, and only read by it.
+    for saved in [true, false] {
+        let (store, _) = damaged(&dir, &key, String::into_bytes);
+        let (slot, state) = store.load(key.clone());
+        let mut state = state.unwrap();
+        if saved {
+            store.save(&slot, &state).unwrap();
+            store.flush();
+        }
+        let text = fs::read_to_string(file_of(&dir, &key)).unwrap();
+        let edited = text.replace("pins = [2, 7]", "pins = [2, 7, 77]");
+        assert_ne!(edited, text);
+        fs::write(file_of(&dir, &key), &edited).unwrap();
+        for page in [5, 6] {
+            state.view.centre.page = page;
+            store.save(&slot, &state).unwrap();
+            store.flush();
+        }
+        assert_eq!(copies(&dir).len(), 1, "{saved}: {:?}", copies(&dir));
+        let copy = fs::read_to_string(copy_of(&dir, &key)).unwrap();
+        assert_eq!(copy, edited, "{saved}");
+        fs::remove_dir_all(docs(&dir)).unwrap();
+    }
+}
+
+#[test]
+fn a_document_does_not_move_the_file_another_process_put_in_its_place() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let rebuilt = DocKey::new(b"pdf a, rebuilt", Path::new("/papers/a.pdf"));
+    let mut slot = slot(&store, &key);
+    store.save(&slot, &annotated(3)).unwrap();
+    store.flush();
+    let others = plant(&dir, &key, &annotated(5));
+    store.rekey(&mut slot, rebuilt.clone());
+    store.flush();
+    assert_eq!(fs::read(file_of(&dir, &key)).unwrap(), others);
+    assert!(store.take_failure(&slot), "not told to save under its key");
+    store.save(&slot, &annotated(3)).unwrap();
+    store.flush();
+    assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
+    assert_eq!(loaded(&store, &rebuilt), Some(annotated(3)));
+}
