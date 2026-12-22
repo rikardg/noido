@@ -49,6 +49,14 @@ by path on the next open and re-filed under the new key, marked as
 edited once (highlights are re-anchored by their quotes). The state of
 a PDF moved since it was saved is lost: early development, accepted.
 
+**Changed 2026-12-22**: the end is the last 256 KiB, for ZIPs as well. On
+a share that other programs were reading, going through 4 MiB of a
+mapped file page by page took 96 s, and reading them at once 4–11 s;
+256 KiB at once took 0.4–6 s. A guarded file's end is therefore fetched
+in one read before it is hashed. 256 KiB hold about 2000 entries of a
+ZIP's central directory; in a larger archive a changed page is seen if a
+size changes. All keys of larger files change; no migration, as above.
+
 ## Non-goals
 
 - Looking up by path before hashing, or a path index: the SQLite
