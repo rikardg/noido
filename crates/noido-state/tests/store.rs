@@ -2333,35 +2333,53 @@ fn a_damaged_file_a_move_would_replace_is_copied() {
 }
 
 /// Permissions that keep a file from being read, but not from being
-/// replaced, are a unix thing.
+/// moved, are a unix thing.
 #[cfg(unix)]
 #[test]
-fn a_file_that_cannot_be_copied_is_left_alone() {
-    use std::os::unix::fs::PermissionsExt;
-
+fn a_file_that_cannot_be_read_is_moved_aside_before_a_save() {
     let dir = TempDir::new().unwrap();
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     let (store, original) = damaged(&dir, &key, refused);
-    let file = file_of(&dir, &key);
-    let allow = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
-    allow(0o000);
-    if fs::read(&file).is_ok() {
-        return; // Run as root, which reads anything.
+    fs::write(copy_of(&dir, &key), "an earlier one").unwrap();
+    if !lock(&file_of(&dir, &key)) {
+        return;
     }
     let (slot, loaded) = store.load(key.clone());
     assert_eq!(loaded, None, "it opens all the same");
-    store.save(&slot, &state(5)).unwrap();
-    store.flush();
-    assert!(store.take_failure(&slot), "the save was not told as failed");
-    allow(0o600);
-    assert_eq!(fs::read(&file).unwrap(), original);
+    for page in [5, 6] {
+        store.save(&slot, &annotated(page)).unwrap();
+        store.flush();
+        assert!(!store.take_failure(&slot), "the save failed");
+    }
+    let second = docs(&dir).join(format!("{}.toml.damaged.2", key.hex()));
+    assert_eq!(copies(&dir).len(), 2, "{:?}", copies(&dir));
+    set_mode(&second, 0o600);
+    assert_eq!(fs::read(&second).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(copy_of(&dir, &key)).unwrap(),
+        "an earlier one"
+    );
+    assert_eq!(store.load(key).1, Some(annotated(6)));
+}
 
-    // Once it can be read, the next try copies it and saves.
-    store.save(&slot, &state(5)).unwrap();
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_read_is_moved_aside_before_a_move() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let other = DocKey::new(b"pdf a, before", Path::new("/papers/a.pdf"));
+    let original = plant(&dir, &key, &annotated(3));
+    plant(&dir, &other, &annotated(5));
+    if !lock(&file_of(&dir, &key)) {
+        return;
+    }
+    let store = Store::at(dir.path());
+    assert_eq!(loaded(&store, &key), Some(annotated(5)));
     store.flush();
-    assert!(!store.take_failure(&slot));
+    assert!(!file_of(&dir, &other).exists(), "not moved");
+    set_mode(&copy_of(&dir, &key), 0o600);
     assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), original);
-    assert_eq!(store.load(key).1, Some(state(5)));
+    assert_eq!(loaded(&store, &key), Some(annotated(5)));
 }
 
 /// Rows that can't be read, one for each list of annotations: `text`,
