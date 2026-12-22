@@ -68,6 +68,17 @@ struct Row {
     pages: Range<usize>,
 }
 
+/// How the pages of one row lie beside each other: as long as it is the
+/// same, a point beside a page is beside the same thing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RowShape {
+    dual: bool,
+    odd_left: bool,
+    gapless: bool,
+    /// The sizes of the row's pages, left to right.
+    sizes: [Option<Size>; 2],
+}
+
 /// Rows of pages (single pages or spreads) stacked top to bottom at a given
 /// scale, each centred horizontally.
 #[derive(Clone)]
@@ -259,6 +270,24 @@ impl Layout {
     /// Whether `page` is a right-hand page of its spread in dual mode.
     fn on_right(&self, page: usize) -> bool {
         (page + self.shift()) % 2 == 1
+    }
+
+    /// The shape of the row `page` is in.
+    pub fn row_shape(&self, page: usize) -> RowShape {
+        let LayoutMode {
+            dual,
+            odd_left,
+            gapless,
+            // The row is laid out the same alone.
+            paged: _,
+        } = self.mode;
+        let mut pages = self.spread_pages(self.spread_of(page));
+        RowShape {
+            dual,
+            odd_left,
+            gapless,
+            sizes: [(); 2].map(|()| self.page_size(pages.next()?)),
+        }
     }
 
     /// The spread's size in PDF points without the gap between its pages. A

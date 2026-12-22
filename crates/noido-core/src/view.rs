@@ -3,7 +3,9 @@ use std::ops::Range;
 use noido_engine::{Destination, Location, LocationMap, Size};
 
 use crate::layout::FIT_NOISE;
-use crate::{Action, Defaults, DocPoint, Layout, LayoutMode, Place, StartZoom, scroll_target};
+use crate::{
+    Action, Centre, Defaults, DocPoint, Layout, LayoutMode, Place, StartZoom, Stop, scroll_target,
+};
 
 /// Smallest and largest zoom, in UI points per PDF point.
 pub const MIN_ZOOM: f32 = 0.1;
@@ -86,6 +88,12 @@ pub struct ViewAnchor {
 /// Offset distance, in UI points, within which the view counts as being at
 /// the top or bottom edge.
 const EDGE_EPSILON: f32 = 0.5;
+
+/// Offset distance, in UI points, within which the view counts as not having
+/// moved. The frontend scrolls to the offset it is given on a grid of its
+/// own (egui's is 1/32 of a point), so what it hands back differs by less
+/// than this.
+pub const OFFSET_EPSILON: f32 = 0.5;
 
 /// A place waiting for the first non-empty viewport: a point for the
 /// viewport's centre, or a line's top for a height below its top.
@@ -472,6 +480,58 @@ impl View {
             .or_else(|| self.place().map(Place::Point))
     }
 
+    /// Where the reader is, for the history: [`View::here`], and the centre
+    /// of the view.
+    pub fn stop(&self, map: &LocationMap) -> Option<Stop> {
+        Some(Stop {
+            place: self.here(map)?,
+            centre: self.place().map(|point| Centre {
+                point,
+                row: self.layout.row_shape(point.page),
+            }),
+        })
+    }
+
+    /// Goes to where the reader was at `stop`. A centre beside its page is
+    /// exact only in the row it was left in; in another it goes to the
+    /// nearest point of the page, as the saved place does. Without a centre,
+    /// or its page, as [`View::go_to_place`].
+    pub fn go_to_stop(&mut self, stop: &Stop, map: &LocationMap) {
+        match stop.centre {
+            Some(Centre { point, row }) if point.page < self.layout.page_count() => {
+                if row == self.layout.row_shape(point.page) {
+                    self.place_at(point, None);
+                } else {
+                    self.restore_place(&point);
+                }
+            }
+            _ => self.go_to_place(&stop.place, map),
+        }
+    }
+
+    /// Does `go` and says whether it moved what is on screen: to another
+    /// spread or scale, or by more than [`OFFSET_EPSILON`]. Without a viewport
+    /// nothing is on screen, and the place waiting for one counts. Not told
+    /// from [`View::here`]: many views can show one character first.
+    pub fn moves(&mut self, go: impl FnOnce(&mut View)) -> bool {
+        let shown = |view: &View| {
+            (
+                (view.current_spread(), view.scale()),
+                view.offset,
+                view.place(),
+            )
+        };
+        let (old_arranged, (old_x, old_y), old_place) = shown(self);
+        go(self);
+        let (arranged, (x, y), place) = shown(self);
+        if self.viewport.0 <= 0.0 || self.viewport.1 <= 0.0 {
+            return place != old_place;
+        }
+        arranged != old_arranged
+            || (x - old_x).abs() > OFFSET_EPSILON
+            || (y - old_y).abs() > OFFSET_EPSILON
+    }
+
     /// [`View::first_in_view`], or with no text in view (the blank foot of
     /// the last page, say) the last line above it, for the top.
     fn reading_anchor(&self, map: &LocationMap) -> Option<(Location, f32)> {
@@ -558,9 +618,13 @@ impl View {
     /// `None`), showing its spread in paged mode: now, or on the first
     /// non-empty viewport.
     fn wait_for(&mut self, point: DocPoint, height: Option<f32>) {
-        let Some(point) = self.clamped_point(&point) else {
-            return;
-        };
+        if let Some(point) = self.clamped_point(&point) {
+            self.place_at(point, height);
+        }
+    }
+
+    /// As [`View::wait_for`], for a point that needs no clamping.
+    fn place_at(&mut self, point: DocPoint, height: Option<f32>) {
         if !self.continuous() {
             self.layout.set_mode(LayoutMode {
                 paged: Some(self.layout.spread_of(point.page)),
