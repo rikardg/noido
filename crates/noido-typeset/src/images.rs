@@ -1,6 +1,8 @@
 //! The pictures of a book: where to find them and how big they are drawn.
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -196,6 +198,19 @@ impl Images {
         });
         self.known.insert(path.to_string(), found);
         found
+    }
+
+    /// A mark of the image files found and their sizes, for what is laid
+    /// out from them; `None` when the pages come from the document's bytes
+    /// alone. A hash that changes with a Rust version costs nothing but a
+    /// place looked up by its text once.
+    pub(crate) fn files_mark(&self) -> Option<u64> {
+        if !matches!(self.source, Source::Folder(_)) || self.found.is_empty() {
+            return None;
+        }
+        let mut hasher = DefaultHasher::new();
+        self.found.hash(&mut hasher);
+        Some(hasher.finish())
     }
 }
 

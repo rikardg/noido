@@ -196,3 +196,34 @@ fn the_engine_draws_the_images_of_its_folder() {
     assert!(has_plate(TypesetEngine::in_folder(fixtures())));
     assert!(!has_plate(TypesetEngine::default()));
 }
+
+#[test]
+fn the_layout_key_follows_the_images_drawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = |source: &str| {
+        TypesetEngine::in_folder(dir.path().to_path_buf())
+            .open(PdfBytes::from(source.as_bytes().to_vec()))
+            .unwrap()
+            .layout_key()
+            .unwrap()
+    };
+    let plain = key("Text.\n");
+    let source = "![one](a.png)\n\n![two](b.png)\n";
+    // Laid out as it always was: no place saved in it needs finding.
+    assert_eq!(key(source), plain);
+    png(&dir.path().join("a.png"), 40, 20, [0; 3]);
+    let one = key(source);
+    assert_ne!(one, plain);
+    // The same pages each time.
+    assert_eq!(key(source), one);
+    // Only its size moves the text.
+    png(&dir.path().join("a.png"), 40, 20, [9; 3]);
+    assert_eq!(key(source), one);
+    png(&dir.path().join("a.png"), 40, 60, [0; 3]);
+    let taller = key(source);
+    assert_ne!(taller, one);
+    // The same size elsewhere is another layout.
+    std::fs::rename(dir.path().join("a.png"), dir.path().join("b.png")).unwrap();
+    let moved = key(source);
+    assert!(moved != taller && moved != plain);
+}
