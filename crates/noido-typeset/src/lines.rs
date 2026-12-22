@@ -262,9 +262,10 @@ impl Shaper {
         let size = face.size;
         let shape = Shape::new(para, notes);
         let layout = self.shape(&shape, para, face);
+        let extent = extent(&layout, face.family, &shape);
         let metrics = match para.role {
-            Role::Cell { size, .. } => Metrics::in_box(&layout, size, spacing(size).leading),
-            _ => Metrics::of(&layout, size),
+            Role::Cell { size, .. } => Metrics::in_box(extent, size, spacing(size).leading),
+            _ => Metrics::of(extent, size),
         };
         let mut atoms = atoms_of(&layout, &shape.text);
         // An image in the line: one glyph at the text's height at most.
@@ -391,6 +392,12 @@ struct Replacement {
     shape: Range<usize>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times a position was tested against an inline code span.
+    static SPAN_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What is shaped: the prefix, then the drawn text with its stand-ins.
 struct Shape {
     text: String,
@@ -399,6 +406,9 @@ struct Shape {
     kinds: Vec<RepKind>,
     /// The images drawn in the line, each shaped as one object character.
     inline: Vec<Inline>,
+    /// The inline code spans, as ranges of `text`: in order, none
+    /// overlapping another.
+    code: Vec<Range<usize>>,
 }
 
 /// An image set in the line.
@@ -477,7 +487,24 @@ impl Shape {
             reps,
             kinds,
             inline: Vec::new(),
+            code: Vec::new(),
         };
+        shape.code = para
+            .text
+            .styles
+            .iter()
+            .filter(|s| s.style == Style::Code)
+            .map(|s| shape.pos(s.drawn.start)..shape.pos(s.drawn.end))
+            .collect();
+        // A span within another (in a book) comes before it.
+        shape.code.sort_by_key(|c| c.start);
+        shape.code.dedup_by(|next, last| {
+            let within = next.start < last.end;
+            if within {
+                last.end = last.end.max(next.end);
+            }
+            within
+        });
         // The images drawn in the line are the object characters the
         // text already has.
         shape.inline = inline_images
@@ -490,6 +517,16 @@ impl Shape {
             })
             .collect();
         shape
+    }
+
+    /// The inline code span that `at`, a position in `text`, is in.
+    fn code_at(&self, at: usize) -> Option<&Range<usize>> {
+        let after = self.code.partition_point(|c| {
+            #[cfg(test)]
+            SPAN_TESTS.set(SPAN_TESTS.get() + 1);
+            c.start <= at
+        });
+        self.code[..after].last().filter(|c| at < c.end)
     }
 
     /// The position in the shaped string of a position in the drawn text.
@@ -828,6 +865,34 @@ impl Face {
     }
 }
 
+/// How far a paragraph's fonts reach above and below the baseline, by
+/// their own measure: the tallest of its runs. A run of signs from a font
+/// its stack has only for those counts as the letters it stands among, so
+/// that it moves no baseline. Inline code has a stack of its own.
+fn extent(layout: &parley::Layout<()>, family: Family, shape: &Shape) -> (f32, f32) {
+    let (mut ascent, mut descent) = (0.0f32, 0.0f32);
+    for run in layout.lines().flat_map(|l| l.runs().collect::<Vec<_>>()) {
+        let metrics = run.font_metrics();
+        let (above, below) = fonts()
+            .face_of(run.font().data.data())
+            .filter(|&face| family.only_signs_from(face))
+            .and_then(|face| {
+                let family = if shape.code_at(run.text_range().start).is_some() {
+                    Family::Code
+                } else {
+                    family
+                };
+                family
+                    .only_signs_from(face)
+                    .then(|| fonts().extent(family, run.font_size()))?
+            })
+            .unwrap_or((metrics.ascent, metrics.descent));
+        ascent = ascent.max(above);
+        descent = descent.max(below);
+    }
+    (ascent, descent)
+}
+
 struct Metrics {
     height: f32,
     ascent: f32,
@@ -835,12 +900,7 @@ struct Metrics {
 
 impl Metrics {
     /// The line box: a multiple of the leading, the text centred in it.
-    fn of(layout: &parley::Layout<()>, size: f32) -> Self {
-        let (mut ascent, mut descent) = (0.0f32, 0.0f32);
-        for run in layout.lines().flat_map(|l| l.runs().collect::<Vec<_>>()) {
-            ascent = ascent.max(run.font_metrics().ascent);
-            descent = descent.max(run.font_metrics().descent);
-        }
+    fn of((mut ascent, mut descent): (f32, f32), size: f32) -> Self {
         if ascent + descent == 0.0 {
             (ascent, descent) = (size * 0.8, size * 0.2);
         }
@@ -849,8 +909,8 @@ impl Metrics {
     }
 
     /// The text centred in a line box `height` tall.
-    fn in_box(layout: &parley::Layout<()>, size: f32, height: f32) -> Self {
-        let Metrics { ascent, .. } = Metrics::of(layout, size);
+    fn in_box(extent: (f32, f32), size: f32, height: f32) -> Self {
+        let Metrics { ascent, .. } = Metrics::of(extent, size);
         let box_of = LEADING * (size / LEADING).ceil().max(1.0);
         Metrics {
             height,
@@ -1024,23 +1084,12 @@ impl Ctx<'_> {
         }
     }
 
-    /// The inline code spans, as ranges of the shaped string.
-    fn code_ranges(&self) -> Vec<Range<usize>> {
-        self.para
-            .text
-            .styles
-            .iter()
-            .filter(|s| s.style == Style::Code)
-            .map(|s| self.shape.pos(s.drawn.start)..self.shape.pos(s.drawn.end))
-            .collect()
-    }
-
     /// Where a hyphen may go: inside words by hypher's patterns, except
     /// in code; none in a heading.
     fn soft_points(&self) -> HashSet<usize> {
         let mut points = HashSet::new();
         let text = &self.shape.text;
-        let code = self.code_ranges();
+        let code = &self.shape.code;
         let mut word_start = None;
         for (i, ch) in text
             .char_indices()
@@ -1325,7 +1374,7 @@ impl Ctx<'_> {
         let breaks = kp::breaks(&items, self.width, &params);
         // The spaces in inline code: the breaker counts them as any
         // space, but they are set at their own width.
-        let code = self.code_ranges();
+        let code = &self.shape.code;
         let fixed: Vec<bool> = items
             .iter()
             .map(|item| match *item {
@@ -3276,5 +3325,132 @@ mod tests {
         let lines = set_md("Text.");
         assert_eq!(lines[0].height, 14.0);
         assert!(lines[0].ascent > 0.0 && lines[0].ascent < 14.0);
+    }
+
+    fn family(g: &SetGlyph) -> &'static str {
+        noido_fonts::faces()[usize::from(g.face.0)].family
+    }
+
+    /// The family and glyph id `sign` is drawn with in the first
+    /// paragraph of `md`.
+    fn drawn_by(md: &str, sign: &str) -> (&'static str, u16) {
+        let lines = set_md(md);
+        let g = lines
+            .iter()
+            .flat_map(|l| &l.glyphs)
+            .find(|g| g.text == sign)
+            .unwrap_or_else(|| panic!("no {sign:?} in {lines:#?}"));
+        (family(g), g.id)
+    }
+
+    #[test]
+    fn plain_signs_the_text_fonts_lack_are_drawn_with_the_code_font() {
+        for sign in ["\u{2713}", "\u{2717}", "\u{2611}", "\u{2610}", "\u{26a0}"] {
+            for md in [
+                format!("a {sign} b"),
+                format!("**a {sign} b**"),
+                format!("*a {sign} b*"),
+                format!("# a {sign} b"),
+                format!("`a {sign} b`"),
+            ] {
+                let (family, id) = drawn_by(&md, sign);
+                assert_eq!(family, "Monaspace Neon", "{md}");
+                assert_ne!(id, 0, "{md}");
+            }
+        }
+    }
+
+    /// How many times a position is tested against a code span when `md`
+    /// is set.
+    fn span_tests(md: &str) -> usize {
+        SPAN_TESTS.set(0);
+        set_md(md);
+        SPAN_TESTS.get()
+    }
+
+    #[test]
+    fn code_within_code_is_one_span() {
+        let mut text = noido_blocks::Text::default();
+        text.push("a bc\u{2713}d e", 0..9);
+        // As a book's elements close: the inner one first.
+        for drawn in [2..3, 3..4, 2..8] {
+            text.styles.push(noido_blocks::Styled {
+                style: Style::Code,
+                span: drawn.clone(),
+                drawn,
+            });
+        }
+        let para = Para {
+            text,
+            ..paragraphs(&parse("a"), &mut no_images, &mut Shaper::new())
+                .0
+                .remove(0)
+        };
+        let shape = Shape::new(&para, &Notes(HashMap::new()));
+        assert_eq!(shape.code.len(), 1);
+        assert_eq!(shape.code[0], 2..8);
+        let inside = |at| shape.code_at(at).is_some();
+        assert_eq!(
+            [0, 1, 2, 4, 7, 8].map(inside),
+            [false, false, true, true, true, false]
+        );
+    }
+
+    #[test]
+    fn a_run_is_not_tested_against_every_code_span() {
+        // Every span is a run of its own; halving finds the span.
+        for n in [100, 800] {
+            let tests = span_tests(&"`a` b ".repeat(n));
+            let halvings = n.ilog2() as usize + 1;
+            assert!(tests <= 2 * n * halvings, "{n}: {tests}");
+        }
+    }
+
+    #[test]
+    fn a_run_of_letters_is_not_looked_for_among_the_code_spans() {
+        assert_eq!(span_tests("a `b` *c* **d** e"), span_tests("`b`"));
+    }
+
+    #[test]
+    fn signs_a_text_font_has_stay_in_it() {
+        assert_eq!(drawn_by("a \u{2605} b", "\u{2605}").0, "Libertinus Serif");
+        assert_eq!(drawn_by("a \u{2714} b", "\u{2714}").0, "Libertinus Serif");
+        assert_eq!(drawn_by("a \u{2192} b", "\u{2192}").0, "Libertinus Serif");
+        assert_eq!(drawn_by("# a \u{2605} b", "\u{2605}").0, "Libertinus Sans");
+        assert_eq!(drawn_by("a \u{a9} b", "\u{a9}").0, "Libron");
+    }
+
+    #[test]
+    fn a_done_and_an_open_task_have_boxes_that_differ() {
+        let (family, done) = drawn_by("- [x] a task\n", "\u{2611}");
+        let (other, open) = drawn_by("- [ ] a task\n", "\u{2610}");
+        assert_eq!((family, other), ("Monaspace Neon", "Monaspace Neon"));
+        assert_ne!(done, open);
+    }
+
+    /// A line of `sign`, alone or beside a letter, has the height and the
+    /// baseline of a line of letters.
+    fn sits_as_a_letter(sign: &str) {
+        for wrap in ["%", "**%**", "*%*", "# %", "## %", "- %", "```\n%\n```"] {
+            let box_of = |text: &str| {
+                let lines = set_md(&wrap.replace('%', text));
+                (lines[0].height, lines[0].ascent)
+            };
+            let letter = box_of("x");
+            assert_eq!(box_of(sign), letter, "{wrap}");
+            assert_eq!(box_of(&format!("x {sign}")), letter, "{wrap}");
+        }
+        // In inline code, the code font's.
+        let code = set_md("`x`")[0].ascent;
+        assert_eq!(set_md(&format!("`{sign}`"))[0].ascent, code);
+        assert_eq!(
+            set_md(&format!("`x` {sign}"))[0].ascent,
+            set_md("`x` x")[0].ascent
+        );
+    }
+
+    #[test]
+    fn a_plain_sign_does_not_move_the_baseline() {
+        sits_as_a_letter("\u{2713}");
     }
 }
