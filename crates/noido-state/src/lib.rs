@@ -327,6 +327,16 @@ impl Store {
         })
     }
 
+    /// The frame a document at `path` opens with, before its content is
+    /// known: the one saved for the path, else the last window's size.
+    pub fn frame_for(&self, path: &Path) -> Option<Frame> {
+        self.flush();
+        let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.find_by_path(&path)
+            .and_then(|(_, entry)| entry.state().frame)
+            .or_else(|| self.last_frame())
+    }
+
     /// Queues the document's state for writing; the file is replaced
     /// atomically, once the new copy is on disk. The error is only for a
     /// state that can't be written out; a write that fails is told by
