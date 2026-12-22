@@ -184,7 +184,12 @@ impl Document for TypesetDocument {
     }
 
     fn layout_key(&self) -> Option<String> {
-        Some(LAYOUT_KEY.into())
+        // The pages depend on the image files too, which change without the
+        // document's bytes.
+        Some(match self.0.images.files_mark() {
+            Some(mark) => format!("{LAYOUT_KEY} files {mark:x}"),
+            None => LAYOUT_KEY.into(),
+        })
     }
 }
 
