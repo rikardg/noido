@@ -274,6 +274,62 @@ fn rekey_moves_state_and_keeps_the_frame() {
     assert_eq!(loaded(&store, &after).unwrap().frame, frame);
 }
 
+/// Saves a document of `bytes` at `path` with its window at `frame`.
+fn save_at(store: &Store, bytes: &[u8], path: &Path, frame: Frame) {
+    let key = DocKey::new(bytes, path);
+    let saved = DocState {
+        frame: Some(frame),
+        ..state(0)
+    };
+    store.save(&slot(store, &key), &saved).unwrap();
+}
+
+#[test]
+fn the_frame_for_a_path_is_the_one_saved_for_it() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(&dir.path().join("state"));
+    let a = dir.path().join("a.pdf");
+    fs::write(&a, b"pdf a").unwrap();
+    let frame = Frame {
+        x: Some(40.0),
+        y: Some(60.0),
+        width: 700.0,
+        height: 800.0,
+        maximized: false,
+    };
+    save_at(&store, b"pdf a", &a, frame);
+    save_at(
+        &store,
+        b"pdf b",
+        Path::new("/papers/b.pdf"),
+        Frame::sized(500.0, 600.0),
+    );
+    assert_eq!(store.frame_for(&a), Some(frame));
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link.pdf");
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        assert_eq!(store.frame_for(&link), Some(frame));
+    }
+}
+
+#[test]
+fn an_unknown_path_gets_the_last_windows_size() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let unknown = Path::new("/papers/new.pdf");
+    assert_eq!(store.frame_for(unknown), None);
+    let frame = Frame {
+        x: Some(40.0),
+        y: Some(60.0),
+        width: 700.0,
+        height: 800.0,
+        maximized: true,
+    };
+    save_at(&store, b"pdf a", Path::new("/papers/a.pdf"), frame);
+    assert_eq!(store.frame_for(unknown), Some(Frame::sized(700.0, 800.0)));
+}
+
 #[test]
 fn last_frame_is_the_newest_usable_size() {
     let dir = TempDir::new().unwrap();
