@@ -93,7 +93,8 @@ pub fn show(
                 // followed by the other half: one gap in all.
                 let gap = ui.spacing().item_spacing.x;
                 ui.spacing_mut().item_spacing.x = gap / 2.0;
-                ui.label("Paper");
+                let label = ui.label("Paper");
+                name_group(ui, &label);
                 // The squares' hover areas touch: none between them, where
                 // the preview would drop back to the chosen paper.
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -110,8 +111,9 @@ pub fn show(
             ui.label("New documents open with:");
             ui.add_space(8.0);
 
-            ui.label(format!("Zoom (default: {})", zoom_name(builtin.zoom)));
+            let label = ui.label(format!("Zoom (default: {})", zoom_name(builtin.zoom)));
             ui.indent("zoom", |ui| {
+                name_group(ui, &label);
                 ui.radio_value(&mut new.zoom, StartZoom::FitWidth, "Fit width");
                 ui.radio_value(&mut new.zoom, StartZoom::FitPage, "Fit page");
                 ui.horizontal(|ui| {
@@ -167,6 +169,15 @@ pub fn show(
         close: close || response.should_close(),
         replace,
     }
+}
+
+/// Tells a screen reader that the choices in `ui` are one group, called
+/// what `label` says. (`labelled_by` on a choice would replace its name.)
+fn name_group(ui: &egui::Ui, label: &egui::Response) {
+    ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
+        node.set_role(egui::Role::RadioGroup);
+        node.push_labelled_by(label.id.accesskit_id());
+    });
 }
 
 /// A square of `choice`'s colour that chooses it, framed when chosen, in a
