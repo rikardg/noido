@@ -27669,9 +27669,10 @@ pub(crate) mod tests {
         })
     }
 
-    /// The controls in `h` that have no name, or one no voice can say, such
-    /// as "×". All but the scroll bars: those are egui's own, with a role
-    /// that says what they are and no name.
+    /// The controls in `h` that have no name, one no voice can say, such as
+    /// "×", or one with a menu's mark in it, which is there whether the
+    /// entry is on or off. All but the scroll bars: those are egui's own,
+    /// with a role that says what they are and no name.
     fn unnamed(h: &mut Harness) -> Vec<String> {
         let nodes = h.nodes();
         let controls: Vec<&Node> = nodes
@@ -27684,7 +27685,9 @@ pub(crate) mod tests {
         controls
             .into_iter()
             .map(|n| (n, spoken(&nodes, n)))
-            .filter(|(_, name)| !name.chars().any(char::is_alphanumeric))
+            .filter(|(_, name)| {
+                !name.chars().any(char::is_alphanumeric) || name.contains(crate::titlebar::MARK)
+            })
             .map(|(n, name)| format!("{:?} {name:?} at {:?}", n.role(), n.bounds()))
             .collect()
     }
@@ -27696,6 +27699,11 @@ pub(crate) mod tests {
         let mut h = Harness::new();
         open_menu(&mut h);
         states.push(("the menu", h));
+        let mut h = recent_harness(&["/papers/a.pdf"]);
+        open_menu(&mut h);
+        open_recent(&mut h);
+        assert!(h.text_rect("a.pdf").is_some(), "no recent files");
+        states.push(("the recent files", h));
         let mut h = Harness::new();
         h.right_click(screen_pos(&h, 0, 306.0, 400.0));
         open_rotation(&mut h);
@@ -27754,8 +27762,86 @@ pub(crate) mod tests {
     fn the_view_modes_say_which_is_on() {
         let mut h = Harness::new();
         h.right_click(screen_pos(&h, 0, 306.0, 400.0));
-        assert!(h.is_on(egui::Role::Button, "Single page, continuous scrolling"));
-        assert!(!h.is_on(egui::Role::Button, "Spread, continuous scrolling"));
+        assert!(h.is_on(egui::Role::RadioButton, "Single page, continuous scrolling"));
+        assert!(!h.is_on(egui::Role::RadioButton, "Spread, continuous scrolling"));
+    }
+
+    /// What the menu entry `label` for `action` is called: the label, and
+    /// the key after it if the action has one.
+    fn entry_name(label: &str, action: Action) -> String {
+        let platform = if cfg!(target_os = "macos") {
+            noido_core::Platform::Mac
+        } else {
+            noido_core::Platform::Other
+        };
+        match Keymap::native().key_for(action) {
+            Some(key) => format!("{label} {}", noido_core::shortcut_label(key, platform)),
+            None => label.to_owned(),
+        }
+    }
+
+    /// An entry in the title bar's menu is called by its label and its key;
+    /// whether it is on is told beside the name.
+    #[test]
+    fn the_menus_entries_say_their_label_key_and_state() {
+        let mut h = Harness::new();
+        open_menu(&mut h);
+        let continuous = entry_name("Continuous", Action::ToggleContinuous);
+        assert!(h.is_on(egui::Role::Button, &continuous));
+        let dual = entry_name("Dual page", Action::ToggleDual);
+        assert!(!h.is_on(egui::Role::Button, &dual));
+        // Nothing that can be on, so neither on nor off.
+        for (label, action) in [("Zoom in", Action::ZoomIn), ("Quit", Action::Quit)] {
+            assert!(Keymap::native().key_for(action).is_some(), "{label}");
+            let entry = h.node(egui::Role::Button, &entry_name(label, action));
+            assert_eq!(entry.toggled(), None, "{label}");
+            assert!(!entry.is_disabled(), "{label}");
+            // Told here too, the key could be heard twice.
+            assert_eq!(entry.keyboard_shortcut(), None, "{label}");
+        }
+        // No files to offer.
+        assert!(h.node(egui::Role::Button, "Open Recent").is_disabled());
+    }
+
+    /// The files are called by their whole names, also where the submenu
+    /// has no room for them.
+    #[test]
+    fn the_recent_files_say_their_whole_names() {
+        let name = format!("{}.pdf", "a-very-long-paper-title-".repeat(6));
+        let mut h = recent_harness(&[&format!("/papers/{name}")]);
+        open_menu(&mut h);
+        assert!(!h.node(egui::Role::Button, "Open Recent").is_disabled());
+        open_recent(&mut h);
+        assert!(h.text_rect(&name).is_none(), "the name was not cut");
+        assert_eq!(h.node(egui::Role::Button, &name).toggled(), None);
+        assert_eq!(h.node(egui::Role::Button, "Clear recent").toggled(), None);
+    }
+
+    #[test]
+    fn the_page_menus_entries_say_their_label_key_and_state() {
+        let mut h = Harness::new();
+        h.app.set_rotation(0, Rotation::R90);
+        h.frames(2, vec![]);
+        h.right_click(screen_pos(&h, 0, 306.0, 300.0));
+        let select = entry_name("Select text", Action::ToggleSelectTool);
+        assert!(!h.is_on(egui::Role::Button, &select));
+        let continuous = entry_name("Continuous", Action::ToggleContinuous);
+        assert!(h.is_on(egui::Role::Button, &continuous));
+        let copy = entry_name("Copy link to page", Action::CopyLink);
+        assert_eq!(h.node(egui::Role::Button, &copy).toggled(), None);
+        // The page has no text to put a note in.
+        let note = h.node(egui::Role::Button, "Add note here");
+        assert!(note.is_disabled());
+        assert_eq!(note.toggled(), None);
+        // The entry that opens the angles, and the angles: one of four.
+        assert_eq!(
+            h.node(egui::Role::Button, "Rotate page (90°)").toggled(),
+            None
+        );
+        open_rotation(&mut h);
+        for angle in ANGLES {
+            assert_eq!(h.is_on(egui::Role::RadioButton, angle), angle == "90°");
+        }
     }
 
     #[test]

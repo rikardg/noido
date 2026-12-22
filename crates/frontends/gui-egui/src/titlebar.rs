@@ -345,6 +345,27 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
 /// whatever its colour. SF Pro has ✓, drawn in the labels' own face.
 pub(crate) const MARK: &str = "✓";
 
+/// Tells a screen reader what the menu entry drawn as `response` is: its
+/// `label`, then its key unless `shortcut` is empty, but not the mark,
+/// which is in every entry's text whether it shows or not; and whether it
+/// is `on`, `None` for an entry that can't be. The key is in the name since
+/// AccessKit's adapters don't pass on a node's keyboard shortcut; that is
+/// left unset, or the key would be heard twice if they began to. Only the
+/// tree is told: egui's own events, which nothing here reads, keep the text
+/// as drawn.
+pub(crate) fn name_entry(response: &Response, label: &str, shortcut: &str, on: Option<bool>) {
+    response.ctx.accesskit_node_builder(response.id, |node| {
+        if shortcut.is_empty() {
+            node.set_label(label);
+        } else {
+            node.set_label(format!("{label} {shortcut}"));
+        }
+        if let Some(on) = on {
+            node.set_toggled(on.into());
+        }
+    });
+}
+
 fn menu_entries(
     ui: &mut egui::Ui,
     bar: &Bar,
@@ -386,10 +407,11 @@ fn menu_entries(
                 .key_for(entry.action)
                 .map(|press| shortcut_label(press, platform))
                 .unwrap_or_default();
-            if ui
-                .add(egui::Button::new((mark, label)).shortcut_text(shortcut))
-                .clicked()
-            {
+            let response =
+                ui.add(egui::Button::new((mark, label)).shortcut_text(shortcut.as_str()));
+            let on = entry.check.map(|_| checked);
+            name_entry(&response, entry.label, &shortcut, on);
+            if response.clicked() {
                 actions.push(entry.action);
             }
         }
@@ -419,7 +441,7 @@ fn recent_submenu(
     let width_of = width_of(ui);
     ui.add_enabled_ui(!entries.is_empty(), |ui| {
         let label = RichText::new("Open Recent").color(text);
-        ui.menu_button((mark.clone(), label), |ui| {
+        let files = ui.menu_button((mark.clone(), label), |ui| {
             for entry in &entries {
                 let name = noido_core::elide_to_width(&entry.label, room, &width_of);
                 let label = RichText::new(&name).color(text);
@@ -427,6 +449,7 @@ fn recent_submenu(
                     .add(egui::Button::new((mark.clone(), label)))
                     // A name cut by the screen still says where the file is.
                     .on_hover_text(entry.path.display().to_string());
+                name_entry(&button, &entry.label, "", None);
                 if button.clicked() {
                     *recent = Some(entry.path.clone());
                     ui.close();
@@ -437,11 +460,14 @@ fn recent_submenu(
             }
             ui.separator();
             let clear = RichText::new("Clear recent").color(text);
-            if ui.add(egui::Button::new((mark.clone(), clear))).clicked() {
+            let clear = ui.add(egui::Button::new((mark.clone(), clear)));
+            name_entry(&clear, "Clear recent", "", None);
+            if clear.clicked() {
                 actions.push(Action::ClearRecent);
                 ui.close();
             }
         });
+        name_entry(&files.response, "Open Recent", "", None);
     });
 }
 
