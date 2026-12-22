@@ -107,6 +107,15 @@ impl Pane {
         self.stage = Stage::opening(false);
     }
 
+    /// Where the document was asked to go while it opened.
+    pub fn wanted(&mut self) -> Option<Target> {
+        let asked = self.activation.take().and_then(|request| request.target);
+        match &mut self.stage {
+            Stage::Opening { target, .. } => asked.or(target.take()),
+            Stage::Document(_) | Stage::Failed(_) => asked,
+        }
+    }
+
     /// Whether the document is still to come.
     pub fn is_opening(&self) -> bool {
         matches!(self.stage, Stage::Opening { .. })

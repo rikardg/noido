@@ -67,6 +67,15 @@ not make it shorter.
   moved since it was last open is only recognised once loaded, so its
   window keeps the last window's size.
 
+- **A busy share** (added 2026-12-22, after a window that took 58 s while
+  Finder read the share for its thumbnails): on macOS nothing on the main
+  thread asks the file system about a document for longer than 100 ms. The
+  recent files are offered as saved, and a worker finds the ones that have
+  gone. A file's real path is looked up on a thread; if it takes longer
+  than that, the window comes up under the path as given. If the file then
+  turns out to be open under another name, that window comes forward and
+  the new one closes.
+
 ## Launches from a terminal
 
 - Answers, messages and exit status stay as they are: a handed-over launch
@@ -97,8 +106,8 @@ not make it shorter.
 - A faster open, progress in percent, or cancelling the read itself: a
   closed window's worker runs until its read returns.
 - A Try again button.
-- A share that doesn't answer at all: finding the file's real path comes
-  before the window, and can still block there.
+- Linux and Windows: finding the file's real path, which tells whether
+  another noido has it open, still comes before the window.
 
 ## Tests
 

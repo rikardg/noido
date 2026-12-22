@@ -548,24 +548,14 @@ fn run_app(
         interrupt::quit_on_interrupt(shell.requests());
         let restored = open_list
             .as_ref()
+            .filter(|_| noido_macos::keeps_windows())
             .map(|s| s.load_open())
             .unwrap_or_default();
-        let named = request.as_ref().map(|r| r.path.as_path());
-        let to_open = shell::to_open(restored, noido_macos::keeps_windows(), named);
         if let Some(store) = open_list {
             shell = shell.with_open_list(store);
         }
-        // In the order they were left open in. The file the launch named has
-        // its window at once, and says there if it can't be opened; the
-        // restored ones that can't are skipped.
-        let mut request = request;
-        for path in to_open {
-            let canonical = windows::Windows::<()>::canonical(&path);
-            match request.take_if(|r| windows::Windows::<()>::canonical(&r.path) == canonical) {
-                Some(r) => shell.open(ctx, &r.path, r.target, Some(named_outcome.answerer())),
-                None => shell.open_all_quietly(&[path]),
-            }
-        }
+        let named = request.map(|r| (r.path, r.target, named_outcome.answerer()));
+        shell.open_at_start(ctx, restored, named);
         shell
     };
     let mut app = eframe::create_native(
@@ -669,7 +659,8 @@ fn run(opening: Opening) -> Result<(), LaunchError> {
     let theme_live = theme::Live::start(&ctx);
     interrupt::close_on_interrupt(ctx.clone());
     let name = shell::name_of(&path);
-    let frame = shared.store.as_ref().and_then(|s| s.frame_for(&path));
+    let real = windows::Windows::<()>::canonical(&path);
+    let frame = shared.store.as_ref().and_then(|s| s.frame_for(&real));
     let options = eframe::NativeOptions {
         viewport: crate::frame::window_builder(
             own_title_bar(
@@ -690,24 +681,25 @@ fn run(opening: Opening) -> Result<(), LaunchError> {
     };
     let pane = pane::Pane::opening(name, activation, None, frame);
     let open_doc: shell::OpenDoc = {
-        let (ctx, shared) = (ctx.clone(), shared.clone());
+        let ctx = ctx.clone();
         Arc::new(move |path, target, viewport| {
-            document::open(path, target, &ctx, viewport, &shared)
-        })
-    };
-    let finish = {
-        let path = path.clone();
-        Box::new(move |app: app::NoidoApp| {
+            let app = document::open(path, target, &ctx, viewport, &shared)?;
             // Where the desktop keeps its own recent list, on Linux;
             // elsewhere noido has no list to note into.
             #[cfg(target_os = "linux")]
             let recents = desktop_recents::Recents::for_desktop();
             #[cfg(not(target_os = "linux"))]
             let recents: Option<desktop_recents::Recents> = None;
-            let app = app.with_theme(theme_live);
-            with_recent(app, shared.store.as_ref(), &path, recents.as_ref())
+            // Here on the worker: it looks for every recent file.
+            Ok(with_recent(
+                app,
+                shared.store.as_ref(),
+                path,
+                recents.as_ref(),
+            ))
         })
     };
+    let finish = Box::new(move |app: app::NoidoApp| app.with_theme(theme_live));
     let spawn = shell::on_a_thread();
     let single = single::Single::open(&ctx, path, target, pane, open_doc, spawn, finish);
     let failed = single.failed();
@@ -743,7 +735,8 @@ fn with_recent(
     let Some(store) = store else {
         return app;
     };
-    if let Err(e) = store.note_recent(path) {
+    let real = windows::Windows::<()>::canonical(path);
+    if let Err(e) = store.note_recent(&real) {
         eprintln!("noido: cannot save the recent files: {e}");
     }
     app.set_recent(store.load_recent());
@@ -842,9 +835,9 @@ mod tests {
         for path in [&a, &b] {
             std::fs::write(path, b"pdf").unwrap();
         }
-        store.note_recent(&a).unwrap();
-        let app = with_recent(app::tests::blank_app(), Some(&store), &b, None);
         let canonical = |path: &Path| std::fs::canonicalize(path).unwrap();
+        store.note_recent(&canonical(&a)).unwrap();
+        let app = with_recent(app::tests::blank_app(), Some(&store), &b, None);
         assert_eq!(
             app::tests::recent_of(&app),
             [canonical(&b), canonical(&a)].as_slice()

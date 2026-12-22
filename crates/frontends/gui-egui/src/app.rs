@@ -1163,7 +1163,7 @@ impl NoidoApp {
         if let Err(e) = persistence.store.note_recent(path) {
             eprintln!("noido: cannot save the recent files: {e}");
         }
-        self.recent = persistence.store.load_recent();
+        self.recent = persistence.store.recent();
     }
 
     /// The frame the window opens at: the saved one, or the last window's
@@ -8953,8 +8953,8 @@ pub(crate) mod tests {
     fn clicking_a_recent_file_moves_it_to_the_front() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = Store::at(dir.path());
-        let a = dir.path().join("a.pdf");
-        let b = dir.path().join("b.pdf");
+        let folder = fs::canonicalize(dir.path()).unwrap();
+        let (a, b) = (folder.join("a.pdf"), folder.join("b.pdf"));
         for path in [&a, &b] {
             fs::write(path, b"pdf").unwrap();
         }
@@ -8967,10 +8967,20 @@ pub(crate) mod tests {
         let entry = h.text_rect("a.pdf").expect("a.pdf not offered");
         h.click(entry.center());
         h.frames(2, vec![]);
-        assert_eq!(
-            store.load_recent(),
-            vec![fs::canonicalize(&a).unwrap(), fs::canonicalize(&b).unwrap()]
-        );
+        assert_eq!(store.load_recent(), vec![a.clone(), b.clone()]);
+        assert_eq!(h.app.recent, vec![a, b]);
+    }
+
+    #[test]
+    fn choosing_a_recent_file_brings_in_what_other_windows_opened() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (a, b) = (dir.path().join("a.pdf"), dir.path().join("b.pdf"));
+        store.note_recent(&a).unwrap();
+        let mut h = persisting_harness(&store, &a);
+        store.note_recent(&b).unwrap();
+        h.app.note_recent(&a);
+        assert_eq!(h.app.recent, vec![a, b]);
     }
 
     #[test]

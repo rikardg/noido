@@ -288,8 +288,7 @@ fn save_at(store: &Store, bytes: &[u8], path: &Path, frame: Frame) {
 fn the_frame_for_a_path_is_the_one_saved_for_it() {
     let dir = TempDir::new().unwrap();
     let store = Store::at(&dir.path().join("state"));
-    let a = dir.path().join("a.pdf");
-    fs::write(&a, b"pdf a").unwrap();
+    let a = file(&dir, "a.pdf");
     let frame = Frame {
         x: Some(40.0),
         y: Some(60.0),
@@ -305,12 +304,6 @@ fn the_frame_for_a_path_is_the_one_saved_for_it() {
         Frame::sized(500.0, 600.0),
     );
     assert_eq!(store.frame_for(&a), Some(frame));
-    #[cfg(unix)]
-    {
-        let link = dir.path().join("link.pdf");
-        std::os::unix::fs::symlink(&a, &link).unwrap();
-        assert_eq!(store.frame_for(&link), Some(frame));
-    }
 }
 
 #[test]
@@ -1499,19 +1492,6 @@ fn noting_a_recent_file_again_moves_it_to_the_front() {
 }
 
 #[test]
-fn a_recent_file_is_known_by_its_canonical_path() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let a = file(&dir, "a.pdf");
-    store.note_recent(&a).unwrap();
-    store.flush();
-    store
-        .note_recent(&dir.path().join(".").join("a.pdf"))
-        .unwrap();
-    assert_eq!(store.load_recent(), vec![a]);
-}
-
-#[test]
 fn recent_files_stop_at_ten() {
     let dir = TempDir::new().unwrap();
     let store = Store::at(dir.path());
@@ -1535,7 +1515,9 @@ fn a_recent_file_that_is_gone_is_dropped() {
     store.note_recent(&b).unwrap();
     store.flush();
     fs::remove_file(&a).unwrap();
-    assert_eq!(store.load_recent(), vec![b]);
+    assert_eq!(store.load_recent(), vec![b.clone()]);
+    // Without looking for them.
+    assert_eq!(store.recent(), vec![b, a]);
 }
 
 #[test]
