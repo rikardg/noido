@@ -6,7 +6,7 @@ use noido_core::{Action, Keymap, Target};
 use noido_state::Frame;
 
 use crate::app::{NoidoApp, come_forward, key_presses};
-use crate::instance::Activation;
+use crate::instance::{self, Activation};
 use crate::shell::{Request, Requests};
 use crate::{failure, frame, theme, titlebar};
 
@@ -123,6 +123,11 @@ impl Pane {
             Stage::Document(app) => Some(app),
             Stage::Opening { .. } | Stage::Failed(_) => None,
         }
+    }
+
+    /// What a later launch asked of the window, if anything.
+    pub fn take_request(&self) -> Option<instance::Request> {
+        self.activation.take()
     }
 
     /// What runs every pass, also while the window is hidden or minimized

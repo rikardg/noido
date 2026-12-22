@@ -18,8 +18,6 @@ mod links;
 mod load;
 mod notes;
 mod open;
-// The windows take it up in the commits that follow.
-#[allow(dead_code)]
 mod pane;
 mod rotation_menu;
 mod search;
@@ -28,6 +26,8 @@ mod settings;
 mod shell;
 mod shrink;
 mod sidebar;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+mod single;
 mod texts;
 mod theme;
 mod titlebar;
@@ -130,7 +130,6 @@ enum LaunchError {
     /// Nobody has been told yet.
     Untold(String),
     /// The reader has seen why: only the exit status is left to give.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Told,
 }
 
@@ -518,7 +517,7 @@ fn run_app(
         let open_doc: shell::OpenDoc = {
             let ctx = ctx.clone();
             Arc::new(move |path, target, viewport| {
-                document::open(path, target, &ctx, viewport, &shared).map(|opened| opened.app)
+                document::open(path, target, &ctx, viewport, &shared)
             })
         };
         let mut shell = shell::Shell::new(ctx, open_doc, std::sync::mpsc::channel())
@@ -633,21 +632,24 @@ fn answered(path: &Path, target: Option<&Target>, answer: &instance::Answer) -> 
 /// the file open.
 #[cfg(not(target_os = "macos"))]
 fn run(opening: Opening) -> Result<(), LaunchError> {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
     use instance::{Activation, Claim};
 
-    let path = opening.path.as_path();
-    let target = opening.target;
-    // Created up front so the render thread can wake the UI when a page is
-    // ready, and a later launch can while this one is still starting.
+    let Opening { path, target } = opening;
+    // Created up front so that a later launch can wake the window while
+    // this one is still starting.
     let ctx = egui::Context::default();
     let root = egui::ViewportId::ROOT;
     // Before reading the file: a launch on an open file only hands over,
     // and one on a file this launch is still reading is answered.
-    // Held until the window closes; a failed open drops it on its way out,
-    // before the error is shown.
-    let serving = match instance::claim(path, target.as_ref(), document::shared_waker(&ctx, root)) {
+    // Held until the window closes, also while it says that the file can't
+    // be opened: a later launch has it tried again there.
+    let serving = match instance::claim(&path, target.as_ref(), document::shared_waker(&ctx, root))
+    {
         Claim::Running => {
-            eprintln!("{}", handed_over(path, target.as_ref()));
+            eprintln!("{}", handed_over(&path, target.as_ref()));
             return Ok(());
         }
         Claim::First(serving) => Some(serving),
@@ -655,15 +657,13 @@ fn run(opening: Opening) -> Result<(), LaunchError> {
     };
     // This process shows a window: the scan can start.
     theme::warm_up_fonts();
-    let shared = document::Shared::load();
+    let shared = Arc::new(document::Shared::load());
 
     configure(&ctx);
     let theme_live = theme::Live::start(&ctx);
-    let opened = document::open(path, target, &ctx, root, &shared)?;
-    // Only once there is a window to close: a launch that failed shows its
-    // own window, and Ctrl-C has one handler per process.
     interrupt::close_on_interrupt(ctx.clone());
-    let name = &opened.name;
+    let name = shell::name_of(&path);
+    let frame = shared.store.as_ref().and_then(|s| s.frame_for(&path));
     let options = eframe::NativeOptions {
         viewport: crate::frame::window_builder(
             own_title_bar(
@@ -674,33 +674,47 @@ fn run(opening: Opening) -> Result<(), LaunchError> {
                     // GNOME on Wayland takes the desktop file's icon instead.
                     .with_icon(icon::window_icon()),
             ),
-            opened.app.window_frame(),
+            frame,
         ),
         ..Default::default()
     };
-    // Where the desktop keeps its own recent list, on Linux; elsewhere noido
-    // has no list to note into.
-    #[cfg(target_os = "linux")]
-    let recents = desktop_recents::Recents::for_desktop();
-    #[cfg(not(target_os = "linux"))]
-    let recents: Option<desktop_recents::Recents> = None;
-    let app = with_recent(
-        opened.app.with_theme(theme_live),
-        shared.store.as_ref(),
-        path,
-        recents.as_ref(),
-    );
-    let app = match &serving {
-        Some(serving) => app.with_activation(Activation::clone(serving)),
-        None => app,
+    let activation = match &serving {
+        Some(serving) => Activation::clone(serving),
+        None => Activation::default(),
     };
+    let pane = pane::Pane::opening(name, activation, None, frame);
+    let open_doc: shell::OpenDoc = {
+        let (ctx, shared) = (ctx.clone(), shared.clone());
+        Arc::new(move |path, target, viewport| {
+            document::open(path, target, &ctx, viewport, &shared)
+        })
+    };
+    let finish = {
+        let path = path.clone();
+        Box::new(move |app: app::NoidoApp| {
+            // Where the desktop keeps its own recent list, on Linux;
+            // elsewhere noido has no list to note into.
+            #[cfg(target_os = "linux")]
+            let recents = desktop_recents::Recents::for_desktop();
+            #[cfg(not(target_os = "linux"))]
+            let recents: Option<desktop_recents::Recents> = None;
+            let app = app.with_theme(theme_live);
+            with_recent(app, shared.store.as_ref(), &path, recents.as_ref())
+        })
+    };
+    let spawn = shell::on_a_thread();
+    let single = single::Single::open(&ctx, path, target, pane, open_doc, spawn, finish);
+    let failed = single.failed();
     eframe::run_native_ext(
         "noido",
         options,
         Some(ctx),
-        Box::new(|_cc| Ok(Box::new(app))),
+        Box::new(|_cc| Ok(Box::new(single))),
     )
     .map_err(|e| format!("cannot open window: {e}"))?;
+    if failed.load(Ordering::SeqCst) {
+        return Err(LaunchError::Told);
+    }
     Ok(())
 }
 

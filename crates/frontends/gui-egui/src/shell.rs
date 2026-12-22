@@ -122,6 +122,16 @@ pub type Job = Box<dyn FnOnce() + Send>;
 /// Runs a [`Job`]: on a thread of its own, or in tests when they say.
 pub type Spawn = Box<dyn FnMut(Job)>;
 
+/// Runs each load on a thread of its own.
+pub fn on_a_thread() -> Spawn {
+    Box::new(|job| {
+        std::thread::Builder::new()
+            .name("noido-load".into())
+            .spawn(job)
+            .expect("cannot start a thread to load a document");
+    })
+}
+
 /// Where to say how an open went, once the file was tried or the app quits.
 pub type Answerer = Box<dyn FnOnce(Answer)>;
 
@@ -328,12 +338,7 @@ impl Shell {
         let (tx, received) = requests;
         Shell {
             open_doc,
-            spawn: Box::new(|job| {
-                std::thread::Builder::new()
-                    .name("noido-load".into())
-                    .spawn(job)
-                    .expect("cannot start a thread to load a document");
-            }),
+            spawn: on_a_thread(),
             loading: Vec::new(),
             loads: 0,
             requests: Requests::new(tx, root_waker(ctx)),
@@ -714,10 +719,7 @@ impl Shell {
         path: &Path,
         canonical: PathBuf,
     ) -> ViewportId {
-        let name = path.file_name().map_or_else(
-            || path.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        );
+        let name = name_of(path);
         let frame = self
             .open_list
             .as_ref()
@@ -985,6 +987,14 @@ impl eframe::App for Shell {
     fn persist_egui_memory(&self) -> bool {
         false
     }
+}
+
+/// The file's name, as its window's title bar has it.
+pub fn name_of(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 /// Builds a document's app with `open_doc`. One that panics is a failure
