@@ -518,15 +518,6 @@ fn laid_out(
         (para.inset, MEASURE - para.inset, LINES as f32 * LEADING)
     };
     let mut table = set_table(shaper, para, notes, lang, place, avail, frame);
-    // A row as tall as a page, under a repeated header, would not fit.
-    let head = if table.head {
-        table.units[0].height
-    } else {
-        0.0
-    };
-    if table.units.iter().skip(1).any(|u| u.height > frame - head) {
-        table = set_table(shaper, para, notes, lang, place, avail, frame - head);
-    }
     if left > 0.0 {
         for line in &mut table.lines {
             shift(line, left);
@@ -582,7 +573,9 @@ fn expand(units: &[Placed], tables: &[Option<OnPage>], rules: &mut Vec<Rule>) ->
         for &(dy, thick) in &unit.rules {
             rules.push(rule(at.y + dy, thick));
         }
+        // Under a header there is a rule already.
         let broken = !at.repeat
+            && at.line + 1 != table.head_units
             && units[n + 1..]
                 .iter()
                 .find(|p| p.flow == at.flow && !p.repeat)

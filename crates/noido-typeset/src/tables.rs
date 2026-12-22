@@ -274,7 +274,7 @@ pub(crate) fn mark_at(cell: &str, mark: char) -> usize {
 }
 
 /// One unit of a table as pages place it: its header, a row, or part of
-/// a row taller than a page.
+/// one taller than a page.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Unit {
     pub height: f32,
@@ -290,10 +290,12 @@ pub(crate) struct Unit {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SetTable {
     pub lines: Vec<SetLine>,
-    /// `units[0]` is the header, or the top rule alone when there is none.
+    /// The header first, or the top rule alone when there is none.
     pub units: Vec<Unit>,
     /// `units[0]` is a header, repeated on a continuation page.
     pub head: bool,
+    /// How many units the header (or the top rule) takes.
+    pub head_units: usize,
     /// The table's left within the width it was set in, and its width.
     pub x: f32,
     pub width: f32,
@@ -397,8 +399,10 @@ fn mark_x(line: &SetLine, cell: &str, mark: char, start: usize) -> f32 {
         .map_or_else(|| right_of(line), |g| g.x)
 }
 
-/// Lays a table out at `placement`'s size in `avail` points; a row
-/// taller than `max_unit` is split into several units.
+/// Lays a table out at `placement`'s size in `avail` points, on pages
+/// `frame` tall. A header taller than half the frame is not repeated. A
+/// row that does not fit a page, under the header where that is
+/// repeated, is split into several units, and so is a header.
 pub(crate) fn set_table(
     shaper: &mut Shaper,
     table: &Para,
@@ -406,7 +410,7 @@ pub(crate) fn set_table(
     lang: Lang,
     placement: Placement,
     avail: f32,
-    max_unit: f32,
+    frame: f32,
 ) -> SetTable {
     let spec = spec_of(table);
     let (size, squeeze) = match placement {
@@ -509,34 +513,30 @@ pub(crate) fn set_table(
         placed.push(out_row);
     }
 
-    let tallest = |row: &[Vec<usize>]| row.iter().map(Vec::len).max().unwrap_or(0).max(1);
-    let line_tops = |row: &[Vec<usize>], top: f32| -> Vec<(usize, f32)> {
-        row.iter()
-            .flat_map(|ids| {
-                ids.iter()
-                    .enumerate()
-                    .map(move |(k, &i)| (i, top + k as f32 * s.leading))
-            })
-            .collect()
-    };
     let mut units = Vec::new();
     let rows_after_head = spec.rows.len() - body;
+    let top = Edge {
+        inner: s.after_top,
+        rule: s.top_rule,
+        outer: 0.0,
+    };
+    let pad = Edge::pad(&s);
+    let bottom = Edge {
+        inner: s.before_bottom,
+        rule: s.bottom_rule,
+        outer: 0.0,
+    };
     if spec.head {
-        let hh = tallest(&placed[0]) as f32 * s.leading;
-        let top = s.top_rule + s.after_top;
-        let mut unit = Unit {
-            height: 0.0,
-            lines: line_tops(&placed[0], top),
-            rules: vec![(0.0, s.top_rule)],
-        };
-        if rows_after_head == 0 {
-            unit.rules.push((top + hh + s.before_bottom, s.bottom_rule));
-            unit.height = top + hh + s.before_bottom + s.bottom_rule;
+        let under = if rows_after_head == 0 {
+            bottom
         } else {
-            unit.rules.push((top + hh + s.before_mid, s.mid_rule));
-            unit.height = top + hh + s.before_mid + s.mid_rule + (s.after_mid - s.pad);
-        }
-        units.push(unit);
+            Edge {
+                inner: s.before_mid,
+                rule: s.mid_rule,
+                outer: s.after_mid - s.pad,
+            }
+        };
+        units.extend(units_of(&placed[0], &s, (top, under), frame));
     } else {
         units.push(Unit {
             height: s.top_rule + (s.after_top - s.pad),
@@ -544,50 +544,95 @@ pub(crate) fn set_table(
             rules: vec![(0.0, s.top_rule)],
         });
     }
+    let head_units = units.len();
+    // Repeated, a tall header would leave its rows little of each page.
+    let head = spec.head && head_units == 1 && units[0].height <= frame / 2.0;
+    let room = if head { frame - units[0].height } else { frame };
     for (k, row) in placed[body..].iter().enumerate() {
-        let last = k + 1 == rows_after_head;
-        let content = tallest(row) as f32 * s.leading;
-        let close = if last {
-            s.before_bottom - s.pad + s.bottom_rule
+        let under = if k + 1 == rows_after_head {
+            bottom
         } else {
-            0.0
+            pad
         };
-        if 2.0 * s.pad + content + close <= max_unit {
-            let mut unit = Unit {
-                height: s.pad + content + s.pad + close,
-                lines: line_tops(row, s.pad),
-                rules: Vec::new(),
-            };
-            if last {
-                unit.rules
-                    .push((s.pad + content + s.before_bottom, s.bottom_rule));
-            }
-            units.push(unit);
-        } else {
-            units.extend(split_row(row, &s, max_unit, last));
-        }
+        units.extend(units_of(row, &s, (pad, under), room));
     }
     SetTable {
         lines,
         units,
-        head: spec.head,
+        head,
+        head_units,
         x,
         width,
         size,
     }
 }
 
-/// A row taller than a page, as units no taller than `max_unit`. Its
-/// cells' lines follow one another (each cell starting below the one
-/// before it, in its own column), so that the units read in the order
-/// of the text when they fall on different pages.
-fn split_row(row: &[Vec<usize>], s: &Spacing, max_unit: f32, last: bool) -> Vec<Unit> {
-    let close = if last {
-        s.before_bottom - s.pad + s.bottom_rule
-    } else {
-        0.0
+/// What is above or below a row's line boxes: the space next to them, a
+/// rule (none when 0 thick), and the space beyond it.
+#[derive(Clone, Copy)]
+struct Edge {
+    inner: f32,
+    rule: f32,
+    outer: f32,
+}
+
+impl Edge {
+    /// A row's padding.
+    fn pad(s: &Spacing) -> Self {
+        Edge {
+            inner: s.pad,
+            rule: 0.0,
+            outer: 0.0,
+        }
+    }
+
+    fn height(self) -> f32 {
+        self.outer + self.rule + self.inner
+    }
+}
+
+/// A row (or the header), its cells' lines side by side: one unit, or,
+/// taller than `max_unit`, several no taller than that. Split, its cells'
+/// lines follow one another (each cell starting below the one before it,
+/// in its own column), so that the units read in the order of the text
+/// when they fall on different pages; between the units it has a row's
+/// padding.
+fn units_of(
+    row: &[Vec<usize>],
+    s: &Spacing,
+    (above, below): (Edge, Edge),
+    max_unit: f32,
+) -> Vec<Unit> {
+    let tallest = row.iter().map(Vec::len).max().unwrap_or(0).max(1);
+    let unit = |lines: Vec<(usize, usize)>, count: usize, above: Edge, below: Edge| {
+        let first = above.height();
+        let content = first + count as f32 * s.leading;
+        let mut rules = Vec::new();
+        if above.rule > 0.0 {
+            rules.push((above.outer, above.rule));
+        }
+        if below.rule > 0.0 {
+            rules.push((content + below.inner, below.rule));
+        }
+        Unit {
+            height: content + below.height(),
+            lines: lines
+                .into_iter()
+                .map(|(i, k)| (i, first + k as f32 * s.leading))
+                .collect(),
+            rules,
+        }
     };
-    let per_unit = (((max_unit - 2.0 * s.pad - close) / s.leading).floor() as usize).max(1);
+    if above.height() + tallest as f32 * s.leading + below.height() <= max_unit {
+        let lines = row
+            .iter()
+            .flat_map(|ids| ids.iter().enumerate().map(|(k, &i)| (i, k)))
+            .collect();
+        return vec![unit(lines, tallest, above, below)];
+    }
+    let pad = Edge::pad(s);
+    let edges = above.height().max(s.pad) + below.height().max(s.pad);
+    let per_unit = (((max_unit - edges) / s.leading).floor() as usize).max(1);
     let all: Vec<usize> = row.iter().flatten().copied().collect();
     let chunks: Vec<&[usize]> = all.chunks(per_unit).collect();
     let n = chunks.len();
@@ -595,22 +640,12 @@ fn split_row(row: &[Vec<usize>], s: &Spacing, max_unit: f32, last: bool) -> Vec<
         .into_iter()
         .enumerate()
         .map(|(k, chunk)| {
-            let content = chunk.len() as f32 * s.leading;
-            let mut unit = Unit {
-                height: s.pad + content + s.pad,
-                lines: chunk
-                    .iter()
-                    .enumerate()
-                    .map(|(j, &i)| (i, s.pad + j as f32 * s.leading))
-                    .collect(),
-                rules: Vec::new(),
-            };
-            if last && k + 1 == n {
-                unit.rules
-                    .push((s.pad + content + s.before_bottom, s.bottom_rule));
-                unit.height += close;
-            }
-            unit
+            unit(
+                chunk.iter().enumerate().map(|(j, &i)| (i, j)).collect(),
+                chunk.len(),
+                if k == 0 { above } else { pad },
+                if k + 1 == n { below } else { pad },
+            )
         })
         .collect()
 }
@@ -652,7 +687,7 @@ mod tests {
         (para, notes)
     }
 
-    fn set(md: &str, placement: Placement, avail: f32, max_unit: f32) -> SetTable {
+    fn set(md: &str, placement: Placement, avail: f32, frame: f32) -> SetTable {
         let (para, notes) = table_of(md);
         set_table(
             &mut Shaper::new(),
@@ -661,7 +696,7 @@ mod tests {
             Lang::English,
             placement,
             avail,
-            max_unit,
+            frame,
         )
     }
 
@@ -805,6 +840,104 @@ mod tests {
             }
         }
         assert!(seen.iter().all(|&n| n == 1), "{seen:?}");
+    }
+
+    /// A one-column table with a header of `n` lines (one unbreakable
+    /// word each, too wide for two on a line) and `rows` rows.
+    fn tall_header(n: usize, rows: usize) -> String {
+        let head = "1234567890123456789012345678 ".repeat(n);
+        format!("| {head} |\n|---|\n{}", "| row |\n".repeat(rows))
+    }
+
+    /// Every line of `t` is in one unit, inside it and in reading order.
+    fn assert_units_hold_every_line(t: &SetTable) {
+        let lines: Vec<usize> = t
+            .units
+            .iter()
+            .flat_map(|u| u.lines.iter().map(|&(i, _)| i))
+            .collect();
+        assert_eq!(lines, (0..t.lines.len()).collect::<Vec<_>>());
+        for unit in &t.units {
+            for &(i, dy) in &unit.lines {
+                assert!(dy >= 0.0 && dy + t.lines[i].height <= unit.height + 1e-3);
+            }
+            for &(y, thick) in &unit.rules {
+                assert!(y >= 0.0 && y + thick <= unit.height + 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn a_header_over_half_the_frame_is_not_repeated() {
+        // At 11 pt a header of n lines is 13.73 + 14 n tall: 14 lines are
+        // 209.73, 15 are 223.73. Half of 434 is 217.
+        let set = |n| set(&tall_header(n, 3), Placement::Upright(11.0), 270.0, 434.0);
+        let (under, over) = (set(14), set(15));
+        near(under.units[0].height, 209.73);
+        near(over.units[0].height, 223.73);
+        assert!(under.head, "just under half: repeated");
+        assert!(!over.head, "just over half: not repeated");
+        for t in [under, over] {
+            assert_eq!(t.units.len(), 4, "neither is split");
+            assert_units_hold_every_line(&t);
+        }
+    }
+
+    #[test]
+    fn a_sideways_header_is_judged_by_the_turned_frame() {
+        // At 8 pt: 9.99 + 10.18 n; half the turned frame of 270 is 135.
+        let set = |n| set(&tall_header(n, 3), Placement::Sideways(8.0), 200.0, 270.0);
+        assert!(set(12).head, "{}", set(12).units[0].height);
+        assert!(!set(13).head, "{}", set(13).units[0].height);
+    }
+
+    #[test]
+    fn a_header_taller_than_the_frame_is_split_as_a_row_is() {
+        let t = upright(&tall_header(70, 3));
+        assert!(!t.head);
+        assert_units_hold_every_line(&t);
+        for unit in &t.units {
+            assert!(unit.height <= 434.0 + 1e-3, "{}", unit.height);
+        }
+        // The top rule on its first unit, the rule under it on its last.
+        let ruled: Vec<(usize, usize)> = t
+            .units
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| !u.rules.is_empty())
+            .map(|(i, u)| (i, u.rules.len()))
+            .collect();
+        let rows = 3;
+        let last = t.units.len() - rows - 1;
+        assert!(last > 0, "split");
+        assert_eq!(ruled, [(0, 1), (last, 1), (t.units.len() - 1, 1)]);
+        near(t.units[0].rules[0].1, 0.88);
+        near(t.units[last].rules[0].1, 0.55);
+    }
+
+    #[test]
+    fn a_tall_header_without_rows_closes_with_the_bottom_rule() {
+        for n in [20, 70] {
+            let t = upright(&tall_header(n, 0));
+            assert_units_hold_every_line(&t);
+            for unit in &t.units {
+                assert!(unit.height <= 434.0 + 1e-3, "{}", unit.height);
+            }
+            let last = t.units.last().unwrap();
+            let &(y, thick) = last.rules.last().unwrap();
+            near(thick, 0.88);
+            near(last.height, y + thick);
+        }
+    }
+
+    #[test]
+    fn a_row_under_a_repeated_header_leaves_it_room() {
+        let long = "word ".repeat(400);
+        let t = upright(&format!("| A |\n|---|\n| {long} |\n"));
+        assert!(t.head);
+        for unit in &t.units[1..] {
+            assert!(unit.height <= 434.0 - t.units[0].height + 1e-3);
+        }
     }
 
     #[test]
