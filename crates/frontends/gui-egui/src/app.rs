@@ -12023,7 +12023,11 @@ pub(crate) mod tests {
         let mut h =
             Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
         h.frames(150, vec![]);
-        assert!(store.load(test_key()).1.is_some(), "not saved before");
+        let state_file = |key: DocKey| dir.path().join("docs").join(format!("{}.toml", key.hex()));
+        // Not loaded to see: that would open the document a second time, and
+        // the entry would be that one's.
+        store.flush();
+        assert!(state_file(test_key()).exists(), "not saved before");
         let frame = h.app.window_frame();
 
         h.reload(Arc::new(SizedEngine::letter(12)), recompiled_key());
@@ -12031,7 +12035,6 @@ pub(crate) mod tests {
         h.frames(150, vec![]);
         // The move and the save are made on the store's thread.
         store.flush();
-        let state_file = |key: DocKey| dir.path().join("docs").join(format!("{}.toml", key.hex()));
         assert!(
             state_file(recompiled_key()).exists(),
             "not saved under the new key"
@@ -12040,6 +12043,30 @@ pub(crate) mod tests {
         let (_, saved) = store.load(recompiled_key());
         assert_eq!(saved.map(|state| state.view), h.app.view.state());
         assert_eq!(store.load(recompiled_key()).1.unwrap().frame, frame);
+    }
+
+    /// Another document with the same contents, opened later, has the entry:
+    /// it stays for that one, and this one is saved though nothing changed.
+    #[test]
+    fn reload_without_an_entry_to_move_saves_under_new_key() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let mut h =
+            Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
+        h.frames(150, vec![]);
+        let (other, restored) = store.load(test_key());
+        assert!(restored.is_some(), "not saved before");
+
+        h.reload(Arc::new(SizedEngine::letter(12)), recompiled_key());
+        store.flush();
+        h.frames(150, vec![]);
+        store.flush();
+        assert!(store.state_path(&other).exists(), "taken from the other");
+        let file = format!("docs/{}.toml", recompiled_key().hex());
+        assert!(
+            dir.path().join(file).exists(),
+            "not saved under the new key"
+        );
     }
 
     #[test]

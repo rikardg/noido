@@ -2,30 +2,37 @@
 //! the disk: its writes and renames are taken one at a time, in the order
 //! they were made.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
+/// An open document: a number of its own for each time one is opened.
+pub(crate) type DocId = u64;
+
 /// One piece of work for the writer.
 #[derive(Clone)]
 pub(crate) enum Job {
-    /// Replaces `target` with `text` by way of `temp`. An `entry` is a
-    /// document's file: one with annotations that `text` was made without
-    /// is kept first, see [`keep_at_risk`].
+    /// Replaces `target` with `text` by way of `temp`. For a `document`'s
+    /// file, what is there is kept first if need be, see [`keep_at_risk`].
     Write {
         target: PathBuf,
         temp: PathBuf,
         text: String,
-        entry: bool,
+        document: Option<DocId>,
     },
-    /// Moves a document's file; best effort, as a missing one is fine. A
-    /// file at `to` that is damaged or has annotations is copied first; the
-    /// one moved loses nothing, and needs no copy until it is replaced in
-    /// its turn.
-    Rename { from: PathBuf, to: PathBuf },
+    /// Moves the file of `document`; best effort. A missing one is not
+    /// moved, nor one that another document put there since: that stays for
+    /// the other to find. A file at `to` is kept first if need be; the one
+    /// moved loses nothing, and needs no copy until it is replaced in its
+    /// turn.
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+        document: DocId,
+    },
     /// Panics: for the tests of a job that goes wrong.
     #[cfg(test)]
     Panic,
@@ -41,46 +48,37 @@ impl Job {
         }
     }
 
-    /// The file the job puts another in the place of.
-    fn replaces(&self) -> Option<&Path> {
-        match self {
-            Job::Write { target, .. } => Some(target),
-            Job::Rename { to, .. } => Some(to),
-            #[cfg(test)]
-            Job::Panic => None,
-        }
-    }
-
-    /// Does the job. `unread` says that the file it replaces is marked, see
-    /// [`Queue::unread`].
-    fn run(&self, unread: bool) -> io::Result<()> {
+    /// Does the job; `owner` gives [`Queue::owners`]. Whether there was
+    /// anything to do: not for a move without a file of the document's own.
+    fn run(&self, owner: impl Fn(&Path) -> Option<DocId>) -> io::Result<bool> {
         match self {
             Job::Write {
                 target,
                 temp,
                 text,
-                entry,
+                document,
             } => {
                 if let Some(dir) = target.parent() {
                     fs::create_dir_all(dir)?;
                 }
                 write_atomically(target, temp, text, || {
-                    if *entry {
-                        keep_at_risk(target, unread)?;
+                    if document.is_some() {
+                        keep_at_risk(target, owner(target) == *document, text.as_bytes())?;
                     }
                     Ok(())
-                })
+                })?;
+                Ok(true)
             }
-            Job::Rename { from, to } => {
-                // The entry moved there was made without what is in this one.
-                // Without its copy a file stays where it is: the next save
-                // under the new name goes by the same rule. That save is
-                // why there is a copy even with nothing to move.
-                keep_at_risk(to, true)?;
-                if !from.exists() {
-                    return Ok(());
+            Job::Rename { from, to, document } => {
+                if owner(from).is_some_and(|owner| owner != *document) || !from.exists() {
+                    return Ok(false);
                 }
-                fs::rename(from, to)
+                // Without its copy a file stays where it is: the next save
+                // under the new name goes by the same rule.
+                let moving_in = fs::read(from).unwrap_or_default();
+                keep_at_risk(to, owner(to) == Some(*document), &moving_in)?;
+                fs::rename(from, to)?;
+                Ok(true)
             }
             #[cfg(test)]
             Job::Panic => panic!("a job that goes wrong"),
@@ -93,15 +91,15 @@ struct Queue {
     jobs: VecDeque<Job>,
     /// The job under way: still pending, and what a read of its file sees.
     current: Option<Job>,
-    /// Files whose last write failed, until the failure is taken.
+    /// Files whose last write failed, or that nothing was moved to, until
+    /// that is taken.
     failed: HashSet<PathBuf>,
     /// Files whose failure was printed, until a write of them lands.
     warned: HashSet<PathBuf>,
-    /// Documents' files that weren't given in full to the document they
-    /// were read for: what replaces them was made without some of their
-    /// annotations. A mark goes when a job replaces its file, and with the
-    /// file when that is moved.
-    unread: HashSet<PathBuf>,
+    /// The open document that each document's file is from: the last that
+    /// read it in full or wrote it. Only that one was made with all of the
+    /// annotations in it. The owner goes along when the file is moved.
+    owners: HashMap<PathBuf, DocId>,
     /// The writer is being dropped: finish the queue, then stop.
     closing: bool,
     #[cfg(test)]
@@ -121,6 +119,10 @@ impl Shared {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn owner(&self, file: &Path) -> Option<DocId> {
+        self.lock().owners.get(file).copied()
+    }
+
     fn wait<'a>(&self, queue: MutexGuard<'a, Queue>) -> MutexGuard<'a, Queue> {
         self.changed.wait(queue).unwrap_or_else(|e| e.into_inner())
     }
@@ -134,14 +136,13 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    /// Queues `job`. A write right behind another of the same file takes
-    /// its place: only the newer content would be left.
+    /// Queues `job`. A write right behind another of the same file, by the
+    /// same document, takes its place: only the newer content would be left.
     pub(crate) fn push(&self, job: Job) {
         if !self.start() {
             // Without a thread, the job is done here: nothing is lost.
-            let unread = take_mark(&mut self.shared.lock(), &job);
-            let result = job.run(unread);
-            finish(&mut self.shared.lock(), &job, unread, result);
+            let result = job.run(|file| self.shared.owner(file));
+            finish(&mut self.shared.lock(), &job, result);
             return;
         }
         let mut queue = self.shared.lock();
@@ -150,10 +151,16 @@ impl Writer {
                 Some(Job::Write {
                     target: queued,
                     text: old,
+                    document: by,
                     ..
                 }),
-                Job::Write { target, text, .. },
-            ) if queued == target => old.clone_from(text),
+                Job::Write {
+                    target,
+                    text,
+                    document,
+                    ..
+                },
+            ) if queued == target && by == document => old.clone_from(text),
             _ => queue.jobs.push_back(job),
         }
         self.shared.changed.notify_all();
@@ -195,12 +202,22 @@ impl Writer {
             .any(|job| job.touches(path))
     }
 
-    /// Marks `file` as not given in full to the document it was read for.
-    pub(crate) fn mark_unread(&self, file: &Path) {
-        self.shared.lock().unread.insert(file.to_path_buf());
+    /// Makes `document`, which was given all of `file`, its owner.
+    pub(crate) fn own(&self, file: &Path, document: DocId) {
+        self.shared
+            .lock()
+            .owners
+            .insert(file.to_path_buf(), document);
     }
 
-    /// Whether the last write of `target` failed; told once.
+    /// Leaves `file` without an owner: it wasn't given in full to the
+    /// document it was read for.
+    pub(crate) fn disown(&self, file: &Path) {
+        self.shared.lock().owners.remove(file);
+    }
+
+    /// Whether the last write of `target` failed, or a move left nothing
+    /// there; told once.
     pub(crate) fn take_failure(&self, target: &Path) -> bool {
         self.shared.lock().failed.remove(target)
     }
@@ -253,7 +270,7 @@ impl Drop for Writer {
 /// The writer thread: takes jobs until the writer closes with none left.
 fn work(shared: &Shared) {
     loop {
-        let (unread, job) = {
+        let job = {
             let mut queue = shared.lock();
             loop {
                 #[cfg(test)]
@@ -263,7 +280,7 @@ fn work(shared: &Shared) {
                 }
                 if let Some(job) = queue.jobs.pop_front() {
                     queue.current = Some(job.clone());
-                    break (take_mark(&mut queue, &job), job);
+                    break job;
                 }
                 if queue.closing {
                     return;
@@ -273,35 +290,32 @@ fn work(shared: &Shared) {
         };
         // A job that panics fails like one that errs: the thread carries
         // on, or every flush after it, the quit's too, would wait forever.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run(unread)))
-            .unwrap_or_else(|_| Err(io::Error::other("the write panicked")));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            job.run(|file| shared.owner(file))
+        }))
+        .unwrap_or_else(|_| Err(io::Error::other("the write panicked")));
         let mut queue = shared.lock();
         queue.current = None;
-        finish(&mut queue, &job, unread, result);
+        finish(&mut queue, &job, result);
         drop(queue);
         shared.changed.notify_all();
     }
 }
 
-/// Takes the mark of the file `job` is about to replace, and says whether
-/// there was one. [`finish`] puts it back if the job fails; one set while
-/// the job runs is for the file that comes after it, and stays.
-fn take_mark(queue: &mut Queue, job: &Job) -> bool {
-    job.replaces().is_some_and(|file| queue.unread.remove(file))
-}
-
 /// Records how `job` went: a failed write is printed once and kept for
 /// [`Writer::take_failure`]; one that lands clears both. A move takes
 /// both along, so a failed write of a file that was then moved is told,
-/// and saved again, under its new name. `unread` is what [`take_mark`]
-/// gave.
-fn finish(queue: &mut Queue, job: &Job, unread: bool, result: io::Result<()>) {
+/// and saved again, under its new name. A move that doesn't happen is told
+/// too: the document may have nothing new to save, and no file there.
+fn finish(queue: &mut Queue, job: &Job, result: io::Result<bool>) {
     #[cfg(test)]
     {
         queue.finished += 1;
     }
-    let target = match job {
-        Job::Write { target, .. } => target,
+    let (target, document) = match job {
+        Job::Write {
+            target, document, ..
+        } => (target, document),
         Job::Rename { from, to, .. } => {
             if queue.failed.remove(from) {
                 queue.failed.insert(to.clone());
@@ -309,18 +323,16 @@ fn finish(queue: &mut Queue, job: &Job, unread: bool, result: io::Result<()>) {
             if queue.warned.remove(from) {
                 queue.warned.insert(to.clone());
             }
-            match result {
-                Ok(()) => {
-                    if queue.unread.remove(from) {
-                        queue.unread.insert(to.clone());
-                    }
-                }
-                Err(e) => {
-                    eprintln!("noido: not moving {}: {e}", from.display());
-                    // The document is saved there next, without having
-                    // read what is there.
-                    queue.unread.insert(to.clone());
-                }
+            if let Err(e) = &result {
+                eprintln!("noido: not moving {}: {e}", from.display());
+            }
+            if result.unwrap_or(false) {
+                match queue.owners.remove(from) {
+                    Some(owner) => queue.owners.insert(to.clone(), owner),
+                    None => queue.owners.remove(to),
+                };
+            } else {
+                queue.failed.insert(to.clone());
             }
             return;
         }
@@ -328,14 +340,14 @@ fn finish(queue: &mut Queue, job: &Job, unread: bool, result: io::Result<()>) {
         Job::Panic => return,
     };
     match result {
-        Ok(()) => {
+        Ok(_) => {
             queue.failed.remove(target);
             queue.warned.remove(target);
+            if let Some(document) = document {
+                queue.owners.insert(target.clone(), *document);
+            }
         }
         Err(e) => {
-            if unread {
-                queue.unread.insert(target.clone());
-            }
             if queue.warned.insert(target.clone()) {
                 eprintln!("noido: cannot save {}: {e}", target.display());
             }
@@ -344,14 +356,14 @@ fn finish(queue: &mut Queue, job: &Job, unread: bool, result: io::Result<()>) {
     }
 }
 
-/// Copies `file`, a document's entry, if what comes next, which replaces
-/// it, may lose annotations in it: see [`crate::at_risk`]. The copy is
-/// `<file>.damaged`, or `<file>.damaged.2` and on where other copies have
-/// the names. A copy with the same contents will do; none is ever
-/// replaced. A file that can't be read can't be judged or copied: it is
-/// itself moved to such a name. An error means that neither could be done,
-/// and the file must be left alone.
-fn keep_at_risk(file: &Path, unread: bool) -> io::Result<()> {
+/// Copies `file`, a document's entry, if replacing it with `new` may lose
+/// annotations in it: see [`crate::at_risk`]. `own` says that `new` is by
+/// the file's owner. The copy is `<file>.damaged`, or `<file>.damaged.2`
+/// and on where other copies have the names. An earlier copy with the same
+/// annotations will do; none is ever replaced. A file that can't be read
+/// can't be judged or copied: it is itself moved to such a name. An error
+/// means that neither could be done, and the file must be left alone.
+fn keep_at_risk(file: &Path, own: bool, new: &[u8]) -> io::Result<()> {
     let bytes = match fs::read(file) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -365,7 +377,7 @@ fn keep_at_risk(file: &Path, unread: bool) -> io::Result<()> {
             return Ok(());
         }
     };
-    let Some(why) = crate::at_risk(&bytes, unread) else {
+    let Some(why) = crate::at_risk(&bytes, own, new) else {
         return Ok(());
     };
     if let Some(copy) = copy_aside(&bytes, file).map_err(|e| not_kept(&e))? {
@@ -423,7 +435,7 @@ fn move_aside(file: &Path) -> io::Result<PathBuf> {
 }
 
 /// Writes `bytes` to the first free name for a copy beside `file`, and
-/// gives that name; `None` when a copy before it holds the same.
+/// gives that name; `None` when a copy before it has all that is in them.
 fn copy_aside(bytes: &[u8], file: &Path) -> io::Result<Option<PathBuf>> {
     let mut number = 1;
     loop {
@@ -441,7 +453,9 @@ fn copy_aside(bytes: &[u8], file: &Path) -> io::Result<Option<PathBuf>> {
                     .map(|()| Some(copy));
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if fs::read(&copy).is_ok_and(|kept| kept == bytes) {
+                if fs::read(&copy)
+                    .is_ok_and(|kept| kept == bytes || crate::has_annotations_of(&kept, bytes))
+                {
                     return Ok(None);
                 }
                 number += 1;
@@ -484,7 +498,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{Job, Writer};
+    use super::{DocId, Job, Writer};
 
     #[test]
     fn a_job_that_panics_leaves_the_writer_working() {
@@ -496,7 +510,7 @@ mod tests {
             target: target.clone(),
             temp: dir.path().join("after.toml.tmp-1"),
             text: "written".into(),
-            entry: false,
+            document: None,
         });
         // A flush that hung would hang the quit: the deadline only guards
         // against that, so it is generous.
@@ -513,6 +527,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "written");
     }
 
+    /// The document whose jobs the tests queue.
+    const DOCUMENT: DocId = 1;
+
     /// A name with room for `.toml` or a temp file's ending, and none for a
     /// copy's: 255 bytes is the limit nearly everywhere.
     fn long_name() -> String {
@@ -526,7 +543,7 @@ mod tests {
             target: target.to_path_buf(),
             temp: target.with_file_name("temp"),
             text: text.into(),
-            entry: true,
+            document: Some(DOCUMENT),
         });
         writer.flush();
         writer.take_failure(target)
@@ -536,13 +553,13 @@ mod tests {
     fn a_save_is_held_while_the_copy_cannot_be_written() {
         let dir = TempDir::new().unwrap();
         let target = dir.path().join(long_name());
-        // Damaged, and in good order but never read. The mark for that
-        // outlives a save that fails: the second is held too.
-        for (text, unread) in [("not toml {{", false), (HEALTHY, true)] {
+        // Damaged, and in good order but never read: also after a save that
+        // fails, so the second is held too.
+        for (text, own) in [("not toml {{", true), (HEALTHY, false)] {
             fs::write(&target, text).unwrap();
             let writer = Writer::default();
-            if unread {
-                writer.mark_unread(&target);
+            if own {
+                writer.own(&target, DOCUMENT);
             }
             for _ in 0..2 {
                 assert!(write_fails(&writer, &target, "new"), "{text}");
@@ -551,8 +568,10 @@ mod tests {
             let files = fs::read_dir(dir.path()).unwrap().count();
             assert_eq!(files, 1, "{text}: something was left behind");
         }
-        // The healthy one is replaced when it isn't marked.
-        assert!(!write_fails(&Writer::default(), &target, "new"));
+        // The healthy one is replaced by the document that read it.
+        let writer = Writer::default();
+        writer.own(&target, DOCUMENT);
+        assert!(!write_fails(&writer, &target, "new"));
     }
 
     /// Makes `file` one that can't be read; `false` for root, who reads
@@ -594,7 +613,7 @@ mod tests {
             target: target.clone(),
             temp: dir.path().join("no such directory").join("temp"),
             text: "new".into(),
-            entry: true,
+            document: Some(DOCUMENT),
         });
         writer.flush();
         assert!(writer.take_failure(&target));
@@ -609,8 +628,7 @@ mod tests {
 
     #[test]
     fn a_move_is_held_while_the_copy_cannot_be_written_and_so_is_the_save_after_it() {
-        // Damaged, and in good order: a save would replace that one, but for
-        // the move that failed before it.
+        // Damaged, and in good order but never read.
         for text in ["not toml {{", HEALTHY] {
             let dir = TempDir::new().unwrap();
             let (from, to) = (dir.path().join("from"), dir.path().join(long_name()));
@@ -620,6 +638,7 @@ mod tests {
             writer.push(Job::Rename {
                 from: from.clone(),
                 to: to.clone(),
+                document: DOCUMENT,
             });
             for _ in 0..2 {
                 assert!(write_fails(&writer, &to, "new"), "{text}");

@@ -2,11 +2,11 @@
 //! state: `<hash>.toml` in `docs/` holds the document's [`DocState`],
 //! including its window's [`Frame`].
 
-use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use directories::ProjectDirs;
@@ -17,7 +17,7 @@ use noido_core::{
 };
 use serde::{Deserialize, Serialize};
 use unknown::Unknown;
-use writer::{Job, Writer};
+use writer::{DocId, Job, Writer};
 
 mod unknown;
 mod writer;
@@ -92,12 +92,17 @@ impl DocKey {
     }
 }
 
-/// Where a document's state lives: its key, and whether it was found by
-/// path.
+/// Where an open document's state lives: its key, and whether it was found
+/// by path.
 #[derive(Clone, Debug)]
 pub struct Slot {
     key: DocKey,
     edited: bool,
+    /// Tells it from the other open documents, also one with the same key.
+    id: DocId,
+    /// What a newer noido wrote into the entry it was given, to write back
+    /// with each save.
+    unknown: Unknown,
 }
 
 impl Slot {
@@ -213,9 +218,6 @@ pub struct Store {
     dir: PathBuf,
     docs: PathBuf,
     writer: Arc<Writer>,
-    /// What a newer noido wrote into each loaded entry, by state file, to
-    /// write back with the next save.
-    unknown: Arc<Mutex<HashMap<PathBuf, Unknown>>>,
 }
 
 impl Store {
@@ -224,7 +226,6 @@ impl Store {
             dir: dir.to_path_buf(),
             docs: dir.join("docs"),
             writer: Arc::default(),
-            unknown: Arc::default(),
         }
     }
 
@@ -233,8 +234,9 @@ impl Store {
         self.writer.flush();
     }
 
-    /// Whether the last write of `slot`'s state failed; told once, so a
-    /// caller can save it again.
+    /// Whether `slot`'s state is to be saved again: its last write failed,
+    /// or a [`rekey`](Self::rekey) found no file of its own to move. Told
+    /// once.
     pub fn take_failure(&self, slot: &Slot) -> bool {
         self.writer.take_failure(&self.state_file(&slot.key))
     }
@@ -281,41 +283,47 @@ impl Store {
     /// new hash. Missing, unreadable or unknown entries give no state.
     pub fn load(&self, key: DocKey) -> (Slot, Option<DocState>) {
         self.flush();
-        let mut by_path = false;
-        let found = match self.read_for_document(&self.state_file(&key)) {
-            Some(entry) => Some((key.hex(), entry)),
-            None => self.find_by_path(&key.path).inspect(|(old_hex, _)| {
-                by_path = true;
-                // Best effort: the state is returned even if re-filing fails.
-                self.writer.push(Job::Rename {
-                    from: self.docs.join(format!("{old_hex}{STATE_SUFFIX}")),
-                    to: self.state_file(&key),
-                });
-            }),
-        };
-        let unknown = found
-            .as_ref()
-            .and_then(|(_, entry)| {
-                let known = toml::Table::try_from(entry).ok()?;
-                Some(Unknown::between(entry.raw.as_ref()?, &known))
-            })
-            .filter(|unknown| !unknown.is_empty());
-        if let Ok(mut kept) = self.unknown.lock() {
-            match unknown {
-                Some(unknown) => kept.insert(self.state_file(&key), unknown),
-                None => kept.remove(&self.state_file(&key)),
+        // Each opening is a document of its own, in every store.
+        static OPENED: AtomicU64 = AtomicU64::new(0);
+        let id = OPENED.fetch_add(1, Ordering::Relaxed);
+        let file = self.state_file(&key);
+        let by_hash = self.read_for_document(&file).map(|entry| (file, entry));
+        let edited = by_hash.is_none();
+        let Some((from, entry)) = by_hash.or_else(|| self.find_by_path(&key.path)) else {
+            let slot = Slot {
+                key,
+                edited: false,
+                id,
+                unknown: Unknown::default(),
             };
+            return (slot, None);
+        };
+        if !entry.loses_annotations() {
+            self.writer.own(&from, id);
         }
-        match found {
-            Some((_, entry)) => (
-                Slot {
-                    key,
-                    edited: by_path,
-                },
-                Some(entry.state()),
-            ),
-            None => (Slot { key, edited: false }, None),
+        if edited {
+            // Best effort: the state is returned even if re-filing fails.
+            self.writer.push(Job::Rename {
+                from,
+                to: self.state_file(&key),
+                document: id,
+            });
         }
+        let unknown = entry
+            .raw
+            .as_ref()
+            .and_then(|raw| {
+                let known = toml::Table::try_from(&entry).ok()?;
+                Some(Unknown::between(raw, &known))
+            })
+            .unwrap_or_default();
+        let slot = Slot {
+            key,
+            edited,
+            id,
+            unknown,
+        };
+        (slot, Some(entry.state()))
     }
 
     /// The size of the most recently written frame that has one, with no
@@ -351,20 +359,14 @@ impl Store {
         let key = &slot.key;
         let entry = Entry::new(&key.path, state);
         let target = self.state_file(key);
-        let unknown = self
-            .unknown
-            .lock()
-            .ok()
-            .and_then(|kept| kept.get(&target).cloned());
-        let text = match unknown {
-            // Only an entry a newer build wrote to goes through a table,
-            // which writes its keys in another order.
-            Some(unknown) => {
-                let mut table = toml::Table::try_from(&entry).map_err(io::Error::other)?;
-                unknown.merge_into(&mut table);
-                toml::to_string(&table)
-            }
-            None => toml::to_string(&entry),
+        // Only an entry a newer build wrote to goes through a table, which
+        // writes its keys in another order.
+        let text = if slot.unknown.is_empty() {
+            toml::to_string(&entry)
+        } else {
+            let mut table = toml::Table::try_from(&entry).map_err(io::Error::other)?;
+            slot.unknown.merge_into(&mut table);
+            toml::to_string(&table)
         }
         .map_err(io::Error::other)?;
         let temp = self
@@ -374,7 +376,7 @@ impl Store {
             target,
             temp,
             text,
-            entry: true,
+            document: Some(slot.id),
         });
         Ok(())
     }
@@ -444,7 +446,7 @@ impl Store {
             target,
             temp,
             text,
-            entry: false,
+            document: None,
         });
         Ok(())
     }
@@ -470,8 +472,8 @@ impl Store {
     }
 
     /// Moves the slot's state to `key`, the document's new hash. Best
-    /// effort: a state file that can't be moved is written anew under `key`
-    /// at the next save.
+    /// effort: without a file of its own that can be moved, the state is to
+    /// be saved under `key`, as [`take_failure`](Self::take_failure) tells.
     pub fn rekey(&self, slot: &mut Slot, key: DocKey) {
         if key.hash == slot.key.hash {
             slot.key = key;
@@ -480,13 +482,8 @@ impl Store {
         self.writer.push(Job::Rename {
             from: self.state_file(&slot.key),
             to: self.state_file(&key),
+            document: slot.id,
         });
-        // What a newer build wrote goes with the file.
-        if let Ok(mut kept) = self.unknown.lock()
-            && let Some(unknown) = kept.remove(&self.state_file(&slot.key))
-        {
-            kept.insert(self.state_file(&key), unknown);
-        }
         slot.key = key;
     }
 
@@ -558,10 +555,10 @@ impl Store {
     }
 
     /// The entry in `file`, read to open a document. One that is there and
-    /// isn't given in full, whether damaged or out of reach just now, is
-    /// marked: the document is saved without those annotations, so the
-    /// writer keeps the file before it is replaced, however well it reads
-    /// by then.
+    /// isn't given in full, whether damaged or out of reach just now, has no
+    /// owner from then on: the document is saved without those annotations,
+    /// so the writer keeps the file before it is replaced, however well it
+    /// reads by then.
     fn read_for_document(&self, file: &Path) -> Option<Entry> {
         let entry = match fs::read_to_string(file) {
             Ok(text) => read_text(&text),
@@ -569,15 +566,15 @@ impl Store {
             Err(_) => None,
         };
         if entry.as_ref().is_none_or(Entry::loses_annotations) {
-            self.writer.mark_unread(file);
+            self.writer.disown(file);
         }
         entry
     }
 
-    /// The newest readable entry for `path`, with its hash. Entries saved
+    /// The newest readable entry for `path`, with its file. Entries saved
     /// within the same second go by the file's finer modification time,
     /// then by the greater hash, so the directory's order never decides.
-    fn find_by_path(&self, path: &Path) -> Option<(String, Entry)> {
+    fn find_by_path(&self, path: &Path) -> Option<(PathBuf, Entry)> {
         let path = path.to_string_lossy();
         self.files_with(STATE_SUFFIX)
             .into_iter()
@@ -589,7 +586,7 @@ impl Store {
             .max_by(|(a_hex, a_modified, a), (b_hex, b_modified, b)| {
                 (a.saved, a_modified, a_hex).cmp(&(b.saved, b_modified, b_hex))
             })
-            .map(|(hex, _, entry)| (hex, entry))
+            .map(|(hex, _, entry)| (self.docs.join(format!("{hex}{STATE_SUFFIX}")), entry))
     }
 
     /// Hashes and modification times of the files in `docs/` ending in `suffix`.
@@ -638,19 +635,40 @@ fn read_text(text: &str) -> Option<Entry> {
     parse_entry(text).filter(|entry| entry.version == VERSION)
 }
 
-/// Why replacing a document's file that holds `bytes` may lose
+/// Why replacing a document's file that holds `bytes` with `new` may lose
 /// annotations, said of the file; `None` if it can't. It may when not all
-/// of its highlights, notes and pins can be read, and when it has some and
-/// is `unread`: what replaces it was made without them. A lost page's turn
-/// or step of Back doesn't count.
-fn at_risk(bytes: &[u8], unread: bool) -> Option<&'static str> {
-    let entry = std::str::from_utf8(bytes).ok().and_then(read_text);
-    match entry {
-        Some(entry) if !entry.loses_annotations() => {
-            (unread && entry.has_annotations()).then_some("holds annotations that were not read")
-        }
+/// of its highlights, notes and pins can be read, and when `new` lacks some
+/// and isn't by the file's `own`er, which can have dropped them only on
+/// purpose. A lost page's turn or step of Back doesn't count.
+fn at_risk(bytes: &[u8], own: bool, new: &[u8]) -> Option<&'static str> {
+    match std::str::from_utf8(bytes).ok().and_then(read_text) {
+        Some(entry) if !entry.loses_annotations() => (!own && !has_annotations_of(new, bytes))
+            .then_some("holds annotations that were not read"),
         _ => Some("could not be read in full"),
     }
+}
+
+/// Whether the entry in `bytes` has all the highlights, notes and pins of
+/// the one in `other`, row for row; not if either can't be read, or `other`
+/// not in full.
+fn has_annotations_of(bytes: &[u8], other: &[u8]) -> bool {
+    let read = |bytes| std::str::from_utf8(bytes).ok().and_then(read_text);
+    let rows = |entry: &Entry, list: &str| {
+        let rows = entry.raw.as_ref().and_then(|raw| raw.get(list)?.as_array());
+        rows.cloned().unwrap_or_default()
+    };
+    let Some(other) = read(other).filter(|other| !other.loses_annotations()) else {
+        return false;
+    };
+    if !other.has_annotations() {
+        return true;
+    }
+    read(bytes).is_some_and(|entry| {
+        ["highlights", "notes", "pins"].iter().all(|list| {
+            let had = rows(&entry, list);
+            rows(&other, list).iter().all(|row| had.contains(row))
+        })
+    })
 }
 
 /// The entry `text` holds: the entry as it stands, or else the entry with
@@ -1469,7 +1487,7 @@ mod writer_tests {
         let dir = TempDir::new().unwrap();
         let store = Store::at(dir.path());
         let (first, _) = store.load(key("a"));
-        let (mut moved, _) = store.load(key("a"));
+        let mut moved = first.clone();
         let (again, _) = store.load(key("a"));
         store.hold();
         store.save(&first, &state(1)).unwrap();
@@ -1479,6 +1497,26 @@ mod writer_tests {
         store.release();
         assert_eq!(store.load(key("b")).1, Some(state(1)));
         assert_eq!(store.load(key("a")).1, Some(state(3)));
+    }
+
+    #[test]
+    fn a_queued_write_of_another_document_is_not_replaced() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let pinned = |pin| DocState {
+            pins: Pins::from_sorted([pin]),
+            ..state(1)
+        };
+        let slots = [store.load(key("a")).0, store.load(key("a")).0];
+        store.hold();
+        for (slot, pin) in slots.iter().zip([4, 6]) {
+            store.save(slot, &pinned(pin)).unwrap();
+        }
+        store.release();
+        assert_eq!(store.load(key("a")).1, Some(pinned(6)));
+        let copy = format!("{}.damaged", store.state_path(&slots[0]).display());
+        let kept = fs::read_to_string(copy).unwrap();
+        assert!(kept.contains("pins = [4]"), "{kept}");
     }
 
     #[test]
