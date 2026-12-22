@@ -20,9 +20,9 @@ use crate::load::{doc_key, load_document};
 /// write the file in several steps.
 const QUIET: Duration = Duration::from_millis(300);
 
-/// How often the shown bytes are looked at, and a file that broke tried
-/// again: file events don't come for a network share, nor when it comes
-/// back.
+/// How often the shown bytes and the file's stamp are looked at, and a file
+/// that broke tried again: file events don't come for what another computer
+/// writes on a network share, nor when the share comes back.
 const POLL: Duration = Duration::from_secs(3);
 
 /// Wakes the UI.
@@ -91,6 +91,17 @@ impl Debounce {
     }
 }
 
+/// Why a file gave no new version to show.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum NoReload {
+    /// Its key is the shown version's.
+    Same,
+    /// It was read, and is no document that can be shown.
+    Refused,
+    /// It couldn't be read: missing, locked, or its share is away.
+    Unread,
+}
+
 /// Opens the file at `path` if its content differs from `current`, or with
 /// `force` even if not. A missing, empty or unreadable file is no reload:
 /// the shown version stays. Nor is a document without pages, which a file
@@ -102,11 +113,11 @@ fn open_new(
     current: &DocKey,
     force: bool,
     waker: &Waker,
-) -> Option<Reload> {
-    let bytes = load_document(path).ok()?;
+) -> Result<Reload, NoReload> {
+    let bytes = load_document(path).map_err(|_| NoReload::Unread)?;
     let key = doc_key(&bytes, path);
     if !force && key.hex() == current.hex() {
-        return None;
+        return Err(NoReload::Same);
     }
     let boxed = |waker: &Waker| -> Box<dyn Fn() + Send> {
         let waker = waker.clone();
@@ -118,7 +129,10 @@ fn open_new(
         transforms.clone(),
         boxed(waker),
     )
-    .ok()?;
+    .map_err(|_| match bytes.readable() {
+        true => NoReload::Refused,
+        false => NoReload::Unread,
+    })?;
     let thumbnailer = Thumbnailer::start(
         engine.clone(),
         bytes.clone(),
@@ -143,7 +157,7 @@ fn open_new(
         transforms.clone(),
         boxed(waker),
     );
-    Some(Reload {
+    Ok(Reload {
         renderer,
         thumbnailer,
         sidebar,
@@ -194,6 +208,21 @@ impl PartialEq for FileStamp {
 impl Eq for FileStamp {}
 
 impl FileStamp {
+    /// Whether the file was written since `other`, by its length and its
+    /// time. Not by its inode: some shares make those up anew.
+    fn written_since(&self, other: &FileStamp) -> bool {
+        (self.len, self.modified) != (other.len, other.modified)
+    }
+
+    /// Whether the file had just been written: another write may have given
+    /// it the same time since. A time ahead of the stamp is a clock off, and
+    /// would stay so for long.
+    fn just_written(&self) -> bool {
+        self.modified
+            .and_then(|m| self.taken.duration_since(m).ok())
+            .is_some_and(|age| age < JUST_WRITTEN)
+    }
+
     /// The stamp of the file at `path`, following links; `None` if it
     /// cannot be looked at.
     pub fn of(path: &Path) -> Option<FileStamp> {
@@ -288,8 +317,10 @@ impl Watcher {
                 let open = |current: &DocKey, force| {
                     open_new(&engine, &transforms, &path, current, force, &waker)
                 };
+                let look = || FileStamp::of(&path);
                 run(
-                    current, shown, changed, POLL, open, &waker, &events, &shared, concerns,
+                    current, shown, changed, before, POLL, look, open, &waker, &events, &shared,
+                    concerns,
                 );
             })
             .map_err(|e| e.to_string())?;
@@ -323,21 +354,30 @@ impl Watcher {
 
 /// The watching thread: ends when the watcher or the app goes away. With
 /// `changed`, the file may have changed before it was watched, and is read
-/// once to begin with. `shown` is the shown version's bytes.
+/// once to begin with. `shown` is the shown version's bytes, read from the
+/// file as stamped `before`; `look` stamps the file.
 #[allow(clippy::too_many_arguments)]
 fn run(
     mut current: DocKey,
     mut shown: PdfBytes,
     changed: bool,
+    before: Option<FileStamp>,
     poll: Duration,
-    open: impl Fn(&DocKey, bool) -> Option<Reload>,
+    look: impl Fn() -> Option<FileStamp>,
+    open: impl Fn(&DocKey, bool) -> Result<Reload, NoReload>,
     waker: &Waker,
     events: &Receiver<notify::Result<Event>>,
     newest: &Weak<Mutex<Option<Reload>>>,
     concerns: impl Fn(&Event) -> bool,
 ) {
     let mut debounce = Debounce::new(QUIET);
-    // An unchanged hash is no reload, as for any event.
+    let mut shown_as = before;
+    // As the file was last tried, whether it opened or not.
+    let mut tried = before;
+    // A change found by the poll, until the next one finds it the same: no
+    // event says when another computer is done writing, and half a file can
+    // open.
+    let mut found: Option<FileStamp> = None;
     if changed {
         debounce.event(Instant::now());
     }
@@ -357,14 +397,38 @@ fn run(
         let polled = now >= poll_at;
         if polled {
             poll_at = now + poll;
+            // Not with a read due already, which this would put off.
+            if debounce.wait(now).is_none() {
+                let last = found.take();
+                found = look().filter(|stamp| {
+                    tried.is_none_or(|tried| stamp.written_since(&tried) || tried.just_written())
+                });
+                if matches!((found, last), (Some(f), Some(l)) if !f.written_since(&l)) {
+                    debounce.event(now);
+                }
+            }
         }
         // The shown bytes break with no event, so they are looked at every
         // `poll`; while broken the file is tried then, and reloaded even if
         // unchanged, since the broken mapping has to go.
         let broken = !shown.readable();
-        if (debounce.fire(now) || polled && broken)
-            && let Some(reload) = open(&current, broken)
-        {
+        if !(debounce.fire(now) || polled && broken) {
+            continue;
+        }
+        // Before the read: see `FileStamp`. A written file is reloaded even
+        // if its key is the same: a sampled one doesn't see every change.
+        let stamp = look();
+        let written = matches!((stamp, shown_as), (Some(s), Some(b)) if s.written_since(&b));
+        let opened = open(&current, broken || written);
+        // What couldn't be read is tried again at a later poll.
+        if !matches!(opened, Err(NoReload::Unread)) {
+            tried = stamp.or(tried);
+        }
+        if matches!(opened, Err(NoReload::Same)) {
+            shown_as = shown_as.or(stamp);
+        }
+        if let Ok(reload) = opened {
+            shown_as = stamp;
             current = reload.key.clone();
             shown = reload.bytes.clone();
             // The app has gone.
@@ -403,6 +467,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use noido_engine::{Document, EngineError, PdfBytes, PdfEngine, PixelRect, Rgba8Image, Size};
@@ -495,7 +560,7 @@ mod tests {
         let path = dir.path().join("a.pdf");
         fs::write(&path, b"four").unwrap();
         let current = DocKey::new(b"four", &path);
-        assert!(
+        assert_eq!(
             open_new(
                 &engine(),
                 &Transforms::default(),
@@ -504,7 +569,8 @@ mod tests {
                 false,
                 &no_waker()
             )
-            .is_none()
+            .err(),
+            Some(NoReload::Same)
         );
     }
 
@@ -513,7 +579,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("a.pdf");
         let current = DocKey::new(b"four", &path);
-        assert!(
+        assert_eq!(
             open_new(
                 &engine(),
                 &Transforms::default(),
@@ -522,7 +588,8 @@ mod tests {
                 false,
                 &no_waker()
             )
-            .is_none()
+            .err(),
+            Some(NoReload::Unread)
         );
     }
 
@@ -532,7 +599,7 @@ mod tests {
         let path = dir.path().join("a.pdf");
         fs::write(&path, b"bad pdf").unwrap();
         let current = DocKey::new(b"four", &path);
-        assert!(
+        assert_eq!(
             open_new(
                 &engine(),
                 &Transforms::default(),
@@ -541,7 +608,8 @@ mod tests {
                 false,
                 &no_waker()
             )
-            .is_none()
+            .err(),
+            Some(NoReload::Refused)
         );
     }
 
@@ -578,7 +646,7 @@ mod tests {
         let path = dir.path().join("a.pdf");
         fs::write(&path, b"none yet").unwrap();
         let current = DocKey::new(b"four", &path);
-        assert!(
+        assert_eq!(
             open_new(
                 &engine(),
                 &Transforms::default(),
@@ -587,7 +655,8 @@ mod tests {
                 false,
                 &no_waker()
             )
-            .is_none()
+            .err(),
+            Some(NoReload::Refused)
         );
     }
 
@@ -609,7 +678,7 @@ mod tests {
             },
         );
         let transforms = Transforms::new(shown.clone());
-        assert!(open_new(&engine(), &transforms, &path, &current, false, &no_waker()).is_none());
+        assert!(open_new(&engine(), &transforms, &path, &current, false, &no_waker()).is_err());
         assert_eq!(transforms.snapshot(), shown);
     }
 
@@ -671,8 +740,8 @@ mod tests {
                 &no_waker(),
             )
         };
-        assert!(open(true).is_some());
-        assert!(open(false).is_none());
+        assert!(open(true).is_ok());
+        assert_eq!(open(false).err(), Some(NoReload::Same));
     }
 
     /// Runs `run` on `shown`, the file being `a.pdf`, polling every
@@ -685,7 +754,32 @@ mod tests {
         answer: impl Fn(usize) -> Option<Reload> + Send,
         until: impl FnOnce(&Newest, &mpsc::Sender<notify::Result<Event>>),
     ) -> usize {
-        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let old = long_ago(4);
+        let answer = move |n: usize, force: bool| {
+            assert!(force);
+            answer(n).ok_or(NoReload::Refused)
+        };
+        stamped_run(shown, poll, Some(old), move || Some(old), answer, until)
+    }
+
+    /// The stamp of a file `len` long, written long ago.
+    fn long_ago(len: u64) -> FileStamp {
+        let now = SystemTime::now();
+        stamp(len, now - Duration::from_secs(3600), now)
+    }
+
+    /// [`poll_run`], the shown version being read from the file as stamped
+    /// `before`, and the file looking as `look` says; `answer` is told
+    /// whether to open it even if its key is the same.
+    fn stamped_run(
+        shown: PdfBytes,
+        poll: Duration,
+        before: Option<FileStamp>,
+        look: impl Fn() -> Option<FileStamp> + Send,
+        answer: impl Fn(usize, bool) -> Result<Reload, NoReload> + Send,
+        until: impl FnOnce(&Newest, &mpsc::Sender<notify::Result<Event>>),
+    ) -> usize {
+        let calls = AtomicUsize::new(0);
         let newest = Newest::default();
         let (events_tx, events) = mpsc::channel();
         let weak = Arc::downgrade(&newest.0);
@@ -693,15 +787,16 @@ mod tests {
         std::thread::scope(|scope| {
             scope.spawn(move || {
                 let open = |_: &DocKey, force: bool| {
-                    assert!(force);
-                    answer(calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1)
+                    answer(calls_ref.fetch_add(1, Ordering::SeqCst) + 1, force)
                 };
                 let current = DocKey::new(b"one", Path::new("a.pdf"));
                 run(
                     current,
                     shown,
                     false,
+                    before,
                     poll,
+                    look,
                     open,
                     &no_waker(),
                     &events,
@@ -783,6 +878,7 @@ mod tests {
                     true,
                     &no_waker(),
                 )
+                .ok()
             },
             |newest, _| {
                 // The watcher is waiting by now.
@@ -816,6 +912,7 @@ mod tests {
                     true,
                     &no_waker(),
                 )
+                .ok()
             },
             |newest, events| {
                 let deadline = Instant::now() + Duration::from_secs(30);
@@ -839,6 +936,214 @@ mod tests {
             |_, _| {
                 std::thread::sleep(50 * MS);
             },
+        );
+        assert_eq!(calls, 0);
+    }
+
+    /// Opens a file holding "one", the shown version's content.
+    fn open_one(force: bool) -> Result<Reload, NoReload> {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.pdf");
+        fs::write(&path, b"one").unwrap();
+        let current = DocKey::new(b"one", &path);
+        let transforms = Transforms::default();
+        open_new(&engine(), &transforms, &path, &current, force, &no_waker())
+    }
+
+    /// Waits for `done` (30 s guard).
+    fn wait_for(done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < deadline, "never came");
+            std::thread::sleep(MS);
+        }
+    }
+
+    /// Room for a read that should not come.
+    const ROOM: Duration = Duration::from_millis(400);
+
+    /// `stamp`, written half an hour later.
+    fn half_an_hour_on(stamp: FileStamp) -> FileStamp {
+        let modified = stamp.modified.map(|m| m + Duration::from_secs(1800));
+        FileStamp { modified, ..stamp }
+    }
+
+    /// No event comes for a change made from another computer on a share,
+    /// and a sampled key doesn't see every change. Once shown, the version
+    /// is judged by its key again.
+    #[test]
+    fn a_changed_stamp_is_a_reload_even_with_the_same_key() {
+        for with_event in [false, true] {
+            let old = long_ago(3);
+            let file = Mutex::new(old);
+            let forced = Mutex::new(Vec::new());
+            let poll = if with_event { 30_000 * MS } else { MS };
+            stamped_run(
+                PdfBytes::from(b"one".to_vec()),
+                poll,
+                Some(old),
+                || Some(*file.lock().unwrap()),
+                |_, force| {
+                    forced.lock().unwrap().push(force);
+                    open_one(force)
+                },
+                |newest, events| {
+                    let write = || Ok(event(EventKind::Any, &["/d/a.pdf"]));
+                    std::thread::sleep(50 * MS);
+                    assert!(forced.lock().unwrap().is_empty(), "read unchanged");
+                    *file.lock().unwrap() = half_an_hour_on(old);
+                    if with_event {
+                        events.send(write()).unwrap();
+                    }
+                    wait_for_reload(newest);
+                    events.send(write()).unwrap();
+                    wait_for(|| forced.lock().unwrap().len() == 2);
+                    std::thread::sleep(ROOM);
+                    assert!(newest.take().is_none(), "reloaded again");
+                },
+            );
+            assert_eq!(*forced.lock().unwrap(), [true, false]);
+        }
+    }
+
+    /// The file couldn't be looked at when the shown version was read: the
+    /// first look that finds the same key stands in.
+    #[test]
+    fn a_shown_version_without_a_stamp_gets_one() {
+        let old = long_ago(3);
+        let file = Mutex::new(old);
+        let forced = Mutex::new(Vec::new());
+        stamped_run(
+            PdfBytes::from(b"one".to_vec()),
+            MS,
+            None,
+            || Some(*file.lock().unwrap()),
+            |_, force| {
+                forced.lock().unwrap().push(force);
+                open_one(force)
+            },
+            |newest, _| {
+                wait_for(|| forced.lock().unwrap().len() == 1);
+                *file.lock().unwrap() = half_an_hour_on(old);
+                wait_for_reload(newest);
+            },
+        );
+        assert_eq!(*forced.lock().unwrap(), [false, true]);
+    }
+
+    /// Tried once for each change, not at every poll: a build that failed
+    /// can leave a file that doesn't open. The shown version stays.
+    #[test]
+    fn a_changed_file_that_does_not_open_is_tried_once() {
+        let old = long_ago(3);
+        let tries = AtomicUsize::new(0);
+        stamped_run(
+            PdfBytes::from(b"one".to_vec()),
+            MS,
+            Some(old),
+            move || Some(half_an_hour_on(old)),
+            |n, _| {
+                tries.store(n, Ordering::SeqCst);
+                Err(NoReload::Refused)
+            },
+            |_, _| {
+                wait_for(|| tries.load(Ordering::SeqCst) == 1);
+                std::thread::sleep(ROOM);
+            },
+        );
+        assert_eq!(tries.into_inner(), 1);
+    }
+
+    /// Locked by the program that wrote it, or on a share that is away for
+    /// a moment.
+    #[test]
+    fn a_changed_file_that_cannot_be_read_is_tried_again() {
+        let old = long_ago(3);
+        stamped_run(
+            PdfBytes::from(b"one".to_vec()),
+            MS,
+            Some(old),
+            move || Some(half_an_hour_on(old)),
+            |n, force| match n {
+                1 => Err(NoReload::Unread),
+                _ => open_one(force),
+            },
+            |newest, _| {
+                wait_for_reload(newest);
+            },
+        );
+    }
+
+    /// Another computer copies a new version over the file, for as long as
+    /// that takes: half of one can open, with pages missing, and what the
+    /// reader has on those would be lost.
+    #[test]
+    fn a_file_still_growing_is_not_read() {
+        let old = long_ago(3);
+        let (looks, whole) = (AtomicUsize::new(4), AtomicBool::new(false));
+        let read_whole = Mutex::new(Vec::new());
+        stamped_run(
+            PdfBytes::from(b"one".to_vec()),
+            20 * MS,
+            Some(old),
+            || {
+                if !whole.load(Ordering::SeqCst) {
+                    looks.fetch_add(1, Ordering::SeqCst);
+                }
+                let len = looks.load(Ordering::SeqCst) as u64;
+                Some(FileStamp { len, ..old })
+            },
+            |_, force| {
+                let whole = whole.load(Ordering::SeqCst);
+                read_whole.lock().unwrap().push(whole);
+                open_one(force)
+            },
+            |newest, _| {
+                std::thread::sleep(QUIET + ROOM);
+                whole.store(true, Ordering::SeqCst);
+                wait_for_reload(newest);
+            },
+        );
+        assert_eq!(*read_whole.lock().unwrap(), [true]);
+    }
+
+    /// A share with a coarse clock gives a write just after the look the
+    /// same time: a file written just then is read once more.
+    #[test]
+    fn a_file_seen_just_written_is_read_once_more() {
+        let now = SystemTime::now();
+        let new = stamp(3, now, now);
+        let reads = AtomicUsize::new(0);
+        stamped_run(
+            PdfBytes::from(b"one".to_vec()),
+            MS,
+            Some(long_ago(3)),
+            || {
+                let later = now + 3 * JUST_WRITTEN;
+                let taken = [now, later][reads.load(Ordering::SeqCst).min(1)];
+                Some(FileStamp { taken, ..new })
+            },
+            |n, _| {
+                reads.store(n, Ordering::SeqCst);
+                Err(NoReload::Refused)
+            },
+            |_, _| {
+                wait_for(|| reads.load(Ordering::SeqCst) == 2);
+                std::thread::sleep(ROOM);
+            },
+        );
+        assert_eq!(reads.into_inner(), 2);
+    }
+
+    #[test]
+    fn a_missing_file_is_not_tried_at_the_poll() {
+        let calls = stamped_run(
+            PdfBytes::from(b"one".to_vec()),
+            MS,
+            Some(long_ago(3)),
+            || None,
+            |_, _| Err(NoReload::Unread),
+            |_, _| std::thread::sleep(QUIET + 100 * MS),
         );
         assert_eq!(calls, 0);
     }
