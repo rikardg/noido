@@ -7,7 +7,7 @@ use noido_blocks::markdown::parse;
 use noido_blocks::{Block, BlockKind, Style, Text};
 use noido_engine::{LocationMap, Run};
 use noido_text::{PageText, on_page};
-use noido_typeset::typeset;
+use noido_typeset::{Book, typeset, typeset_in};
 use unicode_normalization::UnicodeNormalization;
 
 /// B-format, as the window sees it.
@@ -125,7 +125,11 @@ fn drawn_for(texts: &[&Text], run: &Run) -> Option<String> {
 }
 
 fn page_text_and_runs_agree_on(source: &str, at_least: usize) -> usize {
-    let book = typeset(source);
+    page_text_and_runs_agree_in(&typeset(source), source, at_least)
+}
+
+/// `book` is `source` typeset.
+fn page_text_and_runs_agree_in(book: &Book, source: &str, at_least: usize) -> usize {
     let map = book.locations();
     let tree = parse(source);
     let mut all = Vec::new();
@@ -155,6 +159,13 @@ fn page_text_and_runs_agree_on(source: &str, at_least: usize) -> usize {
 #[test]
 fn page_text_and_runs_agree() {
     page_text_and_runs_agree_on(&sample(), 20);
+}
+
+#[test]
+fn page_text_and_runs_agree_with_images() {
+    let source = std::fs::read_to_string(fixture("images.md")).unwrap();
+    let book = typeset_in(&source, &fixture(""));
+    page_text_and_runs_agree_in(&book, &source, 10);
 }
 
 #[test]

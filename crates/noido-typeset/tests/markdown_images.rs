@@ -1,0 +1,198 @@
+//! Images in markdown: `images.md` and its `pics/`, see
+//! fixtures/make_fixtures.py, and files made here.
+
+use std::path::{Path, PathBuf};
+
+use noido_engine::{Glyph, LinkTarget, PdfBytes, PdfEngine, PixelRect};
+use noido_typeset::{Book, TypesetEngine, typeset, typeset_in};
+
+const BLUE: [u8; 4] = [0, 0, 200, 255];
+const RED: [u8; 4] = [200, 0, 0, 255];
+
+fn fixtures() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
+}
+
+fn images_md() -> String {
+    std::fs::read_to_string(fixtures().join("images.md")).unwrap()
+}
+
+/// (left, top, width, height) in points.
+fn rect(g: &Glyph) -> (f32, f32, f32, f32) {
+    let (from, to) = g.quad.bounds();
+    (from.x, from.y, to.x - from.x, to.y - from.y)
+}
+
+/// The glyphs with this text, with their pages. A text set as text is one
+/// glyph per character; one of several characters is an image's.
+fn glyphs(book: &Book, text: &str) -> Vec<(usize, Glyph)> {
+    (0..book.page_count())
+        .flat_map(|page| book.glyphs(page).into_iter().map(move |g| (page, g)))
+        .filter(|(_, g)| g.text == text)
+        .collect()
+}
+
+fn all_text(book: &Book) -> String {
+    (0..book.page_count())
+        .flat_map(|page| book.glyphs(page))
+        .map(|g| g.text)
+        .collect()
+}
+
+/// The colour of `page` at a point, at one pixel a point.
+fn colour(book: &Book, page: usize, x: f32, y: f32) -> [u8; 4] {
+    let tile = PixelRect {
+        x: 0,
+        y: 0,
+        width: 365,
+        height: 561,
+    };
+    let image = book.render_tile(page, 1.0, tile).unwrap();
+    let at = (y as usize * image.width() as usize + x as usize) * 4;
+    image.pixels()[at..at + 4].try_into().unwrap()
+}
+
+/// The one image standing for `alt`, which is the plate: its page and
+/// rectangle, its colours checked.
+fn plate(book: &Book, alt: &str) -> (usize, (f32, f32, f32, f32)) {
+    let found = glyphs(book, alt);
+    assert_eq!(found.len(), 1, "{alt}");
+    let (page, g) = &found[0];
+    let (x, y, w, h) = rect(g);
+    assert_eq!(
+        colour(book, *page, x + w * 0.25, y + h / 2.0),
+        BLUE,
+        "{alt}"
+    );
+    assert_eq!(colour(book, *page, x + w * 0.75, y + h / 2.0), RED, "{alt}");
+    (*page, (x, y, w, h))
+}
+
+fn png(path: &Path, width: u32, height: u32, rgb: [u8; 3]) {
+    image::RgbImage::from_pixel(width, height, image::Rgb(rgb))
+        .save_with_format(path, image::ImageFormat::Png)
+        .unwrap();
+}
+
+#[test]
+fn an_image_alone_is_a_centred_figure() {
+    let book = typeset_in(&images_md(), &fixtures());
+    let (_, (x, _, w, h)) = plate(&book, "A plate");
+    // 40 x 20 px at three quarters of a point.
+    assert!(
+        (w - 30.0).abs() < 0.01 && (h - 15.0).abs() < 0.01,
+        "{w} x {h}"
+    );
+    assert!((x + w / 2.0 - 365.67 / 2.0).abs() < 0.01, "{x}");
+}
+
+#[test]
+fn an_image_in_text_stays_in_its_line() {
+    let book = typeset_in(&images_md(), &fixtures());
+    let (page, dot) = glyphs(&book, "small dot").remove(0);
+    let (x, y, w, h) = rect(&dot);
+    assert!(
+        (w - 6.0).abs() < 0.01 && (h - 6.0).abs() < 0.01,
+        "{w} x {h}"
+    );
+    assert_eq!(colour(&book, page, x + 3.0, y + 3.0), [0, 0, 0, 255]);
+    // The text around it is on its line.
+    let line = book
+        .glyphs(page)
+        .into_iter()
+        .filter(|g| (g.origin.y - dot.origin.y).abs() < 0.01 && !g.text.is_empty())
+        .map(|g| g.text)
+        .collect::<String>();
+    assert!(line.starts_with("A small dot dot in the"), "{line}");
+}
+
+#[test]
+fn an_image_in_a_link_is_the_links_area() {
+    let book = typeset_in(&images_md(), &fixtures());
+    let (page, (x, y, w, h)) = plate(&book, "A linked plate");
+    let link = book
+        .links(page)
+        .into_iter()
+        .find(|l| l.target == LinkTarget::Web("https://example.org/".into()))
+        .expect("the link");
+    let area = &link.areas[0];
+    assert!((area.x - x).abs() < 0.01 && (area.width - w).abs() < 0.01);
+    assert!(area.y <= y + 0.01 && area.y + area.height >= y + h - 0.01);
+}
+
+#[test]
+fn a_reference_image_is_drawn() {
+    let book = typeset_in(&images_md(), &fixtures());
+    plate(&book, "A plate by reference");
+}
+
+#[test]
+fn images_not_drawn_are_their_alt_text() {
+    let book = typeset_in(&images_md(), &fixtures());
+    let text = all_text(&book);
+    for alt in ["A missing one", "One on the web", "In a cell"] {
+        assert!(text.contains(alt), "{alt}: {text}");
+        // Set as text, a glyph a character.
+        assert!(glyphs(&book, alt).is_empty(), "{alt} is drawn");
+    }
+}
+
+#[test]
+fn without_a_folder_no_image_is_drawn() {
+    let book = typeset(&images_md());
+    assert!(all_text(&book).contains("A plate"));
+    assert!(glyphs(&book, "A plate").is_empty());
+}
+
+#[test]
+fn an_image_outside_the_folder_is_drawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let docs = dir.path().join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    let picture = dir.path().join("a b.png");
+    png(&picture, 40, 20, [0, 150, 0]);
+    let source = format!(
+        "![above](../a%20b.png)\n\n![absolute](<{0}>)\n\n![url](<file://{0}>)\n",
+        picture.display()
+    );
+    let book = typeset_in(&source, &docs);
+    assert_eq!(glyphs(&book, "above").len(), 1);
+    if cfg!(unix) {
+        assert_eq!(glyphs(&book, "absolute").len(), 1);
+        assert_eq!(glyphs(&book, "url").len(), 1);
+    }
+}
+
+#[test]
+fn an_image_that_changed_size_since_the_layout_is_a_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.png");
+    let green = [0, 150, 0, 255];
+    let middle = |book: &Book| {
+        let (page, g) = glyphs(book, "alt").remove(0);
+        let (x, y, w, h) = rect(&g);
+        colour(book, page, x + w / 2.0, y + h / 2.0)
+    };
+    png(&path, 40, 20, [200, 0, 0]);
+    // The pixels are read when a page is drawn: the same size will do.
+    let book = typeset_in("![alt](a.png)\n", dir.path());
+    png(&path, 40, 20, [0, 150, 0]);
+    assert_eq!(middle(&book), green);
+    // Another size would be drawn out of shape.
+    let book = typeset_in("![alt](a.png)\n", dir.path());
+    png(&path, 20, 40, [200, 0, 0]);
+    assert_eq!(middle(&book), [255; 4]);
+}
+
+#[test]
+fn the_engine_draws_the_images_of_its_folder() {
+    let bytes = || PdfBytes::from(images_md().into_bytes());
+    let has_plate = |engine: TypesetEngine| {
+        let document = engine.open(bytes()).unwrap();
+        (0..document.page_count())
+            .flat_map(|page| document.text(page).unwrap())
+            .any(|g| g.text == "A plate")
+    };
+    assert!(has_plate(TypesetEngine::in_folder(fixtures())));
+    assert!(!has_plate(TypesetEngine::default()));
+}

@@ -3013,9 +3013,11 @@ dependencies = [
  "parley",
  "percent-encoding",
  "skrifa 0.49.0",
+ "tempfile",
  "tiny-skia 0.12.0",
  "unicode-general-category",
  "unicode-normalization",
+ "url",
  "zip",
 ]
 

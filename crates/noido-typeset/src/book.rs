@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::Path;
 
 use hypher::Lang;
 use noido_blocks::markdown::parse;
@@ -17,8 +18,9 @@ use crate::house::{LEADING, LEFT, LINES, MEASURE, PAPER, TOP, TURNED_WIDTH, turn
 use crate::images::{ImageId, Images, fit, natural};
 use crate::lines::{IMAGE_TEXT, SetGlyph, SetLine, Shaper, image_line, shift};
 use crate::links::{Marks, epub_marks, marks};
+use crate::local::local_path;
 use crate::pages::{Flow, Placed, paginate};
-use crate::paragraphs::{Notes, Para, Role, front_matter, no_images, paragraphs, place_only};
+use crate::paragraphs::{Notes, Para, Role, front_matter, paragraphs, place_only};
 use crate::runs::runs;
 use crate::tables::{
     self, Fit, Placement, SetTable, book_size, placement, set_table, spacing, wants,
@@ -63,7 +65,7 @@ struct Page {
 /// What one part holds for setting.
 pub(crate) enum Content<'a> {
     /// A part's blocks; for an EPUB's part, its path in the archive, which
-    /// its images are found from.
+    /// its images are found from. A markdown file's are local files.
     Blocks(&'a Tree, Option<&'a str>),
     /// Paragraphs drawn without source (a title page, a notice).
     Drawn(Vec<Para>),
@@ -89,11 +91,21 @@ pub(crate) struct SetBook {
     pub parts: Vec<SetPart>,
 }
 
+/// A markdown file typeset, its images shown as their alt text.
 pub fn typeset(source: &str) -> Book {
+    typeset_markdown(source, Images::none())
+}
+
+/// A markdown file in `folder` typeset, with the images it names there or
+/// from there.
+pub fn typeset_in(source: &str, folder: &Path) -> Book {
+    typeset_markdown(source, Images::in_folder(folder.to_path_buf()))
+}
+
+fn typeset_markdown(source: &str, mut images: Images) -> Book {
     let tree = parse(source);
     let front = front_matter(&tree, source);
     let lang = language(front.lang.as_deref());
-    let mut images = Images::none();
     let set = set_parts(&[Content::Blocks(&tree, None)], lang, &mut images);
     let part = &set.parts[0];
     let marks = marks(
@@ -230,20 +242,22 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
     let mut prepared: Vec<Option<(Vec<Para>, Notes, bool)>> = Vec::with_capacity(parts.len());
     for content in parts {
         prepared.push(match content {
-            Content::Blocks(tree, Some(path)) => {
+            Content::Blocks(tree, part) => {
                 let (paras, notes) = paragraphs(
                     tree,
                     &mut |src, width, height| {
-                        let src = src.split('#').next().unwrap_or_default();
-                        let (id, px) = images.size(&noido_epub::resolve(path, src))?;
+                        let path = match part {
+                            Some(part) => {
+                                let src = src.split('#').next().unwrap_or_default();
+                                noido_epub::resolve(part, src)
+                            }
+                            None => local_path(src)?,
+                        };
+                        let (id, px) = images.size(&path)?;
                         Some((id, natural(px, width, height)?))
                     },
                     &mut shaper,
                 );
-                Some((paras, notes, false))
-            }
-            Content::Blocks(tree, None) => {
-                let (paras, notes) = paragraphs(tree, &mut no_images, &mut shaper);
                 Some((paras, notes, false))
             }
             Content::Drawn(paras) => Some((paras.clone(), Notes(HashMap::new()), true)),
@@ -986,6 +1000,7 @@ fn one_to_one(text: &Text, i: usize) -> bool {
 mod tests {
     use super::*;
     use crate::fonts::FaceId;
+    use crate::paragraphs::no_images;
     use noido_text::copy_text;
 
     #[test]
@@ -1310,7 +1325,7 @@ mod tests {
     }
 
     #[test]
-    fn markdown_images_keep_their_stand_in() {
+    fn markdown_images_without_a_folder_keep_their_stand_in() {
         let book = typeset("![a cat](cat.png)\n");
         let text: String = book.glyphs(0).iter().map(|g| g.text.as_str()).collect();
         assert_eq!(text, "a cat");

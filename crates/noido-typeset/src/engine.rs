@@ -3,6 +3,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use noido_engine::{
@@ -10,7 +11,7 @@ use noido_engine::{
     PdfEngine, PixelRect, Properties, Rgba8Image, Size,
 };
 
-use crate::book::{Book, typeset, typeset_epub};
+use crate::book::{Book, typeset, typeset_epub, typeset_in};
 use crate::house::{LAYOUT_KEY, PAPER};
 
 /// The largest source laid out: a bigger file takes seconds and gigabytes
@@ -49,12 +50,29 @@ fn fingerprint(bytes: &[u8]) -> Fingerprint {
 /// Opens markdown and plain text as typeset pages. The book of the last
 /// file opened is kept, so the threads that open the same bytes share one
 /// layout.
+///
+/// A book holds the sizes its images had when it was laid out, so the same
+/// bytes opened again show no image that changed since.
 #[derive(Default)]
 pub struct TypesetEngine {
+    /// Where the document is, if it is a file.
+    folder: Option<PathBuf>,
     last: Mutex<Option<(Fingerprint, Arc<Book>)>>,
     /// How many EPUBs were parsed, for the tests.
     #[cfg(test)]
     parsed: std::sync::atomic::AtomicUsize,
+}
+
+impl TypesetEngine {
+    /// An engine for a document in `folder`, which markdown finds its
+    /// images from. The default engine knows no folder, and shows them as
+    /// their alt text.
+    pub fn in_folder(folder: PathBuf) -> Self {
+        Self {
+            folder: Some(folder),
+            ..Self::default()
+        }
+    }
 }
 
 impl PdfEngine for TypesetEngine {
@@ -89,7 +107,10 @@ impl PdfEngine for TypesetEngine {
         } else {
             let source = std::str::from_utf8(&bytes)
                 .map_err(|_| EngineError::Open("not a readable document".into()))?;
-            typeset(source)
+            match &self.folder {
+                Some(folder) => typeset_in(source, folder),
+                None => typeset(source),
+            }
         };
         let book = Arc::new(book);
         *last = Some((print, book.clone()));
