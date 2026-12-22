@@ -14,16 +14,21 @@ use std::thread::JoinHandle;
 pub(crate) enum Job {
     /// Replaces `target` with `text` by way of `temp`. An `entry` is a
     /// document's file: a damaged one is copied first, see
-    /// [`keep_damaged`].
+    /// [`keep_at_risk`].
     Write {
         target: PathBuf,
         temp: PathBuf,
         text: String,
         entry: bool,
     },
-    /// Moves a document's file; best effort, as a missing one is fine.
-    /// Damaged files on either end are copied first.
-    Rename { from: PathBuf, to: PathBuf },
+    /// Moves the file of `document`, a path; best effort, as a missing one
+    /// is fine. Damaged files on either end are copied first, and so is
+    /// another document's at `to`.
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+        document: PathBuf,
+    },
     /// Panics: for the tests of a job that goes wrong.
     #[cfg(test)]
     Panic,
@@ -33,7 +38,7 @@ impl Job {
     fn touches(&self, path: &Path) -> bool {
         match self {
             Job::Write { target, .. } => target == path,
-            Job::Rename { from, to } => from == path || to == path,
+            Job::Rename { from, to, .. } => from == path || to == path,
             #[cfg(test)]
             Job::Panic => false,
         }
@@ -63,18 +68,19 @@ impl Job {
                     fs::create_dir_all(dir)?;
                 }
                 if *entry {
-                    keep_damaged(target, target, unread)?;
+                    keep_at_risk(target, target, unread, None)?;
                 }
                 write_atomically(target, temp, text)
             }
-            Job::Rename { from, to } => {
+            Job::Rename { from, to, document } => {
+                // Without its copy a file stays where it is: the next save
+                // under the new name goes by the same rule. That save is
+                // why there is a copy even with nothing to move.
+                keep_at_risk(to, to, unread, Some(document))?;
                 if !from.exists() {
                     return Ok(());
                 }
-                // Without its copy a file stays where it is: the next save
-                // under the new name goes by the same rule.
-                keep_damaged(to, to, unread)?;
-                keep_damaged(from, to, false)?;
+                keep_at_risk(from, to, false, None)?;
                 fs::rename(from, to)
             }
             #[cfg(test)]
@@ -297,7 +303,7 @@ fn finish(queue: &mut Queue, job: &Job, unread: bool, result: io::Result<()>) {
     }
     let target = match job {
         Job::Write { target, .. } => target,
-        Job::Rename { from, to } => {
+        Job::Rename { from, to, .. } => {
             if queue.failed.remove(from) {
                 queue.failed.insert(to.clone());
             }
@@ -339,25 +345,29 @@ fn finish(queue: &mut Queue, job: &Job, unread: bool, result: io::Result<()>) {
     }
 }
 
-/// Copies `file`, a document's entry, if annotations in it may not have
-/// been read, now or, when it is `unread`, by the document that is saved
-/// there: what comes next replaces or moves it. The copy is named for
+/// Copies `file`, a document's entry, if what comes next, which replaces
+/// or moves it, may lose annotations in it: see [`crate::at_risk`]. The copy is named for
 /// `beside`: `<beside>.damaged`, or `<beside>.damaged.2` and on where other
 /// copies have the names. A copy with the same contents will do; none is
 /// ever replaced. An error means that there is no copy, and the file must
 /// be left alone.
-fn keep_damaged(file: &Path, beside: &Path, unread: bool) -> io::Result<()> {
+fn keep_at_risk(
+    file: &Path,
+    beside: &Path,
+    unread: bool,
+    moving_in: Option<&Path>,
+) -> io::Result<()> {
     let bytes = match fs::read(file) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(no_copy(&e)),
     };
-    if !crate::loses_annotations(&bytes, unread) {
+    let Some(why) = crate::at_risk(&bytes, unread, moving_in) else {
         return Ok(());
-    }
+    };
     if let Some(copy) = copy_aside(&bytes, beside).map_err(|e| no_copy(&e))? {
         eprintln!(
-            "noido: could not read all of {}; it is kept as it was in {}",
+            "noido: {} {why}; it is kept as it was in {}",
             file.display(),
             copy.display()
         );
@@ -368,7 +378,7 @@ fn keep_damaged(file: &Path, beside: &Path, unread: bool) -> io::Result<()> {
 fn no_copy(e: &io::Error) -> io::Error {
     io::Error::new(
         e.kind(),
-        format!("the file there may be damaged, and cannot be copied first: {e}"),
+        format!("the file there may hold annotations of its own, and cannot be copied first: {e}"),
     )
 }
 
