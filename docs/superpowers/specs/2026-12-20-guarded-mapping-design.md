@@ -135,6 +135,17 @@ A new module beside `bytes.rs`.
   directory, then in the scratch directory, as now; then a guarded
   mapping of the file itself (macOS and Linux); then a whole read.
 
+**Read-ahead** (added 2026-12-22): opening a PDF looks at a few hundred
+bytes for each page, all over the file, and on a share the system fetched
+about 100 KB for each: 21 MB for 180 pages. `PdfBytes::scattered` tells
+it not to (`MADV_RANDOM`) until the last thread has the PDF open: 2–4 MB,
+and a median of 1.8 s instead of 3.0 s over nine files. Showing pages
+reads ahead as before. hayro reads a damaged PDF whole, so one keeps the
+read-ahead if its cross-reference table, or the first object listed in it,
+isn't where the file says, and so does one over 2 GB, which hayro can't
+open by its table. On macOS only: nothing was measured on Linux, where
+each fetch would be 4 KB and local files are mapped this way too.
+
 ### Render, thumbnails, text (noido-render)
 
 - After each engine call on bytes that are not readable, the result is
