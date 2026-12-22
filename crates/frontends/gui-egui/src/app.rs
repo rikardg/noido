@@ -27853,4 +27853,50 @@ pub(crate) mod tests {
         open_settings(&mut h);
         h.node(egui::Role::SpinButton, "Fixed");
     }
+
+    /// The names of the radio buttons in the radio group called `name`,
+    /// with whether each is chosen.
+    fn choices(h: &mut Harness, name: &str) -> Vec<(String, Option<Toggled>)> {
+        fn collect<'a>(nodes: &'a [(NodeId, Node)], node: &Node, out: &mut Vec<&'a Node>) {
+            for (_, child) in nodes.iter().filter(|(id, _)| node.children().contains(id)) {
+                if child.role() == egui::Role::RadioButton {
+                    out.push(child);
+                }
+                collect(nodes, child, out);
+            }
+        }
+        let group = h.node(egui::Role::RadioGroup, name);
+        let nodes = h.nodes();
+        let mut found = Vec::new();
+        collect(&nodes, &group, &mut found);
+        let mut choices: Vec<_> = found
+            .into_iter()
+            .map(|n| (spoken(&nodes, n), n.toggled()))
+            .collect();
+        choices.sort_by(|(a, _), (b, _)| a.cmp(b));
+        choices
+    }
+
+    /// A paper square is heard as its colour, whether it is chosen, and
+    /// one of the Paper choices; the zoom's likewise.
+    #[test]
+    fn the_choices_in_settings_are_in_groups_named_by_their_labels() {
+        let on_sepia = on_sepia();
+        let mut h = Harness::build(|app| app.with_settings(None, on_sepia));
+        open_settings(&mut h);
+        let mut papers: Vec<_> = noido_core::Paper::ALL
+            .map(|paper| {
+                let chosen = paper == noido_core::Paper::Sepia;
+                (paper.name().to_owned(), Some(Toggled::from(chosen)))
+            })
+            .into();
+        papers.sort_by(|(a, _), (b, _)| a.cmp(b));
+        assert_eq!(choices(&mut h, "Paper"), papers);
+
+        let zooms = [("Fit page", false), ("Fit width", true), ("Fixed", false)];
+        assert_eq!(
+            choices(&mut h, "Zoom (default: fit width)"),
+            zooms.map(|(name, on)| (name.to_owned(), Some(Toggled::from(on))))
+        );
+    }
 }
