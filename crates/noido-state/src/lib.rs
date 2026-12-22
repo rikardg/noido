@@ -281,7 +281,7 @@ impl Store {
     pub fn load(&self, key: DocKey) -> (Slot, Option<DocState>) {
         self.flush();
         let mut by_path = false;
-        let found = match read_entry(&self.state_file(&key)) {
+        let found = match self.read_for_document(&self.state_file(&key)) {
             Some(entry) => Some((key.hex(), entry)),
             None => self.find_by_path(&key.path).inspect(|(old_hex, _)| {
                 by_path = true;
@@ -556,6 +556,23 @@ impl Store {
         self.docs.join(format!("{}{STATE_SUFFIX}", key.hex()))
     }
 
+    /// The entry in `file`, read to open a document. One that is there and
+    /// isn't given in full, whether damaged or out of reach just now, is
+    /// marked: the document is saved without those annotations, so the
+    /// writer keeps the file before it is replaced, however well it reads
+    /// by then.
+    fn read_for_document(&self, file: &Path) -> Option<Entry> {
+        let entry = match fs::read_to_string(file) {
+            Ok(text) => read_text(&text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(_) => None,
+        };
+        if entry.as_ref().is_none_or(Entry::loses_annotations) {
+            self.writer.mark_unread(file);
+        }
+        entry
+    }
+
     /// The newest readable entry for `path`, with its hash. Entries saved
     /// within the same second go by the file's finer modification time,
     /// then by the greater hash, so the directory's order never decides.
@@ -564,7 +581,8 @@ impl Store {
         self.files_with(STATE_SUFFIX)
             .into_iter()
             .filter_map(|(hex, modified)| {
-                let entry = read_entry(&self.docs.join(format!("{hex}{STATE_SUFFIX}")))?;
+                let file = self.docs.join(format!("{hex}{STATE_SUFFIX}"));
+                let entry = self.read_for_document(&file)?;
                 (entry.path == path).then_some((hex, modified, entry))
             })
             .max_by(|(a_hex, a_modified, a), (b_hex, b_modified, b)| {
@@ -619,15 +637,16 @@ fn read_text(text: &str) -> Option<Entry> {
     parse_entry(text).filter(|entry| entry.version == VERSION)
 }
 
-/// Whether `bytes`, a document's file, may hold annotations that reading
-/// it doesn't give: it can't be read as an entry, or not all of its
-/// highlights, notes and pins can. A lost page's turn or step of Back
-/// doesn't count.
-fn loses_annotations(bytes: &[u8]) -> bool {
+/// Whether replacing a document's file that holds `bytes` may lose
+/// annotations: it can't be read as an entry, or not all of its
+/// highlights, notes and pins can; or it is `unread`, so that what
+/// replaces it was made without it, and it has some. A lost page's turn or
+/// step of Back doesn't count.
+fn loses_annotations(bytes: &[u8], unread: bool) -> bool {
     std::str::from_utf8(bytes)
         .ok()
         .and_then(read_text)
-        .is_none_or(|entry| entry.loses_annotations())
+        .is_none_or(|entry| entry.loses_annotations() || (unread && entry.has_annotations()))
 }
 
 /// The entry `text` holds: the entry as it stands, or else the entry with
@@ -1108,6 +1127,12 @@ impl Entry {
             || self.state().annotations.len() < self.highlights.len() + spots
     }
 
+    /// Whether the entry has highlights, notes or pins, a newer build's
+    /// kinds of notes among them.
+    fn has_annotations(&self) -> bool {
+        !(self.highlights.is_empty() && self.notes.is_empty() && self.pins.is_empty())
+    }
+
     fn state(&self) -> DocState {
         let states = |places: &[StoredPlace]| places.iter().map(StoredPlace::place).collect();
         let tab = match self.sidebar_tab.as_str() {
@@ -1497,6 +1522,45 @@ mod writer_tests {
             damaged
         );
         assert_eq!(store.load(key("c")).1, Some(state(2)));
+    }
+
+    /// The entry the load finds by path is on its way over the file when
+    /// that can be read again.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_could_not_be_read_is_copied_before_the_load_moves_onto_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let elsewhere = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let pinned = DocState {
+            pins: Pins::from_sorted([4]),
+            ..state(1)
+        };
+        for (at, name, state) in [
+            (elsewhere.path(), "b", &pinned),
+            (dir.path(), "a", &state(2)),
+        ] {
+            let store = Store::at(at);
+            let (slot, _) = store.load(key(name));
+            store.save(&slot, state).unwrap();
+        }
+        let file = store.state_file(&key("b"));
+        fs::copy(Store::at(elsewhere.path()).state_file(&key("b")), &file).unwrap();
+        let original = fs::read(&file).unwrap();
+        let allow = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o000);
+        if fs::read(&file).is_ok() {
+            return; // Run as root, which reads anything.
+        }
+        store.hold();
+        assert_eq!(store.load(key("b")).1, Some(state(2)));
+        allow(0o600);
+        store.release();
+        store.flush();
+        let copy = format!("{}.damaged", file.display());
+        assert_eq!(fs::read(copy).unwrap(), original);
     }
 
     #[test]

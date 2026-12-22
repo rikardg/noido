@@ -2524,3 +2524,127 @@ fn a_newer_kind_of_note_that_cannot_be_kept_is_copied() {
     assert_eq!(copies(&dir).len(), 1);
     assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), original);
 }
+
+/// Sets `file`'s permissions, and says whether they keep it from being
+/// read: root reads anything.
+#[cfg(unix)]
+fn lock(file: &Path) -> bool {
+    set_mode(file, 0o000);
+    fs::read(file).is_err()
+}
+
+#[cfg(unix)]
+fn set_mode(file: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Puts an entry for `key` in `dir` past any store of it: `state`, saved
+/// by a store elsewhere.
+fn plant(dir: &TempDir, key: &DocKey, state: &DocState) -> Vec<u8> {
+    let elsewhere = TempDir::new().unwrap();
+    let source = Store::at(elsewhere.path());
+    source.save(&slot(&source, key), state).unwrap();
+    source.flush();
+    fs::create_dir_all(docs(dir)).unwrap();
+    fs::copy(file_of(&elsewhere, key), file_of(dir, key)).unwrap();
+    fs::read(file_of(dir, key)).unwrap()
+}
+
+/// A state with annotations to lose.
+fn annotated(page: usize) -> DocState {
+    DocState {
+        annotations: vec![spot(page, 4, "kept")],
+        ..state(page)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_healthy_file_that_could_not_be_read_when_opened_is_copied_before_a_save() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let original = plant(&dir, &key, &annotated(3));
+    let store = Store::at(dir.path());
+    if !lock(&file_of(&dir, &key)) {
+        return;
+    }
+    let (slot, loaded) = store.load(key.clone());
+    assert_eq!(loaded, None);
+    set_mode(&file_of(&dir, &key), 0o600);
+    // Through a clone, as the app's windows save.
+    let store = store.clone();
+    for page in [5, 6] {
+        store.save(&slot, &annotated(page)).unwrap();
+        store.flush();
+    }
+    assert_eq!(copies(&dir).len(), 1, "{:?}", copies(&dir));
+    assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), original);
+    assert_eq!(store.load(key).1, Some(annotated(6)));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_healthy_file_that_could_not_be_read_when_opened_is_copied_before_a_move() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let other = DocKey::new(b"pdf a, before", Path::new("/papers/a.pdf"));
+    let third = DocKey::new(b"pdf a, after", Path::new("/papers/a.pdf"));
+    let original = plant(&dir, &key, &annotated(3));
+    let store = Store::at(dir.path());
+    if !lock(&file_of(&dir, &key)) {
+        return;
+    }
+    // Not found by path either, so the document is saved as a new one.
+    let (mut slot, loaded) = store.load(other);
+    assert_eq!(loaded, None);
+    store.save(&slot, &annotated(5)).unwrap();
+    store.flush();
+    set_mode(&file_of(&dir, &key), 0o600);
+    // Its file changes back to what the first entry is for.
+    store.rekey(&mut slot, key.clone());
+    store.flush();
+    assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), original);
+    // The next move replaces nothing, and takes no copy along.
+    store.rekey(&mut slot, third.clone());
+    store.save(&slot, &annotated(6)).unwrap();
+    store.flush();
+    assert_eq!(copies(&dir).len(), 1, "{:?}", copies(&dir));
+    assert_eq!(store.load(third).1, Some(annotated(6)));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_could_not_be_read_is_still_copied_after_it_moved() {
+    let dir = TempDir::new().unwrap();
+    let before = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let after = DocKey::new(b"pdf a, edited", Path::new("/papers/a.pdf"));
+    let original = plant(&dir, &before, &annotated(3));
+    let store = Store::at(dir.path());
+    if !lock(&file_of(&dir, &before)) {
+        return;
+    }
+    let (mut slot, _) = store.load(before.clone());
+    set_mode(&file_of(&dir, &before), 0o600);
+    store.rekey(&mut slot, after.clone());
+    store.save(&slot, &annotated(5)).unwrap();
+    store.flush();
+    assert_eq!(copies(&dir).len(), 1, "{:?}", copies(&dir));
+    assert_eq!(fs::read(copy_of(&dir, &after)).unwrap(), original);
+}
+
+#[test]
+fn a_damaged_file_mended_while_its_document_is_open_is_copied() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let mended = plant(&dir, &key, &annotated(3));
+    fs::write(file_of(&dir, &key), "not toml {{").unwrap();
+    let store = Store::at(dir.path());
+    let (slot, loaded) = store.load(key.clone());
+    assert_eq!(loaded, None);
+    fs::write(file_of(&dir, &key), &mended).unwrap();
+    store.save(&slot, &annotated(5)).unwrap();
+    store.flush();
+    assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), mended);
+}
