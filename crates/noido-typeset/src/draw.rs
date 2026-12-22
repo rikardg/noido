@@ -501,6 +501,16 @@ mod tests {
     }
 
     #[test]
+    fn a_page_that_ends_under_a_tall_header_has_no_second_rule() {
+        // The header leaves no room for a row under it.
+        let head = "1234567890123456789012345678 ".repeat(29);
+        let book = typeset(&format!("| {head} |\n|---|\n{}", "| row |\n".repeat(4)));
+        assert_eq!(book.page_count(), 2);
+        let rules = |page: usize| book.ink[page].rules.len();
+        assert_eq!((rules(0), rules(1)), (2, 1), "above and below; the last");
+    }
+
+    #[test]
     fn a_sideways_table_is_drawn_turned() {
         let mut md = String::from(
             "| Alpha | Bravo | Charlie | Delta | Echo | Foxtrot | Golfing | Hotel | India |\n\

@@ -364,6 +364,67 @@ fn a_repeated_header_is_found_once() {
     assert_eq!(mapped, 1);
 }
 
+/// Sets `source` and checks that nothing is drawn outside the text
+/// block, and that no page is without text.
+fn sets_in_the_text_block(source: &str) -> noido_typeset::Book {
+    let book = typeset(source);
+    for page in 0..book.page_count() {
+        let glyphs = book.glyphs(page);
+        assert!(!glyphs.is_empty(), "page {page} is blank");
+        for g in &glyphs {
+            let (min, max) = g.quad.bounds();
+            assert!(
+                min.x >= LEFT - 3.0
+                    && max.x <= PAGE.0 - LEFT + 3.0
+                    && min.y >= 56.0 - 3.0
+                    && max.y <= 56.0 + 434.0 + 3.0,
+                "page {page}: {:?} at {:?}",
+                g.text,
+                g.quad
+            );
+        }
+    }
+    book
+}
+
+/// A table of `columns` columns and 60 rows, its first header cell
+/// `words` words long.
+fn tall_header_source(words: usize, columns: usize) -> String {
+    let mut md = format!("Before.\n\n| {}|", "headword ".repeat(words));
+    for c in 1..columns {
+        md.push_str(&format!(" Column{c} |"));
+    }
+    md.push_str(&format!("\n{}|\n", "|---".repeat(columns)));
+    for r in 0..60 {
+        md.push_str(&format!(
+            "| row{r}x |{}\n",
+            " column99 |".repeat(columns - 1)
+        ));
+    }
+    md.push_str("\nAfter.\n");
+    md
+}
+
+#[test]
+fn a_tall_header_stays_on_the_paper_and_is_set_once() {
+    // Upright and, with nine columns, sideways.
+    for (words, columns) in [(700, 1), (700, 2), (90, 9), (260, 9)] {
+        let source = tall_header_source(words, columns);
+        let book = sets_in_the_text_block(&source);
+        let text: String = (0..book.page_count())
+            .map(|p| window_text(book.glyphs(p)).text().to_string())
+            .collect();
+        let what = format!("{words} words, {columns} columns");
+        let letters: String = text.chars().filter(|c| c.is_alphanumeric()).collect();
+        assert_eq!(letters.matches("headword").count(), words, "{what}");
+        for r in 0..60 {
+            let row = format!("row{r}x");
+            assert_eq!(letters.matches(&row).count(), 1, "{what}: {row}");
+        }
+        page_text_and_runs_agree_on(&source, 20);
+    }
+}
+
 /// The left of the first glyph drawing `text`, over all pages.
 fn left_of(source: &str, text: &str) -> f32 {
     let book = typeset(source);
