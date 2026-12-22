@@ -349,10 +349,18 @@ impl Shaper {
         if italic {
             b.push_default(StyleProperty::FontStyle(FontStyle::Italic));
         }
+        let room = MAX_STYLED.saturating_sub(para.text.styles.len());
+        let mut asked = asked(shape, family).take(room).peekable();
         for styled in &para.text.styles {
             let range = shape.pos(styled.drawn.start)..shape.pos(styled.drawn.end);
             if range.is_empty() {
                 continue;
+            }
+            // In the order of the text, or parley moves the styles after
+            // each one along; but after the code it is in, which has a
+            // font of its own.
+            while let Some(a) = asked.next_if(|a| a.after <= range.start) {
+                b.push(StyleProperty::FontFamily(FontFamily::from(a.family)), a.at);
             }
             match styled.style {
                 Style::Emphasis | Style::Image { .. } => {
@@ -371,6 +379,9 @@ impl Shaper {
                 }
                 Style::Strikethrough | Style::Link { .. } | Style::TaskBox { .. } => {}
             }
+        }
+        for a in asked {
+            b.push(StyleProperty::FontFamily(FontFamily::from(a.family)), a.at);
         }
         let mut layout = b.build(text);
         layout.break_all_lines(None);
@@ -556,6 +567,56 @@ impl Shape {
         };
         Some(back(shaped.start)..back(shaped.end))
     }
+}
+
+/// How many ranges of a paragraph may be styled: parley numbers its styles
+/// with 16 bits, and a range can take two numbers, its own and that of
+/// what follows it.
+const MAX_STYLED: usize = u16::MAX as usize / 2 - 1;
+
+/// A character that is asked for from one font, whatever the order of the
+/// stack.
+struct Asked {
+    /// The character. Parley takes a cluster's font from its first one.
+    at: Range<usize>,
+    family: &'static str,
+    /// Where it ends, or the inline code it is in.
+    after: usize,
+}
+
+/// The characters in the text, set in `family`, that the order of the
+/// stack would give the wrong font.
+fn asked(shape: &Shape, family: Family) -> impl Iterator<Item = Asked> {
+    let text = shape.text.as_str();
+    text.char_indices().filter_map(move |(start, c)| {
+        let at = start..start + c.len_utf8();
+        let emoji = fonts().emoji_first(c);
+        let selected =
+            || matches!(c, ' ' | '0'..='9' | '#' | '*') && only_selected(&text[at.end..]);
+        if emoji.is_none() && !selected() {
+            return None;
+        }
+        let code = shape.code_at(start);
+        let family = emoji.unwrap_or(code.map_or(family, |_| Family::Code).first());
+        let after = code.map_or(at.end, |c| c.end);
+        Some(Asked { at, family, after })
+    })
+}
+
+/// Whether variation selectors and joiners, and nothing else, join the
+/// character before `rest`. Few text fonts have them, and the emoji font,
+/// which has a space and digits too, would be the one with it all.
+fn only_selected(rest: &str) -> bool {
+    let after = rest.trim_start_matches(|c| matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{200d}'));
+    after.len() < rest.len()
+        && !after.starts_with(|c| {
+            matches!(
+                get_general_category(c),
+                GeneralCategory::NonspacingMark
+                    | GeneralCategory::SpacingMark
+                    | GeneralCategory::EnclosingMark
+            )
+        })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3452,5 +3513,236 @@ mod tests {
     #[test]
     fn a_plain_sign_does_not_move_the_baseline() {
         sits_as_a_letter("\u{2713}");
+    }
+
+    /// Where an emoji may be, `%` standing for it.
+    const PLACES: [&str; 8] = [
+        "a % b",
+        "**a % b**",
+        "*a % b*",
+        "***a % b***",
+        "# a % b",
+        "- a % b",
+        "`a % b`",
+        "```\na % b\n```",
+    ];
+
+    #[test]
+    fn emoji_are_drawn_wherever_they_are() {
+        for sign in ["\u{2705}", "\u{274c}", "\u{27a1}", "\u{1f680}", "\u{1f600}"] {
+            for place in PLACES {
+                let md = place.replace('%', sign);
+                let (family, id) = drawn_by(&md, sign);
+                assert_eq!(family, "Noto Emoji", "{md}");
+                assert_ne!(id, 0, "{md}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_sign_keeps_its_font_whatever_variation_is_asked_for() {
+        for place in PLACES {
+            for sign in [
+                "\u{26a0}", "\u{2611}", "\u{2610}", "\u{2713}", "\u{2717}", "\u{2714}", "\u{2716}",
+                "\u{2605}", "\u{a9}", "1", "#",
+            ] {
+                let plain = drawn_by(&place.replace('%', sign), sign);
+                assert_ne!(plain.0, "Noto Emoji", "{sign} in {place}");
+                for selector in ["\u{fe0f}", "\u{fe0e}"] {
+                    let asked = format!("{sign}{selector}");
+                    let md = place.replace('%', &asked);
+                    assert_eq!(drawn_by(&md, &asked), plain, "{asked:?} in {place}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_emoji_the_code_font_has_too_is_drawn_as_its_neighbours() {
+        for sign in [
+            "\u{1f512}",
+            "\u{1f41b}",
+            "\u{26a1}",
+            "\u{2b50}",
+            "\u{1f550}",
+            "\u{2b05}",
+            "\u{2b06}\u{fe0f}",
+            "\u{2b07}",
+            "\u{1f170}",
+            "\u{1f171}\u{fe0f}",
+            "\u{1f17e}",
+            "\u{1f17f}",
+        ] {
+            for place in PLACES {
+                let md = place.replace('%', sign);
+                let (family, id) = drawn_by(&md, sign);
+                assert_eq!(family, "Noto Emoji", "{md}");
+                assert_ne!(id, 0, "{md}");
+            }
+        }
+        sits_as_a_letter("\u{1f512}");
+    }
+
+    #[test]
+    fn whatever_unicode_shows_as_an_emoji_is_from_the_emoji_font() {
+        use icu_properties::props::{EmojiModifier, EmojiPresentation, RegionalIndicator};
+        use icu_properties::{CodePointSetData, CodePointSetDataBorrowed};
+        let has = |set: CodePointSetDataBorrowed<'_>, c| set.contains(c);
+        let emoji: Vec<char> = ('\u{80}'..=char::MAX)
+            .filter(|&c| has(CodePointSetData::new::<EmojiPresentation>(), c))
+            // These join what they follow.
+            .filter(|&c| !has(CodePointSetData::new::<EmojiModifier>(), c))
+            .filter(|&c| !has(CodePointSetData::new::<RegionalIndicator>(), c))
+            .collect();
+        assert!(emoji.len() > 1000);
+        let row: String = emoji.iter().map(|c| format!("{c} ")).collect();
+        for md in [row.clone(), format!("# {row}"), format!("```\n{row}\n```")] {
+            let lines = set_md(&md);
+            let glyphs = lines.iter().flat_map(|l| &l.glyphs);
+            let other: Vec<_> = glyphs
+                .filter(|g| g.text.starts_with(|c| emoji.contains(&c)))
+                // Newer than the font: a box.
+                .filter(|g| g.id != 0 && family(g) != "Noto Emoji")
+                .map(|g| (&g.text, family(g)))
+                .collect();
+            assert!(other.is_empty(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_selector_or_a_joiner_alone_changes_no_font() {
+        for place in PLACES {
+            for sign in [" ", "1", "#", "*"] {
+                // Between letters: a space at an end would be dropped. An
+                // asterisk is markup, except in code.
+                let set = |after: &str| {
+                    let escape = if sign == "*" && !place.contains('`') {
+                        "\\"
+                    } else {
+                        ""
+                    };
+                    let lines = set_md(&place.replace('%', &format!("x{escape}{sign}{after}x")));
+                    let glyphs = lines[0].glyphs.iter();
+                    glyphs
+                        .filter(|g| g.advance > 0.0)
+                        .map(|g| (family(g), g.id, g.x))
+                        .collect::<Vec<_>>()
+                };
+                let plain = set("");
+                assert!(plain.iter().all(|g| g.0 != "Noto Emoji"));
+                for after in [
+                    "\u{fe0f}",
+                    "\u{fe0e}",
+                    "\u{200d}",
+                    "\u{fe0f}\u{200d}\u{fe0f}",
+                ] {
+                    assert_eq!(set(after), plain, "{sign:?} and {after:?} in {place}");
+                }
+            }
+        }
+    }
+
+    /// The family that `sign`, 70,000 times in a block of code, is shaped
+    /// with the first time. Parley numbers a paragraph's styles with 16
+    /// bits, and panics when they run out.
+    fn first_of_many(sign: &str) -> &'static str {
+        let md = format!("```\n{}\n```", format!("{sign}a").repeat(70_000));
+        let (paras, notes) = paragraphs(&parse(&md), &mut no_images, &mut Shaper::new());
+        let shape = Shape::new(&paras[0], &notes);
+        let layout = Shaper::new().shape(&shape, &paras[0], Face::of(&paras[0].role));
+        let run = layout.lines().next().and_then(|l| l.runs().next());
+        let face = fonts().face_of(run.expect("a run").font().data.data());
+        noido_fonts::faces()[usize::from(face.expect("a bundled face").0)].family
+    }
+
+    #[test]
+    fn more_emoji_than_a_paragraph_can_have_styles_are_still_set() {
+        assert_eq!(first_of_many("\u{1f512}"), "Noto Emoji");
+    }
+
+    /// Of the first line of `md`: the glyphs that show or take room.
+    fn seen(md: &str) -> Vec<(&'static str, u16, String)> {
+        set_md(md)[0]
+            .glyphs
+            .iter()
+            .filter(|g| g.advance > 0.0)
+            .map(|g| (family(g), g.id, g.text.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn an_emoji_sequence_is_one_glyph_with_all_its_characters() {
+        for sequence in [
+            "\u{2705}\u{fe0f}",
+            "\u{2764}\u{fe0f}",
+            "\u{260e}\u{fe0e}",
+            // An astronaut, a family, a heart on fire, a pirate flag.
+            "\u{1f469}\u{200d}\u{1f680}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}",
+            "\u{2764}\u{fe0f}\u{200d}\u{1f525}",
+            "\u{1f3f4}\u{200d}\u{2620}\u{fe0f}",
+            // Skin tones.
+            "\u{1f44d}\u{1f3fd}",
+            "\u{261d}\u{1f3fd}",
+            "\u{1f469}\u{1f3fd}\u{200d}\u{1f4bb}",
+            // Flags: Sweden, the UN, Scotland.
+            "\u{1f1f8}\u{1f1ea}",
+            "\u{1f1fa}\u{1f1f3}",
+            "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+        ] {
+            for md in [
+                sequence.to_string(),
+                format!("**{sequence}**"),
+                format!("`{sequence}`"),
+            ] {
+                let glyphs = seen(&md);
+                assert_eq!(glyphs.len(), 1, "{md}: {glyphs:?}");
+                let (family, id, text) = &glyphs[0];
+                assert_eq!((*family, text.as_str()), ("Noto Emoji", sequence), "{md}");
+                assert_ne!(*id, 0, "{md}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_emoji_does_not_move_the_baseline() {
+        sits_as_a_letter("\u{2705}");
+        sits_as_a_letter("\u{1f469}\u{200d}\u{1f680}");
+    }
+
+    #[test]
+    fn a_line_does_not_break_beside_an_emoji_without_a_space() {
+        // "word✅." is one word, at whatever width.
+        for width in 70..120 {
+            let lines = set_md_at(
+                "some words\u{2705}. and \u{274c}(more) of them",
+                width as f32,
+            );
+            let text: Vec<String> = lines
+                .iter()
+                .map(|l| text_of(l).trim().to_string())
+                .collect();
+            assert!(
+                text.iter().any(|l| l.contains("words\u{2705}.")),
+                "{text:?}"
+            );
+            assert!(
+                text.iter().any(|l| l.contains("\u{274c}(more)")),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_of_emoji_wider_than_the_measure_breaks_between_them() {
+        let row = "\u{1f469}\u{200d}\u{1f680}".repeat(40);
+        let lines = set_md(&row);
+        assert!(lines.len() > 1);
+        assert!(
+            lines.iter().all(|l| end_of(l) <= MEASURE + 0.01),
+            "{lines:#?}"
+        );
+        let text: String = lines.iter().map(text_of).collect();
+        assert_eq!(text.replace('\u{ad}', ""), row);
     }
 }

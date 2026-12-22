@@ -44,7 +44,7 @@ hypher = "0.1.8"
 # The one parley 0.13 uses.
 skrifa = "0.49"
 flate2 = "1"
-noido-fonts = { git = "https://github.com/rikardg/noido-fonts", tag = "v0.1.0" }
+noido-fonts = { git = "https://github.com/rikardg/noido-fonts", tag = "v0.2.0" }
 self_cell = "1"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false }
@@ -86,6 +86,8 @@ url = "2.5"
 interprocess = "2"
 unicode-normalization = "0.1"
 unicode-general-category = "1.1"
+# The one parley 0.13 uses.
+icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }
 roxmltree = "0.21"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 resvg = { version = "0.50", default-features = false }

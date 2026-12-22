@@ -5,6 +5,8 @@ use std::io::Read;
 use std::sync::{Arc, OnceLock};
 
 use flate2::read::ZlibDecoder;
+use icu_properties::CodePointSetData;
+use icu_properties::props::EmojiPresentation;
 use parley::FontContext;
 use parley::fontique::{Blob, Collection, CollectionOptions};
 use skrifa::instance::{LocationRef, Size};
@@ -19,33 +21,43 @@ pub(crate) enum Family {
 }
 
 impl Family {
-    /// The parley font stack, in CSS list syntax. Text ends with the code
-    /// font, for the plain signs (✓ ☐ ⚠) no text font has.
+    /// The parley font stack, in CSS list syntax. Text goes on to the code
+    /// font, for the plain signs (✓ ☐ ⚠) no text font has. The emoji font
+    /// is last, so that what any other font has looks as it does there: it
+    /// has digits too, and signs such as ⚠ and ©. What is an emoji first
+    /// is asked for from it all the same: see [`Fonts::emoji_first`].
     pub(crate) fn stack(self) -> &'static str {
         match self {
-            Family::Body => "Libron, Libertinus Serif, NewComputerModern, Monaspace Neon",
-            Family::Heading => {
-                "Libertinus Sans, Libertinus Serif, NewComputerModern, Monaspace Neon"
+            Family::Body => {
+                "Libron, Libertinus Serif, NewComputerModern, Monaspace Neon, Noto Emoji"
             }
-            Family::Code => "Monaspace Neon, NewComputerModern",
+            Family::Heading => {
+                "Libertinus Sans, Libertinus Serif, NewComputerModern, Monaspace Neon, \
+                 Noto Emoji"
+            }
+            Family::Code => "Monaspace Neon, NewComputerModern, Noto Emoji",
         }
     }
 
     /// The first family of the stack: the one letters are set in.
-    fn first(self) -> &'static str {
+    pub(crate) fn first(self) -> &'static str {
         let stack = self.stack();
         stack.split_once(',').map_or(stack, |(first, _)| first)
     }
 
     /// Whether this stack takes only signs from `face`, not text.
     pub(crate) fn only_signs_from(self, face: FaceId) -> bool {
-        self != Family::Code && family_of(face) == Family::Code.first()
+        let from = family_of(face);
+        from == EMOJI || (self != Family::Code && from == Family::Code.first())
     }
 }
 
 /// An index into the unpacked faces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FaceId(pub u16);
+
+/// The family of the emoji font: one face, one colour.
+const EMOJI: &str = "Noto Emoji";
 
 /// The name of a face's family.
 fn family_of(face: FaceId) -> &'static str {
@@ -115,7 +127,44 @@ impl Fonts {
     pub(crate) fn data(&self, face: FaceId) -> &[u8] {
         &self.faces[usize::from(face.0)]
     }
+
+    /// The emoji font, if `c` is asked for from it although another font
+    /// has it: an emoji looks as its neighbours do, whoever else draws it.
+    pub(crate) fn emoji_first(&self, c: char) -> Option<&'static str> {
+        static FIRST: OnceLock<Vec<char>> = OnceLock::new();
+        let first = || FIRST.get_or_init(|| self.shared_emoji());
+        (!c.is_ascii() && first().binary_search(&c).is_ok()).then_some(EMOJI)
+    }
+
+    /// The emoji that both the emoji font and another font have, in order:
+    /// those Unicode shows as emoji by default, and `FELLOWS`.
+    fn shared_emoji(&self) -> Vec<char> {
+        let charmaps = |emoji: bool| {
+            (0..self.faces.len() as u16)
+                .map(FaceId)
+                .filter(move |&f| (family_of(f) == EMOJI) == emoji)
+                .filter_map(|f| Some(FontRef::new(self.data(f)).ok()?.charmap()))
+                .collect::<Vec<_>>()
+        };
+        let (emoji, others) = (charmaps(true), charmaps(false));
+        let mut shared: Vec<char> = CodePointSetData::new::<EmojiPresentation>()
+            .iter_ranges()
+            .flatten()
+            .filter_map(char::from_u32)
+            .chain(FELLOWS)
+            .filter(|&c| emoji.iter().any(|m| m.map(c).is_some()))
+            .filter(|&c| others.iter().any(|m| m.map(c).is_some()))
+            .collect();
+        shared.sort_unstable();
+        shared
+    }
 }
+
+/// The emoji of the code font that Unicode shows as text by default, but
+/// whose fellows (➡ 🆎 ⏩) are the emoji font's.
+const FELLOWS: [char; 13] = [
+    '⏭', '⏮', '⏯', '⏸', '⏹', '⏺', '⬅', '⬆', '⬇', '🅰', '🅱', '🅾', '🅿',
+];
 
 /// The bundled fonts, unpacked on the first call.
 pub(crate) fn fonts() -> &'static Fonts {
@@ -160,6 +209,28 @@ mod tests {
         ] {
             let data = shape_a(family.stack()).expect("a run");
             assert_eq!(family_of(&data), Some(first), "{family:?}");
+        }
+    }
+
+    #[test]
+    fn the_notices_carry_the_emoji_fonts_licence() {
+        let notices = include_str!("../../../THIRD-PARTY.md").replace("\r\n", "\n");
+        let licence = noido_fonts::licences()
+            .iter()
+            .find(|l| l.family == "Noto Emoji")
+            .expect("bundled");
+        assert!(notices.contains(licence.text.replace("\r\n", "\n").trim()));
+    }
+
+    #[test]
+    fn the_emoji_asked_for_first_are_those_another_font_has() {
+        // The clock faces by their first and last.
+        let some = "⏩⏪⏫⏬⏭⏮⏯⏸⏹⏺◽◾♈♓⚡⚪⚫⛔⬅⬆⬇⬛⬜⭐⭕🅰🅱🅾🅿🌕🐛🔒🔓🕐🕧😐🚭";
+        assert!(some.chars().all(|c| fonts().emoji_first(c).is_some()));
+        assert_eq!(fonts().shared_emoji().len(), 69);
+        // The plain signs, and what only the emoji font has.
+        for c in "✓✗☐☑⚠✔✖★©™→♥1#*a ✅➡🔑".chars() {
+            assert!(fonts().emoji_first(c).is_none(), "{c}");
         }
     }
 
