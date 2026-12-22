@@ -104,15 +104,6 @@ impl Shared {
     }
 }
 
-/// A document's app, with what the shell needs to put it in a window.
-pub struct Opened {
-    pub app: NoidoApp,
-    /// The file name, for the window title; on macOS the shell takes it
-    /// from the app.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
-    pub name: String,
-}
-
 /// Wakes `viewport` and no other, for a worker thread to call.
 pub fn waker(ctx: &egui::Context, viewport: egui::ViewportId) -> Box<dyn Fn() + Send> {
     let ctx = ctx.clone();
@@ -132,7 +123,7 @@ pub fn open(
     ctx: &egui::Context,
     viewport: egui::ViewportId,
     shared: &Shared,
-) -> Result<Opened, String> {
+) -> Result<NoidoApp, String> {
     // Before the read: see `FileStamp`.
     let stamp = watch::FileStamp::of(path);
     let bytes = load_document(path)?;
@@ -206,14 +197,10 @@ pub fn open(
     .inspect_err(|e| eprintln!("noido: cannot watch {}: {e}", path.display()))
     .ok();
 
-    let name = path.file_name().map_or_else(
-        || path.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    );
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let app = NoidoApp::new(renderer, info)
         .with_transforms(transforms)
-        .with_name(name.clone())
+        .with_name(crate::shell::name_of(path))
         .with_link_path(canonical)
         .with_thumbnails(thumbnailer)
         .with_sidebar_renderer(sidebar_renderer)
@@ -229,10 +216,7 @@ pub fn open(
         Some((store, slot, restored)) => app.with_persistence(store, slot, restored),
         None => app,
     };
-    Ok(Opened {
-        app: app.opening_at(target),
-        name,
-    })
+    Ok(app.opening_at(target))
 }
 
 #[cfg(test)]
@@ -347,7 +331,7 @@ mod tests {
             store: None,
         };
         let opened = open(&fixture("comic.cbz"), None, &ctx, ViewportId::ROOT, &shared).unwrap();
-        assert_eq!(opened.name, "comic.cbz");
+        assert_eq!(opened.name(), "comic.cbz");
     }
 
     #[test]
@@ -377,7 +361,7 @@ mod tests {
             store: None,
         };
         let opened = open(&fixture("sample.md"), None, &ctx, ViewportId::ROOT, &shared).unwrap();
-        let engine = opened.app.source_engine().unwrap();
+        let engine = opened.source_engine().unwrap();
         // This one, and at least the render and text threads' clones.
         assert!(
             Arc::strong_count(&engine) > 2,
@@ -404,6 +388,6 @@ mod tests {
         file.save(&saved).unwrap();
         let ctx = egui::Context::default();
         let opened = open(&fixture("text.pdf"), None, &ctx, ViewportId::ROOT, &shared).unwrap();
-        assert_eq!(crate::app::tests::settings_of(&opened.app), saved);
+        assert_eq!(crate::app::tests::settings_of(&opened), saved);
     }
 }
