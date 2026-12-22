@@ -47,8 +47,7 @@ impl Family {
 
     /// Whether this stack takes only signs from `face`, not text.
     pub(crate) fn only_signs_from(self, face: FaceId) -> bool {
-        let from = family_of(face);
-        from == EMOJI || (self != Family::Code && from == Family::Code.first())
+        is_emoji(face) || (self != Family::Code && family_of(face) == Family::Code.first())
     }
 }
 
@@ -57,11 +56,16 @@ impl Family {
 pub(crate) struct FaceId(pub u16);
 
 /// The family of the emoji font: one face, one colour.
-const EMOJI: &str = "Noto Emoji";
+pub(crate) const EMOJI: &str = "Noto Emoji";
 
 /// The name of a face's family.
 fn family_of(face: FaceId) -> &'static str {
     noido_fonts::faces()[usize::from(face.0)].family
+}
+
+/// Whether `face` is the emoji font's.
+pub(crate) fn is_emoji(face: FaceId) -> bool {
+    family_of(face) == EMOJI
 }
 
 /// The bundled faces, inflated, and a font collection holding them and

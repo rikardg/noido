@@ -10,7 +10,7 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider};
 use unicode_general_category::{GeneralCategory, get_general_category};
 
-use crate::fonts::{FaceId, Family, fonts};
+use crate::fonts::{EMOJI, FaceId, Family, fonts, is_emoji};
 use crate::hang;
 use crate::house::{BODY, CODE_SCALE, FOLIO, HEADING, INDENT_EM, LEADING, MARKER_GAP, MEASURE};
 use crate::images::{ImageId, fit};
@@ -590,7 +590,8 @@ fn asked(shape: &Shape, family: Family) -> impl Iterator<Item = Asked> {
     let text = shape.text.as_str();
     text.char_indices().filter_map(move |(start, c)| {
         let at = start..start + c.len_utf8();
-        let emoji = fonts().emoji_first(c);
+        let keycap = || matches!(c, '0'..='9' | '#' | '*') && makes_a_keycap(&text[at.end..]);
+        let emoji = fonts().emoji_first(c).or_else(|| keycap().then_some(EMOJI));
         let selected =
             || matches!(c, ' ' | '0'..='9' | '#' | '*') && only_selected(&text[at.end..]);
         if emoji.is_none() && !selected() {
@@ -617,6 +618,15 @@ fn only_selected(rest: &str) -> bool {
                     | GeneralCategory::EnclosingMark
             )
         })
+}
+
+/// Whether `rest` makes a keycap of the digit, `#` or `*` before it: perhaps
+/// the emoji selector, then the enclosing key. The text fonts have the
+/// parts, but their key is wider than the digit and is drawn over the text
+/// beside it.
+fn makes_a_keycap(rest: &str) -> bool {
+    let rest = rest.strip_prefix('\u{fe0f}').unwrap_or(rest);
+    rest.starts_with('\u{20e3}')
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1206,12 +1216,14 @@ impl Ctx<'_> {
     }
 
     /// How far an atom hangs past a line's start and its end. A prefix
-    /// (a note's number), an image, a raised or lowered mark (a note
+    /// (a note's number), an image, an emoji (a keycap starts with a digit,
+    /// but isn't shaped as one), a raised or lowered mark (a note
     /// reference, superscript or subscript, which LaTeX sets in a box), a
     /// page number (centred, with no margin to hang into) and a table cell
     /// (its column's edge is no margin) don't hang.
     fn hang_of(&self, atom: &Atom) -> (f32, f32) {
         if atom.image.is_some()
+            || is_emoji(atom.face)
             || atom.range.start < self.shape.prefix
             || self.raised.iter().any(|r| r.contains(&atom.range.start))
             || self.lowered.iter().any(|r| r.contains(&atom.range.start))
@@ -3744,5 +3756,57 @@ mod tests {
         );
         let text: String = lines.iter().map(text_of).collect();
         assert_eq!(text.replace('\u{ad}', ""), row);
+    }
+
+    #[test]
+    fn a_keycap_is_one_glyph_of_the_emoji_font() {
+        for keycap in [
+            "1\u{fe0f}\u{20e3}",
+            "0\u{20e3}",
+            "#\u{fe0f}\u{20e3}",
+            "*\u{20e3}",
+        ] {
+            for md in [
+                keycap.to_string(),
+                format!("**{keycap}**"),
+                format!("`{keycap}`"),
+            ] {
+                let glyphs = seen(&md);
+                assert_eq!(glyphs.len(), 1, "{md}: {glyphs:?}");
+                let (family, id, text) = &glyphs[0];
+                assert_eq!((*family, text.as_str()), ("Noto Emoji", keycap), "{md}");
+                assert_ne!(*id, 0, "{md}");
+            }
+        }
+        sits_as_a_letter("1\u{fe0f}\u{20e3}");
+    }
+
+    #[test]
+    fn more_keycaps_than_a_paragraph_can_have_styles_are_still_set() {
+        assert_eq!(first_of_many("1\u{fe0f}\u{20e3}"), "Noto Emoji");
+    }
+
+    #[test]
+    fn a_keycap_does_not_hang_as_its_digit_does() {
+        assert!(set_md("*1 a*")[0].glyphs[0].x < 0.0);
+        for keycap in ["1\u{fe0f}\u{20e3}", "*\u{fe0f}\u{20e3}"] {
+            assert_eq!(set_md(&format!("{keycap} a"))[0].glyphs[0].x, 0.0);
+        }
+    }
+
+    #[test]
+    fn only_a_keycap_takes_a_digit_from_the_emoji_font() {
+        // The digits beside a keycap, one with the emoji selector alone,
+        // and other marks on a digit.
+        let md = "0123456789 # * 1\u{fe0f} 12\u{fe0f}\u{20e3}3 4\u{20dd} 5\u{301}";
+        for md in [md.to_string(), format!("# {md}"), format!("`{md}`")] {
+            let emoji: Vec<String> = set_md(&md)
+                .iter()
+                .flat_map(|l| &l.glyphs)
+                .filter(|g| family(g) == "Noto Emoji" && !g.text.is_empty())
+                .map(|g| g.text.clone())
+                .collect();
+            assert_eq!(emoji, ["2\u{fe0f}\u{20e3}"], "{md}");
+        }
     }
 }
