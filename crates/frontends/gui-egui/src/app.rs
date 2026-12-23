@@ -1380,12 +1380,10 @@ impl NoidoApp {
         let changed: Vec<usize> = (0..engine_sizes.len())
             .filter(|&page| old.get(page) != new.get(page))
             .collect();
-        self.transforms.set_scale_to_fit(new.scale_to_fit());
+        // Whole, with the turns past the document's end.
+        self.transforms.replace(new.clone());
         if changed.is_empty() {
             return;
-        }
-        for &page in &changed {
-            self.transforms.set(page, new.get(page));
         }
         let remap = |page: usize, p: noido_core::DocPoint| {
             let q = noido_core::PageTransform::remap(
@@ -1476,8 +1474,8 @@ impl NoidoApp {
         let (width, height) = self.view.viewport_size();
         // The shared transforms take the new version's fit now that it is
         // the shown one, and not before.
+        // Turns past its end wait there for a longer version.
         let mut fitted = self.transforms.snapshot();
-        fitted.retain_below(page_count);
         fitted.refit(&reload.info.engine_sizes);
         let page_sizes = reload
             .info
@@ -1601,14 +1599,11 @@ impl NoidoApp {
     ) -> Self {
         if let Some(state) = &restored {
             // Before the view: its saved place is on the pages as turned.
-            let page_count = self.view.layout().page_count();
             let mut saved = state.transforms.clone();
-            saved.retain_below(page_count);
             // The file keeps the turns and the toggle, not the scales.
             let engine_sizes = self.engine_sizes();
             saved.refit(&engine_sizes);
             self.reshape(saved, &engine_sizes);
-            self.transforms.retain_below(page_count);
             self.view.restore_in(
                 &state.view,
                 state.anchor.as_ref(),
@@ -24567,43 +24562,67 @@ pub(crate) mod tests {
         assert!((centre.y - 500.0).abs() < 1.0, "{centre:?}");
     }
 
-    #[test]
-    fn restored_rotations_past_the_end_are_dropped() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let turn = |rotation| PageTransform {
-            rotation,
-            ..PageTransform::default()
-        };
-        let state = DocState {
-            frame: None,
-            transforms: PageTransforms::from_records([
-                (1, turn(Rotation::R180)),
-                (40, turn(Rotation::R90)),
-            ]),
-            ..Harness::new().app.doc_state().unwrap()
-        };
-        let h = Harness::build(|app| {
-            app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), Some(state))
+    /// Opens the document `key`, of `pages` Letter pages, with what
+    /// `store` has for it.
+    fn opened_from(store: &Store, key: DocKey, pages: usize) -> Harness {
+        let (slot, restored) = store.load(key);
+        let mut h = Harness::build_with(Arc::new(SizedEngine::letter(pages)), |app| {
+            app.with_persistence(store.clone(), slot, restored)
         });
-        assert_eq!(
-            h.app.transforms.snapshot(),
-            PageTransforms::from_records([(1, turn(Rotation::R180))])
-        );
+        h.frames(2, vec![]);
+        h
     }
 
+    /// Each turned page's rotation, also past the document's end.
+    fn turns(h: &Harness) -> Vec<(usize, Rotation)> {
+        let transforms = h.app.transforms.snapshot();
+        transforms.iter().map(|(p, t)| (p, t.rotation)).collect()
+    }
+
+    /// A version cut short takes no turns with it: they are back with the
+    /// pages, whatever was turned or scaled in between.
     #[test]
-    fn reload_keeps_rotations_and_drops_those_past_the_end() {
-        let mut h = Harness::new();
+    fn turned_pages_past_the_end_come_back_with_the_pages() {
+        let mut h = Harness::build_with(Arc::new(SizedEngine::letter(10)), |app| app);
         h.app.set_rotation(1, Rotation::R90);
-        h.app.set_rotation(5, Rotation::R270);
+        h.app.set_rotation(8, Rotation::R270);
         h.frames(1, vec![]);
-        let four = TextEngine::new(&[&["a"], &["b"], &["c"], &["d"]]);
-        h.reload(Arc::new(four), recompiled_key());
+        h.reload(Arc::new(SizedEngine::letter(4)), recompiled_key());
         h.frames(2, vec![]);
         assert_eq!(h.app.view.layout().page_count(), 4);
-        assert_eq!(h.app.transforms.get(1).rotation, Rotation::R90);
-        assert_eq!(h.app.transforms.get(5).rotation, Rotation::R0);
         assert_eq!(h.app.view.layout().page_size(1), Some(letter_turned()));
+        h.app.set_rotation(1, Rotation::R0);
+        h.app.set_rotation(2, Rotation::R180);
+        h.frames(2, vec![]);
+        h.app.toggle_scale_to_fit();
+        h.frames(2, vec![]);
+        h.app.toggle_scale_to_fit();
+        h.frames(2, vec![]);
+        h.reload(Arc::new(SizedEngine::letter(10)), test_key());
+        h.frames(2, vec![]);
+        assert_eq!(turns(&h), [(2, Rotation::R180), (8, Rotation::R270)]);
+        assert_eq!(h.app.view.layout().page_size(8), Some(letter_turned()));
+    }
+
+    /// Closed while it is short, opened short again and turned some more,
+    /// the document still has every turn when it is whole.
+    #[test]
+    fn turned_pages_past_the_end_are_saved() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let mut h = opened_from(&store, test_key(), 10);
+        h.app.set_rotation(8, Rotation::R270);
+        h.frames(1, vec![]);
+        h.reload(Arc::new(SizedEngine::letter(4)), recompiled_key());
+        h.app.save_now();
+        let mut h = opened_from(&store, recompiled_key(), 4);
+        h.app.set_rotation(1, Rotation::R90);
+        h.frames(2, vec![]);
+        h.app.save_now();
+        // Whole again: found by its path, as it is when a build is done.
+        let h = opened_from(&store, test_key(), 10);
+        assert_eq!(turns(&h), [(1, Rotation::R90), (8, Rotation::R270)]);
+        assert_eq!(h.app.view.layout().page_size(8), Some(letter_turned()));
     }
 
     // ---- The rotation menu ----
