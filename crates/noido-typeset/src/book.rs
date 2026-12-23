@@ -45,6 +45,11 @@ pub struct Book {
     pub(crate) images: Images,
 }
 
+/// A figure is not made less tall than this for the headings over it: a
+/// quarter of the text block. Its caption alone never takes it below half
+/// of that block, less the space around it.
+const SMALLEST_FIGURE: f32 = LINES as f32 * LEADING / 4.0;
+
 /// What a page is made of while it is built.
 #[derive(Default)]
 struct Page {
@@ -392,16 +397,20 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
         }
         for (i, tie) in ties.iter().enumerate() {
             let Some(lines) = tie.captioned else { continue };
-            let headings = headings_before(&paras, &set, &ties, i, f32::INFINITY);
-            if let Role::Figure { width, height, .. } = &mut paras[i].role {
-                // Room for the figure, its space, its caption and the
-                // headings that keep them.
-                let room = (LINES - lines - 1) as f32 * LEADING - headings;
-                if *height > room {
-                    *width *= room / *height;
-                    *height = room;
-                    set[i] = shaper.set(&paras[i], &notes, lang);
-                }
+            let Role::Figure { height, .. } = paras[i].role else {
+                continue;
+            };
+            // Room for the figure, its space and its caption, and for the
+            // headings that keep them, those that leave it its size.
+            let room = (LINES - lines - 1) as f32 * LEADING;
+            let most = room - height.min(SMALLEST_FIGURE);
+            let room = room - headings_before(&paras, &set, &ties, i, most);
+            if let Role::Figure { width, height, .. } = &mut paras[i].role
+                && *height > room
+            {
+                *width *= room / *height;
+                *height = room;
+                set[i] = shaper.set(&paras[i], &notes, lang);
             }
         }
         let flows: Vec<Flow> = (0..paras.len())
@@ -1487,6 +1496,106 @@ mod tests {
             assert_eq!(pages, [0, 0], "a heading of {heading}");
             assert_eq!(pages_with(&set, "Caption"), [0], "a heading of {heading}");
             assert_on_the_page(&set, &format!("a heading of {heading}"));
+        }
+    }
+
+    #[test]
+    fn a_figure_under_many_headings_keeps_a_sensible_size() {
+        for headings in 0..36 {
+            for (height, smallest) in [(50, 50.0), (400, 108.5)] {
+                for caption in [0, 100] {
+                    let mut html = "<h3>Part</h3>".repeat(headings);
+                    html.push_str(&format!(
+                        "<h3>Last</h3><figure><img src=\"{height}.png\"/>\
+                         <figcaption>Caption {}</figcaption></figure><p>After.</p>",
+                        "word ".repeat(caption)
+                    ));
+                    let set = set_with(&html, &mut Images::of_heights(&[height]));
+                    let case = format!("{height} pt under {headings}, {caption} words");
+                    let (page, top, drawn) = images_in(&set)[0];
+                    assert!(drawn >= smallest - 0.5, "{case}: {drawn} pt");
+                    assert_eq!(pages_with(&set, "Caption"), [page], "{case}");
+                    assert_eq!(pages_with(&set, "Last"), [page], "{case}");
+                    // Nothing is set over it.
+                    let part = &set.parts[0];
+                    let over = part.placed.iter().any(|at| {
+                        at.page == page
+                            && !matches!(part.paras[at.flow].role, Role::Figure { .. })
+                            && at.y + 1.0 > top
+                            && at.y + 1.0 < top + drawn
+                    });
+                    assert!(!over, "{case}: text over it");
+                    assert_on_the_page(&set, &case);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_figure_with_no_room_under_a_headings_image_goes_on_with_its_caption() {
+        let set = set_with(
+            "<h1><img src=\"400.png\"/></h1><figure><img src=\"300.png\"/>\
+             <figcaption>Caption</figcaption></figure>",
+            &mut Images::of_heights(&[400, 300]),
+        );
+        let images = images_in(&set);
+        assert_eq!((images[1].0, images[1].2), (1, 300.0));
+        assert_eq!(pages_with(&set, "Caption"), [1]);
+    }
+
+    #[test]
+    fn what_belongs_together_is_together_and_set_once() {
+        let headings = [
+            "<h2>Part</h2><h3>Section</h3>",
+            "<h2><img src=\"60.png\"/></h2><h3>Section</h3>",
+            "<h1><img src=\"200.png\"/></h1>",
+        ];
+        let table = |rows| format!("<table><caption>Over</caption>{rows}</table>");
+        let owners = [
+            "<p><img src=\"250.png\"/></p>".to_string(),
+            table(rows_of(3, 0, false)),
+            table(rows_of(3, 110, true)),
+            table(rows_of(1, 170, true)),
+        ];
+        for (heading, owner) in headings
+            .iter()
+            .flat_map(|h| owners.iter().map(move |o| (h, o)))
+        {
+            for fill in [0, 9, 26] {
+                let set = set_with(
+                    &format!(
+                        "{}{heading}{owner}<p class=\"caption\">Under</p>",
+                        filler(fill)
+                    ),
+                    &mut Images::of_heights(&[60, 200, 250]),
+                );
+                let case = format!("{heading}{owner:.40} after {fill}");
+                assert_on_the_page(&set, &case);
+                assert!(set.pages.iter().all(|page| !page.is_empty()), "{case}");
+                let part = &set.parts[0];
+                let lines: Vec<(usize, usize)> =
+                    part.placed.iter().map(|at| (at.flow, at.line)).collect();
+                let each = (0..part.set.len())
+                    .flat_map(|flow| (0..part.set[flow].len()).map(move |line| (flow, line)));
+                assert_eq!(lines, each.collect::<Vec<_>>(), "{case}: every line once");
+                // From the first heading to the start of what it is over.
+                let page =
+                    |flow: usize| part.placed.iter().find(|at| at.flow == flow).unwrap().page;
+                let of = |what: fn(&Role) -> bool| part.paras.iter().position(|p| what(&p.role));
+                let first = page(of(is_heading).unwrap());
+                let owner =
+                    of(|r| matches!(r, Role::Table(_) | Role::Figure { heading: None, .. }));
+                let owner = owner.unwrap();
+                assert!((fill..=owner).all(|i| page(i) == first), "{case}");
+                // And the end of that with the caption under it.
+                let end = part
+                    .placed
+                    .iter()
+                    .rfind(|at| at.flow == owner)
+                    .unwrap()
+                    .page;
+                assert_eq!(page(owner + 1), end, "{case}");
+            }
         }
     }
 
