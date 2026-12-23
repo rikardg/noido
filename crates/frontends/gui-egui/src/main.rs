@@ -387,8 +387,14 @@ fn start_app(
     use std::process::{Command, Stdio};
 
     let mut child = None;
+    let (tell, refused) = std::sync::mpsc::channel();
     if let Some(app) = app_bundle::bundle_of(exe) {
-        noido_macos::launch_in_bundle(&app, &["--foreground".into()], |_| {});
+        noido_macos::launch_in_bundle(&app, &["--foreground".into()], move |started| {
+            // Nobody listens once the launch has its answer.
+            if let Err(why) = started {
+                let _ = tell.send(why);
+            }
+        });
     } else {
         let started = Command::new(exe)
             .arg("--foreground")
@@ -404,20 +410,36 @@ fn start_app(
     }
     await_app(
         || instance::send(exe, request, &noido_macos::activate_pid),
-        || child.as_mut().and_then(|c| c.try_wait().ok().flatten()),
+        || {
+            if let Ok(why) = refused.try_recv() {
+                return Some(Ended::NotStarted(why));
+            }
+            let status = child.as_mut()?.try_wait().ok().flatten()?;
+            Some(Ended::Exited(status))
+        },
         START_WAIT,
         START_POLL,
     )
 }
 
+/// What became of an app a launch tried to start, other than listening.
+#[cfg(target_os = "macos")]
+enum Ended {
+    /// Its process has ended.
+    Exited(std::process::ExitStatus),
+    /// macOS didn't start it, and says why.
+    NotStarted(String),
+}
+
 /// Hands a request to the app a launch started, with `send`, once it
-/// listens; `exited` says whether the started process has ended. `None`
-/// if nothing answered within `wait`. A process that quit well found
-/// another app running, which is asked once more.
+/// listens; `ended` says whether it can't come to that. `None` if nothing
+/// answered within `wait`. A process that quit well found another app
+/// running, which is asked once more; one may be there also when macOS
+/// didn't start this one.
 #[cfg(target_os = "macos")]
 fn await_app(
     mut send: impl FnMut() -> Option<instance::Answer>,
-    mut exited: impl FnMut() -> Option<std::process::ExitStatus>,
+    mut ended: impl FnMut() -> Option<Ended>,
     wait: Duration,
     poll: Duration,
 ) -> Result<Option<instance::Answer>, String> {
@@ -426,15 +448,21 @@ fn await_app(
         if let Some(answer) = send() {
             return Ok(Some(answer));
         }
-        if let Some(status) = exited() {
-            // Quitting well, it found another app, started by a launch at
-            // the same moment: that one listens.
-            if status.success()
-                && let Some(answer) = send()
-            {
+        if let Some(ended) = ended() {
+            let (another, why) = match ended {
+                // Quitting well, it found another app, started by a launch
+                // at the same moment: that one listens.
+                Ended::Exited(status) => (
+                    status.success(),
+                    format!("the noido it started quit at once ({status})"),
+                ),
+                // Nor is this one alone, perhaps.
+                Ended::NotStarted(why) => (true, format!("cannot start noido: {why}")),
+            };
+            if another && let Some(answer) = send() {
                 return Ok(Some(answer));
             }
-            return Err(format!("the noido it started quit at once ({status})"));
+            return Err(why);
         }
         if start.elapsed() >= wait {
             return Ok(None);
@@ -1339,7 +1367,7 @@ mod tests {
                 sends += 1;
                 (sends > 1).then_some(Answer::Opened { pid: Some(7) })
             },
-            || Some(exit(0)),
+            || Some(Ended::Exited(exit(0))),
             LAUNCH_WAIT,
             Duration::ZERO,
         );
@@ -1350,12 +1378,47 @@ mod tests {
     #[test]
     fn a_started_app_that_quit_with_nobody_listening_is_a_failure() {
         for code in [0, 1] {
-            let answer = await_app(|| None, || Some(exit(code)), LAUNCH_WAIT, Duration::ZERO);
+            let answer = await_app(
+                || None,
+                || Some(Ended::Exited(exit(code))),
+                LAUNCH_WAIT,
+                Duration::ZERO,
+            );
             assert!(
                 matches!(&answer, Err(e) if e.contains("quit at once")),
                 "{code}: {answer:?}"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_macos_does_not_start_fails_the_launch_with_the_reason() {
+        let answer = await_app(
+            || None,
+            || Some(Ended::NotStarted("it is damaged".to_owned())),
+            LAUNCH_WAIT,
+            Duration::ZERO,
+        );
+        assert_eq!(answer, Err("cannot start noido: it is damaged".to_owned()));
+    }
+
+    /// As above: another launch may have started one that listens by now.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_macos_does_not_start_may_have_another_listening() {
+        use instance::Answer;
+        let mut sends = 0;
+        let answer = await_app(
+            || {
+                sends += 1;
+                (sends > 1).then_some(Answer::Opened { pid: Some(7) })
+            },
+            || Some(Ended::NotStarted("it is damaged".to_owned())),
+            LAUNCH_WAIT,
+            Duration::ZERO,
+        );
+        assert_eq!(answer, Ok(Some(Answer::Opened { pid: Some(7) })));
     }
 
     #[cfg(target_os = "macos")]
@@ -1367,7 +1430,7 @@ mod tests {
                 sends += 1;
                 None
             },
-            || Some(exit(1)),
+            || Some(Ended::Exited(exit(1))),
             LAUNCH_WAIT,
             Duration::ZERO,
         );
