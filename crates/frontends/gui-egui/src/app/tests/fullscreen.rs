@@ -656,6 +656,46 @@ fn esc_leaves_fullscreen_after_entering_it_from_the_search_field() {
     assert_eq!(fullscreen_left(&h), 1, "the hidden field kept the Esc");
 }
 
+/// macOS changes it from its own menu and the green button, not through
+/// noido's action: the field that was in use is gone the same frame,
+/// and mustn't take the Esc that comes with it.
+#[test]
+fn the_green_button_while_searching_leaves_esc_free() {
+    let mut h = Harness::new();
+    focus_search(&mut h);
+    h.fullscreen = true;
+    h.press(egui::Key::Escape, Modifiers::NONE);
+    assert_eq!(fullscreen_left(&h), 1, "the hidden field kept the Esc");
+}
+
+#[test]
+fn the_green_button_closes_the_menu() {
+    let mut h = Harness::new();
+    open_menu(&mut h);
+    assert!(h.text_rect("Open…").is_some(), "the menu is not open");
+    h.fullscreen = true;
+    h.press(egui::Key::Escape, Modifiers::NONE);
+    assert_eq!(fullscreen_left(&h), 1, "the menu kept the Esc");
+}
+
+#[test]
+fn going_in_and_out_of_fullscreen_keeps_the_search() {
+    let mut h = searching(&TextEngine::cats());
+    search_for(&mut h, "cat");
+    let hits = h.app.search_state.hits.len();
+    for fullscreen in [true, false] {
+        focus_search(&mut h);
+        h.fullscreen = fullscreen;
+        h.frames(2, vec![]);
+        assert_eq!(h.app.search, "cat");
+        assert_eq!(h.app.search_state.hits.len(), hits);
+        assert!(h.app.sidebar.open);
+        assert!(!h.ctx.text_edit_focused(), "the cursor stayed");
+        // Left behind, as by a click elsewhere: the sidebar stays.
+        assert!(!h.app.sidebar_opened_by_search);
+    }
+}
+
 /// A window that has been asked for a size can't be fullscreen: asking
 /// for both would leave fullscreen again.
 #[cfg(not(target_os = "macos"))]

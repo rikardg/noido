@@ -334,6 +334,44 @@ fn set_from_current_view_leaves_out_a_sidebar_search_opened() {
     assert!(!saved.sidebar, "a sidebar search opened was saved");
 }
 
+/// The window changing behind the page is not the reader moving on.
+#[test]
+fn entering_fullscreen_behind_settings_leaves_out_a_sidebar_search_opened() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut h = settings_in(dir.path());
+    focus_search(&mut h);
+    h.typed("pond");
+    h.frames(2, vec![]);
+    assert!(h.app.sidebar.open, "search did not open the sidebar");
+    open_settings(&mut h);
+    h.fullscreen = true;
+    h.frames(2, vec![]);
+    h.click_text("Set from current view");
+    h.frames(2, vec![]);
+    let saved = SettingsFile::at(dir.path()).load().unwrap().new_documents;
+    assert!(!saved.sidebar, "a sidebar search opened was saved");
+}
+
+/// Nor behind any other page.
+#[test]
+fn entering_fullscreen_behind_a_page_leaves_the_sidebar_to_the_search() {
+    for action in [Action::ShowDocumentInfo, Action::EditPresets] {
+        let mut h = with_comic_info_source();
+        h.app.typesetting = Some(pdf_typesetting());
+        focus_search(&mut h);
+        h.typed("pond");
+        h.frames(2, vec![]);
+        assert!(h.app.sidebar_opened_by_search, "search opened no sidebar");
+        h.app.queued.push(action);
+        h.frames(3, vec![]);
+        assert!(h.app.page_open());
+        assert!(h.app.sidebar_opened_by_search, "{action:?} took it");
+        h.fullscreen = true;
+        h.frames(2, vec![]);
+        assert!(h.app.sidebar_opened_by_search, "{action:?}");
+    }
+}
+
 #[test]
 fn closing_settings_makes_a_sidebar_search_opened_the_readers() {
     let mut h = Harness::new();
