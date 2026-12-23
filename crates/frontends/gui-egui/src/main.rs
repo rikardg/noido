@@ -529,6 +529,7 @@ fn run_app(
             .with_incoming(app::Incoming {
                 take: Box::new(noido_macos::take_opened),
             })
+            .with_document_said(Arc::new(noido_macos::set_document_shown))
             .with_menu(Box::new(|| {
                 use noido_macos::MenuCommand as Native;
                 use shell::MenuCommand;
