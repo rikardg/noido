@@ -1183,9 +1183,9 @@ impl SidebarView {
     /// and as it is let go (it would fling then). A press on it while it
     /// glides, by any button, stops the glide; a primary one clicks
     /// nothing, as on the pages, unless the glide had slowed to a creep
-    /// (see [`crate::app::GLIDE_CUTOFF`]). The glide also stops where noido
-    /// moves the list itself this frame (`moved`). `id` is the list's
-    /// scroll area, once shown.
+    /// (see [`crate::app::GLIDE_CUTOFF`]). The glide, or a trackpad's
+    /// coast, also stops where noido moves the list itself this frame
+    /// (`moved`). `id` is the list's scroll area, once shown.
     fn kinetic(&mut self, ui: &mut egui::Ui, id: Option<egui::Id>, moved: bool) -> ScrollSource {
         let rect = ui.available_rect_before_wrap();
         let (moving, gliding) = crate::app::glide_of(ui.ctx(), id);
@@ -1207,6 +1207,9 @@ impl SidebarView {
             .is_some_and(|at| rect.contains(at) && ui.ctx().layer_id_at(at) == Some(ui.layer_id()));
         if pressed_here && primary {
             self.press_stopped_glide = gliding;
+        }
+        if moved && ui.rect_contains_pointer(rect) {
+            crate::app::stop_coast(ui.ctx());
         }
         let clicks = ui.input(|i| {
             let button = egui::PointerButton::Primary;
