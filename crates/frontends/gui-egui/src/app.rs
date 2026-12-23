@@ -28209,6 +28209,16 @@ pub(crate) mod tests {
         faded_in(h);
     }
 
+    /// Opens the page menu, or the title bar's.
+    fn open_either(h: &mut Harness, page_menu: bool) {
+        if page_menu {
+            open_page_menu(h);
+        } else {
+            open_menu(h);
+            faded_in(h);
+        }
+    }
+
     /// Runs `check` on every desktop's theme, light and dark.
     fn on_every_desktop(check: impl Fn(&crate::theme::Theme, egui::Theme, &str)) {
         for name in DESKTOPS {
@@ -28227,6 +28237,84 @@ pub(crate) mod tests {
             ("Gapless mode", key_of(h, Action::ToggleGapless)),
             ("Fit width", key_of(h, Action::FitWidth)),
         ]
+    }
+
+    /// Accents macOS gives in light and dark mode, and white or black,
+    /// whichever the text on them is.
+    fn on_every_accent(check: impl Fn(&crate::theme::Theme, egui::Theme, Color32, Color32, &str)) {
+        let (white, black) = (Color32::WHITE, Color32::BLACK);
+        for (accent, light, dark, ink) in [
+            ("yellow", (0xe1, 0xac, 0x15), (0xd1, 0x9e, 0x00), black),
+            ("green", (0x4d, 0xa0, 0x33), (0x43, 0x93, 0x2a), white),
+            ("orange", (0xd9, 0x6b, 0x0a), (0xc9, 0x60, 0x03), white),
+        ] {
+            let rgba = |(r, g, b)| native_theme::Rgba::rgb(r, g, b);
+            let theme = crate::theme::Theme::preset("macos-tahoe")
+                .unwrap()
+                .with_accent(rgba(light), rgba(dark));
+            for (mode, (r, g, b)) in [(egui::Theme::Light, light), (egui::Theme::Dark, dark)] {
+                let fill = Color32::from_rgb(r, g, b);
+                check(&theme, mode, fill, ink, &format!("{accent}, {mode:?}"));
+            }
+        }
+    }
+
+    /// The rows of the menu that is open, and of the submenu behind
+    /// `opener`: `label` at rest and under the pointer, then `inner` in
+    /// both, then the opener while its submenu is open.
+    fn rows_of_a_menu(h: &mut Harness, label: &str, opener: &str, inner: &str) -> [Row; 5] {
+        let key = key_of(h, Action::ToggleContinuous);
+        let resting = row(h, label, &key);
+        point_at(h, label);
+        let lit = row(h, label, &key);
+        let entry = h.text_rect(opener).unwrap_or_else(|| panic!("no {opener}"));
+        h.click(entry.center());
+        faded_in(h);
+        let inner_resting = row(h, inner, "");
+        point_at(h, inner);
+        let inner_lit = row(h, inner, "");
+        [resting, lit, inner_resting, inner_lit, row(h, opener, "")]
+    }
+
+    /// The same rows of the title bar's menu and of the page menu.
+    fn rows_of_both_menus(theme: &crate::theme::Theme, mode: egui::Theme) -> [[Row; 5]; 2] {
+        let mut h = themed(theme, mode);
+        open_menu(&mut h);
+        faded_in(&mut h);
+        let title_bar = rows_of_a_menu(&mut h, "Continuous", "Open Recent", "a.pdf");
+        let mut h = themed(theme, mode);
+        open_page_menu(&mut h);
+        let page = rows_of_a_menu(&mut h, "Continuous", "Rotate page", "90°");
+        [title_bar, page]
+    }
+
+    #[test]
+    fn both_menus_draw_their_rows_in_the_same_colours() {
+        on_every_desktop(|theme, mode, name| {
+            let [title_bar, page] = rows_of_both_menus(theme, mode);
+            assert_eq!(page, title_bar, "{name}");
+        });
+        on_every_accent(|theme, mode, fill, _, name| {
+            let [title_bar, page] = rows_of_both_menus(theme, mode);
+            assert_eq!(page, title_bar, "{name}");
+            assert_eq!((page[1].fill, page[3].fill), (fill, fill), "{name}");
+        });
+    }
+
+    /// The same menu opens on a thumbnail and on a pin card.
+    #[test]
+    fn the_menu_on_a_card_has_the_menus_highlight() {
+        for mut h in [sidebar_on(Arc::new(BlankEngine)), pinned_on(&[2])] {
+            let theme = crate::theme::Theme::preset("macos-tahoe").unwrap();
+            theme.install(&h.ctx);
+            h.ctx.set_theme(egui::Theme::Light);
+            h.frames(2, vec![]);
+            h.right_click(drawn_card(&h, 2).center());
+            faded_in(&mut h);
+            point_at(&mut h, "Copy link to page");
+            let lit = row(&h, "Copy link to page", "");
+            assert_eq!(lit.fill, theme.palette(egui::Theme::Light).menu_hover);
+        }
     }
 
     #[test]
@@ -28271,33 +28359,23 @@ pub(crate) mod tests {
     /// it does on a selected row of the sidebar.
     #[test]
     fn a_highlighted_row_on_another_accent_can_be_read() {
-        let (white, black) = (Color32::WHITE, Color32::BLACK);
-        for (accent, light, dark, ink) in [
-            ("yellow", (0xe1, 0xac, 0x15), (0xd1, 0x9e, 0x00), black),
-            ("green", (0x4d, 0xa0, 0x33), (0x43, 0x93, 0x2a), white),
-            ("orange", (0xd9, 0x6b, 0x0a), (0xc9, 0x60, 0x03), white),
-        ] {
-            let rgba = |(r, g, b)| native_theme::Rgba::rgb(r, g, b);
-            let theme = crate::theme::Theme::preset("macos-tahoe")
-                .unwrap()
-                .with_accent(rgba(light), rgba(dark));
-            for (mode, (r, g, b)) in [(egui::Theme::Light, light), (egui::Theme::Dark, dark)] {
-                let mut h = themed(&theme, mode);
-                open_menu(&mut h);
-                faded_in(&mut h);
+        on_every_accent(|theme, mode, fill, ink, name| {
+            for page_menu in [false, true] {
+                let mut h = themed(theme, mode);
+                open_either(&mut h, page_menu);
                 let key = key_of(&h, Action::ToggleContinuous);
                 point_at(&mut h, "Continuous");
                 let row = row(&h, "Continuous", &key);
                 let want = Row {
-                    fill: Color32::from_rgb(r, g, b),
+                    fill,
                     label: ink,
                     mark: Some(ink),
                     shortcut: Some(ink),
                 };
-                assert_eq!(row, want, "{accent}, {mode:?}");
-                assert!(row.least() >= 3.0, "{accent}, {mode:?}: {row:?}");
+                assert_eq!(row, want, "{name}, page {page_menu}");
+                assert!(row.least() >= 3.0, "{name}, page {page_menu}: {row:?}");
             }
-        }
+        });
     }
 
     /// At rest the shortcut is muted and the label isn't: no highlight.
@@ -28316,12 +28394,20 @@ pub(crate) mod tests {
     /// The fill and the text change in the same frame, whichever that is.
     #[test]
     fn a_menu_rows_text_and_fill_change_in_one_frame() {
-        for mode in [egui::Theme::Light, egui::Theme::Dark] {
-            let theme = crate::theme::Theme::preset("macos-tahoe").unwrap();
+        let theme = crate::theme::Theme::preset("macos-tahoe").unwrap();
+        for (mode, page_menu) in [
+            (egui::Theme::Light, false),
+            (egui::Theme::Dark, false),
+            (egui::Theme::Light, true),
+            (egui::Theme::Dark, true),
+        ] {
             let mut h = themed(&theme, mode);
-            open_menu(&mut h);
-            faded_in(&mut h);
-            let entries = some_entries(&h);
+            open_either(&mut h, page_menu);
+            let mut entries = some_entries(&h).to_vec();
+            if page_menu {
+                // Fitting the width is not in it.
+                entries.pop();
+            }
             let resting: Vec<Row> = entries.iter().map(|(l, k)| row(&h, l, k)).collect();
             let mut lit = Vec::new();
             for (label, key) in &entries {
@@ -28336,7 +28422,7 @@ pub(crate) mod tests {
                         let now = row(&h, label, key);
                         assert!(
                             now == resting[i] || now == lit[i],
-                            "{mode:?}, {label}: {now:?}"
+                            "{mode:?}, page {page_menu}, {label}: {now:?}"
                         );
                     }
                 }
@@ -28347,14 +28433,9 @@ pub(crate) mod tests {
     #[test]
     fn a_menu_row_reached_with_the_keyboard_can_be_read() {
         on_every_desktop(|theme, mode, name| {
-            for page_menu in [false, true] {
+            let lit = [false, true].map(|page_menu| {
                 let mut h = themed(theme, mode);
-                if page_menu {
-                    open_page_menu(&mut h);
-                } else {
-                    open_menu(&mut h);
-                    faded_in(&mut h);
-                }
+                open_either(&mut h, page_menu);
                 let [(label, key), ..] = some_entries(&h);
                 let at_rest = row(&h, label, &key);
                 let mut reached = None;
@@ -28371,7 +28452,9 @@ pub(crate) mod tests {
                 let row = reached.unwrap_or_else(|| panic!("{name}: {label} not reached"));
                 assert!(row.least() >= 4.5, "{name}, page {page_menu}: {row:?}");
                 assert_eq!(row.shortcut, Some(row.label), "{name}, page {page_menu}");
-            }
+                row
+            });
+            assert_eq!(lit[0], lit[1], "{name}");
         });
     }
 
@@ -28490,6 +28573,38 @@ pub(crate) mod tests {
                     assert!(contrast >= 3.0, "{name}, {view_mode:?}: {contrast}");
                 }
             }
+        });
+    }
+
+    /// The chosen icon has the accent; one pointed at must not look chosen,
+    /// as it would with the menu's own highlight.
+    #[test]
+    fn a_view_mode_icon_pointed_at_is_told_from_the_chosen_one() {
+        let fills = |theme: &crate::theme::Theme, mode| {
+            let mut h = themed(theme, mode);
+            open_page_menu(&mut h);
+            let chosen = h.app.view.view_mode();
+            let other = ViewMode::ALL.into_iter().find(|m| *m != chosen).unwrap();
+            let [chosen, other] = [chosen, other].map(|mode| {
+                let id = crate::rotation_menu::view_mode_button_id(mode);
+                h.widget_rect(id).left_top() + vec2(6.0, 6.0)
+            });
+            let resting = fill_at(&h, other);
+            h.frames(1, vec![Event::PointerMoved(other)]);
+            h.frames(2, vec![]);
+            let pointed = fill_at(&h, other);
+            assert_ne!(pointed, resting, "no highlight");
+            (fill_at(&h, chosen), pointed)
+        };
+        on_every_desktop(|theme, mode, name| {
+            let (chosen, pointed) = fills(theme, mode);
+            assert_ne!(chosen, pointed, "{name}");
+        });
+        // macOS's own accent, blue, is among the desktops' themes.
+        on_every_accent(|theme, mode, accent, _, name| {
+            let (chosen, pointed) = fills(theme, mode);
+            assert_eq!(chosen, accent, "{name}");
+            assert_ne!(pointed, accent, "{name}");
         });
     }
 

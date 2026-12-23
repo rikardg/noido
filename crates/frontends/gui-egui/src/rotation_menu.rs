@@ -8,6 +8,7 @@ use noido_core::{
     shortcut_label, view_entries,
 };
 
+use crate::theme;
 use crate::titlebar::{self, mark, name_entry};
 
 /// What the page menu shows: the page's turn, how the pages are laid
@@ -122,6 +123,10 @@ fn view_mode_row(ui: &mut egui::Ui, current: ViewMode) -> Option<ViewMode> {
     let inset = label_inset(ui);
     let mut chosen = None;
     ui.horizontal(|ui| {
+        // Buttons, not rows of the menu: the chosen one is filled with the
+        // accent, and with the menu's highlight one pointed at would be too.
+        let buttons = ui.ctx().global_style().visuals.widgets.clone();
+        ui.visuals_mut().widgets = buttons;
         name_group(ui, "View mode");
         ui.add_space(inset);
         for mode in ViewMode::ALL {
@@ -137,7 +142,7 @@ fn view_mode_row(ui: &mut egui::Ui, current: ViewMode) -> Option<ViewMode> {
                 },
             );
             one_of_several(&response);
-            let response = crate::theme::hover_text(response, view_mode_hint(mode));
+            let response = theme::hover_text(response, view_mode_hint(mode));
             if response.clicked() {
                 chosen = Some(mode);
             }
@@ -266,7 +271,13 @@ fn page_menu(ui: &mut egui::Ui, state: State, keymap: &Keymap) -> Option<Choice>
 /// otherwise what was chosen this frame, if anything. It closes on a click
 /// outside it or on a choice.
 pub fn on(response: &egui::Response, state: State, keymap: &Keymap) -> Option<Option<Choice>> {
+    let theme = theme::Theme::current(&response.ctx);
+    let mode = response.ctx.theme();
     egui::Popup::context_menu(response)
+        .style(move |style: &mut egui::Style| {
+            egui::menu::menu_style(style);
+            theme.apply_role(mode, style, theme::Role::MenuRows);
+        })
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| page_menu(ui, state, keymap))
         .map(|shown| shown.inner)

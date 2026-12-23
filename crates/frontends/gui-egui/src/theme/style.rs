@@ -173,6 +173,7 @@ pub(super) fn role(theme: &ResolvedTheme, style: &mut egui::Style, role: Role) {
         Role::Button => button(theme, style),
         Role::Input => input(theme, style),
         Role::Menu => menu(theme, style),
+        Role::MenuRows => menu_rows(theme, style),
         Role::Dialog => dialog(theme, style),
         Role::Sidebar => sidebar(theme, style),
         Role::Tooltip => tooltip(theme, style),
@@ -318,6 +319,38 @@ fn input(theme: &ResolvedTheme, style: &mut egui::Style) {
     );
 }
 
+/// The colours of a menu's rows: at rest, under the pointer, and pressed or
+/// reached with the keyboard. Every menu noido draws takes them from here.
+/// The entry of an open submenu keeps the look of an open button.
+fn menu_rows(theme: &ResolvedTheme, style: &mut egui::Style) {
+    let menu = &theme.menu;
+
+    let inactive = &mut style.visuals.widgets.inactive;
+    inactive.weak_bg_fill = Color32::TRANSPARENT;
+    inactive.bg_fill = Color32::TRANSPARENT;
+    inactive.bg_stroke = Stroke::NONE;
+    inactive.fg_stroke = Stroke::new(1.0, convert::color(menu.font.color));
+
+    let hovered = &mut style.visuals.widgets.hovered;
+    hovered.weak_bg_fill = convert::color(menu.hover_background);
+    hovered.bg_fill = hovered.weak_bg_fill;
+    hovered.bg_stroke = Stroke::NONE;
+    hovered.fg_stroke = Stroke::new(
+        1.5,
+        convert::selection_text_over(
+            menu.hover_text_color,
+            menu.hover_background,
+            menu.background_color,
+        ),
+    );
+
+    let active = &mut style.visuals.widgets.active;
+    active.weak_bg_fill = hovered.weak_bg_fill;
+    active.bg_fill = hovered.bg_fill;
+    active.bg_stroke = Stroke::NONE;
+    active.fg_stroke = hovered.fg_stroke;
+}
+
 fn menu(theme: &ResolvedTheme, style: &mut egui::Style) {
     let menu = &theme.menu;
     let radius = convert::corner_radius(menu.border.corner_radius);
@@ -334,33 +367,15 @@ fn menu(theme: &ResolvedTheme, style: &mut egui::Style) {
     style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, text);
     style.visuals.widgets.noninteractive.bg_stroke = convert::stroke(1.0, menu.separator_color);
 
-    let inactive = &mut style.visuals.widgets.inactive;
-    inactive.weak_bg_fill = Color32::TRANSPARENT;
-    inactive.bg_fill = Color32::TRANSPARENT;
-    inactive.bg_stroke = Stroke::NONE;
-    inactive.fg_stroke = Stroke::new(1.0, text);
-    inactive.corner_radius = radius;
-
-    let hovered = &mut style.visuals.widgets.hovered;
-    hovered.weak_bg_fill = convert::color(menu.hover_background);
-    hovered.bg_fill = hovered.weak_bg_fill;
-    hovered.bg_stroke = Stroke::NONE;
-    hovered.fg_stroke = Stroke::new(
-        1.5,
-        convert::selection_text_over(
-            menu.hover_text_color,
-            menu.hover_background,
-            menu.background_color,
-        ),
-    );
-    hovered.corner_radius = radius;
-
-    let active = &mut style.visuals.widgets.active;
-    active.weak_bg_fill = hovered.weak_bg_fill;
-    active.bg_fill = hovered.bg_fill;
-    active.bg_stroke = Stroke::NONE;
-    active.fg_stroke = hovered.fg_stroke;
-    active.corner_radius = radius;
+    menu_rows(theme, style);
+    let widgets = &mut style.visuals.widgets;
+    for row in [
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+    ] {
+        row.corner_radius = radius;
+    }
 
     style.spacing.menu_margin = convert::margin(
         menu.border.padding.left,
@@ -625,6 +640,31 @@ mod tests {
             style.visuals.widgets.inactive.fg_stroke.color,
             Color32::WHITE
         );
+    }
+
+    /// The page menu keeps its own metrics, frame and separators, and the
+    /// entry of an open submenu its look.
+    #[test]
+    fn menu_rows_change_only_the_colours_of_the_rows() {
+        let theme = Theme::preset("macos-tahoe").expect("macos-tahoe");
+        for mode in [egui::Theme::Light, egui::Theme::Dark] {
+            let mut before = theme.style(mode);
+            egui::menu::menu_style(&mut before);
+            let mut style = before.clone();
+            theme.apply_role(mode, &mut style, Role::MenuRows);
+            let widgets = &mut style.visuals.widgets;
+            let old = &before.visuals.widgets;
+            for (row, old) in [
+                (&mut widgets.inactive, old.inactive),
+                (&mut widgets.hovered, old.hovered),
+                (&mut widgets.active, old.active),
+            ] {
+                row.bg_fill = old.bg_fill;
+                row.weak_bg_fill = old.weak_bg_fill;
+                row.fg_stroke = old.fg_stroke;
+            }
+            assert!(style == before, "{mode:?}: something else changed");
+        }
     }
 
     /// The menu's highlight and its text, as they show over the menu.
