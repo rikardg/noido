@@ -6,12 +6,12 @@
 //!   nor exactly one line (its last) at the head of the next;
 //!   a paragraph of three lines or fewer therefore never splits (on a
 //!   fresh page it may, when nothing else fits);
-//! - a heading is never split, and keeps (chaining through any headings
-//!   that follow it) at least the first two lines of
-//!   what follows (all of it if shorter) on its page, else it moves on;
-//!   any flow may be marked so (`split`, `keep`): a figure keeps its
-//!   caption, a caption its figure, and a flow that is not split is kept
-//!   whole;
+//! - a heading is not split unless it is taller than a page (`tall`), and
+//!   keeps (chaining through any headings that follow it) at least the
+//!   first two lines of what follows (all of it if shorter) on its page,
+//!   else it moves on; any flow may be marked so (`split`, `keep`): a
+//!   figure keeps its caption, a caption its figure, and a flow that is
+//!   not split is kept whole;
 //! - a `new_page` flow starts a page unless it is already first on one;
 //! - space before is dropped at a page's top; space after is not carried
 //!   over a page break;
@@ -23,7 +23,8 @@
 //! - a flow that is split and keeps what follows (a table with its caption
 //!   under it) gives up its last two lines to it (one, if only one can, or
 //!   if a table's last two have no room with it under the header) when
-//!   there is no room for it after them;
+//!   there is no room for it after them; a tall heading gives up two or
+//!   none: none where what follows has no room with those two either;
 //! - on a page that so far holds only flows that keep what follows, moving
 //!   on would leave them there alone: what fits of a table is placed (at
 //!   least its header or top rule and one row), and a flow that is not
@@ -33,10 +34,10 @@
 //! - after a `grid_after` flow, y goes on to the next whole leading from
 //!   the top, at least half a leading below it.
 //!
-//! When a rule cannot be met because the page is already empty (a line or
-//! a heading taller than the page, a page holding a single line), the page
-//! is filled instead: at least one line (a heading: all of it, overflowing)
-//! is placed, so the loop always advances.
+//! When a rule cannot be met because the page is already empty (a line
+//! taller than the page, a page holding a single line), the page is filled
+//! instead: at least one line (of a flow that is not split: all of it,
+//! overflowing) is placed, so the loop always advances.
 
 pub(crate) struct Flow {
     /// Height of each line.
@@ -59,6 +60,9 @@ pub(crate) struct Flow {
     pub grid_after: bool,
     /// Set sideways, on pages of its own.
     pub turned: bool,
+    /// Split only because it is taller than a page: a heading. It gives
+    /// up lines to what it keeps only if that then has room with them.
+    pub tall: bool,
 }
 
 impl Flow {
@@ -76,6 +80,7 @@ impl Flow {
             min_start: 2,
             grid_after: false,
             turned: false,
+            tall: false,
         }
     }
 
@@ -293,6 +298,7 @@ pub(crate) fn paginate(
                         fits(frame_top + head + two, true)
                     };
                     k = match rest.len() {
+                        n if f.tall => n - if n >= 4 && two_fit() { 2 } else { 0 },
                         n if n >= least + 2 && f.is_table() && !two_fit() => n - 1,
                         n if n >= least + 2 => n - 2,
                         n if opens && n > least => n - 1,
@@ -786,8 +792,62 @@ mod tests {
         assert_eq!(pages, 3);
     }
 
+    /// A heading of `n` lines, taller than the page.
+    fn tall_heading(n: usize) -> Flow {
+        Flow {
+            tall: true,
+            keep: true,
+            ..para(n)
+        }
+    }
+
     #[test]
-    fn a_heading_taller_than_the_page_overflows_it() {
+    fn a_heading_taller_than_the_page_goes_on_over_the_next() {
+        let (placed, _) = run(&[para(3), tall_heading(24), para(3)]);
+        let expected: Vec<usize> = [[0; 7].as_slice(), &[1; 10], &[2; 7]].concat();
+        assert_eq!(pages_of(&placed, 1), expected);
+        assert_eq!(pages_of(&placed, 2), [2; 3]);
+        // Two of its lines open it, and no line of it is alone.
+        let (placed, _) = run(&[para(9), tall_heading(21), para(3)]);
+        let expected: Vec<usize> = [[1; 10].as_slice(), &[2; 9], &[3; 2]].concat();
+        assert_eq!(pages_of(&placed, 1), expected);
+        // A heading over it stays with its first lines.
+        let (placed, _) = run(&[para(6), heading(false), tall_heading(12), para(3)]);
+        assert_eq!(pages_of(&placed, 1), [0]);
+        assert_eq!(pages_of(&placed, 2)[..4], [0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn a_tall_headings_last_lines_go_on_with_what_follows_it() {
+        // One line is left under it, and what follows needs two.
+        let (placed, _) = run(&[tall_heading(19), para(3)]);
+        let expected: Vec<usize> = [[0; 10].as_slice(), &[1; 7], &[2; 2]].concat();
+        assert_eq!(pages_of(&placed, 0), expected);
+        assert_eq!(pages_of(&placed, 1), [2; 3]);
+        // A figure that has room with two of them.
+        let (placed, _) = run(&[tall_heading(15), figure(8.0, false)]);
+        assert_eq!(pages_of(&placed, 0)[10..], [1, 1, 1, 2, 2]);
+        assert_eq!(pages_of(&placed, 1), [2]);
+        // One that has not: they stay, as do three, two of which would
+        // leave one alone.
+        for (lines, height) in [(15, 9.0), (12, 9.0), (13, 8.0)] {
+            let (placed, _) = run(&[tall_heading(lines), figure(height, false)]);
+            assert!(pages_of(&placed, 0)[10..].iter().all(|&p| p == 1));
+            assert_eq!(pages_of(&placed, 1), [2], "{lines}");
+        }
+    }
+
+    #[test]
+    fn a_tall_heading_is_not_read_again_for_every_page() {
+        let n = 20_000;
+        READ.set(0);
+        let (placed, pages) = run(&[heading(true), tall_heading(n), para(3)]);
+        assert_eq!((placed.len(), pages), (n + 4, 2001));
+        assert!(READ.get() <= 3 * n, "{} read", READ.get());
+    }
+
+    #[test]
+    fn what_is_not_split_overflows_a_page_it_is_taller_than() {
         let flows = [
             para(1),
             Flow {
