@@ -318,10 +318,13 @@ impl Shaper {
             para,
             shape: &shape,
             size,
-            lang,
             width,
             raised: Spans::covering(notes.chain(scripts(Style::Superscript))),
             lowered: Spans::covering(scripts(Style::Subscript)),
+            soft: match para.role {
+                Role::Heading(_) | Role::Code => HashSet::new(),
+                _ => soft_points(&shape, lang),
+            },
         };
         let mut lines = Vec::new();
         for (n, segment) in segments(&atoms).into_iter().enumerate() {
@@ -333,7 +336,7 @@ impl Shaper {
                 Role::Caption { .. } | Role::Table(_) => {
                     ctx.set_text(atoms, false, false, &mut lines)
                 }
-                Role::Cell { .. } => ctx.set_cell(atoms, &mut lines),
+                Role::Cell { .. } => ctx.set_text(atoms, false, true, &mut lines),
                 Role::Folio => ctx.set_text(atoms, false, false, &mut lines),
                 Role::Figure { .. } => {} // set above
             }
@@ -429,6 +432,8 @@ thread_local! {
     /// How many times anything else was tested against a span or a line of
     /// the paragraph, or a glyph against a style.
     static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many characters were read to find where words may be hyphenated.
+    static HYPHEN_CHARS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// What stands in for [`MAX_STYLED`].
     static STYLE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_STYLED) };
 }
@@ -1205,17 +1210,55 @@ fn hyphen_of(atom: &Atom) -> Option<(u16, f32)> {
     Some((glyph_id(id.to_u32()), advance))
 }
 
+/// Where a hyphen may go: inside words by hypher's patterns, except
+/// in code.
+fn soft_points(shape: &Shape, lang: hypher::Lang) -> HashSet<usize> {
+    let mut points = HashSet::new();
+    let text = &shape.text;
+    let code = &shape.code;
+    let mut word_start = None;
+    for (i, ch) in text
+        .char_indices()
+        .chain(std::iter::once((text.len(), ' ')))
+    {
+        #[cfg(test)]
+        HYPHEN_CHARS.set(HYPHEN_CHARS.get() + 1);
+        if ch.is_alphabetic() {
+            word_start.get_or_insert(i);
+            continue;
+        }
+        let Some(start) = word_start.take() else {
+            continue;
+        };
+        let word = &text[start..i];
+        let in_code = code.overlap(&(start..i));
+        if start < shape.prefix || in_code || word.chars().count() < MIN_HYPHENATED {
+            continue;
+        }
+        let mut at = start;
+        let mut syllables = hypher::hyphenate(word, lang).peekable();
+        while let Some(syllable) = syllables.next() {
+            at += syllable.len();
+            if syllables.peek().is_some() {
+                points.insert(at);
+            }
+        }
+    }
+    points
+}
+
 struct Ctx<'a> {
     para: &'a Para,
     shape: &'a Shape,
     /// The paragraph's size, the em of a footnote's rise.
     size: f32,
-    lang: hypher::Lang,
     width: f32,
     /// Shaped ranges raised as footnote numbers or superscripts.
     raised: Spans,
     /// Shaped ranges lowered as subscripts.
     lowered: Spans,
+    /// Where a hyphen may go, in all of the paragraph.
+    soft: HashSet<usize>,
 }
 
 impl Ctx<'_> {
@@ -1266,41 +1309,6 @@ impl Ctx<'_> {
                 out.push(glyph(i, id, dx, adv));
             }
         }
-    }
-
-    /// Where a hyphen may go: inside words by hypher's patterns, except
-    /// in code; none in a heading.
-    fn soft_points(&self) -> HashSet<usize> {
-        let mut points = HashSet::new();
-        let text = &self.shape.text;
-        let code = &self.shape.code;
-        let mut word_start = None;
-        for (i, ch) in text
-            .char_indices()
-            .chain(std::iter::once((text.len(), ' ')))
-        {
-            if ch.is_alphabetic() {
-                word_start.get_or_insert(i);
-                continue;
-            }
-            let Some(start) = word_start.take() else {
-                continue;
-            };
-            let word = &text[start..i];
-            let in_code = code.overlap(&(start..i));
-            if start < self.shape.prefix || in_code || word.chars().count() < MIN_HYPHENATED {
-                continue;
-            }
-            let mut at = start;
-            let mut syllables = hypher::hyphenate(word, self.lang).peekable();
-            while let Some(syllable) = syllables.next() {
-                at += syllable.len();
-                if syllables.peek().is_some() {
-                    points.insert(at);
-                }
-            }
-        }
-        points
     }
 
     /// The atoms (by index) that continue a word wider than the measure:
@@ -1379,30 +1387,8 @@ impl Ctx<'_> {
         }
     }
 
-    /// Justified (or ragged) Knuth–Plass lines of one run of atoms;
-    /// ragged text is not hyphenated.
+    /// Justified (or ragged) Knuth–Plass lines of one run of atoms.
     fn set_text(&self, atoms: &[Atom], indent: bool, ragged: bool, lines: &mut Vec<SetLine>) {
-        self.set_lines(atoms, indent, ragged, !ragged, lines);
-    }
-
-    /// A table cell: ragged and hyphenated.
-    fn set_cell(&self, atoms: &[Atom], lines: &mut Vec<SetLine>) {
-        self.set_lines(atoms, false, true, true, lines);
-    }
-
-    fn set_lines(
-        &self,
-        atoms: &[Atom],
-        indent: bool,
-        ragged: bool,
-        hyphenate: bool,
-        lines: &mut Vec<SetLine>,
-    ) {
-        let soft = if hyphenate {
-            self.soft_points()
-        } else {
-            HashSet::new()
-        };
         let text = &self.shape.text;
         // Trailing spaces hang: they are set, with no width, after the
         // last word.
@@ -1442,7 +1428,7 @@ impl Ctx<'_> {
             if n > 0 && atoms[n - 1].kind != Kind::Space && atom.kind != Kind::Space {
                 let previous = &atoms[n - 1];
                 let start = atom.range.start;
-                if soft.contains(&start) {
+                if self.soft.contains(&start) {
                     let key = (
                         previous.face.0,
                         previous.font_index,
@@ -3762,6 +3748,24 @@ mod tests {
                 assert!(steps <= 60 * n * halvings, "{name}, {n}: {steps}");
             }
         }
+    }
+
+    #[test]
+    fn a_paragraph_is_read_once_for_hyphens_however_many_breaks_it_has() {
+        let piece = "internationalization of documentation\\\n";
+        for n in [100, 800] {
+            let md = piece.repeat(n);
+            HYPHEN_CHARS.set(0);
+            let lines = set_md(&md);
+            assert!(lines.len() >= n, "{} lines", lines.len());
+            let read = HYPHEN_CHARS.get();
+            assert!(read <= md.len(), "{n} breaks: {read} of {}", md.len());
+        }
+        // A heading is not hyphenated, nor is code.
+        HYPHEN_CHARS.set(0);
+        set_md("# internationalization");
+        set_md("```\ninternationalization\n```");
+        assert_eq!(HYPHEN_CHARS.get(), 0);
     }
 
     #[test]
