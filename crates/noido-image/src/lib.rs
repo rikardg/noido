@@ -3,16 +3,15 @@
 
 use std::fmt;
 use std::io::{BufRead, Cursor, Read, Seek};
-use std::sync::{Arc, LazyLock};
 
-use image::ImageDecoder;
+use image::{ImageDecoder, ImageFormat, ImageResult};
 
 mod files;
 mod profile;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 
-use profile::{Space, in_srgb};
+use profile::{MAX_PROFILE_BYTES, Space, in_srgb, inks_in_srgb};
 
 pub use files::{FileStamp, file_data, file_size, file_stamp, size_as_file};
 
@@ -103,12 +102,13 @@ pub fn dimensions(data: &[u8]) -> Option<(u32, u32)> {
 /// The size as shown, and whether the orientation was read. One that can't
 /// be read (EXIF cut short) counts as `NoTransforms`.
 fn shown_size(data: &[u8]) -> Option<((u32, u32), bool)> {
-    shown_size_in(Cursor::new(data))
+    shown_size_in(Cursor::new(data), data.len() as u64)
 }
 
-/// [`shown_size`], of an image that is read as its decoder asks.
-fn shown_size_in(image: impl BufRead + Seek) -> Option<((u32, u32), bool)> {
-    let mut decoder = decoder(image)?;
+/// [`shown_size`], of an image that is read as its decoder asks, `len`
+/// bytes at most.
+fn shown_size_in(image: impl BufRead + Seek, len: u64) -> Option<((u32, u32), bool)> {
+    let mut decoder = decoder(image, len).ok()?;
     let (width, height) = decoder.dimensions();
     let orientation = decoder.orientation();
     let read = orientation.is_ok();
@@ -127,17 +127,24 @@ fn shown_size_in(image: impl BufRead + Seek) -> Option<((u32, u32), bool)> {
 /// pixels for showing. No tag, or a header that doesn't parse, is
 /// `NoTransforms`.
 pub fn orientation(data: &[u8]) -> image::metadata::Orientation {
-    decoder(Cursor::new(data))
-        .and_then(|mut decoder| decoder.orientation().ok())
+    decoder_of(data)
+        .and_then(|mut decoder| decoder.orientation())
         .unwrap_or(image::metadata::Orientation::NoTransforms)
 }
 
 /// How to turn `data`'s image (see [`orientation`]), and the colour profile
 /// it carries, if any.
 fn orientation_and_profile(data: &[u8]) -> (image::metadata::Orientation, Option<Vec<u8>>) {
-    let Some(mut decoder) = decoder(Cursor::new(data)) else {
-        return (image::metadata::Orientation::NoTransforms, None);
-    };
+    match decoder_of(data) {
+        Ok(mut decoder) => its_orientation_and_profile(&mut decoder),
+        Err(_) => (image::metadata::Orientation::NoTransforms, None),
+    }
+}
+
+/// [`orientation_and_profile`], of the image that `decoder` is at.
+fn its_orientation_and_profile(
+    decoder: &mut impl ImageDecoder,
+) -> (image::metadata::Orientation, Option<Vec<u8>>) {
     let profile = decoder.icc_profile().ok().flatten();
     let orientation = decoder.orientation();
     (
@@ -169,17 +176,32 @@ fn turns_a_quarter(orientation: image::metadata::Orientation) -> bool {
     )
 }
 
-fn decoder<'a>(image: impl BufRead + Seek + 'a) -> Option<impl ImageDecoder + 'a> {
-    image::ImageReader::new(image)
-        .with_guessed_format()
-        .ok()?
-        .into_decoder()
-        .ok()
+/// The decoder of the image that `data` holds.
+fn decoder_of(data: &[u8]) -> ImageResult<impl ImageDecoder> {
+    decoder(Cursor::new(data), data.len() as u64)
+}
+
+/// The decoder of `image`, of which `len` bytes at most are read. It has
+/// read the header, and all that a PNG has before its pixels.
+fn decoder<'a>(image: impl BufRead + Seek + 'a, len: u64) -> ImageResult<impl ImageDecoder + 'a> {
+    let mut reader = image::ImageReader::new(image).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    if reader.format() == Some(ImageFormat::Png) {
+        // A small PNG can have a profile that unpacks to gigabytes. A real
+        // one can have megabytes of text, and is refused if that is too
+        // much: it is kept as it is, after a buffer with up to twice its
+        // room. What is left is for the profile and a row of pixels.
+        let most = len * 3 + 4 * MAX_PROFILE_BYTES as u64;
+        limits.max_alloc = limits.max_alloc.map(|usual| usual.min(most));
+    }
+    reader.limits(limits);
+    reader.into_decoder()
 }
 
 /// Decodes `data` to premultiplied RGBA8 in sRGB, by the colour profile it
-/// carries if any, turned and flipped as its EXIF orientation says, at its own size: a JPEG over [`MAX_PIXELS`] comes out
-/// smaller, and any other image over it is refused.
+/// carries if any, turned and flipped as its EXIF orientation says, at its
+/// own size: a JPEG over [`MAX_PIXELS`] comes out smaller, and any other
+/// image over it is refused.
 pub fn decode(data: &[u8]) -> Result<image::RgbaImage, DecodeError> {
     decode_at_least(data, u32::MAX, u32::MAX)
 }
@@ -187,17 +209,17 @@ pub fn decode(data: &[u8]) -> Result<image::RgbaImage, DecodeError> {
 /// [`decode`], for all that libjpeg-turbo doesn't. An image over
 /// [`MAX_PIXELS`] is refused, by its header, before any pixel is decoded.
 fn decode_whole(data: &[u8]) -> Result<image::RgbaImage, DecodeError> {
-    if let Some((width, height)) = dimensions(data) {
-        let pixels = u64::from(width) * u64::from(height);
-        if pixels > MAX_PIXELS {
-            return Err(DecodeError::TooManyPixels(pixels));
-        }
+    let refused = |e: image::ImageError| DecodeError::Image(e.to_string());
+    let mut decoder = decoder_of(data).map_err(refused)?;
+    let (width, height) = decoder.dimensions();
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_PIXELS {
+        return Err(DecodeError::TooManyPixels(pixels));
     }
-    let mut decoded =
-        image::load_from_memory(data).map_err(|e| DecodeError::Image(e.to_string()))?;
+    let (orientation, profile) = its_orientation_and_profile(&mut decoder);
+    let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(refused)?;
     // Turned before the switch to RGBA: a quarter turn copies the image,
     // and an RGB one is the smaller copy.
-    let (orientation, profile) = orientation_and_profile(data);
     decoded.apply_orientation(orientation);
     let space = if decoded.color().has_color() {
         Space::Rgb
@@ -210,7 +232,8 @@ fn decode_whole(data: &[u8]) -> Result<image::RgbaImage, DecodeError> {
         return Err(DecodeError::TooManyPixels(pixels));
     }
     let (width, height) = rgba.dimensions();
-    let pixels = in_srgb(rgba.into_raw(), space, profile.as_deref());
+    let pixels = in_srgb(rgba.into_raw(), space, profile.as_deref())
+        .ok_or_else(|| DecodeError::Image("its colour profile fails".into()))?;
     let mut rgba = image::RgbaImage::from_raw(width, height, pixels).expect("as many pixels");
     premultiply(&mut rgba);
     Ok(rgba)
@@ -269,8 +292,8 @@ fn is_jpeg(data: &[u8]) -> bool {
 }
 
 /// `data`, a JPEG that carries `profile`, decoded by libjpeg-turbo as
-/// [`decode_at_least`] says but as stored, without its orientation; or `None` when libjpeg-turbo
-/// cannot turn it into RGBA.
+/// [`decode_at_least`] says but as stored, without its orientation; or
+/// `None` when libjpeg-turbo cannot turn it into RGBA.
 fn jpeg_at_least(
     data: &[u8],
     width: u32,
@@ -316,41 +339,14 @@ fn jpeg_at_least(
         let pixels: Vec<u8> = started.read_scanlines().ok()?;
         started.finish().ok()?;
         let rgba = match space {
-            Some(space) => in_srgb(pixels, space, profile),
-            None => inks_to_rgba(pixels)?,
+            Some(space) => in_srgb(pixels, space, profile)?,
+            None => inks_in_srgb(pixels, profile)?,
         };
         // Every pixel's alpha is 255: already premultiplied.
         image::RgbaImage::from_raw(width, height, rgba).map(Ok)
     })
     .ok()
     .flatten()
-}
-
-/// A CMYK JPEG's pixels as RGBA, in the colours typical inks have on paper:
-/// by the profile hayro uses for a PDF's, so a comic looks the same as both.
-/// A profile of the image's own isn't read. The JPEG has its inks the other
-/// way round, 0 where one is solid, as Adobe's programs write them.
-fn inks_to_rgba(mut inks: Vec<u8>) -> Option<Vec<u8>> {
-    use moxcms::{ColorProfile, Layout, Transform8BitExecutor, TransformOptions};
-    static TO_SRGB: LazyLock<Option<Arc<Transform8BitExecutor>>> = LazyLock::new(|| {
-        let profile = include_bytes!("../assets/CGATS001Compat-v2-micro.icc");
-        ColorProfile::new_from_slice(profile)
-            .ok()?
-            // Four channels, whatever they are.
-            .create_transform_8bit(
-                Layout::Rgba,
-                &ColorProfile::new_srgb(),
-                Layout::Rgba,
-                TransformOptions::default(),
-            )
-            .ok()
-    });
-    for ink in &mut inks {
-        *ink = 255 - *ink;
-    }
-    let mut rgba = vec![0; inks.len()];
-    TO_SRGB.as_ref()?.transform(&inks, &mut rgba).ok()?;
-    Some(rgba)
 }
 
 /// `image` scaled to `width` x `height` with Catmull-Rom. Its alpha must
@@ -403,7 +399,7 @@ pub fn premultiply(image: &mut image::RgbaImage) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::{exif_orientation, jpeg_claiming, webp_turned};
+    use crate::test_util::{crc32, exif_orientation, jpeg_claiming, jpeg_of_inks, webp_turned};
     use std::io::Cursor;
 
     fn png_1x1(pixel: [u8; 4]) -> Vec<u8> {
@@ -411,21 +407,6 @@ mod tests {
         let mut out = Cursor::new(Vec::new());
         image.write_to(&mut out, image::ImageFormat::Png).unwrap();
         out.into_inner()
-    }
-
-    fn crc32(data: &[u8]) -> u32 {
-        let mut crc = 0xffff_ffffu32;
-        for &byte in data {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                crc = if crc & 1 != 0 {
-                    (crc >> 1) ^ 0xedb8_8320
-                } else {
-                    crc >> 1
-                };
-            }
-        }
-        !crc
     }
 
     /// A 1x1 PNG whose IHDR claims `width` x `height`.
@@ -600,25 +581,9 @@ mod tests {
         out
     }
 
-    /// A `width` x `height` CMYK JPEG of one colour, `ink` being 255 where
-    /// it is solid. Stored the other way round, as Adobe's programs do.
+    /// [`jpeg_of_inks`], stored as they are.
     fn cmyk_jpeg(width: u32, height: u32, ink: [u8; 4]) -> Vec<u8> {
         jpeg_of_inks(width, height, ink, mozjpeg::ColorSpace::JCS_CMYK)
-    }
-
-    fn jpeg_of_inks(
-        width: u32,
-        height: u32,
-        ink: [u8; 4],
-        stored_as: mozjpeg::ColorSpace,
-    ) -> Vec<u8> {
-        let mut compress = mozjpeg::Compress::new(mozjpeg::ColorSpace::JCS_CMYK);
-        compress.set_color_space(stored_as);
-        compress.set_size(width as usize, height as usize);
-        let mut started = compress.start_compress(Vec::new()).unwrap();
-        let pixels = ink.map(|ink| 255 - ink).repeat((width * height) as usize);
-        started.write_scanlines(&pixels).unwrap();
-        started.finish().unwrap()
     }
 
     fn assert_solid(image: &image::RgbaImage, rgb: [u8; 3]) {
