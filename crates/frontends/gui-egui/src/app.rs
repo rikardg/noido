@@ -1508,7 +1508,7 @@ impl NoidoApp {
             (Some(state), None) => view.restore(state),
             (None, _) => {}
         }
-        self.pins.retain_below(page_count, &self.locations);
+        // Pins past the end stay, out of sight: see `Pins::pages`.
         if self
             .pin_preview
             .as_ref()
@@ -1614,8 +1614,6 @@ impl NoidoApp {
             self.history = state.history.clone();
             self.annotations = Annotations::from_items(state.annotations.clone());
             self.pins = state.pins.clone();
-            self.pins
-                .retain_below(self.view.layout().page_count(), &self.locations);
             self.pagelet = state.pagelet.map(|pagelet| Pagelet {
                 page: None,
                 ..pagelet
@@ -16119,14 +16117,91 @@ pub(crate) mod tests {
         assert!(h.app.pin_preview.is_none());
     }
 
+    /// A version cut short takes no pins with it: they are out of sight
+    /// and back with the pages, whatever was pinned in between.
     #[test]
-    fn a_reload_to_fewer_pages_closes_a_lost_pagelet_and_prunes_pins() {
-        let mut h = pinned_on(&[5, 9]);
+    fn pins_past_the_end_are_hidden_and_come_back_with_the_pages() {
+        let mut h = pinned_on(&[1, 5, 9]);
         open_pagelet(&mut h, 9);
         h.reload(Arc::new(SizedEngine::letter(3)), recompiled_key());
         h.frames(2, vec![]);
-        assert!(pinned_pages(&h).is_empty(), "{:?}", pinned_pages(&h));
-        assert!(h.app.pin_preview.is_none());
+        assert_eq!(pinned_pages(&h), [1]);
+        assert_eq!(drawn_pages(&h), [1]);
+        assert!(h.app.pin_preview.is_none(), "its page is gone");
+        // The last one there is unpinned, and the tab is empty.
+        h.click(pin_rect(&h, 1).center());
+        h.frames(2, vec![]);
+        assert!(drawn_pages(&h).is_empty(), "{:?}", drawn_pages(&h));
+        let none = "No pins yet. Pin pages from the Pages tab.";
+        assert!(h.texts().iter().any(|t| t == none));
+        click_tab(&mut h, SidebarTab::Thumbnails);
+        h.click(pin_rect(&h, 2).center());
+        h.frames(2, vec![]);
+        click_tab(&mut h, SidebarTab::Pins);
+        assert_eq!(drawn_pages(&h), [2]);
+        h.reload(Arc::new(SizedEngine::letter(10)), test_key());
+        h.frames(2, vec![]);
+        assert_eq!(pinned_pages(&h), [2, 5, 9]);
+        assert_eq!(drawn_pages(&h), [2, 5, 9]);
+        assert!(h.app.pin_preview.is_none(), "it opened by itself");
+    }
+
+    /// Closed while it is short, opened short again and pinned some more,
+    /// the document still has every pin when it is whole.
+    #[test]
+    fn pins_past_the_end_are_saved() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let mut h = opened_from(&store, test_key(), 10);
+        h.app.pins = Pins::from_sorted([1, 9]);
+        h.reload(Arc::new(SizedEngine::letter(3)), recompiled_key());
+        h.app.save_now();
+        let mut h = opened_from(&store, recompiled_key(), 3);
+        assert_eq!(pinned_pages(&h), [1]);
+        assert!(h.app.pins.toggle(2, &h.app.locations));
+        h.app.save_now();
+        // An older entry goes when there are many, but not one with pins,
+        // also when only those past the end are left.
+        assert!(!h.app.pins.toggle(1, &h.app.locations));
+        assert!(!h.app.pins.toggle(2, &h.app.locations));
+        h.app.save_now();
+        store.prune(0);
+        // Whole again: found by its path, as it is when a build is done.
+        let h = opened_from(&store, test_key(), 10);
+        assert_eq!(pinned_pages(&h), [9]);
+    }
+
+    /// In text that reflows a pin is on a character: it is out of sight
+    /// while the text is gone.
+    #[test]
+    fn a_pin_in_text_that_reflows_comes_back_with_its_text() {
+        let at = |char| noido_core::Place::Text(noido_engine::Location { part: 0, char });
+        let mut h = Harness::build_with(
+            Arc::new(KeyedFlowEngine {
+                key: "a",
+                chars: 100,
+            }),
+            |app| app,
+        );
+        h.app.pins = Pins::from_places([at(250), at(700)]);
+        assert_eq!(pinned_pages(&h), [2, 7]);
+        // Ten pages of 50 characters: the text ends at 500.
+        h.reload(
+            Arc::new(KeyedFlowEngine {
+                key: "a",
+                chars: 50,
+            }),
+            recompiled_key(),
+        );
+        assert_eq!(pinned_pages(&h), [5]);
+        h.reload(
+            Arc::new(KeyedFlowEngine {
+                key: "a",
+                chars: 200,
+            }),
+            test_key(),
+        );
+        assert_eq!(pinned_pages(&h), [1, 3]);
     }
 
     /// Zooms out until pages are much shorter than the window.

@@ -8,7 +8,8 @@ use crate::Place;
 /// The places the reader pins, in document order, one each. A pin on a
 /// fixed page is its top left; a pin in text that reflows is the first
 /// character of the page that was showing, and shows on whichever page
-/// holds that character now.
+/// holds that character now. A pin can be past the end, of a version cut
+/// short: it is kept, and [`Pins::pages`] leaves it out.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pins(Vec<Place>);
 
@@ -76,13 +77,6 @@ impl Pins {
     /// Unpins every pin on `page`.
     pub fn remove(&mut self, page: usize, map: &LocationMap) {
         self.0.retain(|p| p.page(map) != Some(page));
-    }
-
-    /// Drops pins at or past `page_count`, and pins in text that isn't
-    /// there.
-    pub fn retain_below(&mut self, page_count: usize, map: &LocationMap) {
-        self.0
-            .retain(|p| p.page(map).is_some_and(|page| page < page_count));
     }
 }
 
@@ -215,20 +209,6 @@ mod tests {
         assert_eq!(pins.pages(&map, ALL), [0]);
         assert!(pins.toggle(1, &map));
         assert_eq!(pins.pages(&map, ALL), [0, 1]);
-    }
-
-    #[test]
-    fn retain_below_drops_past_the_end() {
-        let mut pins = Pins::from_sorted([0, 4, 5, 9]);
-        pins.retain_below(5, &fixed());
-        assert_eq!(pins.pages(&fixed(), ALL), [0, 4]);
-    }
-
-    #[test]
-    fn pins_past_the_end_of_the_text_are_dropped() {
-        let mut pins = Pins::from_places([text(100), text(450)]);
-        pins.retain_below(3, &flowed(100, 3));
-        assert_eq!(pins.places(), [text(100)]);
     }
 
     #[test]
