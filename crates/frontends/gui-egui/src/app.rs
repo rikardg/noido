@@ -3420,10 +3420,16 @@ impl NoidoApp {
                 _ => true,
             };
             if click && pointer.and_then(|at| self.note_at(at)) == Some(index) {
-                if self.settings.show_notes {
-                    self.hide_or_show(index);
-                } else {
-                    self.cards.toggle(index, &mut self.annotations);
+                self.icon_clicked(index);
+                // The card closed was empty and its note went with it: the
+                // icons just drawn have the indices from before. The rest is
+                // done next frame, where the notes are then.
+                if !self.cards.gone.is_empty() {
+                    self.settle_cards();
+                    self.cards.controls.clear();
+                    self.cards.lit = None;
+                    ctx.request_repaint();
+                    return;
                 }
             }
         }
@@ -3455,7 +3461,9 @@ impl NoidoApp {
         });
         match on_icon {
             Some(index)
-                if !self.cards.open.contains(&index)
+                if !notes::at_spot_of(&self.note_icons, index)
+                    .iter()
+                    .any(|i| self.cards.open.contains(i))
                     && !self.laid_out(index)
                     && !self.page_open()
                     && (!on_the_way || self.cards.peek == Some(index)) =>
@@ -3566,8 +3574,27 @@ impl NoidoApp {
             && !self.beside_a_margin(index, view)
     }
 
-    /// With every card shown, a click on `index`'s icon: hides its card,
-    /// writing it first, or shows it again.
+    /// A click on `index`'s icon, which stands for every note at its spot:
+    /// goes on to the next of them, or with every card shown hides theirs,
+    /// or shows them all once they are hidden.
+    fn icon_clicked(&mut self, index: usize) {
+        let mut spot = notes::at_spot_of(&self.note_icons, index);
+        if !self.settings.show_notes {
+            self.cards.step(&spot, &mut self.annotations);
+            return;
+        }
+        if spot.iter().any(|&i| self.laid_out(i)) {
+            spot.retain(|&i| self.laid_out(i));
+        }
+        // From the last: hiding an emptied one moves those after it.
+        spot.sort_unstable_by(|a, b| b.cmp(a));
+        for index in spot {
+            self.hide_or_show(index);
+        }
+    }
+
+    /// With every card shown, hides `index`'s card, writing it first, or
+    /// shows it again.
     fn hide_or_show(&mut self, index: usize) {
         if let Some(at) = self.cards.hidden.iter().position(|&i| i == index) {
             self.cards.hidden.remove(at);
@@ -26963,6 +26990,147 @@ pub(crate) mod tests {
         let second = add_spot(&mut h, 0, 7, "second");
         let icon = icon_of(&h, second);
         assert_eq!(h.app.note_at(icon.center()), Some(second));
+    }
+
+    /// The notes whose cards are drawn, in order.
+    fn notes_drawn(h: &Harness) -> Vec<usize> {
+        let mut drawn: Vec<usize> = cards_drawn(h).iter().map(|(i, _)| *i).collect();
+        drawn.sort_unstable();
+        drawn
+    }
+
+    #[test]
+    fn clicks_on_one_icon_go_through_the_notes_at_its_spot() {
+        let (mut h, _) = selecting();
+        let first = add_spot(&mut h, 0, 7, "first");
+        let second = add_spot(&mut h, 0, 7, "second");
+        let near = add_spot(&mut h, 0, 5, "another spot");
+        let icon = icon_of(&h, second).right_center() - vec2(1.0, 0.0);
+        assert!(!icon_of(&h, near).contains(icon), "not apart");
+        for _ in 0..2 {
+            for open in [vec![second], vec![first], vec![]] {
+                h.click(icon);
+                h.frames(1, vec![]);
+                assert_eq!(h.app.cards.open, open);
+                // The pointer is still on the icon: no peek over the open
+                // one, and the newest's as ever with none open.
+                let drawn = if open.is_empty() { vec![second] } else { open };
+                assert_eq!(notes_drawn(&h), drawn);
+            }
+        }
+    }
+
+    #[test]
+    fn a_note_emptied_at_a_spot_gives_way_to_the_one_before_it() {
+        let (mut h, _) = selecting();
+        let first = add_spot(&mut h, 0, 7, "first");
+        let second = add_spot(&mut h, 0, 7, "x");
+        open_card(&mut h, second);
+        type_in(&mut h, second, "");
+        h.press(egui::Key::End, Modifiers::NONE);
+        h.press(egui::Key::Backspace, Modifiers::NONE);
+        h.frames(1, vec![]);
+        let icon = icon_of(&h, second).center();
+        h.click(icon);
+        h.frames(2, vec![]);
+        assert_eq!(h.app.annotations.items().len(), 1, "not taken away");
+        assert_eq!(note_text(&h, first).as_deref(), Some("first"));
+        assert_eq!(h.app.cards.open, vec![first]);
+    }
+
+    /// Deletes the text in `emptied`'s open card and clicks its icon, which
+    /// takes the note away: from then on only `here`, a note left at that
+    /// spot, is peeked at.
+    fn click_away_an_emptied_note(h: &mut Harness, emptied: usize, here: Option<usize>) {
+        type_in(h, emptied, "");
+        h.press(egui::Key::End, Modifiers::NONE);
+        h.press(egui::Key::Backspace, Modifiers::NONE);
+        h.frames(1, vec![]);
+        let count = h.app.annotations.items().len();
+        let icon = icon_of(h, emptied).center();
+        h.click(icon);
+        for frame in 0..5 {
+            assert_eq!(h.app.annotations.items().len(), count - 1, "not taken away");
+            let peek = h.app.cards.peek;
+            assert!(
+                peek.is_none() || peek == here,
+                "a peek at {peek:?}, frame {frame}"
+            );
+            let drawn = notes_drawn(h);
+            assert!(
+                drawn.iter().all(|&i| Some(i) == here),
+                "{drawn:?}, frame {frame}"
+            );
+            h.frames(1, vec![]);
+        }
+    }
+
+    #[test]
+    fn a_click_that_takes_an_emptied_note_away_peeks_at_no_other() {
+        for show_notes in [false, true] {
+            let (mut h, _) = selecting();
+            let emptied = add_spot(&mut h, 0, 2, "x");
+            let other = add_spot(&mut h, 0, 7, "elsewhere");
+            assert!(emptied < other);
+            if show_notes {
+                // The other one hidden, so that it could be peeked at.
+                showing(&mut h);
+                h.click(icon_of(&h, other).center());
+                let at = away(&h);
+                hover(&mut h, at);
+                h.frames(30, vec![]);
+                assert_eq!(notes_drawn(&h), [emptied]);
+            } else {
+                open_card(&mut h, emptied);
+            }
+            click_away_an_emptied_note(&mut h, emptied, None);
+        }
+    }
+
+    #[test]
+    fn an_emptied_note_under_another_ones_icon_peeks_at_none_elsewhere() {
+        let (mut h, _) = selecting();
+        let emptied = add_spot(&mut h, 0, 2, "x");
+        let over = add_spot(&mut h, 0, 2, "at the same spot");
+        add_spot(&mut h, 0, 7, "elsewhere");
+        // On to the older of the two.
+        open_card(&mut h, over);
+        h.click(icon_of(&h, over).center());
+        h.frames(1, vec![]);
+        assert_eq!(h.app.cards.open, [emptied]);
+        click_away_an_emptied_note(&mut h, emptied, Some(over - 1));
+    }
+
+    /// Every card is shown, so the older one can be read; its icon is
+    /// under the newer one's all the same.
+    #[test]
+    fn with_notes_shown_an_icon_hides_and_shows_all_at_its_spot() {
+        let (mut h, _) = selecting();
+        h.size = vec2(1600.0, 1000.0);
+        h.press(egui::Key::F, Modifiers::NONE);
+        let first = add_spot(&mut h, 0, 7, "first");
+        let second = add_spot(&mut h, 0, 7, "second");
+        let other = add_spot(&mut h, 0, 2, "elsewhere");
+        showing(&mut h);
+        let icon = icon_of(&h, second).center();
+        let all = vec![first, second, other];
+        assert_eq!(notes_drawn(&h), all);
+        let away = away(&h);
+        let click = |h: &mut Harness| {
+            h.click(icon);
+            hover(h, away);
+            h.frames(30, vec![]);
+            notes_drawn(h)
+        };
+        assert_eq!(click(&mut h), vec![other]);
+        assert_eq!(click(&mut h), all);
+        // The older one closed by itself comes back too.
+        let close = controls_of(&h, first).close.center();
+        h.click(close);
+        h.frames(1, vec![]);
+        assert_eq!(notes_drawn(&h), vec![second, other]);
+        assert_eq!(click(&mut h), vec![other]);
+        assert_eq!(click(&mut h), all);
     }
 
     // ---- Note cards ----

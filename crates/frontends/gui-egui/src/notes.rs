@@ -67,6 +67,21 @@ pub fn note_at(icons: &[(usize, Rect)], pos: Pos2) -> Option<usize> {
         .map(|(index, _)| *index)
 }
 
+/// The notes of `icons` whose icons stand where `index`'s does, itself
+/// among them, the newest first: one icon is all that shows of them.
+pub fn at_spot_of(icons: &[(usize, Rect)], index: usize) -> Vec<usize> {
+    let Some((_, spot)) = icons.iter().find(|(i, _)| *i == index) else {
+        return Vec::new();
+    };
+    let same = |icon: &Rect| (icon.min - spot.min).length() < 1.0;
+    icons
+        .iter()
+        .rev()
+        .filter(|(i, icon)| *i != NEW && same(icon))
+        .map(|(i, _)| *i)
+        .collect()
+}
+
 /// The key of the card for a note not yet made: a draft at a spot.
 pub const NEW: usize = usize::MAX;
 
@@ -373,6 +388,33 @@ impl Cards {
             if self.peek == Some(index) {
                 self.peek = None;
             }
+        }
+    }
+
+    /// Opens the first of `spot`, the notes under one icon; or, with one of
+    /// them open, closes that and opens the one after it, if there is one.
+    pub fn step(&mut self, spot: &[usize], annotations: &mut Annotations) {
+        let Some(at) = spot.iter().position(|i| self.open.contains(i)) else {
+            if let Some(&first) = spot.first() {
+                self.toggle(first, annotations);
+            }
+            return;
+        };
+        let closing = spot[at];
+        let before = annotations.items().len();
+        self.close(closing, annotations);
+        let Some(&next) = spot.get(at + 1) else {
+            return;
+        };
+        // Emptied, the closed one was taken away, and those after it moved.
+        let gone = annotations.items().len() < before;
+        let next = if gone && next > closing {
+            next - 1
+        } else {
+            next
+        };
+        if !self.open.contains(&next) {
+            self.toggle(next, annotations);
         }
     }
 
