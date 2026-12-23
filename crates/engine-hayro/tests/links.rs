@@ -10,8 +10,8 @@ fn open(path: &str) -> Box<dyn Document> {
     HayroEngine.open(bytes).unwrap()
 }
 
-/// The links on page 0 of the fixture: A, B, C, D, G and H, in that order
-/// (E, F, I, J and K are not links noido follows).
+/// The links on page 0 of the fixture: A, B, C, D, G, H, L, M, N, O, P, R
+/// and S, in that order (E, F, I, J, K and Q are not links noido follows).
 fn fixture_links() -> Vec<Link> {
     open(&format!("{FIXTURES}/links.pdf")).links(0).unwrap()
 }
@@ -200,6 +200,8 @@ fn wrapped_web_address_is_two_links() {
     let wrapped = LinkTarget::Web("https://example.org/a/long/address".into());
     assert_eq!(links[7].target, wrapped);
     assert_eq!(links[8].target, wrapped);
+    assert_eq!(links[7].areas.len(), 1);
+    assert_eq!(links[8].areas.len(), 1);
     assert_rect(links[7].areas[0], rect(72.0, 432.0, 228.0, 20.0));
     assert_rect(links[8].areas[0], rect(72.0, 462.0, 78.0, 20.0));
 }
