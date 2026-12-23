@@ -3557,6 +3557,15 @@ impl NoidoApp {
                 && self.beside_a_margin(index, view))
     }
 
+    /// Whether `index`'s card is open on a page without margin room, with
+    /// only some cards shown: it hangs from its icon, or is where it was
+    /// moved, and the layout only keeps others clear of it.
+    fn hangs(&self, index: usize, view: Rect) -> bool {
+        !self.settings.show_notes
+            && self.cards.open.contains(&index)
+            && !self.beside_a_margin(index, view)
+    }
+
     /// With every card shown, a click on `index`'s icon: hides its card,
     /// writing it first, or shows it again.
     fn hide_or_show(&mut self, index: usize) {
@@ -3637,7 +3646,7 @@ impl NoidoApp {
     }
 
     /// Where every laid-out card goes this frame, from the icons and pages
-    /// just drawn, and whether it is in a margin.
+    /// just drawn, and whether it is in a margin; clear of those that hang.
     fn card_places(&self, ctx: &egui::Context, view: Rect) -> Vec<(usize, Rect, bool)> {
         use noido_core::note_layout::{Area, LaidCard, LaidPage, has_margin, lay_out};
         let area = |r: Rect| Area {
@@ -3680,7 +3689,8 @@ impl NoidoApp {
         };
         // Kept where they are: a card moved by hand on a page without a
         // margin (in a margin, cards are always placed for it), the one
-        // being written, and a note being made, hanging from its icon.
+        // being written, a note being made, hanging from its icon, and the
+        // others that hang.
         let making = self
             .cards
             .draft
@@ -3691,7 +3701,9 @@ impl NoidoApp {
             .iter()
             .zip(&self.note_icon_pages)
             .filter(|((index, _), _)| {
-                self.in_layout(*index, view) || (*index == notes::NEW && making)
+                self.in_layout(*index, view)
+                    || (*index == notes::NEW && making)
+                    || self.hangs(*index, view)
             })
             .map(|(&(index, icon), &page)| {
                 let note = self.annotations.get(index).and_then(|a| a.note.as_ref());
@@ -3705,6 +3717,17 @@ impl NoidoApp {
                     _ if index == notes::NEW => {
                         let size = vec2(width, height(index, width));
                         Some(notes::card_rect(icon, size, None, view).min - icon.min)
+                    }
+                    // Where it hangs, but for the view's top and bottom,
+                    // which can hold it: that moves with a scroll.
+                    _ if self.hangs(index, view) => {
+                        let size = vec2(width, height(index, width));
+                        let offset = note.and_then(|n| n.offset).map(Vec2::from);
+                        let endless = Rect::from_x_y_ranges(
+                            view.x_range(),
+                            f32::NEG_INFINITY..=f32::INFINITY,
+                        );
+                        Some(notes::card_rect(icon, size, offset, endless).min - icon.min)
                     }
                     _ if margin(page) => None,
                     _ => note.and_then(|n| n.offset).map(|[x, y]| vec2(x, y)),
@@ -3726,10 +3749,10 @@ impl NoidoApp {
             .collect();
         let page_of = |index: usize| cards.iter().find(|c| c.key == index).map(|c| c.page);
         // In stages, each around the cards placed before it: those every
-        // card shown puts there, and those kept where they are; then, with only some shown, each opened
-        // card in the order it was opened; then a peek. A card coming
-        // later moves none placed earlier, and a peek opened lands where
-        // it peeked.
+        // card shown puts there, and those kept where they are; then, with
+        // only some shown, each opened card in the order it was opened;
+        // then a peek. A card that is placed later moves none placed
+        // earlier, and a peek opened lands where it peeked.
         let stage = |card: &LaidCard| {
             let key = card.key;
             if self.laid_out(key) || key == notes::NEW || card.fixed.is_some() {
@@ -3762,6 +3785,7 @@ impl NoidoApp {
         }
         placed
             .into_iter()
+            .filter(|&(index, _)| !self.hangs(index, view))
             .map(|(index, a)| {
                 let rect = Rect::from_min_size(pos2(a.x, a.y), vec2(a.width, a.height));
                 (index, rect, page_of(index).is_some_and(margin))
@@ -28780,6 +28804,57 @@ pub(crate) mod tests {
         assert_eq!(controls_of(&h, 1).auto, None, "an A in the margin");
         assert!(none_overlap(&cards_drawn(&h)), "{:?}", cards_drawn(&h));
         assert_eq!(cards_drawn(&h).len(), 2, "more than the opened ones");
+    }
+
+    /// A card on a wide page, moved to beside the narrow page under it,
+    /// which has room there for its own.
+    #[test]
+    fn with_notes_hidden_margin_cards_keep_clear_of_one_hanging_on_a_page() {
+        let size = |width, height| Size { width, height };
+        let engine = TextEngine::new(&[&["the cat sat"], &["a dog"]])
+            .with_sizes(vec![size(1200.0, 200.0), size(400.0, 900.0)]);
+        // Whichever is opened first.
+        for hanging_first in [true, false] {
+            let mut h = searching(&engine);
+            h.size = vec2(1200.0, 700.0);
+            h.press(egui::Key::W, Modifiers::NONE);
+            h.press(egui::Key::Home, Modifiers::NONE);
+            h.until(|h| {
+                (0..2).all(|page| {
+                    matches!(h.app.texts.get(page), noido_core::PageTextState::Known(_))
+                })
+            });
+            let hanging = add_spot(&mut h, 0, 2, "hanging");
+            let margin = add_spot(&mut h, 1, 2, "in the margin");
+            let icons = icon_of(&h, margin).min - icon_of(&h, hanging).min;
+            let beside = page_on_screen(&h, 1).right() - icon_of(&h, hanging).left() + 20.0;
+            let offset = [beside, icons.y - 30.0];
+            h.app.annotations.set_card(hanging, None, Some(offset));
+            for index in if hanging_first {
+                [hanging, margin]
+            } else {
+                [margin, hanging]
+            } {
+                open_card(&mut h, index);
+            }
+            let card = |h: &Harness, index| controls_of(h, index).card;
+            let place = card(&h, hanging).min - icon_of(&h, hanging).min;
+            assert!((place - Vec2::from(offset)).length() < 1.0, "{place}");
+            let at = card(&h, margin);
+            assert!(at.left() > page_on_screen(&h, 1).right(), "{at:?}");
+            assert!(none_overlap(&cards_drawn(&h)), "{:?}", cards_drawn(&h));
+            // A scroll takes it along with its page, and no further.
+            let from_page = |h: &Harness| card(h, margin).min - page_on_screen(h, 1).min;
+            let before = from_page(&h);
+            scroll_by(&mut h, 40.0);
+            assert!((from_page(&h) - before).length() < 1.0, "it moved");
+            // Closed, it is no more in the way.
+            let close = controls_of(&h, hanging).close.center();
+            h.click(close);
+            h.frames(2, vec![]);
+            let icon = icon_of(&h, margin);
+            assert!((card(&h, margin).top() - icon.top()).abs() < 1.0);
+        }
     }
 
     #[test]
