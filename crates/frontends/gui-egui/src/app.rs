@@ -3686,7 +3686,11 @@ impl NoidoApp {
         // A card given a size is that size, and so is one the layout
         // placed; until then it fits its text, up to the default.
         let exact = resizing || place.is_some() || note.as_ref().is_some_and(|n| n.size.is_some());
-        let size = if resizing {
+        let size = if resizing && grown.abs().max_elem() < notes::CARD_MOVED {
+            // Pressed, or back where the drag began: as it was, though
+            // that may be lower than a card is resized to.
+            self.cards.resize_from
+        } else if resizing {
             (self.cards.resize_from + grown).max(notes::card_min(ctx))
         } else if let Some(place) = place {
             place.size()
@@ -3892,10 +3896,14 @@ impl NoidoApp {
                 let stored_offset = note.as_ref().and_then(|n| n.offset);
                 // A press alone is a drag too, and one can end where it
                 // began or push against the edge that holds the card: then
-                // the card keeps the place it was given, if any.
-                let still = (at.min - stands).abs().max_elem() < notes::CARD_MOVED;
+                // the card keeps the place or the size it was given, if any.
+                let by = match drag {
+                    notes::Drag::Move => at.min - stands,
+                    notes::Drag::Resize => size - self.cards.resize_from,
+                };
+                let still = by.abs().max_elem() < notes::CARD_MOVED;
                 match drag {
-                    notes::Drag::Move if still => {}
+                    _ if still => {}
                     notes::Drag::Move => {
                         let offset = at.min - icon.min;
                         self.annotations
@@ -25778,6 +25786,128 @@ pub(crate) mod tests {
         h.drag(at, vec2(1.0, 0.0));
         h.frames(1, vec![]);
         assert!(card_of(&h, index).unwrap().offset.is_some(), "not kept");
+    }
+
+    /// Presses and releases `index`'s resize grip without moving.
+    fn press_the_grip(h: &mut Harness, index: usize) {
+        let grip = controls_of(h, index).grip.center();
+        h.click(grip);
+        h.frames(2, vec![]);
+        assert_eq!(h.app.cards.dragging, None, "still dragged");
+    }
+
+    #[test]
+    fn a_press_on_a_cards_grip_leaves_it_fitting_its_text() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "pressed");
+        open_card(&mut h, index);
+        let before = controls_of(&h, index).card;
+        // Lower than a card is resized to: a press doesn't make it that.
+        let min = crate::notes::card_min(&h.ctx);
+        assert!(before.height() < min.y - 1.0, "not low: {before:?}");
+        press_the_grip(&mut h, index);
+        assert_eq!(card_of(&h, index).unwrap().size, None, "a press sized it");
+        assert_eq!(controls_of(&h, index).auto.map(|(_, lit)| lit), Some(true));
+        assert_eq!(controls_of(&h, index).card, before);
+    }
+
+    #[test]
+    fn a_press_on_a_peeked_cards_grip_leaves_it_fitting_its_text() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "peeked");
+        let at = icon_of(&h, index).center();
+        hover(&mut h, at);
+        h.frames(1, vec![]);
+        assert_eq!(h.app.cards.peek, Some(index));
+        press_the_grip(&mut h, index);
+        assert_eq!(card_of(&h, index).unwrap().size, None, "a press sized it");
+    }
+
+    /// The size a card was given is kept while it is shown at another: a
+    /// press on its grip doesn't make the one shown its size.
+    #[test]
+    fn a_press_on_a_sized_cards_grip_keeps_the_size_it_was_given() {
+        // Narrower than its buttons need, so shown wider.
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "narrow");
+        let given = Some([150.0, 120.0]);
+        h.app.annotations.set_card(index, given, None);
+        open_card(&mut h, index);
+        assert!(controls_of(&h, index).card.width() > 160.0);
+        press_the_grip(&mut h, index);
+        assert_eq!(card_of(&h, index).unwrap().size, given);
+        // Wider than the margin has room for, so shown narrower.
+        let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+        let given = Some([900.0, 200.0]);
+        h.app.annotations.set_card(1, given, None);
+        showing(&mut h);
+        let shown = controls_of(&h, 1).card;
+        assert!(shown.width() < 800.0, "not held narrower: {shown:?}");
+        press_the_grip(&mut h, 1);
+        assert_eq!(card_of(&h, 1).unwrap().size, given);
+    }
+
+    #[test]
+    fn a_card_resized_out_and_back_is_not_resized() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "back");
+        open_card(&mut h, index);
+        let before = controls_of(&h, index).card;
+        let at = controls_of(&h, index).grip.center();
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frames(1, vec![Event::PointerMoved(at)]);
+        h.frames(1, vec![button(true)]);
+        // Steps that don't add up to exactly nothing.
+        for by in [vec2(20.1, 10.7), vec2(47.3, 33.3), vec2(0.7, 0.1)] {
+            h.frames(1, vec![Event::PointerMoved(at + by)]);
+        }
+        assert_ne!(controls_of(&h, index).card, before, "not dragged");
+        h.frames(1, vec![Event::PointerMoved(at)]);
+        h.frames(1, vec![button(false)]);
+        h.frames(2, vec![]);
+        assert_eq!(card_of(&h, index).unwrap().size, None, "kept as resized");
+        assert_eq!(controls_of(&h, index).card, before);
+    }
+
+    #[test]
+    fn a_card_resized_by_one_point_is_kept_so() {
+        // The second is lower than a card is resized to.
+        for text in ["one\ntwo\nthree\nfour\nfive", "one"] {
+            for by in [vec2(1.0, 0.0), vec2(0.0, 1.0)] {
+                let (mut h, _) = selecting();
+                let index = add_spot(&mut h, 0, 7, text);
+                open_card(&mut h, index);
+                let before = controls_of(&h, index).card.size();
+                let grip = controls_of(&h, index).grip.center();
+                h.drag(grip, by);
+                h.frames(2, vec![]);
+                let [w, height] = card_of(&h, index).unwrap().size.expect("not kept");
+                let size = vec2(w, height);
+                let want = (before + by).max(crate::notes::card_min(&h.ctx));
+                assert!((size - want).length() < 0.1, "{by:?} gave {size:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_smallest_card_dragged_smaller_is_not_resized() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "small");
+        // Narrower than it is shown, as an earlier version could leave it.
+        let given = Some([150.0, 80.0]);
+        h.app.annotations.set_card(index, given, None);
+        open_card(&mut h, index);
+        let before = controls_of(&h, index).card;
+        let grip = controls_of(&h, index).grip.center();
+        h.drag(grip, vec2(-30.0, 0.0));
+        h.frames(2, vec![]);
+        assert_eq!(card_of(&h, index).unwrap().size, given);
+        assert_eq!(controls_of(&h, index).card, before);
     }
 
     #[test]

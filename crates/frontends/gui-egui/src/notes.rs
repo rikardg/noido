@@ -146,8 +146,9 @@ pub enum Drag {
 pub const CARD_MIN: Vec2 = vec2(200.0, 80.0);
 /// The side of a card's resize grip, in points.
 pub const GRIP_SIZE: f32 = 12.0;
-/// How far from where it stood a drag has to leave a card to have moved
-/// it, in points: less than a pixel, more than rounding adds up to.
+/// How far from where it stood, or from the size it had, a drag has to
+/// leave a card to have moved or resized it, in points: less than a pixel,
+/// more than rounding adds up to.
 pub const CARD_MOVED: f32 = 0.1;
 
 /// Where a card's parts were drawn, on screen.
