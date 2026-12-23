@@ -41,6 +41,19 @@ pub fn jpeg_claiming(width: u16, height: u16, orientation: Option<u16>) -> Vec<u
     data
 }
 
+/// A 64x64 JPEG of a pattern in grey, `progressive` or in one scan.
+pub fn jpeg_of_a_pattern(progressive: bool) -> Vec<u8> {
+    let mut compress = mozjpeg::Compress::new(mozjpeg::ColorSpace::JCS_GRAYSCALE);
+    compress.set_size(64, 64);
+    if progressive {
+        compress.set_progressive_mode();
+    }
+    let mut started = compress.start_compress(Vec::new()).unwrap();
+    let pixels: Vec<u8> = (0..64 * 64u32).map(|n| (n * n / 64) as u8).collect();
+    started.write_scanlines(&pixels).unwrap();
+    started.finish().unwrap()
+}
+
 /// A `width` x `height` CMYK JPEG of one colour, `ink` being 255 where
 /// it is solid. Stored the other way round, as Adobe's programs do.
 #[cfg(test)]

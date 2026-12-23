@@ -1,8 +1,10 @@
 //! noido image support: sniffing sizes from headers, decoding with a pixel
 //! cap, and resizing, shared by the comic engine and the typesetter.
 
+use std::cell::Cell;
 use std::fmt;
-use std::io::{BufRead, Cursor, Read, Seek};
+use std::io::{self, BufRead, Cursor, Read, Seek};
+use std::panic::AssertUnwindSafe;
 
 use image::{ImageDecoder, ImageFormat, ImageResult};
 
@@ -206,6 +208,24 @@ pub fn decode(data: &[u8]) -> Result<image::RgbaImage, DecodeError> {
     decode_at_least(data, u32::MAX, u32::MAX)
 }
 
+/// An image decoded from a file that may still have been written.
+pub struct FromFile {
+    /// As [`decode`] gives it.
+    pub image: image::RgbaImage,
+    /// Whether the file may lack a part of the image: a JPEG that is cut
+    /// off is decoded as far as it goes, and grey from there. Other formats
+    /// fail then.
+    pub cut_off: bool,
+}
+
+/// [`decode`], which also tells whether all of the image was there.
+pub fn decode_file(data: &[u8]) -> Result<FromFile, DecodeError> {
+    let cut_off = Cell::new(false);
+    let image = decode_noting(data, (u32::MAX, u32::MAX), &cut_off)?;
+    let cut_off = cut_off.get();
+    Ok(FromFile { image, cut_off })
+}
+
 /// [`decode`], for all that libjpeg-turbo doesn't. An image over
 /// [`MAX_PIXELS`] is refused, by its header, before any pixel is decoded.
 fn decode_whole(data: &[u8]) -> Result<image::RgbaImage, DecodeError> {
@@ -251,6 +271,15 @@ pub fn decode_at_least(
     width: u32,
     height: u32,
 ) -> Result<image::RgbaImage, DecodeError> {
+    decode_noting(data, (width, height), &Cell::new(false))
+}
+
+/// [`decode_at_least`], which sets `cut_off` as [`FromFile`] has it.
+fn decode_noting(
+    data: &[u8],
+    (width, height): (u32, u32),
+    cut_off: &Cell<bool>,
+) -> Result<image::RgbaImage, DecodeError> {
     if !is_jpeg(data) {
         return decode_whole(data);
     }
@@ -261,14 +290,23 @@ pub fn decode_at_least(
     } else {
         (width, height)
     };
-    match jpeg_at_least(data, width, height, profile.as_deref()) {
+    let jpeg = Jpeg {
+        left: data,
+        cut_off,
+    };
+    match jpeg_at_least(jpeg, width, height, profile.as_deref()) {
         Some(Ok(image)) => Ok(oriented(image, orientation)),
         Some(Err(error)) => Err(error),
-        None => decode_whole(data).map_err(|error| match error {
-            // libjpeg-turbo would have made it smaller.
-            DecodeError::TooManyPixels(_) => DecodeError::Image("a damaged JPEG".into()),
-            error => error,
-        }),
+        None => {
+            // `image` doesn't tell, and libjpeg-turbo may have refused it
+            // for being cut off.
+            cut_off.set(true);
+            decode_whole(data).map_err(|error| match error {
+                // libjpeg-turbo would have made it smaller.
+                DecodeError::TooManyPixels(_) => DecodeError::Image("a damaged JPEG".into()),
+                error => error,
+            })
+        }
     }
 }
 
@@ -291,23 +329,52 @@ fn is_jpeg(data: &[u8]) -> bool {
     data.starts_with(&[0xff, 0xd8, 0xff])
 }
 
+/// A JPEG for libjpeg-turbo to read, which takes one for ended where its
+/// data ends, and says so only in a warning that isn't passed on. It reads
+/// no further than the marker of the end, so what follows that is no matter,
+/// and other warnings, which many good images give, aren't either.
+struct Jpeg<'a> {
+    left: &'a [u8],
+    /// Set when more is asked for than there is.
+    cut_off: &'a Cell<bool>,
+}
+
+impl Read for Jpeg<'_> {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        self.left.read(into)
+    }
+}
+
+impl BufRead for Jpeg<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.left.is_empty() {
+            self.cut_off.set(true);
+        }
+        Ok(self.left)
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.left.consume(amount);
+    }
+}
+
 /// `data`, a JPEG that carries `profile`, decoded by libjpeg-turbo as
 /// [`decode_at_least`] says but as stored, without its orientation; or
 /// `None` when libjpeg-turbo cannot turn it into RGBA.
 fn jpeg_at_least(
-    data: &[u8],
+    data: Jpeg,
     width: u32,
     height: u32,
     profile: Option<&[u8]>,
 ) -> Option<Result<image::RgbaImage, DecodeError>> {
     // The marker of a scan, which compressed pixels can't contain.
-    if data.windows(2).filter(|b| *b == [0xff, 0xda]).count() > MAX_SCANS {
+    if data.left.windows(2).filter(|b| *b == [0xff, 0xda]).count() > MAX_SCANS {
         return None;
     }
     // libjpeg-turbo reports an error by unwinding out of the call, without
     // the panic hook, so a refused JPEG prints nothing; it falls back.
-    std::panic::catch_unwind(|| {
-        let mut jpeg = mozjpeg::Decompress::new_mem(data).ok()?;
+    let decode = || {
+        let mut jpeg = mozjpeg::Decompress::new_reader(data).ok()?;
         use mozjpeg::ColorSpace::*;
         let space = match jpeg.color_space() {
             JCS_YCbCr | JCS_RGB => Some(Space::Rgb),
@@ -344,9 +411,11 @@ fn jpeg_at_least(
         };
         // Every pixel's alpha is 255: already premultiplied.
         image::RgbaImage::from_raw(width, height, rgba).map(Ok)
-    })
-    .ok()
-    .flatten()
+    };
+    // What a decode cut short leaves behind is that it was cut off.
+    std::panic::catch_unwind(AssertUnwindSafe(decode))
+        .ok()
+        .flatten()
 }
 
 /// `image` scaled to `width` x `height` with Catmull-Rom. Its alpha must
@@ -399,7 +468,9 @@ pub fn premultiply(image: &mut image::RgbaImage) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::{crc32, exif_orientation, jpeg_claiming, jpeg_of_inks, webp_turned};
+    use crate::test_util::{
+        crc32, exif_orientation, jpeg_claiming, jpeg_of_a_pattern, jpeg_of_inks, webp_turned,
+    };
     use std::io::Cursor;
 
     fn png_1x1(pixel: [u8; 4]) -> Vec<u8> {
@@ -694,6 +765,52 @@ mod tests {
     }
 
     #[test]
+    fn a_jpeg_that_is_cut_off_says_so() {
+        for progressive in [false, true] {
+            let whole = jpeg_of_a_pattern(progressive);
+            let decoded = decode_file(&whole).unwrap();
+            assert!(!decoded.cut_off);
+            // What follows the end is no part of it.
+            let trailed = [&whole[..], &[0; 100]].concat();
+            let same = decode_file(&trailed).unwrap();
+            assert!(!same.cut_off && same.image == decoded.image);
+            // Wherever it is cut, from its first scan on.
+            let scan = whole.windows(2).position(|b| b == [0xff, 0xda]).unwrap();
+            let mut drawn = 0;
+            for len in scan..whole.len() {
+                // As one that has its full length, but isn't filled in.
+                let mut zeros = whole[..len].to_vec();
+                zeros.resize(whole.len(), 0);
+                for cut in [&whole[..len], &zeros] {
+                    if let Ok(part) = decode_file(cut) {
+                        assert!(part.cut_off, "{len} of {}: {progressive}", whole.len());
+                        drawn += 1;
+                    }
+                }
+            }
+            assert!(drawn > whole.len() - scan, "{drawn}");
+        }
+    }
+
+    #[test]
+    fn any_other_image_that_is_cut_off_fails() {
+        use image::ImageFormat::*;
+        let pattern = image::RgbImage::from_fn(64, 64, |x, y| {
+            image::Rgb([x * y, x * x + y, y * 7].map(|c| c as u8))
+        });
+        for format in [Png, Gif, WebP, Bmp, Tiff] {
+            let mut data = Cursor::new(Vec::new());
+            pattern.write_to(&mut data, format).unwrap();
+            let data = data.into_inner();
+            assert!(!decode_file(&data).unwrap().cut_off, "{format:?}");
+            for eighths in 1..8 {
+                let cut = &data[..data.len() * eighths / 8];
+                assert!(decode_file(cut).is_err(), "{eighths}/8 of {format:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_jpeg_over_the_pixel_cap_decodes_under_it() {
         let data = jpeg_claiming(8000, 8000, None);
         let small = decode_at_least(&data, 900, 900).unwrap();
@@ -722,7 +839,12 @@ mod tests {
             many.extend_from_slice(&data[scan..end]);
         }
         many.extend_from_slice(&data[end..]);
-        assert!(jpeg_at_least(&many, 1, 1, None).is_none());
+        let cut_off = &Cell::new(false);
+        let jpeg = Jpeg {
+            left: &many,
+            cut_off,
+        };
+        assert!(jpeg_at_least(jpeg, 1, 1, None).is_none());
         assert!(decode(&many).is_err());
     }
 
