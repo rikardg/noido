@@ -88,21 +88,14 @@ fn table_place(bytes: &[u8]) -> Option<usize> {
 /// What to tell the reader when a PDF can't be opened: a sentence for the
 /// reason hayro gave, never its `Debug` output.
 fn open_error(error: LoadPdfError) -> EngineError {
-    use DecryptionError::{
-        InvalidEncryption, MissingIDEntry, PasswordProtected, UnsupportedAlgorithm,
-    };
+    use DecryptionError::{InvalidEncryption, PasswordProtected, UnsupportedAlgorithm};
     let message = match error {
         LoadPdfError::Invalid => "not a readable PDF",
         LoadPdfError::Decryption(PasswordProtected) => "this PDF is password-protected",
         LoadPdfError::Decryption(UnsupportedAlgorithm) => {
             "this PDF is encrypted in a way noido cannot read"
         }
-        // hayro 0.9 never makes `MissingIDEntry`; it is named so the match
-        // stays exhaustive, and it means to a reader what `InvalidEncryption`
-        // does.
-        LoadPdfError::Decryption(MissingIDEntry | InvalidEncryption) => {
-            "this PDF's encryption is damaged"
-        }
+        LoadPdfError::Decryption(InvalidEncryption) => "this PDF's encryption is damaged",
     };
     EngineError::Open(message.to_owned())
 }
