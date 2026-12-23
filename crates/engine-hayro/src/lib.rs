@@ -5,6 +5,8 @@ mod links;
 mod outline;
 mod pdf_string;
 mod properties;
+#[cfg(test)]
+mod test_pdf;
 mod text;
 
 use hayro::hayro_interpret::InterpreterSettings;

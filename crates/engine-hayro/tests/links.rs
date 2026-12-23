@@ -113,7 +113,7 @@ fn unresolvable_and_other_actions_are_skipped() {
             LinkTarget::Web(_) => None,
         })
         .collect();
-    // A, B, C, D, G, H, L, M, N, O, P.
+    // A, B, C, D, G, H, L, M, N, O, P, R, S.
     assert_eq!(
         pages,
         vec![
@@ -128,6 +128,8 @@ fn unresolvable_and_other_actions_are_skipped() {
             None,
             None,
             Some(1),
+            Some(0),
+            Some(0),
         ]
     );
 }
@@ -220,8 +222,23 @@ fn an_unresolvable_dest_falls_back_to_the_action() {
             y: None,
         },
     );
-    // Q, whose action starts a program, is no link.
-    assert_eq!(links.len(), 11);
+    // Q, whose action starts a program, is no link: R is next.
+    assert_rect(links[11].areas[0], rect(72.0, 582.0, 100.0, 20.0));
+}
+
+#[test]
+fn a_link_to_its_own_page_keeps_its_place() {
+    let links = fixture_links();
+    for link in &links[11..13] {
+        assert_internal(
+            link,
+            Destination {
+                page: 0,
+                x: Some(72.0),
+                y: Some(192.0),
+            },
+        );
+    }
 }
 
 #[test]

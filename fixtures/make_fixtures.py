@@ -49,6 +49,9 @@ links.pdf (no text):
                                                     Rect 72 280 172 300
     P  /Dest [page 1 /Fit] and /A: the same URI     Rect 72 250 172 270
     Q  /Dest (missing) and /A: Launch               Rect 72 220 172 240
+    R  /Dest [page 0 /XYZ 72 600 null], its own page
+                                                    Rect 72 190 172 210
+    S  the same in an object of its own             Rect 72 160 172 180
   page 1: 612x792 pt, no annotations
   page 2: 595x842 pt with /Rotate 90, no annotations
 
@@ -455,6 +458,8 @@ def links() -> bytes:
         b" /A << /S /URI /URI (https://example.org/) >> >>",
         b"<< /Type /Annot /Subtype /Link /Rect [72 220 172 240] /Dest (missing)"
         b" /A << /S /Launch /F (other.pdf) >> >>",
+        b"<< /Type /Annot /Subtype /Link /Rect [72 190 172 210] /Dest [3 0 R /XYZ 72 600 null] >>",
+        b"8 0 R",
     ]
     return build_pdf(
         [
@@ -467,6 +472,7 @@ def links() -> bytes:
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Rotate 90 >>",
             b"<< /Kids [7 0 R] >>",
             b"<< /Limits [(a) (z)] /Names [(sec.1) [4 0 R /XYZ 90 700 null] (tree.name) [4 0 R /FitH 500]] >>",
+            b"<< /Type /Annot /Subtype /Link /Rect [72 160 172 180] /Dest [3 0 R /XYZ 72 600 null] >>",
         ]
     )
 
