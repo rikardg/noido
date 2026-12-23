@@ -17,6 +17,10 @@ moxcms.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[features]
+# Images made in tests, for the crates that read them.
+test-util = []
+
 [dev-dependencies]
 tempfile.workspace = true
 

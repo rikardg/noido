@@ -33,8 +33,8 @@ type Sized = (ImageId, (u32, u32));
 /// What the cache of pixels may hold, in bytes of pixels.
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 
-/// A cached image: a decoded one (the whole image), or one resized to a
-/// width and height.
+/// A cached image: a decoded one (the whole image, a very large JPEG at a
+/// part of its size), or one resized to a width and height.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Key {
     Decoded(ImageId),
@@ -433,8 +433,8 @@ impl Images {
 
 impl Images {
     /// The image drawn `width` x `height` pixels, premultiplied; `None`
-    /// when it cannot be decoded, which is remembered. Decoded once,
-    /// from its full resolution, however many threads ask. One that could
+    /// when it cannot be decoded, which is remembered. Decoded once, as
+    /// large as it can be, however many threads ask. One that could
     /// not be read is read again each time it is asked for, unless its
     /// folder was slow to fail: it is the caller that keeps a page from
     /// asking more than once.
@@ -529,10 +529,12 @@ impl Images {
             }
         };
         // A file may have changed since the pages were laid out: one of
-        // another size would be drawn out of shape.
-        Ok(noido_image::decode(&data)
-            .ok()
-            .filter(|image| image.dimensions() == *size))
+        // another size would be drawn out of shape. By its header, as a
+        // large JPEG is decoded at a part of its size.
+        if noido_image::dimensions(&data) != Some(*size) {
+            return Ok(None);
+        }
+        Ok(noido_image::decode(&data).ok())
     }
 }
 
@@ -578,6 +580,7 @@ pub(crate) fn fit(size: (f32, f32), max: (f32, f32), enlarge: bool) -> (f32, f32
 mod tests {
     use super::*;
     use crate::typeset_in;
+    use noido_image::test_util::jpeg_claiming;
     use std::sync::atomic::AtomicU64;
 
     #[test]
@@ -925,6 +928,40 @@ mod tests {
         assert!(!shows_blue(&book, 1.0));
         assert!(!shows_blue(&book, 2.0));
         assert_eq!(book.images.decodes.load(Ordering::SeqCst), 1);
+    }
+
+    /// The pixels drawn 8 x 8 of the image file `data`, when it was laid
+    /// out as `laid_out` pixels, and whether the pages are up to date.
+    fn drawn_from(laid_out: (u32, u32), data: Vec<u8>) -> (Option<Arc<RgbaImage>>, bool) {
+        let mut folder = folder(move |_| Some(laid_out));
+        // Generous: the size is read at once.
+        folder.left = Duration::from_secs(30);
+        folder.read_data = Box::new(move |_| Some(data.clone()));
+        let mut images = Images::of(Source::Folder(folder));
+        let (id, _) = images.size("a.jpg").unwrap();
+        (pixels(&images, id, 8, 8), images.up_to_date())
+    }
+
+    #[test]
+    fn a_jpeg_decoded_at_a_part_of_its_size_is_drawn() {
+        // 48 megapixels, the second turned a quarter.
+        for (tag, size) in [(None, (8000, 6000)), (Some(6), (6000, 8000))] {
+            let (drawn, current) = drawn_from(size, jpeg_claiming(8000, 6000, tag));
+            assert!(drawn.is_some(), "{tag:?}");
+            assert!(current, "{tag:?}");
+        }
+    }
+
+    #[test]
+    fn a_large_jpeg_that_changed_since_the_layout_is_not_drawn() {
+        for (now, tag) in [((8000, 5000), None), ((8000, 6000), Some(6))] {
+            let (drawn, current) = drawn_from((8000, 6000), jpeg_claiming(now.0, now.1, tag));
+            assert!(drawn.is_none(), "{now:?} {tag:?}");
+            assert!(!current, "{now:?} {tag:?}");
+        }
+        // Nor one that has the size the image laid out was decoded at.
+        let (large, _) = drawn_from((8000, 6000), jpeg_claiming(6000, 4500, None));
+        assert!(large.is_none());
     }
 
     /// `a.png` and `b.png` in a folder and `c.png` in another, on a clock

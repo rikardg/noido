@@ -29,6 +29,7 @@ noido-fonts = { workspace = true, features = ["libron", "libertinus-serif", "lib
 
 [dev-dependencies]
 noido-engine = { workspace = true, features = ["test-util"] }
+noido-image = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 zip.workspace = true
 
