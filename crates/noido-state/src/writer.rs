@@ -8,6 +8,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crate::Work;
 
 /// An open document: a number of its own for each time one is opened.
 pub(crate) type DocId = u64;
@@ -48,7 +51,8 @@ pub(crate) enum Job {
         target: PathBuf,
         temp: PathBuf,
         text: String,
-        document: Option<DocId>,
+        /// The document it is for, and what `text` has of the reader's.
+        document: Option<(DocId, Arc<Work>)>,
     },
     /// Moves the file of `document`; best effort. A missing one is not
     /// moved, nor one that another document, or another process, put there
@@ -75,6 +79,27 @@ impl Job {
         }
     }
 
+    /// The document it is for.
+    fn document(&self) -> Option<DocId> {
+        match self {
+            Job::Write { document, .. } => document.as_ref().map(|(document, _)| *document),
+            Job::Rename { document, .. } => Some(*document),
+            #[cfg(test)]
+            Job::Panic => None,
+        }
+    }
+
+    /// Whether this is a write of the file that `other` writes, by the same
+    /// document: whatever else is in it, only its content would be left.
+    fn replaces(&self, other: &Job) -> bool {
+        match (self, other) {
+            (Job::Write { target, .. }, Job::Write { target: old, .. }) => {
+                target == old && self.document() == other.document()
+            }
+            _ => false,
+        }
+    }
+
     /// Does the job; `owner` gives [`Queue::owners`].
     fn run(&self, owner: impl Fn(&Path) -> Option<Owner>) -> io::Result<Done> {
         match self {
@@ -88,12 +113,12 @@ impl Job {
                     fs::create_dir_all(dir)?;
                 }
                 write_atomically(target, temp, text, || {
-                    document.map_or(Ok(()), |document| {
-                        keep_at_risk(target, owner(target), document, text.as_bytes())
+                    document.as_ref().map_or(Ok(()), |(document, _)| {
+                        keep_at_risk(target, owner(target), *document, text.as_bytes())
                     })
                 })?;
                 Ok(Done::Written(
-                    document.map(|_| blake3::hash(text.as_bytes())),
+                    document.as_ref().map(|_| blake3::hash(text.as_bytes())),
                 ))
             }
             Job::Rename { from, to, document } => {
@@ -125,6 +150,14 @@ struct Queue {
     /// Documents whose last write failed, or whose file was not moved,
     /// until that is taken. Not by file: another document's may be the same.
     failed: HashSet<DocId>,
+    /// Why the last write of each of these documents failed.
+    errors: HashMap<DocId, String>,
+    /// What of the reader's is on disk for each document: what its last
+    /// write to land had, or what was read. Nothing for one without a file.
+    landed: HashMap<DocId, Arc<Work>>,
+    /// The documents opened, each for as long as it is open. What `failed`,
+    /// `errors` and `landed` have of one goes soon after it.
+    open: HashMap<DocId, Weak<DocId>>,
     /// What wakes a document when it gets into `failed`, while it is open.
     wakers: HashMap<DocId, Weak<dyn Fn() + Send + Sync>>,
     /// Files whose failure was printed, until a write of them lands.
@@ -136,6 +169,8 @@ struct Queue {
     owners: HashMap<PathBuf, Owner>,
     /// The writer is being dropped: finish the queue, then stop.
     closing: bool,
+    /// Nobody waits any more for the jobs that aren't done.
+    given_up: bool,
     #[cfg(test)]
     held: bool,
     #[cfg(test)]
@@ -146,6 +181,31 @@ struct Queue {
 struct Shared {
     queue: Mutex<Queue>,
     changed: Condvar,
+}
+
+impl Queue {
+    fn busy(&self) -> bool {
+        !self.jobs.is_empty() || self.current.is_some()
+    }
+
+    /// Forgets the documents that were closed, but for those with a job to
+    /// go, which would leave something of them here again.
+    fn forget_closed(&mut self) {
+        let jobs = || self.jobs.iter().chain(&self.current);
+        let gone: Vec<DocId> = self
+            .open
+            .iter()
+            .filter(|(_, slot)| slot.strong_count() == 0)
+            .map(|(document, _)| *document)
+            .filter(|document| jobs().all(|job| job.document() != Some(*document)))
+            .collect();
+        for document in gone {
+            self.open.remove(&document);
+            self.failed.remove(&document);
+            self.errors.remove(&document);
+            self.landed.remove(&document);
+        }
+    }
 }
 
 impl Shared {
@@ -160,16 +220,26 @@ impl Shared {
     /// Records how `job` went, and wakes the document that is to hear of it:
     /// not under the lock, which it may want.
     fn finish(&self, job: &Job, result: io::Result<Done>) {
+        // Looked at before the lock, which the window may be waiting for.
+        let hidden = result.is_err()
+            && match job {
+                Job::Rename { to, .. } => to.exists(),
+                _ => false,
+            };
         let wake = {
             let mut queue = self.lock();
-            finish(&mut queue, job, result)
+            finish(&mut queue, job, result, hidden)
                 .and_then(|document| queue.wakers.get(&document)?.upgrade())
         };
         if let Some(wake) = wake {
             wake();
         }
         // Last, so that whoever waited for the job finds all of it done.
-        self.lock().current = None;
+        {
+            let mut queue = self.lock();
+            queue.current = None;
+            queue.forget_closed();
+        }
         self.changed.notify_all();
     }
 
@@ -187,7 +257,7 @@ pub(crate) struct Writer {
 
 impl Writer {
     /// Queues `job`. A write right behind another of the same file, by the
-    /// same document, takes its place: only the newer content would be left.
+    /// same document, takes its place, text and work both.
     pub(crate) fn push(&self, job: Job) {
         if !self.start() {
             // Without a thread, the job is done here: nothing is lost.
@@ -196,32 +266,59 @@ impl Writer {
             return;
         }
         let mut queue = self.shared.lock();
-        match (queue.jobs.back_mut(), &job) {
-            (
-                Some(Job::Write {
-                    target: queued,
-                    text: old,
-                    document: by,
-                    ..
-                }),
-                Job::Write {
-                    target,
-                    text,
-                    document,
-                    ..
-                },
-            ) if queued == target && by == document => old.clone_from(text),
+        match queue.jobs.back_mut() {
+            Some(last) if job.replaces(last) => *last = job,
             _ => queue.jobs.push_back(job),
         }
         self.shared.changed.notify_all();
     }
 
-    /// Waits until every job queued so far is done.
+    /// Waits until every job queued so far is done, or given up.
     pub(crate) fn flush(&self) {
         let mut queue = self.shared.lock();
-        while !queue.jobs.is_empty() || queue.current.is_some() {
+        while queue.busy() && !queue.given_up {
             queue = self.shared.wait(queue);
         }
+    }
+
+    /// [`flush`](Self::flush) for no longer than `limit`; whether every job
+    /// is done.
+    pub(crate) fn flush_within(&self, limit: Duration) -> bool {
+        let (_queue, waited) = self
+            .shared
+            .changed
+            .wait_timeout_while(self.shared.lock(), limit, |queue| queue.busy())
+            .unwrap_or_else(|e| e.into_inner());
+        !waited.timed_out()
+    }
+
+    /// Has nothing wait for the jobs that aren't done.
+    pub(crate) fn give_up(&self) {
+        self.shared.lock().given_up = true;
+        self.shared.changed.notify_all();
+    }
+
+    /// Why the last write by `document` failed, until one lands.
+    pub(crate) fn error(&self, document: DocId) -> Option<String> {
+        self.shared.lock().errors.get(&document).cloned()
+    }
+
+    /// A document is open for as long as its `id` is held.
+    pub(crate) fn opened(&self, id: &Arc<DocId>) {
+        let mut queue = self.shared.lock();
+        queue.forget_closed();
+        queue.open.insert(**id, Arc::downgrade(id));
+    }
+
+    /// `work` was read from disk for `document`.
+    pub(crate) fn landed(&self, document: DocId, work: Work) {
+        self.shared.lock().landed.insert(document, Arc::new(work));
+    }
+
+    /// Whether `work` is what is on disk for `document`.
+    pub(crate) fn has_landed(&self, document: DocId, work: &Work) -> bool {
+        let landed = self.shared.lock().landed.get(&document).cloned();
+        landed.unwrap_or_default().is(work)
     }
 
     /// The content the newest queued or running write gives `target`.
@@ -290,6 +387,16 @@ impl Writer {
         self.shared.lock().finished
     }
 
+    /// How many documents something is known of.
+    #[cfg(test)]
+    pub(crate) fn remembered(&self) -> usize {
+        let queue = self.shared.lock();
+        let mut known: HashSet<&DocId> = queue.landed.keys().collect();
+        known.extend(queue.errors.keys());
+        known.extend(&queue.failed);
+        known.len()
+    }
+
     /// Starts the thread if it isn't running; says whether it is.
     fn start(&self) -> bool {
         let mut thread = self.thread.lock().unwrap_or_else(|e| e.into_inner());
@@ -306,19 +413,23 @@ impl Writer {
 }
 
 impl Drop for Writer {
-    /// Finishes the queue: no save is lost when the last store goes.
+    /// Finishes the queue: no save is lost when the last store goes, but
+    /// for those given up.
     fn drop(&mut self) {
-        {
+        let left = {
             let mut queue = self.shared.lock();
             queue.closing = true;
             #[cfg(test)]
             {
                 queue.held = false;
             }
-        }
+            queue.given_up && queue.busy()
+        };
         self.shared.changed.notify_all();
         let thread = self.thread.get_mut().unwrap_or_else(|e| e.into_inner());
-        if let Some(thread) = thread.take() {
+        if let Some(thread) = thread.take()
+            && !left
+        {
             let _ = thread.join();
         }
     }
@@ -358,9 +469,10 @@ fn work(shared: &Shared) {
 /// Records how `job` went: a failed write is printed once and kept for
 /// [`Writer::take_failure`]; one that lands clears both. That it was
 /// printed goes along with a move. A move that doesn't happen is told too:
-/// the document may have nothing new to save, and no file there. Returns
-/// the document that is to hear of a failure.
-fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>) -> Option<DocId> {
+/// the document may have nothing new to save, and no file there. `hidden`
+/// says that a file not moved has another under its new name, which is what
+/// would be found. Returns the document that is to hear of a failure.
+fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>, hidden: bool) -> Option<DocId> {
     #[cfg(test)]
     {
         queue.finished += 1;
@@ -383,6 +495,12 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>) -> Option<DocI
                 };
                 return None;
             }
+            // One that failed is still where it was, and the next start
+            // finds it by its path, unless a file has the new name already:
+            // that is looked for first, and the work isn't in it.
+            if hidden || matches!(result, Ok(Done::NotMoved)) {
+                queue.landed.remove(document);
+            }
             queue.failed.insert(*document);
             return Some(*document);
         }
@@ -392,9 +510,14 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>) -> Option<DocI
     match result {
         Ok(done) => {
             queue.warned.remove(target);
-            if let (Some(document), Done::Written(Some(content))) = (*document, done) {
-                queue.failed.remove(&document);
-                let owner = Owner { document, content };
+            if let (Some((document, work)), Done::Written(Some(content))) = (document, done) {
+                queue.failed.remove(document);
+                queue.errors.remove(document);
+                queue.landed.insert(*document, work.clone());
+                let owner = Owner {
+                    document: *document,
+                    content,
+                };
                 queue.owners.insert(target.clone(), owner);
             }
             None
@@ -403,9 +526,26 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>) -> Option<DocI
             if queue.warned.insert(target.clone()) {
                 eprintln!("noido: cannot save {}: {e}", target.display());
             }
-            queue.failed.extend(*document);
-            *document
+            let document = document.as_ref().map(|(document, _)| *document)?;
+            queue.failed.insert(document);
+            queue.errors.insert(document, reason(&e, target));
+            Some(document)
         }
+    }
+}
+
+/// Why `file` couldn't be written, for the reader: `e` in plain words where
+/// they say what can be done about it.
+fn reason(e: &io::Error, file: &Path) -> String {
+    match e.kind() {
+        io::ErrorKind::StorageFull => "the disk is full".to_owned(),
+        io::ErrorKind::QuotaExceeded => "the disk space you may use is used up".to_owned(),
+        io::ErrorKind::ReadOnlyFilesystem => "the disk is read-only".to_owned(),
+        io::ErrorKind::PermissionDenied => {
+            let folder = file.parent().unwrap_or(file);
+            format!("noido may not write to {}", folder.display())
+        }
+        _ => e.to_string(),
     }
 }
 
@@ -579,6 +719,7 @@ fn write_atomically(
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::fs;
+    use std::io;
     use std::path::Path;
     use std::rc::Rc;
     use std::sync::{Arc, mpsc};
@@ -586,7 +727,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{DocId, Job, Writer};
+    use super::{DocId, Job, Work, Writer, reason};
 
     thread_local! {
         /// What a job run on this thread is to do each time it has kept a
@@ -600,6 +741,27 @@ mod tests {
                 run();
             }
         });
+    }
+
+    #[test]
+    fn a_reason_is_said_in_plain_words() {
+        let file = Path::new("/state/docs/a.toml");
+        for (kind, said) in [
+            (io::ErrorKind::StorageFull, "the disk is full"),
+            (
+                io::ErrorKind::QuotaExceeded,
+                "the disk space you may use is used up",
+            ),
+            (io::ErrorKind::ReadOnlyFilesystem, "the disk is read-only"),
+            (
+                io::ErrorKind::PermissionDenied,
+                "noido may not write to /state/docs",
+            ),
+            (io::ErrorKind::Other, "the write went wrong"),
+        ] {
+            let error = io::Error::new(kind, "the write went wrong");
+            assert_eq!(reason(&error, file), said);
+        }
     }
 
     #[test]
@@ -645,7 +807,7 @@ mod tests {
             target: target.to_path_buf(),
             temp: target.with_file_name("temp"),
             text: text.into(),
-            document: Some(DOCUMENT),
+            document: Some((DOCUMENT, Arc::default())),
         });
         writer.flush();
         writer.take_failure(DOCUMENT)
@@ -715,7 +877,7 @@ mod tests {
             target: target.clone(),
             temp: dir.path().join("no such directory").join("temp"),
             text: "new".into(),
-            document: Some(DOCUMENT),
+            document: Some((DOCUMENT, Arc::default())),
         });
         writer.flush();
         assert!(writer.take_failure(DOCUMENT));
@@ -750,6 +912,38 @@ mod tests {
         }
     }
 
+    /// Held back by a file that has the new name already, the document's own
+    /// is not what the next start finds: it looks under that name first.
+    #[test]
+    fn work_is_not_on_disk_once_its_file_cannot_move_over_another() {
+        for taken in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let from = dir.path().join("from");
+            fs::write(&from, "moved").unwrap();
+            let to = if taken {
+                let to = dir.path().join(long_name());
+                fs::write(&to, HEALTHY).unwrap();
+                to
+            } else {
+                dir.path().join("no such directory").join("to")
+            };
+            let writer = Writer::default();
+            let work = Work {
+                pins: noido_core::Pins::from_sorted([4]),
+                ..Work::default()
+            };
+            writer.landed(DOCUMENT, work.clone());
+            writer.push(Job::Rename {
+                from: from.clone(),
+                to,
+                document: DOCUMENT,
+            });
+            writer.flush();
+            assert!(from.exists(), "moved, taken: {taken}");
+            assert_eq!(writer.has_landed(DOCUMENT, &work), !taken, "{taken}");
+        }
+    }
+
     fn pinned(pin: usize) -> String {
         HEALTHY.replace("[3]", &format!("[{pin}]"))
     }
@@ -770,7 +964,7 @@ mod tests {
             target: target.to_path_buf(),
             temp: target.with_file_name("temp"),
             text: pinned(1),
-            document: Some(DOCUMENT),
+            document: Some((DOCUMENT, Arc::default())),
         }
     }
 

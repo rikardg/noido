@@ -99,7 +99,8 @@ pub struct Slot {
     key: DocKey,
     edited: bool,
     /// Tells it from the other open documents, also one with the same key.
-    id: DocId,
+    /// The writer forgets the document once the last of these is gone.
+    id: Arc<DocId>,
     /// What a newer noido wrote into the entry it was given, to write back
     /// with each save.
     unknown: Unknown,
@@ -202,6 +203,64 @@ pub struct DocState {
     pub frame: Option<Frame>,
 }
 
+/// What the reader put on a document: what they would miss if it were lost,
+/// unlike the place they were at.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Work {
+    annotations: Vec<Annotation>,
+    pins: Pins,
+    /// The turned pages. Their scales follow from the pages' sizes, and
+    /// aren't saved either.
+    turns: Vec<(usize, Rotation)>,
+}
+
+impl Work {
+    fn of(state: &DocState) -> Self {
+        Self {
+            annotations: state
+                .annotations
+                .iter()
+                .cloned()
+                .map(|annotation| Annotation {
+                    // Found out by noido, not made by the reader.
+                    orphaned: false,
+                    ..annotation
+                })
+                .collect(),
+            pins: state.pins.clone(),
+            turns: state
+                .transforms
+                .iter()
+                .map(|(page, transform)| (page, transform.rotation))
+                .filter(|(_, rotation)| *rotation != Rotation::R0)
+                .collect(),
+        }
+    }
+
+    /// Whether `now` has no more or less of the reader's than this, which is
+    /// on disk: the annotations in whatever order, and a quote that this one
+    /// lacks no difference. noido fills those in when the document opens.
+    pub(crate) fn is(&self, now: &Self) -> bool {
+        let same = |disk: &Annotation, now: &Annotation| {
+            disk == now
+                || disk.quote.is_none()
+                    && disk.target == now.target
+                    && *disk
+                        == Annotation {
+                            quote: None,
+                            ..now.clone()
+                        }
+        };
+        let (disk, items) = (&self.annotations, &now.annotations);
+        self.pins == now.pins
+            && self.turns == now.turns
+            && (disk == items
+                || disk.len() == items.len()
+                    && disk.iter().all(|a| items.iter().any(|b| same(a, b)))
+                    && items.iter().all(|b| disk.iter().any(|a| same(a, b))))
+    }
+}
+
 /// `noido` under the `XDG_STATE_HOME` value if it is an absolute path;
 /// unset, empty or relative values (which the XDG spec says to ignore)
 /// give whatever `fallback` does.
@@ -249,18 +308,45 @@ impl Store {
         self.writer.flush();
     }
 
+    /// [`flush`](Self::flush), but for no longer than `limit`: whether the
+    /// writes are done.
+    pub fn flush_within(&self, limit: Duration) -> bool {
+        self.writer.flush_within(limit)
+    }
+
+    /// Waits no more for writes that aren't done, neither in
+    /// [`flush`](Self::flush) nor when the last store goes: one that hangs
+    /// would keep noido from ending.
+    pub fn give_up(&self) {
+        self.writer.give_up();
+    }
+
+    /// Why `slot`'s last write failed, for the reader; `None` once one has
+    /// landed. Unlike [`take_failure`](Self::take_failure) it stays.
+    pub fn save_error(&self, slot: &Slot) -> Option<String> {
+        self.writer.error(*slot.id)
+    }
+
+    /// Whether ending now would lose the reader's work: whether the notes,
+    /// highlights, pins or page turns in `state` differ from those last on
+    /// disk for `slot`'s document. The reading place and how the document
+    /// is shown, scale to fit among it, don't count.
+    pub fn loses_work(&self, slot: &Slot, state: &DocState) -> bool {
+        !self.writer.has_landed(*slot.id, &Work::of(state))
+    }
+
     /// Whether `slot`'s state is to be saved again: its last write failed,
     /// or a [`rekey`](Self::rekey) found no file of its own to move. Told
     /// once, and only to the document whose save or move it was.
     pub fn take_failure(&self, slot: &Slot) -> bool {
-        self.writer.take_failure(slot.id)
+        self.writer.take_failure(*slot.id)
     }
 
     /// Calls `wake` from the writer's thread each time there is something
     /// for [`take_failure`](Self::take_failure) to tell `slot`'s document,
     /// so that its window needn't look. `wake` must not wait for the store.
     pub fn wake_on_failure(&self, slot: &mut Slot, wake: Waker) {
-        self.writer.wake_on_failure(slot.id, &wake);
+        self.writer.wake_on_failure(*slot.id, &wake);
         slot.wake = Some(Wake(wake));
     }
 
@@ -286,6 +372,12 @@ impl Store {
         self.writer.finished()
     }
 
+    /// How many documents the writer remembers something of.
+    #[cfg(test)]
+    fn remembered(&self) -> usize {
+        self.writer.remembered()
+    }
+
     /// noido's state directory: `$XDG_STATE_HOME/noido` when that is set to
     /// an absolute path, on every platform; otherwise the platform's own
     /// (the local application data directory where there is no state one).
@@ -308,7 +400,8 @@ impl Store {
         self.flush();
         // Each opening is a document of its own, in every store.
         static OPENED: AtomicU64 = AtomicU64::new(0);
-        let id = OPENED.fetch_add(1, Ordering::Relaxed);
+        let id = Arc::new(OPENED.fetch_add(1, Ordering::Relaxed));
+        self.writer.opened(&id);
         let file = self.state_file(&key);
         let by_hash = self
             .read_for_document(&file)
@@ -330,14 +423,16 @@ impl Store {
         writer_tests::after_read();
         if !entry.loses_annotations() {
             // By what was read: another document's save may have landed since.
-            self.writer.own(&from, id, content);
+            self.writer.own(&from, *id, content);
         }
+        let state = entry.state();
+        self.writer.landed(*id, Work::of(&state));
         if edited {
             // Best effort: the state is returned even if re-filing fails.
             self.writer.push(Job::Rename {
                 from,
                 to: self.state_file(&key),
-                document: id,
+                document: *id,
             });
         }
         let slot = Slot {
@@ -347,7 +442,7 @@ impl Store {
             unknown: entry.unknown(),
             wake: None,
         };
-        (slot, Some(entry.state()))
+        (slot, Some(state))
     }
 
     /// The size of the most recently written frame that has one, with no
@@ -402,7 +497,7 @@ impl Store {
             target,
             temp,
             text,
-            document: Some(slot.id),
+            document: Some((*slot.id, Arc::new(Work::of(state)))),
         });
         Ok(())
     }
@@ -508,7 +603,7 @@ impl Store {
         self.writer.push(Job::Rename {
             from: self.state_file(&slot.key),
             to: self.state_file(&key),
-            document: slot.id,
+            document: *slot.id,
         });
         slot.key = key;
     }
@@ -1491,6 +1586,7 @@ mod writer_tests {
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use noido_core::{DocPoint, History, PageTransforms, Pins, SidebarState, ViewState, ZoomMode};
     use tempfile::TempDir;
@@ -1592,6 +1688,24 @@ mod writer_tests {
         let copy = format!("{}.damaged", store.state_path(&slots[0]).display());
         let kept = fs::read_to_string(copy).unwrap();
         assert!(kept.contains("pins = [4]"), "{kept}");
+    }
+
+    /// While the disk is slow, a reader who goes on writing leaves one
+    /// write to do, not one for each pause, and it has the newest work.
+    #[test]
+    fn a_queued_write_is_replaced_by_the_documents_next_one() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (slot, _) = store.load(key("a"));
+        let noted = |text| changed(|s| s.annotations = vec![a_note(text)]);
+        store.hold();
+        store.save(&slot, &noted("one")).unwrap();
+        store.save(&slot, &noted("two")).unwrap();
+        store.release();
+        store.flush();
+        assert_eq!(store.finished(), 1);
+        assert!(!store.loses_work(&slot, &noted("two")), "the older work");
+        assert_eq!(store.load(key("a")).1, Some(noted("two")));
     }
 
     /// Another document's save lands as this one opens, by hash or by path
@@ -1776,6 +1890,298 @@ mod writer_tests {
             }),
         );
         (slot, woken)
+    }
+
+    #[test]
+    fn why_a_save_failed_is_known_until_one_lands() {
+        let dir = TempDir::new().unwrap();
+        let docs = dir.path().join("docs");
+        fs::write(&docs, "not a directory").unwrap();
+        let store = Store::at(dir.path());
+        let [(slot, _), (other, _)] = [store.load(key("a")), store.load(key("b"))];
+        assert_eq!(store.save_error(&slot), None);
+        store.save(&slot, &state(1)).unwrap();
+        store.flush();
+        let error = store.save_error(&slot).expect("no error");
+        assert!(!error.is_empty());
+        // Not used up by the failure being taken, nor by being read.
+        assert!(store.take_failure(&slot));
+        assert_eq!(store.save_error(&slot), Some(error));
+        assert_eq!(store.save_error(&other), None);
+        fs::remove_file(&docs).unwrap();
+        store.save(&slot, &state(1)).unwrap();
+        store.flush();
+        assert_eq!(store.save_error(&slot), None);
+    }
+
+    /// `state(1)` with `change` made to it.
+    fn changed(change: impl FnOnce(&mut DocState)) -> DocState {
+        let mut state = state(1);
+        change(&mut state);
+        state
+    }
+
+    fn a_note(text: &str) -> noido_core::Annotation {
+        let at = noido_core::Location { part: 0, char: 3 };
+        noido_core::Annotation {
+            target: noido_core::AnnotationTarget::Spot { at },
+            colour: None,
+            note: Some(noido_core::Note::new(text)),
+            quote: None,
+            orphaned: false,
+        }
+    }
+
+    #[test]
+    fn only_what_the_reader_put_on_the_document_counts_as_work() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (slot, _) = store.load(key("a"));
+        let turned = noido_core::PageTransform {
+            rotation: noido_core::Rotation::R90,
+            scale: 0.5,
+        };
+        let turn = |state: &mut DocState| state.transforms.set(2, turned);
+        let sized = |state: &mut DocState| {
+            let mut note = a_note("n");
+            note.note.as_mut().unwrap().size = Some([200.0, 90.0]);
+            state.annotations = vec![note];
+        };
+        // Never saved: all there is would be lost.
+        for (what, state, lost) in [
+            ("a place", changed(|_| {}), false),
+            (
+                "scale to fit",
+                changed(|s| s.transforms.set_scale_to_fit(true)),
+                false,
+            ),
+            (
+                "a scaled page",
+                changed(|s| {
+                    let scale = 0.5;
+                    let transform = noido_core::PageTransform {
+                        scale,
+                        ..Default::default()
+                    };
+                    s.transforms.set(2, transform);
+                }),
+                false,
+            ),
+            ("a turn", changed(turn), true),
+            ("a pin", changed(|s| s.pins = Pins::from_sorted([4])), true),
+            (
+                "a note",
+                changed(|s| s.annotations = vec![a_note("n")]),
+                true,
+            ),
+        ] {
+            assert_eq!(store.loses_work(&slot, &state), lost, "{what}");
+        }
+        // Saved with a note: the note's size counts, the place doesn't.
+        store
+            .save(&slot, &changed(|s| s.annotations = vec![a_note("n")]))
+            .unwrap();
+        store.flush();
+        let elsewhere = DocState {
+            annotations: vec![a_note("n")],
+            ..state(7)
+        };
+        assert!(!store.loses_work(&slot, &elsewhere));
+        assert!(store.loses_work(&slot, &changed(sized)));
+        // A note taken away is a change too.
+        assert!(store.loses_work(&slot, &state(1)));
+    }
+
+    /// The store outlives the windows on macOS, and each opening is a
+    /// document of its own: what is known of one goes with it.
+    #[test]
+    fn a_closed_documents_work_is_not_kept_in_memory() {
+        let dir = TempDir::new().unwrap();
+        let docs = dir.path().join("docs");
+        let store = Store::at(dir.path());
+        let noted = changed(|s| s.annotations = vec![a_note("n")]);
+        let (slot, _) = store.load(key("a"));
+        store.save(&slot, &noted).unwrap();
+        store.flush();
+        for _ in 0..3 {
+            let (again, _) = store.load(key("a"));
+            assert!(!store.loses_work(&again, &noted));
+        }
+        // The one still open, and the last to close.
+        assert_eq!(store.remembered(), 2);
+        assert!(!store.loses_work(&slot, &noted), "forgotten while open");
+        // Closed with a save to go: forgotten once that is done, whether it
+        // lands or not. A window on its way out still hears why.
+        let more = changed(|s| s.annotations = vec![a_note("m")]);
+        let (closing, _) = store.load(key("b"));
+        store.flush();
+        fs::remove_dir_all(&docs).unwrap();
+        fs::write(&docs, "not a directory").unwrap();
+        store.hold();
+        store.save(&slot, &noted).unwrap();
+        store.save(&closing, &more).unwrap();
+        drop(slot);
+        store.release();
+        store.flush();
+        assert!(store.save_error(&closing).is_some());
+        assert!(store.loses_work(&closing, &more));
+        assert_eq!(store.remembered(), 1);
+        store.hold();
+        store.save(&closing, &more).unwrap();
+        drop(closing);
+        store.release();
+        store.flush();
+        assert_eq!(store.remembered(), 0);
+    }
+
+    /// What counts is what is on disk, not what was handed over for it.
+    #[test]
+    fn a_save_that_failed_or_waits_has_kept_no_work() {
+        let dir = TempDir::new().unwrap();
+        let docs = dir.path().join("docs");
+        fs::write(&docs, "not a directory").unwrap();
+        let store = Store::at(dir.path());
+        let (slot, _) = store.load(key("a"));
+        let noted = changed(|s| s.annotations = vec![a_note("n")]);
+        store.save(&slot, &noted).unwrap();
+        store.flush();
+        assert!(store.loses_work(&slot, &noted), "the write failed");
+        // Undone, there is nothing to lose.
+        assert!(!store.loses_work(&slot, &state(1)));
+        fs::remove_file(&docs).unwrap();
+        store.hold();
+        store.save(&slot, &noted).unwrap();
+        assert!(store.loses_work(&slot, &noted), "not written yet");
+        store.release();
+        store.flush();
+        assert!(!store.loses_work(&slot, &noted));
+        // One that fails later leaves what landed before it.
+        fs::remove_dir_all(&docs).unwrap();
+        fs::write(&docs, "not a directory").unwrap();
+        let more = changed(|s| s.annotations = vec![a_note("n"), a_note("m")]);
+        store.save(&slot, &more).unwrap();
+        store.flush();
+        assert!(store.loses_work(&slot, &more));
+        assert!(!store.loses_work(&slot, &noted));
+    }
+
+    /// noido fills the quote in when the document opens; the reader did
+    /// nothing.
+    #[test]
+    fn a_quote_filled_in_is_no_work() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (slot, _) = store.load(key("a"));
+        let quote = |exact: &str| {
+            Some(noido_core::Quote {
+                exact: exact.into(),
+                prefix: String::new(),
+                suffix: String::new(),
+            })
+        };
+        let highlight = |end, quote| noido_core::Annotation {
+            target: noido_core::AnnotationTarget::Range {
+                start: noido_core::Location { part: 0, char: 3 },
+                end: noido_core::Location { part: 0, char: end },
+            },
+            colour: Some(noido_core::HighlightColour::Yellow),
+            note: None,
+            quote,
+            orphaned: false,
+        };
+        let having = |annotations| changed(|s| s.annotations = annotations);
+        let old = highlight(6, None);
+        let other = highlight(9, quote("other"));
+        store
+            .save(&slot, &having(vec![old.clone(), other.clone()]))
+            .unwrap();
+        store.flush();
+        let lost = |annotations| store.loses_work(&slot, &having(annotations));
+        let filled = highlight(6, quote("cat"));
+        assert!(!lost(vec![filled.clone(), other.clone()]));
+        assert!(!lost(vec![other.clone(), filled]), "in another order");
+        // What the reader does counts, a quote with it or not.
+        assert!(lost(vec![highlight(7, quote("cats")), other.clone()]));
+        let noted = noido_core::Annotation {
+            note: Some(noido_core::Note::new("n")),
+            ..highlight(6, quote("cat"))
+        };
+        assert!(lost(vec![noted, other.clone()]));
+        assert!(lost(vec![other.clone()]));
+        assert!(lost(vec![old, highlight(9, quote("moved"))]));
+    }
+
+    #[test]
+    fn work_read_from_disk_is_on_disk() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let noted = changed(|s| s.annotations = vec![a_note("n"), a_note("m")]);
+        let (slot, _) = store.load(key("a"));
+        store.save(&slot, &noted).unwrap();
+        let (mut slot, read) = store.load(key("a"));
+        let mut read = read.unwrap();
+        assert!(!store.loses_work(&slot, &read));
+        // In whatever order.
+        read.annotations.reverse();
+        assert!(!store.loses_work(&slot, &read));
+        read.annotations.pop();
+        assert!(store.loses_work(&slot, &read));
+        // It goes along when the file moves. With no file to move, there is
+        // nothing under the new name.
+        store.rekey(&mut slot, key("b"));
+        store.flush();
+        assert!(!store.loses_work(&slot, &noted));
+        fs::remove_file(store.state_path(&slot)).unwrap();
+        store.rekey(&mut slot, key("c"));
+        store.flush();
+        assert!(store.loses_work(&slot, &noted));
+    }
+
+    #[test]
+    fn a_wait_for_the_writes_can_have_an_end() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (slot, _) = store.load(key("a"));
+        assert!(store.flush_within(Duration::ZERO), "nothing to wait for");
+        store.hold();
+        store.save(&slot, &state(1)).unwrap();
+        assert!(!store.flush_within(Duration::ZERO), "landed while held");
+        assert!(!store.flush_within(Duration::from_millis(1)));
+        store.release();
+        // Only a guard against a hang.
+        assert!(store.flush_within(Duration::from_secs(30)));
+        assert!(store.state_path(&slot).exists());
+    }
+
+    /// A pipe is where the document's file belongs: the write waits for
+    /// somebody at its other end. noido must be able to end all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_that_never_ends_can_be_given_up() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (slot, _) = store.load(key("a"));
+        let pipe = store.state_path(&slot);
+        fs::create_dir_all(pipe.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        store.save(&slot, &state(1)).unwrap();
+        assert!(!store.flush_within(Duration::ZERO));
+        store.give_up();
+        let (done, gone) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            store.flush();
+            // The last store: the writer goes with it.
+            drop(store);
+            done.send(()).unwrap();
+        });
+        let gone = gone.recv_timeout(Duration::from_secs(30));
+        // Lets the writer go: it reads an empty file, gone when it looks
+        // again.
+        let end = fs::OpenOptions::new().write(true).open(&pipe);
+        fs::remove_file(&pipe).unwrap();
+        drop(end.unwrap());
+        assert!(gone.is_ok(), "waits for the write");
     }
 
     #[test]
