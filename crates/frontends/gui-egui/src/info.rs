@@ -44,6 +44,8 @@ pub struct Page {
     /// so that what it says does not depend on the folder noido is in by the
     /// time it is drawn.
     shown: PathBuf,
+    /// The file the document's settings are saved in, if they are.
+    pub settings: Option<PathBuf>,
     /// Once read: the properties, and their fonts as families.
     read: Option<(Properties, Vec<Family>)>,
     /// The properties thread hung up without a reply: it panicked or never
@@ -53,7 +55,7 @@ pub struct Page {
 
 impl Page {
     /// Opens the page and starts reading `source`'s properties.
-    pub fn open(source: &Source, ctx: &egui::Context) -> Self {
+    pub fn open(source: &Source, settings: Option<PathBuf>, ctx: &egui::Context) -> Self {
         let ctx = ctx.clone();
         let reply = read_properties(
             source.engine.clone(),
@@ -63,6 +65,7 @@ impl Page {
         Self {
             reply,
             shown: shown_path(&source.path),
+            settings,
             read: None,
             lost: false,
         }
@@ -90,15 +93,13 @@ impl Page {
 }
 
 /// Shows the page over the window; returns what the reader asked of it.
-/// `sizes` are the pages' sizes, `settings` the file the document's
-/// settings are saved in, shown when there is one, and `counts` the
-/// document's size in words and characters, counted so far.
+/// `sizes` are the pages' sizes, and `counts` the document's size in words
+/// and characters, counted so far.
 pub fn show(
     page: &mut Page,
     ctx: &egui::Context,
     source: &Source,
     sizes: &[Size],
-    settings: Option<&Path>,
     counts: Option<Counted>,
 ) -> Option<Asked> {
     page.receive();
@@ -130,9 +131,7 @@ pub fn show(
                     .max_height(max_height)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        asked = right(ui, margin, |ui| {
-                            contents(ui, page, source, sizes, settings, counts)
-                        });
+                        asked = right(ui, margin, |ui| contents(ui, page, source, sizes, counts));
                     });
                 ui.add_space(8.0);
                 right(ui, margin, |ui| {
@@ -166,7 +165,6 @@ fn contents(
     page: &Page,
     source: &Source,
     sizes: &[Size],
-    settings: Option<&Path>,
     counts: Option<Counted>,
 ) -> Option<Asked> {
     let read = page.read.as_ref();
@@ -190,7 +188,7 @@ fn contents(
         row(ui, "Name", name);
         row(ui, "Folder", folder.filter(|f| !f.is_empty()));
         row(ui, "Size", Some(file_size_text(source.bytes.len() as u64)));
-        if let Some(path) = settings {
+        if let Some(path) = &page.settings {
             asked = settings_row(ui, path);
         }
     });

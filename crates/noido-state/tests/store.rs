@@ -162,7 +162,7 @@ fn a_maximized_frame_round_trips_with_the_state() {
     };
     store.save(&slot(&store, &key), &saved).unwrap();
     assert_eq!(loaded(&store, &key), Some(saved));
-    let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
+    let text = fs::read_to_string(docs(&dir).join(key.file_name())).unwrap();
     let frame_table = text.split("[frame]").nth(1).unwrap();
     assert!(frame_table.contains("maximized = true"), "{text}");
 }
@@ -178,7 +178,7 @@ fn a_frame_without_a_place_round_trips() {
     };
     store.save(&slot(&store, &key), &saved).unwrap();
     assert_eq!(loaded(&store, &key), Some(saved));
-    let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
+    let text = fs::read_to_string(docs(&dir).join(key.file_name())).unwrap();
     assert!(text.contains("[frame]"), "{text}");
     // The top level also has the view's x/y; only the frame table must
     // have neither.
@@ -195,7 +195,7 @@ fn entries_without_a_frame_load_none() {
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(3)).unwrap();
     assert_eq!(loaded(&store, &key).unwrap().frame, None);
-    let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
+    let text = fs::read_to_string(docs(&dir).join(key.file_name())).unwrap();
     assert!(!text.contains("[frame]"), "{text}");
 }
 
@@ -210,7 +210,7 @@ fn a_frame_without_a_size_is_dropped_on_load() {
     };
     store.save(&slot(&store, &key), &saved).unwrap();
     store.flush();
-    let file = docs(&dir).join(format!("{}.toml", key.hex()));
+    let file = docs(&dir).join(key.file_name());
     let text = fs::read_to_string(&file)
         .unwrap()
         .replace("width = 700.0", "width = 0.0");
@@ -229,7 +229,7 @@ fn an_entry_with_a_damaged_frame_still_loads() {
     };
     store.save(&slot(&store, &key), &saved).unwrap();
     store.flush();
-    let file = docs(&dir).join(format!("{}.toml", key.hex()));
+    let file = docs(&dir).join(key.file_name());
     let text = fs::read_to_string(&file).unwrap();
     let text = text
         .lines()
@@ -258,7 +258,7 @@ fn a_frame_precedes_the_pages_table() {
     };
     store.save(&slot(&store, &key), &saved).unwrap();
     store.flush();
-    let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
+    let text = fs::read_to_string(docs(&dir).join(key.file_name())).unwrap();
     let frame = text.find("[frame]").unwrap();
     let pages = text.find("[[pages]]").unwrap();
     assert!(frame < pages, "{text}");
@@ -272,7 +272,7 @@ fn an_entry_from_before_frames_still_loads() {
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(3)).unwrap();
     store.flush();
-    let file = docs(&dir).join(format!("{}.toml", key.hex()));
+    let file = docs(&dir).join(key.file_name());
     let text = fs::read_to_string(&file).unwrap();
     // An old entry carried the name of its window file; serde ignores it.
     let text = format!("{text}\nwindow = \"{}\"\n", "a".repeat(64));
@@ -360,7 +360,7 @@ fn last_frame_is_the_newest_usable_size() {
         .save(&slot(&store, &new), &framed(500.0, 600.0))
         .unwrap();
     store.flush();
-    set_age(&docs(&dir).join(format!("{}.toml", old.hex())), 100);
+    set_age(&docs(&dir).join(old.file_name()), 100);
     assert_eq!(store.last_frame(), Some(Frame::sized(500.0, 600.0)));
 }
 
@@ -381,7 +381,7 @@ fn last_frame_skips_entries_without_one() {
         .unwrap();
     store.save(&slot(&store, &bare), &state(2)).unwrap();
     store.flush();
-    set_age(&docs(&dir).join(format!("{}.toml", framed.hex())), 100);
+    set_age(&docs(&dir).join(framed.file_name()), 100);
     assert_eq!(store.last_frame(), Some(Frame::sized(700.0, 800.0)));
 }
 
@@ -403,7 +403,7 @@ fn entries_without_gapless_open_with_gaps() {
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(2)).unwrap();
     store.flush();
-    let path = docs(&dir).join(format!("{}.toml", key.hex()));
+    let path = docs(&dir).join(key.file_name());
     let text = fs::read_to_string(&path).unwrap();
     assert!(text.contains("gapless = false"), "{text}");
     let text = text.replace("gapless = false\n", "");
@@ -444,7 +444,7 @@ fn path_fallback_refiles_state_and_keeps_frame() {
     let (_, restored) = store.load(edited.clone());
     assert_eq!(restored.unwrap().frame, frame);
     store.flush();
-    assert_eq!(names(&docs(&dir)), vec![format!("{}.toml", edited.hex())]);
+    assert_eq!(names(&docs(&dir)), vec![edited.file_name()]);
 }
 
 #[test]
@@ -465,10 +465,10 @@ fn garbage_and_unknown_version_ignored() {
     let a = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     let b = DocKey::new(b"pdf b", Path::new("/papers/b.pdf"));
     fs::create_dir_all(docs(&dir)).unwrap();
-    fs::write(docs(&dir).join(format!("{}.toml", a.hex())), "not toml {{").unwrap();
+    fs::write(docs(&dir).join(a.file_name()), "not toml {{").unwrap();
     store.save(&slot(&store, &b), &state(1)).unwrap();
     store.flush();
-    let path = docs(&dir).join(format!("{}.toml", b.hex()));
+    let path = docs(&dir).join(b.file_name());
     let text = fs::read_to_string(&path)
         .unwrap()
         .replace("version = 1", "version = 2");
@@ -485,7 +485,7 @@ fn save_leaves_no_temp_file() {
     store.save(&slot(&store, &key), &state(0)).unwrap();
     store.save(&slot(&store, &key), &state(1)).unwrap();
     store.flush();
-    assert_eq!(names(&docs(&dir)), vec![format!("{}.toml", key.hex())]);
+    assert_eq!(names(&docs(&dir)), vec![key.file_name()]);
 }
 
 #[test]
@@ -508,7 +508,7 @@ fn prune_removes_stale_temps() {
         set_age(temp, 2 * 60 * 60);
     }
     store.prune(10);
-    assert_eq!(names(&docs(&dir)), vec![format!("{}.toml", key.hex())]);
+    assert_eq!(names(&docs(&dir)), vec![key.file_name()]);
     for temp in &temps {
         assert!(!temp.exists(), "{} left behind", temp.display());
     }
@@ -567,8 +567,8 @@ fn prune_keeps_an_old_entry_with_highlights() {
     store.save(&slot(&store, &plain), &state(2)).unwrap();
     store.save(&slot(&store, &newer), &state(3)).unwrap();
     store.flush();
-    set_age(&docs(&dir).join(format!("{}.toml", annotated.hex())), 300);
-    set_age(&docs(&dir).join(format!("{}.toml", plain.hex())), 200);
+    set_age(&docs(&dir).join(annotated.file_name()), 300);
+    set_age(&docs(&dir).join(plain.file_name()), 200);
     store.prune(1);
     assert_eq!(loaded(&store, &annotated), Some(saved));
     assert_eq!(loaded(&store, &plain), None, "kept an unannotated entry");
@@ -588,7 +588,7 @@ fn prune_keeps_an_old_entry_with_pins() {
     store.save(&slot(&store, &annotated), &saved).unwrap();
     store.save(&slot(&store, &newer), &state(3)).unwrap();
     store.flush();
-    set_age(&docs(&dir).join(format!("{}.toml", annotated.hex())), 300);
+    set_age(&docs(&dir).join(annotated.file_name()), 300);
     store.prune(1);
     assert_eq!(loaded(&store, &annotated), Some(saved));
     assert!(loaded(&store, &newer).is_some(), "dropped the newest entry");
@@ -603,7 +603,7 @@ fn prune_removes_the_old_window_and_frame_files() {
     store.flush();
     let window = docs(&dir).join(format!("{}.window.ron", key.hex()));
     let frame = docs(&dir).join(format!("{}.frame.toml", key.hex()));
-    let entry = docs(&dir).join(format!("{}.toml", key.hex()));
+    let entry = docs(&dir).join(key.file_name());
     for path in [&window, &frame] {
         fs::write(path, "old").unwrap();
         set_age(path, 2 * 60 * 60);
@@ -635,11 +635,11 @@ fn a_failed_rename_takes_its_temp_file_with_it() {
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     let slot = slot(&store, &key);
     // A directory where the entry belongs: the rename cannot land.
-    fs::create_dir_all(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
+    fs::create_dir_all(docs(&dir).join(key.file_name())).unwrap();
     store.save(&slot, &state(1)).unwrap();
     store.flush();
     assert!(store.take_failure(&slot), "the failed save was not told");
-    assert_eq!(names(&docs(&dir)), vec![format!("{}.toml", key.hex())]);
+    assert_eq!(names(&docs(&dir)), vec![key.file_name()]);
 }
 
 #[test]
@@ -653,15 +653,12 @@ fn prune_keeps_newest() {
         let slot = slot(&store, key);
         store.save(&slot, &state(i)).unwrap();
         store.flush();
-        set_age(
-            &docs(&dir).join(format!("{}.toml", key.hex())),
-            100 - i as u64 * 10,
-        );
+        set_age(&docs(&dir).join(key.file_name()), 100 - i as u64 * 10);
     }
     store.prune(2);
     let mut expected = vec![];
     for key in &keys[3..] {
-        expected.push(format!("{}.toml", key.hex()));
+        expected.push(key.file_name());
     }
     expected.sort();
     assert_eq!(names(&docs(&dir)), expected);
@@ -710,7 +707,7 @@ fn old_files_and_unknown_tabs_give_thumbnails() {
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     fs::create_dir_all(docs(&dir)).unwrap();
-    let file = docs(&dir).join(format!("{}.toml", key.hex()));
+    let file = docs(&dir).join(key.file_name());
     let head = "version = 1\npath = \"/papers/a.pdf\"\nsaved = 0\nzoom = \"custom\"\n\
          scale = 1.5\ncontinuous = false\ndual = true\npage = 3\nx = 10.0\ny = 20.5\n";
     for extra in [
@@ -748,7 +745,7 @@ fn no_pins_write_no_key() {
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(3)).unwrap();
     store.flush();
-    let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
+    let text = fs::read_to_string(docs(&dir).join(key.file_name())).unwrap();
     assert!(!text.contains("pins"), "{text}");
 }
 
@@ -760,7 +757,7 @@ fn duplicate_pins_are_dropped_on_load() {
     let state = state(3);
     store.save(&slot(&store, &key), &state).unwrap();
     store.flush();
-    let file = docs(&dir).join(format!("{}.toml", key.hex()));
+    let file = docs(&dir).join(key.file_name());
     fs::write(
         &file,
         format!("{}\npins = [7, 2, 7]\n", fs::read_to_string(&file).unwrap()),
@@ -807,7 +804,7 @@ fn rotations_are_written_as_a_pages_table() {
     };
     store.save(&slot(&store, &key), &saved).unwrap();
     store.flush();
-    let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
+    let text = fs::read_to_string(docs(&dir).join(key.file_name())).unwrap();
     assert!(text.contains("[[pages]]"), "{text}");
     assert!(text.contains("page = 3"), "{text}");
     assert!(text.contains("rotation = 90"), "{text}");
@@ -820,7 +817,7 @@ fn no_rotations_write_no_pages_table() {
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(3)).unwrap();
     store.flush();
-    let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
+    let text = fs::read_to_string(docs(&dir).join(key.file_name())).unwrap();
     assert!(!text.contains("[[pages]]"), "{text}");
 }
 
@@ -831,7 +828,7 @@ fn scaling_on() -> PageTransforms {
 }
 
 fn written(dir: &TempDir, key: &DocKey) -> String {
-    fs::read_to_string(docs(dir).join(format!("{}.toml", key.hex()))).unwrap()
+    fs::read_to_string(docs(dir).join(key.file_name())).unwrap()
 }
 
 #[test]
@@ -926,7 +923,7 @@ fn odd_angles_are_dropped_on_load() {
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(3)).unwrap();
     store.flush();
-    let file = docs(&dir).join(format!("{}.toml", key.hex()));
+    let file = docs(&dir).join(key.file_name());
     fs::write(
         &file,
         format!(
@@ -944,7 +941,7 @@ fn odd_angles_are_dropped_on_load() {
 /// Adds `rows` where a hand edit appends to the pages table: at the end of
 /// the entry, which is where TOML puts an array of tables.
 fn append(dir: &TempDir, key: &DocKey, rows: &str) {
-    let file = docs(dir).join(format!("{}.toml", key.hex()));
+    let file = docs(dir).join(key.file_name());
     let mut text = fs::read_to_string(&file).unwrap();
     text.push('\n');
     text.push_str(rows);
@@ -1010,7 +1007,7 @@ fn an_entry_without_a_readable_path_is_still_refused() {
     store.flush();
     // A page row is bad, and so is the path: rows and the view's fields are
     // repairable, and another field that is still wrong ends the entry.
-    let file = docs(&dir).join(format!("{}.toml", key.hex()));
+    let file = docs(&dir).join(key.file_name());
     let text = fs::read_to_string(&file)
         .unwrap()
         .replace("path = \"/papers/a.pdf\"", "path = 3");
@@ -1170,7 +1167,7 @@ fn a_closed_pagelets_place_has_no_page() {
     };
     store.save(&slot(&store, &key), &saved).unwrap();
     store.flush();
-    let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
+    let text = fs::read_to_string(docs(&dir).join(key.file_name())).unwrap();
     let pagelet = text.split("[pagelet]").nth(1).expect("a [pagelet] table");
     assert!(!pagelet.contains("page ="), "{pagelet}");
     assert_eq!(loaded(&store, &key).unwrap().pagelet.unwrap().page, None);
@@ -1183,7 +1180,7 @@ fn no_pagelet_writes_no_key() {
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(3)).unwrap();
     store.flush();
-    let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
+    let text = fs::read_to_string(docs(&dir).join(key.file_name())).unwrap();
     assert!(!text.contains("pagelet"), "{text}");
 }
 
@@ -1220,7 +1217,7 @@ fn v1_file_without_sidebar_loads_defaults() {
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     fs::create_dir_all(docs(&dir)).unwrap();
     fs::write(
-        docs(&dir).join(format!("{}.toml", key.hex())),
+        docs(&dir).join(key.file_name()),
         "version = 1\npath = \"/papers/a.pdf\"\nsaved = 0\nzoom = \"custom\"\n\
          scale = 1.5\ncontinuous = false\ndual = true\npage = 3\nx = 10.0\ny = 20.5\n",
     )
@@ -1233,7 +1230,7 @@ fn v1_file_without_sidebar_loads_defaults() {
 fn write_old_entry(dir: &TempDir, key: &DocKey) {
     fs::create_dir_all(docs(dir)).unwrap();
     fs::write(
-        docs(dir).join(format!("{}.toml", key.hex())),
+        docs(dir).join(key.file_name()),
         "version = 1\npath = \"/papers/a.pdf\"\nsaved = 0\nzoom = \"custom\"\n\
          scale = 1.5\ncontinuous = false\ndual = true\npage = 3\nx = 10.0\ny = 20.5\n",
     )
@@ -1274,7 +1271,7 @@ fn an_old_history_entry_loads_as_its_point() {
     // A `[[back]]` written before history entries were just a point: the
     // extra view fields are ignored and only page/x/y are kept.
     fs::write(
-        docs(&dir).join(format!("{}.toml", key.hex())),
+        docs(&dir).join(key.file_name()),
         "version = 1\npath = \"/papers/a.pdf\"\nsaved = 0\nzoom = \"custom\"\n\
          scale = 1.5\ncontinuous = false\ndual = true\nodd_left = true\npage = 3\n\
          x = 10.0\ny = 20.5\nsidebar_open = true\nsidebar_width = 300.0\n\
@@ -1309,7 +1306,7 @@ fn a_file_without_history_loads() {
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     fs::create_dir_all(docs(&dir)).unwrap();
     fs::write(
-        docs(&dir).join(format!("{}.toml", key.hex())),
+        docs(&dir).join(key.file_name()),
         "version = 1\npath = \"/papers/a.pdf\"\nsaved = 0\nzoom = \"custom\"\n\
          scale = 1.5\ncontinuous = false\ndual = true\nodd_left = true\npage = 3\n\
          x = 10.0\ny = 20.5\nsidebar_open = true\nsidebar_width = 300.0\n\
@@ -1345,7 +1342,7 @@ fn highlights_round_trip() {
     store.save(&slot(&store, &key), &saved).unwrap();
     assert_eq!(loaded(&store, &key), Some(saved));
 
-    let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
+    let text = fs::read_to_string(docs(&dir).join(key.file_name())).unwrap();
     for colour in ["yellow", "green", "blue", "pink", "purple"] {
         assert!(text.contains(&format!("colour = \"{colour}\"")), "{text}");
     }
@@ -1359,7 +1356,7 @@ fn entries_without_highlights_load_empty() {
     store.save(&slot(&store, &key), &state(3)).unwrap();
     store.flush();
 
-    let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
+    let text = fs::read_to_string(docs(&dir).join(key.file_name())).unwrap();
     assert!(!text.contains("[[highlights]]"), "{text}");
     let restored = loaded(&store, &key).unwrap();
     assert!(restored.annotations.is_empty());
@@ -1377,7 +1374,7 @@ fn malformed_highlight_ranges_are_dropped_on_load() {
     store.save(&slot(&store, &key), &saved).unwrap();
     store.flush();
 
-    let file = docs(&dir).join(format!("{}.toml", key.hex()));
+    let file = docs(&dir).join(key.file_name());
     let mut text = fs::read_to_string(&file).unwrap();
     text.push_str(
         "[[highlights]]\nstart_page = 2\nstart_char = 5\nend_page = 1\nend_char = 0\n\
@@ -1396,7 +1393,7 @@ fn highlights_from_before_parts_still_load() {
     store.save(&slot(&store, &key), &state(3)).unwrap();
     store.flush();
 
-    let file = docs(&dir).join(format!("{}.toml", key.hex()));
+    let file = docs(&dir).join(key.file_name());
     let mut text = fs::read_to_string(&file).unwrap();
     text.push_str(
         "[[highlights]]\nstart_page = 3\nstart_char = 120\nend_page = 3\nend_char = 164\n\
@@ -1425,7 +1422,7 @@ fn highlights_save_with_part_names() {
     store.save(&slot(&store, &key), &saved).unwrap();
     store.flush();
 
-    let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
+    let text = fs::read_to_string(docs(&dir).join(key.file_name())).unwrap();
     assert!(text.contains("start_part = 3"), "{text}");
     assert!(text.contains("end_part = 3"), "{text}");
     for absent in [
@@ -1459,7 +1456,7 @@ fn quote_and_orphan_round_trip() {
     store.save(&slot(&store, &key), &saved).unwrap();
     store.flush();
 
-    let text = fs::read_to_string(docs(&dir).join(format!("{}.toml", key.hex()))).unwrap();
+    let text = fs::read_to_string(docs(&dir).join(key.file_name())).unwrap();
     assert!(text.contains("quote = \"the nature\""), "{text}");
     assert!(text.contains("orphaned = true"), "{text}");
     assert_eq!(loaded(&store, &key), Some(saved));
@@ -1747,7 +1744,7 @@ fn a_damaged_history_entry_drops_only_itself() {
     // One `[[back]]` and one `[[forward]]` table a hand edit broke, beside
     // good ones; a page row is broken too.
     fs::write(
-        docs(&dir).join(format!("{}.toml", key.hex())),
+        docs(&dir).join(key.file_name()),
         "version = 1\npath = \"/papers/a.pdf\"\nsaved = 0\nzoom = \"custom\"\n\
          scale = 1.5\ncontinuous = false\ndual = true\nodd_left = true\npage = 3\n\
          x = 10.0\ny = 20.5\nsidebar_open = true\nsidebar_width = 300.0\n\
@@ -1783,7 +1780,7 @@ fn an_entry_whose_history_entries_all_fail_still_loads() {
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     fs::create_dir_all(docs(&dir)).unwrap();
     fs::write(
-        docs(&dir).join(format!("{}.toml", key.hex())),
+        docs(&dir).join(key.file_name()),
         "version = 1\npath = \"/papers/a.pdf\"\nsaved = 0\nzoom = \"custom\"\n\
          scale = 1.5\ncontinuous = false\ndual = true\nodd_left = true\npage = 3\n\
          x = 10.0\ny = 20.5\nsidebar_open = true\nsidebar_width = 300.0\n\
@@ -1814,7 +1811,7 @@ fn tied_entries(
 ) -> TempDir {
     let dir = TempDir::new().unwrap();
     let store = Store::at(dir.path());
-    let x_file = docs(&dir).join(format!("{}.toml", x.hex()));
+    let x_file = docs(&dir).join(x.file_name());
     let aside = dir.path().join("aside");
     store.save(&slot(&store, x), &state(page_x)).unwrap();
     store.flush();
@@ -1824,7 +1821,7 @@ fn tied_entries(
     store.flush();
     fs::rename(&aside, &x_file).unwrap();
     for (key, age) in [(x, x_age), (y, y_age)] {
-        let file = docs(&dir).join(format!("{}.toml", key.hex()));
+        let file = docs(&dir).join(key.file_name());
         let text: String = fs::read_to_string(&file)
             .unwrap()
             .lines()
@@ -1890,7 +1887,7 @@ fn spot(part: usize, char: usize, text: &str) -> Annotation {
 
 /// The text of `key`'s state file.
 fn file_of(dir: &TempDir, key: &DocKey) -> PathBuf {
-    docs(dir).join(format!("{}.toml", key.hex()))
+    docs(dir).join(key.file_name())
 }
 
 #[test]
@@ -2180,7 +2177,7 @@ fn unknown_fields_stay_on_a_note_after_a_newer_kind_of_note() {
 
 /// The copy noido makes of `key`'s file when it is damaged.
 fn copy_of(dir: &TempDir, key: &DocKey) -> PathBuf {
-    docs(dir).join(format!("{}.toml.damaged", key.hex()))
+    docs(dir).join(format!("{}.damaged", key.file_name()))
 }
 
 /// The names of the copies of damaged files in `dir`.
@@ -2273,8 +2270,8 @@ fn an_earlier_copy_is_kept_beside_a_new_one() {
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     let (store, original) = damaged(&dir, &key, refused);
     let first = copy_of(&dir, &key);
-    let second = docs(&dir).join(format!("{}.toml.damaged.2", key.hex()));
-    let third = docs(&dir).join(format!("{}.toml.damaged.3", key.hex()));
+    let second = docs(&dir).join(format!("{}.damaged.2", key.file_name()));
+    let third = docs(&dir).join(format!("{}.damaged.3", key.file_name()));
     fs::write(&first, "an earlier one").unwrap();
     store.save(&slot(&store, &key), &state(5)).unwrap();
     store.flush();
@@ -2357,7 +2354,7 @@ fn a_file_that_cannot_be_read_is_moved_aside_before_a_save() {
         store.flush();
         assert!(!store.take_failure(&slot), "the save failed");
     }
-    let second = docs(&dir).join(format!("{}.toml.damaged.2", key.hex()));
+    let second = docs(&dir).join(format!("{}.damaged.2", key.file_name()));
     assert_eq!(copies(&dir).len(), 2, "{:?}", copies(&dir));
     set_mode(&second, 0o600);
     assert_eq!(fs::read(&second).unwrap(), original);
@@ -2526,10 +2523,7 @@ fn a_damaged_entry_found_by_path_moves_with_one_copy() {
     assert_eq!(fs::read(&copy).unwrap(), original);
     assert_eq!(
         names(&docs(&dir)),
-        [
-            format!("{}.toml", after.hex()),
-            format!("{}.toml.damaged", after.hex())
-        ]
+        [after.file_name(), format!("{}.damaged", after.file_name())]
     );
 }
 
@@ -2788,7 +2782,7 @@ fn a_document_moving_between_the_same_contents_makes_no_copy() {
         }
     }
     store.flush();
-    assert_eq!(names(&docs(&dir)), [format!("{}.toml", built(12).hex())]);
+    assert_eq!(names(&docs(&dir)), [built(12).file_name()]);
     assert_eq!(loaded(&store, &built(12)), Some(annotated(11)));
 }
 
@@ -2819,7 +2813,7 @@ fn opening_an_edited_document_with_a_damaged_entry_makes_no_copy() {
     let after = DocKey::new(b"pdf a, edited", Path::new("/papers/a.pdf"));
     assert!(slot(&store, &after).edited());
     store.flush();
-    assert_eq!(names(&docs(&dir)), [format!("{}.toml", after.hex())]);
+    assert_eq!(names(&docs(&dir)), [after.file_name()]);
     assert_eq!(fs::read(file_of(&dir, &after)).unwrap(), original);
 }
 
@@ -2868,7 +2862,7 @@ fn a_save_keeps_the_annotations_another_open_document_put_there() {
     let dir = TempDir::new().unwrap();
     let store = Store::at(dir.path());
     let (draft, last, original) = draft_over_final(&dir, &store);
-    let drafts = fs::read(file_of(&dir, draft.key())).unwrap();
+    let drafts = fs::read(store.state_path(&draft)).unwrap();
     // Each goes on being read, and saved in turn: the copies there are will
     // do for annotations that stay the same.
     for page in 0..5 {
@@ -3074,7 +3068,7 @@ fn what_a_newer_noido_wrote_needs_no_copy_when_the_new_entry_has_it() {
         store.flush();
     }
     assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
-    let text = fs::read_to_string(file_of(&dir, &key("/papers/a.pdf"))).unwrap();
+    let text = fs::read_to_string(store.state_path(&slots[0])).unwrap();
     assert!(text.contains("drawings"), "{text}");
 }
 
@@ -3722,6 +3716,20 @@ fn unmark(file: &Path) {
     fs::write(file, old).unwrap();
 }
 
+/// Gives `key`'s file the name an older noido gave it, all of the hash.
+fn with_old_name(dir: &TempDir, key: &DocKey) -> PathBuf {
+    let old = docs(dir).join(format!("{}.toml", key.hex()));
+    fs::rename(file_of(dir, key), &old).unwrap();
+    old
+}
+
+/// [`annotated`]'s entry for `key` as a noido from before the mark left it.
+fn plant_old(dir: &TempDir, key: &DocKey) -> PathBuf {
+    plant(dir, key, &annotated(3));
+    unmark(&file_of(dir, key));
+    with_old_name(dir, key)
+}
+
 /// Before the mark, or with one that is no hash, the file's name counts.
 #[test]
 fn an_entry_without_a_mark_goes_by_its_name() {
@@ -3731,6 +3739,7 @@ fn an_entry_without_a_mark_goes_by_its_name() {
         plant(&dir, &key, &annotated(3));
         unmark(&file_of(&dir, &key));
         prepend(&dir, &key, mark);
+        with_old_name(&dir, &key);
         let store = Store::at(dir.path());
         assert!(!slot(&store, &key).edited(), "{mark}");
         let rebuilt = DocKey::new(b"pdf a, rebuilt", key_path());
@@ -3764,6 +3773,7 @@ fn an_entry_without_a_mark_gets_one_as_it_moves() {
             if !mark.is_empty() {
                 prepend(&dir, &key, mark);
             }
+            with_old_name(&dir, &key);
             let store = Store::at(dir.path());
             if open {
                 let mut slot = slot(&store, &key);
@@ -3772,7 +3782,7 @@ fn an_entry_without_a_mark_gets_one_as_it_moves() {
                 assert!(slot(&store, &rebuilt).edited());
             }
             drop(store);
-            assert_eq!(names(&docs(&dir)), [format!("{}.toml", rebuilt.hex())]);
+            assert_eq!(names(&docs(&dir)), [rebuilt.file_name()]);
             let text = fs::read_to_string(file_of(&dir, &rebuilt)).unwrap();
             let expected = format!(
                 "anchored_in = \"{}\"\n{}",
@@ -3828,10 +3838,11 @@ fn an_entry_that_takes_no_line_is_marked_too() {
             expected.insert("anchored_in".into(), marked.into());
 
             // Moved, and noido ends before a save.
+            with_old_name(&dir, &a);
             let store = Store::at(dir.path());
             assert!(slot(&store, &b).edited(), "{what}: {note}");
             drop(store);
-            assert_eq!(names(&docs(&dir)), [format!("{}.toml", b.hex())]);
+            assert_eq!(names(&docs(&dir)), [b.file_name()]);
             let moved = fs::read_to_string(file_of(&dir, &b)).unwrap();
             let moved = toml::from_str::<toml::Table>(&moved).unwrap();
             assert_eq!(moved, expected, "{what}: {note}");
@@ -3847,8 +3858,7 @@ fn an_entry_that_takes_no_line_is_marked_too() {
 fn an_entry_marked_as_it_moves_stays_the_documents_own() {
     let dir = TempDir::new().unwrap();
     let key = DocKey::new(b"pdf a", key_path());
-    plant(&dir, &key, &annotated(3));
-    unmark(&file_of(&dir, &key));
+    plant_old(&dir, &key);
     let store = Store::at(dir.path());
     let mut slot = slot(&store, &key);
     for contents in [b"two", b"tre"] {
@@ -3918,4 +3928,563 @@ fn a_document_that_follows_a_shared_entry_keeps_the_others_annotations() {
         "the draft's are gone: {:?}",
         copies(&dir)
     );
+}
+
+/// What is in `docs` once a document at `path`, with contents of its own,
+/// has been saved.
+fn named_for(path: &str) -> String {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"x", Path::new(path));
+    store.save(&slot(&store, &key), &state(3)).unwrap();
+    store.flush();
+    let [name] = &names(&docs(&dir))[..] else {
+        panic!("not one file");
+    };
+    let rest = name.strip_suffix(".toml").unwrap();
+    let (document, id) = rest.rsplit_once('-').unwrap_or(("", rest));
+    assert_eq!(id, &key.hex()[..16]);
+    document.to_owned()
+}
+
+#[test]
+fn a_state_file_is_named_after_its_document() {
+    assert_eq!(named_for("/x/Network analysis.pdf"), "Network-analysis");
+    assert_eq!(named_for("/x/a (2nd) -- v1.2_b!.pdf"), "a-2nd-v1-2-b");
+    assert_eq!(named_for("/x/B\u{f6}cker.pdf"), "B\u{f6}cker");
+    assert_eq!(named_for("/x/Bo\u{308}cker.pdf"), "B\u{f6}cker");
+    // A mark stays with its letter, as a virama does, or a stroke that isn't
+    // composed with it. One that follows no letter goes.
+    let hindi = "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}";
+    assert_eq!(
+        named_for(&format!("/x/{hindi} 2.pdf")),
+        format!("{hindi}-2")
+    );
+    assert_eq!(named_for("/x/ax\u{336}\u{301}b.pdf"), "ax\u{336}\u{301}b");
+    assert_eq!(named_for("/x/a-\u{336}1\u{336}.pdf"), "a-1");
+    assert_eq!(named_for("/x/???.pdf"), "");
+    let long = "\u{5b57}".repeat(100);
+    assert_eq!(named_for(&format!("/x/{long}.pdf")), "\u{5b57}".repeat(40));
+    let cut = format!("{} {}", "a".repeat(39), "b".repeat(9));
+    assert_eq!(named_for(&format!("/x/{cut}.pdf")), "a".repeat(39));
+}
+
+/// Saves `state(page)` for `key`, and gives the file an old name.
+fn save_with_old_name(dir: &TempDir, key: &DocKey, page: usize) -> PathBuf {
+    let store = Store::at(dir.path());
+    store.save(&slot(&store, key), &state(page)).unwrap();
+    store.flush();
+    with_old_name(dir, key)
+}
+
+#[test]
+fn a_file_with_an_old_name_is_found_and_renamed() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"x", Path::new("/x/a.pdf"));
+    save_with_old_name(&dir, &key, 3);
+    let store = Store::at(dir.path());
+    assert_eq!(store.load(key.clone()).1, Some(state(3)));
+    store.flush();
+    assert_eq!(names(&docs(&dir)), [key.file_name()]);
+    assert_eq!(store.load(key).1, Some(state(3)));
+}
+
+#[test]
+fn a_renamed_documents_file_is_renamed_when_it_is_opened() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let before = DocKey::new(b"x", Path::new("/x/draft.pdf"));
+    let after = DocKey::new(b"x", Path::new("/x/final.pdf"));
+    store.save(&slot(&store, &before), &state(3)).unwrap();
+    let (slot, loaded) = store.load(after.clone());
+    assert_eq!(loaded, Some(state(3)));
+    store.flush();
+    assert_eq!(names(&docs(&dir)), [after.file_name()]);
+    assert!(!store.take_failure(&slot));
+}
+
+#[test]
+fn copies_of_a_document_that_are_both_open_share_one_file() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let a = DocKey::new(b"x", Path::new("/x/a.pdf"));
+    let b = DocKey::new(b"x", Path::new("/x/b.pdf"));
+    let of_a = slot(&store, &a);
+    store.save(&of_a, &state(1)).unwrap();
+    let of_b = slot(&store, &b);
+    store.save(&of_a, &state(2)).unwrap();
+    store.save(&of_b, &state(3)).unwrap();
+    store.save(&of_a, &state(4)).unwrap();
+    store.flush();
+    assert_eq!(names(&docs(&dir)), [b.file_name()]);
+    assert_eq!(store.state_path(&of_a), docs(&dir).join(b.file_name()));
+    assert_eq!(store.load(b).1, Some(state(4)));
+}
+
+#[test]
+fn a_file_renamed_by_another_process_is_saved_to_where_it_is() {
+    let dir = TempDir::new().unwrap();
+    let (one, two) = (Store::at(dir.path()), Store::at(dir.path()));
+    let a = DocKey::new(b"x", Path::new("/x/a.pdf"));
+    let b = DocKey::new(b"x", Path::new("/x/b.pdf"));
+    let of_a = slot(&one, &a);
+    one.save(&of_a, &state(1)).unwrap();
+    one.flush();
+    two.load(b.clone());
+    two.flush();
+    one.save(&of_a, &state(2)).unwrap();
+    one.flush();
+    assert_eq!(names(&docs(&dir)), [b.file_name()]);
+    assert_eq!(two.load(b).1, Some(state(2)));
+}
+
+#[test]
+fn a_file_with_a_new_name_goes_before_a_newer_one_with_an_old_name() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"x", Path::new("/x/a.pdf"));
+    let old = save_with_old_name(&dir, &key, 9);
+    let text = fs::read_to_string(&old).unwrap();
+    fs::remove_file(&old).unwrap();
+    let store = Store::at(dir.path());
+    store.save(&slot(&store, &key), &state(3)).unwrap();
+    store.flush();
+    set_age(&docs(&dir).join(key.file_name()), 100);
+    fs::write(&old, text).unwrap();
+    assert_eq!(store.load(key.clone()).1, Some(state(3)));
+    // By path too, for a document that was edited.
+    let edited = DocKey::new(b"y", Path::new("/x/a.pdf"));
+    assert_eq!(store.load(edited).1, Some(state(3)));
+    store.flush();
+    assert!(old.exists());
+}
+
+/// An older noido doesn't find the new names: it starts the document
+/// afresh, in a file with an old name.
+#[test]
+fn an_older_noidos_entry_does_not_hide_the_notes_of_an_edited_document() {
+    let dir = TempDir::new().unwrap();
+    let version = |bytes: &[u8]| DocKey::new(bytes, Path::new("/x/a.pdf"));
+    save_with_old_name(&dir, &version(b"second"), 9);
+    let store = Store::at(dir.path());
+    let first = version(b"first");
+    plant(&dir, &first, &annotated(3));
+    let file = docs(&dir).join(first.file_name());
+    let text = fs::read_to_string(&file).unwrap();
+    let saved = text.lines().find(|line| line.starts_with("saved")).unwrap();
+    fs::write(&file, text.replace(saved, "saved = 1")).unwrap();
+    assert_eq!(store.load(version(b"third")).1, Some(annotated(3)));
+}
+
+#[test]
+fn a_document_renamed_by_case_only_has_its_file_renamed() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = |path: &str| DocKey::new(b"x", Path::new(path));
+    plant(&dir, &key("/x/paper.pdf"), &state(3));
+    store.load(key("/x/Paper.pdf"));
+    store.flush();
+    assert_eq!(names(&docs(&dir)), [key("/x/Paper.pdf").file_name()]);
+}
+
+#[test]
+fn a_file_is_not_renamed_over_another_of_the_same_document() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = |path: &str| DocKey::new(b"x", Path::new(path));
+    let (a, b) = (key("/x/a.pdf"), key("/x/b.pdf"));
+    plant(&dir, &a, &annotated(3));
+    let (a_file, b_file) = (file_of(&dir, &a), file_of(&dir, &b));
+    fs::write(&b_file, fs::read(&a_file).unwrap()).unwrap();
+    set_age(&a_file, 100);
+    store.load(a.clone());
+    store.flush();
+    assert!(a_file.exists() && b_file.exists());
+}
+
+/// A directory that can't be listed may hold the file, and in it what
+/// another process saved.
+#[cfg(unix)]
+#[test]
+fn a_save_is_held_while_the_directory_cannot_be_listed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"x", Path::new("/x/a.pdf"));
+    store.save(&slot(&store, &key), &state(1)).unwrap();
+    let (slot, _) = store.load(key.clone());
+    store.flush();
+    plant(&dir, &key, &annotated(3));
+    let allow = |mode| fs::set_permissions(docs(&dir), fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o300);
+    if fs::read_dir(docs(&dir)).is_ok() {
+        allow(0o700);
+        return; // Run as root, which lists anything.
+    }
+    store.save(&slot, &state(2)).unwrap();
+    store.flush();
+    allow(0o700);
+    assert!(store.take_failure(&slot), "not told to save again");
+    assert_eq!(loaded(&Store::at(dir.path()), &key), Some(annotated(3)));
+}
+
+/// The new name has only a part of the hash: what the old one said of the
+/// places in the entry goes into it, and nothing is made of the renaming.
+#[test]
+fn an_old_entry_without_a_mark_gets_one_as_it_is_renamed() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", key_path());
+    let old = plant_old(&dir, &key);
+    let bare = fs::read_to_string(&old).unwrap();
+    let store = Store::at(dir.path());
+    // Two windows, and only the first finds the old name.
+    let (first, given) = store.load(key.clone());
+    let (second, _) = store.load(key.clone());
+    assert_eq!(given, Some(annotated(3)));
+    store.flush();
+    assert_eq!(names(&docs(&dir)), [key.file_name()]);
+    let text = fs::read_to_string(file_of(&dir, &key)).unwrap();
+    assert_eq!(text, format!("anchored_in = \"{}\"\n{bare}", key.hex()));
+    for slot in [&first, &second] {
+        assert!(!slot.edited(), "searched for nothing");
+        assert!(!store.take_failure(slot), "to be saved for nothing");
+        assert!(!store.loses_work(slot, &annotated(3)));
+    }
+    // Both were given all that is in it.
+    store.save(&first, &state(3)).unwrap();
+    store.flush();
+    assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
+
+    // It is the mark that the next start goes by.
+    plant_old(&dir, &key);
+    let store = Store::at(dir.path());
+    assert!(!slot(&store, &key).edited());
+    assert!(!slot(&store, &key).edited());
+    let rebuilt = DocKey::new(b"pdf a, rebuilt", key_path());
+    assert!(slot(&store, &rebuilt).edited(), "taken for anchored");
+    store.flush();
+    assert_eq!(anchored_in(&dir, &rebuilt), Some(key.hex()));
+}
+
+/// As on a full disk: the old name still says what the entry is for, so it
+/// is used under that, until it can be marked.
+#[test]
+fn an_old_entry_that_cannot_be_marked_keeps_its_name() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", key_path());
+    let old = plant_old(&dir, &key);
+    let bare = fs::read(&old).unwrap();
+    let temp = old.with_extension(format!("tmp-{}", std::process::id()));
+    fs::create_dir(&temp).unwrap();
+    let store = Store::at(dir.path());
+    let (first, state) = store.load(key.clone());
+    store.flush();
+    assert_eq!(state, Some(annotated(3)));
+    assert_eq!(fs::read(&old).unwrap(), bare);
+    assert!(!file_of(&dir, &key).exists(), "renamed without a mark");
+    assert!(!first.edited() && !store.take_failure(&first));
+    assert!(!store.loses_work(&first, &annotated(3)));
+    assert_eq!(store.state_path(&first), old);
+    // A save marks it, and gives it its name.
+    fs::remove_dir(&temp).unwrap();
+    store.save(&first, &annotated(4)).unwrap();
+    store.flush();
+    assert_eq!(names(&docs(&dir)), [key.file_name()]);
+    let (next, state) = store.load(key.clone());
+    assert_eq!(state, Some(annotated(4)));
+    assert!(!next.edited());
+}
+
+/// noido ended when the mark was written and the file not yet renamed.
+#[test]
+fn an_old_entry_that_was_marked_and_not_renamed_loses_nothing() {
+    let key = DocKey::new(b"pdf a", key_path());
+    let rebuilt = DocKey::new(b"pdf a, rebuilt", key_path());
+    for (opened, edited) in [(&key, false), (&rebuilt, true)] {
+        let dir = TempDir::new().unwrap();
+        plant(&dir, &key, &annotated(3));
+        with_old_name(&dir, &key);
+        let store = Store::at(dir.path());
+        let (slot, state) = store.load(opened.clone());
+        assert_eq!(state, Some(annotated(3)));
+        assert_eq!(slot.edited(), edited);
+        store.flush();
+        assert_eq!(names(&docs(&dir)), [opened.file_name()]);
+        assert_eq!(anchored_in(&dir, opened), Some(key.hex()));
+    }
+}
+
+/// No noido leaves such a file, so where its places are from isn't known:
+/// they are looked for, and nothing in it is given up.
+#[test]
+fn an_entry_without_a_mark_under_a_new_name_is_looked_through() {
+    let [a, b] = [b"a", b"b"].map(|bytes| DocKey::new(bytes, key_path()));
+    // Unchanged; moved; and moved to where an old name says that what has
+    // it is for the contents of `b`.
+    for (opened, over) in [(&a, false), (&b, false), (&b, true)] {
+        let dir = TempDir::new().unwrap();
+        plant(&dir, &a, &annotated(3));
+        unmark(&file_of(&dir, &a));
+        let store = Store::at(dir.path());
+        let first = if over {
+            let mut slot = slot(&store, &a);
+            plant(&dir, &b, &state(1));
+            with_old_name(&dir, &b);
+            store.rekey(&mut slot, b.clone());
+            slot
+        } else {
+            slot(&store, opened)
+        };
+        assert!(first.edited(), "over: {over}");
+        drop((store, first));
+        let (next, state) = Store::at(dir.path()).load(opened.clone());
+        assert_eq!(state, Some(annotated(3)));
+        assert!(next.edited(), "taken for anchored, over: {over}");
+        assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
+    }
+}
+
+/// An older noido's file beside the new one is neither marked nor renamed.
+#[test]
+fn an_old_entry_beside_a_new_one_is_left_alone() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", key_path());
+    let old = plant_old(&dir, &key);
+    let bare = fs::read(&old).unwrap();
+    plant(&dir, &key, &annotated(5));
+    let store = Store::at(dir.path());
+    let rebuilt = DocKey::new(b"pdf a, rebuilt", key_path());
+    for opened in [&key, &rebuilt] {
+        assert_eq!(store.load(opened.clone()).1, Some(annotated(5)));
+        store.flush();
+        assert_eq!(fs::read(&old).unwrap(), bare);
+        assert!(file_of(&dir, opened).exists());
+    }
+}
+
+/// The file that goes first can't be read, and another of the same id can:
+/// that one is shown, and the other kept before a save replaces it.
+#[test]
+fn an_entry_found_behind_a_damaged_one_of_its_id_is_no_edit_of_it() {
+    // Whether that one can be read in full or not.
+    for rest in [String::new(), NEW_COLOUR.replace("\"mauve\"", "3")] {
+        let dir = TempDir::new().unwrap();
+        let key = DocKey::new(b"pdf a", key_path());
+        let old = plant_old(&dir, &key);
+        let bare = fs::read_to_string(&old).unwrap() + &rest;
+        fs::write(&old, &bare).unwrap();
+        fs::write(file_of(&dir, &key), "not toml {{").unwrap();
+        let store = Store::at(dir.path());
+        let (slot, state) = store.load(key.clone());
+        assert_eq!(state, Some(annotated(3)));
+        store.flush();
+        assert_eq!(fs::read_to_string(&old).unwrap(), bare);
+        assert!(store.take_failure(&slot), "not saved where it is found");
+        store.save(&slot, &annotated(3)).unwrap();
+        store.flush();
+        assert!(!store.loses_work(&slot, &annotated(3)));
+        assert_eq!(copies(&dir).len(), 1);
+        assert_eq!(loaded(&store, &key), Some(annotated(3)));
+    }
+}
+
+/// Two files of one id: an older noido's for `/x/a.pdf`, and a new one for
+/// `/x/b.pdf`, which had the same contents. The first is found by its path
+/// once `a` was edited, and the second is the one that goes by the id.
+#[test]
+fn a_move_leaves_a_file_other_than_the_one_that_was_found() {
+    // Whether the file of `a` can be read in full or not.
+    for rest in [String::new(), NEW_COLOUR.replace("\"mauve\"", "3")] {
+        let dir = TempDir::new().unwrap();
+        let a = DocKey::new(b"x", Path::new("/x/a.pdf"));
+        let b = DocKey::new(b"x", Path::new("/x/b.pdf"));
+        plant(&dir, &a, &annotated(3));
+        let old = with_old_name(&dir, &a);
+        let bare = fs::read_to_string(&old).unwrap() + &rest;
+        fs::remove_file(&old).unwrap();
+        plant(&dir, &b, &annotated(5));
+        fs::write(&old, &bare).unwrap();
+        let of_b = fs::read(file_of(&dir, &b)).unwrap();
+
+        let store = Store::at(dir.path());
+        let edited = DocKey::new(b"x, edited", Path::new("/x/a.pdf"));
+        let (slot, state) = store.load(edited.clone());
+        assert_eq!(state.unwrap().view, annotated(3).view, "{rest}");
+        store.flush();
+        assert_eq!(fs::read(file_of(&dir, &b)).unwrap(), of_b, "{rest}");
+        assert_eq!(fs::read_to_string(&old).unwrap(), bare, "{rest}");
+        assert!(store.take_failure(&slot), "not told to save: {rest}");
+        store.save(&slot, &annotated(3)).unwrap();
+        store.flush();
+        assert_eq!(loaded(&store, &edited), Some(annotated(3)), "{rest}");
+        assert_eq!(loaded(&store, &b), Some(annotated(5)), "{rest}");
+    }
+}
+
+/// Leaves `state` for the contents `bytes` of the document at `path` as an
+/// older noido does, in a file with an old name, beside what is there.
+fn older_noido_saves(dir: &TempDir, bytes: &[u8], path: &str, state: &DocState) -> PathBuf {
+    let key = DocKey::new(bytes, Path::new(path));
+    let apart = TempDir::new().unwrap();
+    plant(&apart, &key, state);
+    let file = with_old_name(&apart, &key);
+    let to = docs(dir).join(file.file_name().unwrap());
+    fs::create_dir_all(docs(dir)).unwrap();
+    fs::copy(file, &to).unwrap();
+    to
+}
+
+/// An older noido left an entry for each of `known`: the contents, where it
+/// had them last, and what is in the entry. From then on only this one runs,
+/// and each of `opened` is opened in turn, contents and path, by a process of
+/// its own. It is to be given what its own entry has, also the next time
+/// round, and whether it is saved again or only looked at.
+fn each_is_given_its_own(known: &[(&str, &str, DocState)], opened: &[(&str, &str)]) {
+    for save in [false, true] {
+        let dir = TempDir::new().unwrap();
+        for (contents, path, state) in known {
+            older_noido_saves(&dir, contents.as_bytes(), path, state);
+        }
+        for (contents, path) in opened.iter().chain(opened) {
+            let own = known.iter().find(|(known, ..)| known == contents).unwrap();
+            let store = Store::at(dir.path());
+            let key = DocKey::new(contents.as_bytes(), Path::new(path));
+            let (slot, state) = store.load(key);
+            let case = format!("{contents} at {path}, save: {save}");
+            assert_eq!(state.as_ref(), Some(&own.2), "{case}");
+            assert!(!slot.edited(), "{case}");
+            if save {
+                store.save(&slot, &own.2).unwrap();
+            }
+            store.flush();
+            assert_eq!(names(&docs(&dir)).len(), known.len(), "{case}");
+        }
+    }
+}
+
+/// `A` was at `paper.pdf` until it was moved aside, and `B`, known as
+/// `draft.pdf`, was put there: both entries say `paper.pdf`.
+#[test]
+fn a_document_moved_aside_for_a_known_one_keeps_its_notes() {
+    each_is_given_its_own(
+        &[
+            ("A", "/x/paper.pdf", annotated(3)),
+            ("B", "/x/paper.pdf", annotated(5)),
+        ],
+        &[("B", "/x/paper.pdf"), ("A", "/x/paper-v1.pdf")],
+    );
+}
+
+/// Two worktrees with a version each, that were both at `/a` at some time.
+#[test]
+fn versions_in_two_worktrees_keep_their_own_notes() {
+    each_is_given_its_own(
+        &[
+            ("v1", "/a/p.pdf", annotated(3)),
+            ("v2", "/a/p.pdf", annotated(5)),
+        ],
+        &[
+            ("v2", "/a/p.pdf"),
+            ("v1", "/a/p.pdf"),
+            ("v2", "/b/p.pdf"),
+            ("v1", "/b/p.pdf"),
+        ],
+    );
+}
+
+#[test]
+fn documents_that_take_turns_at_one_path_keep_their_own_notes() {
+    each_is_given_its_own(
+        &[
+            ("one", "/x/current.pdf", annotated(3)),
+            ("two", "/x/current.pdf", annotated(5)),
+        ],
+        &[
+            ("one", "/x/current.pdf"),
+            ("two", "/x/current.pdf"),
+            ("one", "/x/one.pdf"),
+            ("two", "/x/two.pdf"),
+        ],
+    );
+}
+
+/// That one has none is no sign that they are in the other's entry.
+#[test]
+fn a_document_without_notes_is_not_given_those_of_another() {
+    each_is_given_its_own(
+        &[
+            ("one", "/x/current.pdf", annotated(3)),
+            ("two", "/x/current.pdf", state(9)),
+        ],
+        &[
+            ("one", "/x/current.pdf"),
+            ("two", "/x/current.pdf"),
+            ("one", "/x/one.pdf"),
+        ],
+    );
+}
+
+/// The document was rebuilt, and an older noido, which knows nothing of the
+/// new names, started it afresh. That can't be told from a document that was
+/// put in the place of another, so it is what is used. The notes stay on
+/// disk, for the contents they were made in.
+#[test]
+fn a_fresh_start_by_an_older_noido_is_used_and_the_notes_are_left_alone() {
+    let dir = TempDir::new().unwrap();
+    let version = |bytes: &[u8]| DocKey::new(bytes, Path::new("/x/a.pdf"));
+    let notes = plant(&dir, &version(b"first"), &annotated(3));
+    older_noido_saves(&dir, b"second", "/x/a.pdf", &state(9));
+    let store = Store::at(dir.path());
+    let (slot, found) = store.load(version(b"second"));
+    assert_eq!(found, Some(state(9)));
+    store.save(&slot, &annotated(5)).unwrap();
+    store.flush();
+    let first = file_of(&dir, &version(b"first"));
+    assert_eq!(fs::read(first).unwrap(), notes);
+    assert_eq!(loaded(&store, &version(b"first")), Some(annotated(3)));
+}
+
+/// An older noido knew three versions of a document. The first was opened
+/// since, so its file has a new name, and goes before one with an old name
+/// when a fourth is looked for by the path. What was moved over the file of
+/// the third is later than that, and mustn't go behind it for its name.
+#[test]
+fn a_file_moved_over_an_old_one_is_not_hidden_by_an_earlier_version() {
+    let dir = TempDir::new().unwrap();
+    let version = |bytes: &[u8]| DocKey::new(bytes, Path::new("/x/a.pdf"));
+    for (bytes, page) in [(b"1", 1), (b"2", 2), (b"3", 3)] {
+        older_noido_saves(&dir, bytes, "/x/a.pdf", &annotated(page));
+    }
+    let store = Store::at(dir.path());
+    store.load(version(b"1"));
+    let (mut slot, _) = store.load(version(b"2"));
+    // Rebuilt while it is open.
+    store.rekey(&mut slot, version(b"3"));
+    store.flush();
+    assert!(!store.take_failure(&slot));
+    set_age(&file_of(&dir, &version(b"1")), 100);
+    assert_eq!(loaded(&store, &version(b"4")), Some(annotated(2)));
+}
+
+/// As above, with a save: the old file couldn't be renamed when the document
+/// was opened, as on a full disk.
+#[test]
+fn a_file_saved_over_an_old_one_is_not_hidden_by_an_earlier_version() {
+    let dir = TempDir::new().unwrap();
+    let version = |bytes: &[u8]| DocKey::new(bytes, Path::new("/x/a.pdf"));
+    older_noido_saves(&dir, b"1", "/x/a.pdf", &annotated(1));
+    let old = older_noido_saves(&dir, b"2", "/x/a.pdf", &annotated(2));
+    unmark(&old);
+    let temp = old.with_extension(format!("tmp-{}", std::process::id()));
+    fs::create_dir(&temp).unwrap();
+    let store = Store::at(dir.path());
+    store.load(version(b"1"));
+    let (slot, _) = store.load(version(b"2"));
+    store.flush();
+    assert!(old.exists());
+    fs::remove_dir(&temp).unwrap();
+    store.save(&slot, &annotated(5)).unwrap();
+    store.flush();
+    set_age(&file_of(&dir, &version(b"1")), 100);
+    assert_eq!(loaded(&store, &version(b"3")), Some(annotated(5)));
 }

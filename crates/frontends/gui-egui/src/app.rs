@@ -1858,10 +1858,10 @@ impl NoidoApp {
         self.drop_flashes();
         if let Some(source) = &mut self.source {
             source.bytes = reload.bytes;
-            // An open info page reads the new version.
-            if let Some(page) = &mut self.info_page {
-                *page = info::Page::open(source, ctx);
-            }
+        }
+        // An open info page reads the new version.
+        if self.info_page.is_some() {
+            self.open_info_page(ctx);
         }
     }
 
@@ -2557,10 +2557,10 @@ impl NoidoApp {
             // comes past it, repeating while held.
             Action::ShowDocumentInfo if self.page_open() => {}
             Action::ShowDocumentInfo => {
-                if let Some(source) = &self.source {
+                if self.source.is_some() {
                     // So Esc closes the page, not the search behind it.
                     ctx.memory_mut(|m| m.stop_text_input());
-                    self.info_page = Some(info::Page::open(source, ctx));
+                    self.open_info_page(ctx);
                     // The counts are what the reader came for; the walk
                     // starts here rather than at open.
                     self.search_state.count();
@@ -5645,42 +5645,49 @@ impl NoidoApp {
         self.select.widget_focused = ctx.memory(|m| m.focused().is_some());
     }
 
+    fn open_info_page(&mut self, ctx: &egui::Context) {
+        let settings = self.state_path();
+        let source = self.source.as_ref();
+        self.info_page = source.map(|source| info::Page::open(source, settings, ctx));
+    }
+
+    /// The file the document's state is saved in. Finding it lists a
+    /// directory: not for every frame.
+    fn state_path(&self) -> Option<PathBuf> {
+        let persistence = self.persistence.as_ref()?;
+        Some(persistence.store.state_path(&persistence.slot))
+    }
+
     /// Shows the document info page while it is open.
     fn info_page(&mut self, ctx: &egui::Context) {
         let (Some(page), Some(source)) = (&mut self.info_page, &self.source) else {
             return;
         };
-        // Worked out afresh each frame: an in-place edit re-files the state
-        // under the document's new hash.
-        let settings = self
-            .persistence
-            .as_ref()
-            .map(|persistence| persistence.store.state_path(&persistence.slot));
         // The layout's own pages, rather than a copy of them per frame: a
         // long document's sizes are tens of kilobytes a frame.
         let layout = self.view.layout();
         let counts = self.search_state.counts();
-        match info::show(
-            page,
-            ctx,
-            source,
-            layout.page_sizes(),
-            settings.as_deref(),
-            counts,
-        ) {
-            None => {}
-            Some(info::Asked::Close) => self.info_page = None,
-            Some(info::Asked::CopyPath) => {
-                if let Some(path) = settings {
-                    ctx.copy_text(path.display().to_string());
-                }
-            }
-            Some(info::Asked::ShowFolder) => {
-                if let Some(path) = settings {
-                    (self.show_folder)(&path);
-                }
+        let Some(asked) = info::show(page, ctx, source, layout.page_sizes(), counts) else {
+            return;
+        };
+        if asked == info::Asked::Close {
+            self.info_page = None;
+            return;
+        }
+        // Another window may have renamed the file since the page opened.
+        let settings = self.state_path();
+        if let Some(path) = &settings {
+            match asked {
+                info::Asked::Close => {}
+                info::Asked::CopyPath => ctx.copy_text(path.display().to_string()),
+                info::Asked::ShowFolder => (self.show_folder)(path),
             }
         }
+        if let Some(page) = &mut self.info_page {
+            page.settings = settings;
+        }
+        // The page is drawn, with the path as it was.
+        ctx.request_repaint();
     }
 
     /// The paper the document is shown on: the chosen one, or the one
@@ -9280,10 +9287,7 @@ pub(crate) mod tests {
             h.app.view.state()
         );
 
-        let file = dir
-            .path()
-            .join("docs")
-            .join(format!("{}.toml", test_key().hex()));
+        let file = dir.path().join("docs").join(test_key().file_name());
         std::fs::remove_file(&file).unwrap();
         h.frames(180, vec![]);
         store.flush();
@@ -9304,10 +9308,7 @@ pub(crate) mod tests {
         h.frames(180, vec![]);
         // The write is tried on the store's thread.
         store.flush();
-        let file = dir
-            .path()
-            .join("docs")
-            .join(format!("{}.toml", test_key().hex()));
+        let file = dir.path().join("docs").join(test_key().file_name());
         assert!(!file.exists(), "saved where no directory can be made");
         // With the way cleared, the save it gave up on is made on the next
         // try, without the reader having to move again.
@@ -12573,6 +12574,48 @@ pub(crate) mod tests {
         assert_eq!(*opened.lock().unwrap(), vec![file]);
     }
 
+    /// Finding the file lists a directory, which is not for every frame.
+    #[test]
+    fn the_settings_file_is_not_looked_up_while_the_page_stays_open() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = info_with_settings(dir.path(), Arc::default());
+        show_info(&mut h);
+        let shown = settings_file(dir.path());
+        name_settings_otherwise(dir.path());
+        assert_ne!(settings_file(dir.path()), shown);
+        h.frames(3, vec![]);
+        assert!(h.text_rect(&shown).is_some(), "looked up again");
+    }
+
+    /// As a second window does, for a copy of the document with another name.
+    fn name_settings_otherwise(dir: &std::path::Path) {
+        let name = test_key().file_name();
+        let renamed = format!("renamed-{}", name.rsplit('-').next().unwrap());
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::write(dir.join("docs").join(renamed), "").unwrap();
+    }
+
+    #[test]
+    fn the_settings_buttons_go_by_the_name_the_file_has_now() {
+        for button in [crate::info::COPY_BUTTON, crate::info::FOLDER_BUTTON] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut h = info_with_settings(dir.path(), opened.clone());
+            show_info(&mut h);
+            name_settings_otherwise(dir.path());
+            h.click_id(egui::Id::unique(button));
+            h.frames(1, vec![]);
+            let file = settings_file(dir.path());
+            if button == crate::info::COPY_BUTTON {
+                assert_eq!(h.copied.last(), Some(&file));
+            } else {
+                assert_eq!(*opened.lock().unwrap(), [std::path::PathBuf::from(&file)]);
+            }
+            h.frames(1, vec![]);
+            assert!(h.text_rect(&file).is_some(), "the old name is still drawn");
+        }
+    }
+
     #[test]
     fn the_settings_row_follows_the_document_to_its_new_hash() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -13419,7 +13462,7 @@ pub(crate) mod tests {
         let mut h =
             Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
         h.frames(150, vec![]);
-        let state_file = |key: DocKey| dir.path().join("docs").join(format!("{}.toml", key.hex()));
+        let state_file = |key: DocKey| dir.path().join("docs").join(key.file_name());
         // Not loaded to see: that would open the document a second time, and
         // the entry would be that one's.
         store.flush();
@@ -13458,7 +13501,7 @@ pub(crate) mod tests {
         h.frames(150, vec![]);
         store.flush();
         assert!(store.state_path(&other).exists(), "taken from the other");
-        let file = format!("docs/{}.toml", recompiled_key().hex());
+        let file = format!("docs/{}", recompiled_key().file_name());
         assert!(
             dir.path().join(file).exists(),
             "not saved under the new key"
@@ -24062,6 +24105,49 @@ pub(crate) mod tests {
         h.until(|h| h.app.anchoring.sent.is_none());
         assert_eq!(places(&h), [((1, 3), false)]);
         assert!(!edited_on_disk(&mut h, &dir));
+    }
+
+    /// An entry as an older noido left it, named by all of the hash and
+    /// without a mark, gets its new name at the first opening. That is no
+    /// change of the contents, at that opening or the next.
+    #[test]
+    fn the_first_opening_of_an_older_noidos_entry_searches_only_what_changed() {
+        let pages: Vec<[&str; 1]> = vec![["a dog sat"]; 40];
+        let pages: Vec<&[&str]> = pages.iter().map(|page| &page[..]).collect();
+        for (contents, changed) in [(test_key(), false), (recompiled_key(), true)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let store = Store::at(dir.path());
+            // Its text isn't at its place, so only a search would find it.
+            let state = DocState {
+                annotations: vec![quoted_cat()],
+                ..blank_state()
+            };
+            store.save(&store.load(contents.clone()).0, &state).unwrap();
+            store.flush();
+            let docs = dir.path().join("docs");
+            let text = fs::read_to_string(docs.join(contents.file_name())).unwrap();
+            let bare: Vec<&str> = text
+                .lines()
+                .filter(|line| !line.starts_with("anchored_in"))
+                .collect();
+            fs::remove_file(docs.join(contents.file_name())).unwrap();
+            let old = docs.join(format!("{}.toml", contents.hex()));
+            fs::write(&old, bare.join("\n")).unwrap();
+            // At the second, the first has saved nothing.
+            for opening in 1..=2 {
+                let engine = TextEngine::new(&pages).gated();
+                let mut h = text_opened_from(&engine, &Store::at(dir.path()));
+                assert!(h.app.anchoring.sent.is_some(), "anchoring was asked for");
+                h.app.persistence = None;
+                engine.open_gate();
+                h.until(|h| h.app.anchoring.sent.is_none());
+                let reads = engine.calls();
+                assert_eq!(reads >= 40, changed, "{opening}: {reads} page reads");
+                drop(h);
+                assert!(!old.exists(), "not renamed");
+                assert!(docs.join(test_key().file_name()).exists());
+            }
+        }
     }
 
     /// Nothing moved, so nothing but the mark is new.
