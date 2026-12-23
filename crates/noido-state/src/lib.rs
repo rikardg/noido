@@ -5,8 +5,8 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use directories::ProjectDirs;
@@ -16,7 +16,7 @@ use noido_core::{
     SidebarState, SidebarTab, ViewAnchor, ViewState, ZoomMode,
 };
 use serde::{Deserialize, Serialize};
-use unknown::Unknown;
+use unknown::{Unknown, Unread};
 use writer::{DocId, Job, Writer};
 
 mod unknown;
@@ -104,6 +104,9 @@ pub struct Slot {
     /// What a newer noido wrote into the entry it was given, to write back
     /// with each save.
     unknown: Unknown,
+    /// The view's values in that entry that this build can't read, to write
+    /// back until the reader sets others.
+    unread: Arc<Mutex<Unread>>,
     /// Called when a save fails, see [`Store::wake_on_failure`]. The writer
     /// has it only as long as the document does.
     wake: Option<Wake>,
@@ -415,6 +418,7 @@ impl Store {
                 edited: false,
                 id,
                 unknown: Unknown::default(),
+                unread: Arc::default(),
                 wake: None,
             };
             return (slot, None);
@@ -440,6 +444,7 @@ impl Store {
             edited,
             id,
             unknown: entry.unknown(),
+            unread: Arc::new(Mutex::new(entry.unread())),
             wake: None,
         };
         (slot, Some(state))
@@ -480,13 +485,15 @@ impl Store {
         let key = &slot.key;
         let entry = Entry::new(&key.path, state);
         let target = self.state_file(key);
+        let mut unread = slot.unread.lock().unwrap_or_else(PoisonError::into_inner);
         // Only an entry a newer build wrote to goes through a table, which
         // writes its keys in another order.
-        let text = if slot.unknown.is_empty() {
+        let text = if slot.unknown.is_empty() && unread.is_empty() {
             toml::to_string(&entry)
         } else {
             let mut table = toml::Table::try_from(&entry).map_err(io::Error::other)?;
             slot.unknown.merge_into(&mut table);
+            unread.merge_into(&mut table);
             toml::to_string(&table)
         }
         .map_err(io::Error::other)?;
@@ -612,7 +619,8 @@ impl Store {
     /// along with the temp files a failed or interrupted save left behind
     /// and the window and frame files an older noido wrote, once they are
     /// an hour old. An older entry stays while it holds highlights, notes or
-    /// pins, or can't be read in full and so may hold some: the annotations
+    /// pins, or can't be read in full and so may hold some, or some value of
+    /// the view that a newer noido may have written: the annotations
     /// cannot be recovered from the document, so age never drops them. Nor
     /// are the copies of damaged files removed.
     pub fn prune(&self, keep: usize) {
@@ -622,8 +630,9 @@ impl Store {
         for (hex, _) in entries.iter().skip(keep) {
             let state = self.docs.join(format!("{hex}{STATE_SUFFIX}"));
             // An entry that can't be read in full may hold annotations.
-            let bare = read_entry(&state)
-                .is_some_and(|entry| !entry.loses_annotations() && !entry.has_annotations());
+            let bare = read_entry(&state).is_some_and(|entry| {
+                !entry.loses_annotations() && !entry.has_annotations() && entry.unread.is_empty()
+            });
             if bare {
                 let _ = fs::remove_file(&state);
             }
@@ -777,19 +786,28 @@ fn read_hashed(text: &str) -> Option<(Entry, blake3::Hash)> {
 /// annotations, said of the file; `None` if it can't. It may when not all
 /// of its highlights, notes and pins can be read, and when `new` lacks some,
 /// or something a newer noido wrote, and isn't by the file's `own`er, which
-/// can have dropped them only on purpose. A lost page's turn or step of
-/// Back doesn't count.
+/// can have dropped them only on purpose. A value of the view that can't be
+/// read counts too, unless `new` has it as it is. A lost page's turn or step
+/// of Back doesn't.
 fn at_risk(bytes: &[u8], own: bool, new: &[u8]) -> Option<&'static str> {
-    match std::str::from_utf8(bytes).ok().and_then(read_text) {
-        Some(entry) if !entry.loses_annotations() => (!own && !has_all_of(new, bytes))
-            .then_some("holds annotations that the new entry lacks"),
+    let read = |bytes| std::str::from_utf8(bytes).ok().and_then(read_text);
+    match read(bytes) {
+        Some(entry)
+            if !entry.loses_annotations()
+                && (entry.unread.is_empty()
+                    || read(new).is_some_and(|new| new.has_unread_of(&entry))) =>
+        {
+            (!own && !has_all_of(new, bytes))
+                .then_some("holds annotations that the new entry lacks")
+        }
         _ => Some("could not be read in full"),
     }
 }
 
 /// Whether the entry in `bytes` has all the highlights, notes and pins of
 /// the one in `other`, row for row, and each key at the top that this build
-/// doesn't know, with its value: that may be a newer noido's annotations.
+/// doesn't know, or can't read, with its value: that may be a newer noido's
+/// annotations.
 /// Not if either can't be read, or `other` not in full.
 fn has_all_of(bytes: &[u8], other: &[u8]) -> bool {
     let read = |bytes| std::str::from_utf8(bytes).ok().and_then(read_text);
@@ -801,28 +819,32 @@ fn has_all_of(bytes: &[u8], other: &[u8]) -> bool {
         return false;
     };
     let unknown = other.unknown();
-    if !other.has_annotations() && unknown.top().is_empty() {
+    if !other.has_annotations() && unknown.top().is_empty() && other.unread.is_empty() {
         return true;
     }
     read(bytes).is_some_and(|entry| {
         ["highlights", "notes", "pins"].iter().all(|list| {
             let had = rows(&entry, list);
             rows(&other, list).iter().all(|row| had.contains(row))
-        }) && unknown
-            .top()
-            .iter()
-            .all(|(key, value)| entry.raw.as_ref().and_then(|raw| raw.get(key)) == Some(value))
+        }) && entry.has_unread_of(&other)
+            && unknown
+                .top()
+                .iter()
+                .all(|(key, value)| entry.raw.as_ref().and_then(|raw| raw.get(key)) == Some(value))
     })
 }
 
 /// The entry `text` holds: the entry as it stands, or else the entry with
-/// the rows of its lists that can't be read dropped. One hand edit gone
-/// wrong then costs a highlight, a page's turn or a step of Back, not the
+/// the rows of its lists and the fields of its view that can't be read left
+/// out. One hand edit gone wrong, or one new value from a newer noido, then
+/// costs a highlight, a page's turn, a step of Back or the zoom, not the
 /// document's other annotations and place.
 fn parse_entry(text: &str) -> Option<Entry> {
     if let Ok(mut entry) = toml::from_str::<Entry>(text) {
         entry.raw = toml::from_str(text).ok();
-        return Some(entry);
+        if entry.raw.is_none() || is_tab(&entry.sidebar_tab) {
+            return Some(entry);
+        }
     }
     let mut raw: toml::Table = toml::from_str(text).ok()?;
     // Not `||`: every list is mended, not just the first that needs it.
@@ -838,14 +860,58 @@ fn parse_entry(text: &str) -> Option<Entry> {
         drop_unreadable::<StoredPlace>(&mut raw, "forward"),
     ]
     .contains(&true);
-    // The lists are not what the entry tripped on.
-    if !annotations && !others {
+    let unread = take_unread(&mut raw);
+    // Neither is what the entry tripped on.
+    if !annotations && !others && unread.is_empty() {
         return None;
     }
     let mut entry: Entry = raw.clone().try_into().ok()?;
     entry.raw = Some(raw);
     entry.dropped = annotations;
+    entry.unread = unread;
     Some(entry)
+}
+
+/// Takes the fields of the view that can't be read out of `entry`.
+fn take_unread(entry: &mut toml::Table) -> toml::Table {
+    fn reads<T: serde::de::DeserializeOwned>(value: &toml::Value) -> bool {
+        value.clone().try_into::<T>().is_ok()
+    }
+    type Reads = fn(&toml::Value) -> bool;
+    let fields: [(&str, Reads); 18] = [
+        ("zoom", reads::<Zoom>),
+        ("scale", reads::<f32>),
+        ("continuous", reads::<bool>),
+        ("dual", reads::<bool>),
+        ("odd_left", reads::<bool>),
+        ("gapless", reads::<bool>),
+        ("page", reads::<usize>),
+        ("x", reads::<f32>),
+        ("y", reads::<f32>),
+        ("anchor_part", reads::<usize>),
+        ("anchor_char", reads::<usize>),
+        ("layout", reads::<String>),
+        ("sidebar_open", reads::<bool>),
+        ("sidebar_width", reads::<f32>),
+        ("sidebar_tab", |value| value.as_str().is_some_and(is_tab)),
+        ("scale_to_fit", reads::<bool>),
+        ("pagelet", reads::<StoredPagelet>),
+        ("frame", reads::<Frame>),
+    ];
+    let mut unread = toml::Table::new();
+    for (field, reads) in fields {
+        if entry.get(field).is_some_and(|value| !reads(value))
+            && let Some(value) = entry.remove(field)
+        {
+            unread.insert(field.to_owned(), value);
+        }
+    }
+    unread
+}
+
+/// Whether `name` is a sidebar tab this build knows, or none was saved.
+fn is_tab(name: &str) -> bool {
+    matches!(name, "" | "thumbnails" | "outline" | "pins")
 }
 
 /// Drops the rows of the list `key` in `entry` that don't read as a `T`,
@@ -887,7 +953,7 @@ struct Entry {
     sidebar_width: f32,
     /// "outline", "pins" or "thumbnails"; absent or unknown means
     /// thumbnails.
-    #[serde(default)]
+    #[serde(default = "first_tab")]
     sidebar_tab: String,
     // Absent from files written before pages could be scaled to fit, and
     // when it is off. Before the tables, which end the file's scalars.
@@ -927,6 +993,10 @@ struct Entry {
     /// Whether rows of `highlights`, `notes` or `pins` were dropped.
     #[serde(skip)]
     dropped: bool,
+    /// The view's fields that this build can't read, as they were; they are
+    /// not in `raw`, and have their defaults here.
+    #[serde(skip)]
+    unread: toml::Table,
 }
 
 /// The TOML form of a page's transform: its rotation in degrees.
@@ -1034,20 +1104,28 @@ struct StoredPagelet {
     page: Option<StoredPin>,
 }
 
-/// The TOML form of the document's own [`ViewState`].
+/// The TOML form of the document's own [`ViewState`]. A field that is absent,
+/// or left out as it can't be read, is as in a new document.
 #[derive(Serialize, Deserialize)]
 struct StoredView {
+    #[serde(default)]
     zoom: Zoom,
+    #[serde(default = "full_size")]
     scale: f32,
+    #[serde(default = "yes")]
     continuous: bool,
+    #[serde(default)]
     dual: bool,
     // Absent from files written before the setting existed.
     #[serde(default = "yes")]
     odd_left: bool,
     #[serde(default)]
     gapless: bool,
+    #[serde(default)]
     page: usize,
+    #[serde(default)]
     x: f32,
+    #[serde(default)]
     y: f32,
     // The view's anchor in text that reflows; absent on fixed pages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1062,13 +1140,22 @@ fn yes() -> bool {
     true
 }
 
+fn first_tab() -> String {
+    "thumbnails".to_owned()
+}
+
+fn full_size() -> f32 {
+    1.0
+}
+
 fn default_sidebar_width() -> f32 {
     SIDEBAR_DEFAULT_WIDTH
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum Zoom {
+    #[default]
     FitWidth,
     FitPage,
     Custom,
@@ -1279,6 +1366,7 @@ impl Entry {
                 .collect(),
             raw: None,
             dropped: false,
+            unread: toml::Table::new(),
         }
     }
 
@@ -1297,6 +1385,25 @@ impl Entry {
     /// build's kinds and colours among them.
     fn has_annotations(&self) -> bool {
         !(self.highlights.is_empty() && self.notes.is_empty() && self.pins.is_empty())
+    }
+
+    /// Whether the entry has what `other` has in the view's fields that
+    /// can't be read.
+    fn has_unread_of(&self, other: &Self) -> bool {
+        other
+            .unread
+            .iter()
+            .all(|(field, value)| self.unread.get(field) == Some(value))
+    }
+
+    /// The view's values that can't be read, and what they were read as.
+    fn unread(&self) -> Unread {
+        if self.unread.is_empty() {
+            return Unread::default();
+        }
+        toml::Table::try_from(self)
+            .map(|read_as| Unread::new(self.unread.clone(), read_as))
+            .unwrap_or_default()
     }
 
     /// What a newer noido wrote into the entry.

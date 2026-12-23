@@ -1002,18 +1002,18 @@ fn an_unreadable_angle_keeps_the_rest_of_the_entry() {
 }
 
 #[test]
-fn an_entry_broken_outside_the_pages_table_is_still_refused() {
+fn an_entry_without_a_readable_path_is_still_refused() {
     let dir = TempDir::new().unwrap();
     let store = Store::at(dir.path());
     let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
     store.save(&slot(&store, &key), &state(3)).unwrap();
     store.flush();
-    // A page row is bad, and so is a top-level field: only page rows are
-    // repairable, and a field that is still wrong ends the entry.
+    // A page row is bad, and so is the path: rows and the view's fields are
+    // repairable, and another field that is still wrong ends the entry.
     let file = docs(&dir).join(format!("{}.toml", key.hex()));
     let text = fs::read_to_string(&file)
         .unwrap()
-        .replace("scale = 1.5", "scale = \"big\"");
+        .replace("path = \"/papers/a.pdf\"", "path = 3");
     fs::write(
         &file,
         format!("{text}\n[[pages]]\npage = \"x\"\nrotation = 90\n"),
@@ -2204,9 +2204,10 @@ fn damaged(dir: &TempDir, key: &DocKey, edit: impl FnOnce(String) -> Vec<u8>) ->
     (store, bytes)
 }
 
-/// `text`, an entry, made one that is refused: its scale is no number.
+/// `text`, an entry, made one that is refused: its path is no text.
 fn refused(text: String) -> Vec<u8> {
-    text.replace("scale = 1.5", "scale = \"big\"").into_bytes()
+    text.replace("path = \"/papers/a.pdf\"", "path = 3")
+        .into_bytes()
 }
 
 #[test]
@@ -3167,4 +3168,172 @@ fn a_colour_that_is_no_name_is_damage() {
     store.save(&slot, &state.unwrap()).unwrap();
     store.flush();
     assert_eq!(copies(&dir).len(), 1);
+}
+
+/// [`damaged`]'s entry with the line of its key `field` made `line`.
+fn with_field(text: &str, field: &str, line: &str) -> String {
+    let old = text.lines().find(|l| l.starts_with(&format!("{field} = ")));
+    match old {
+        Some(old) => text.replacen(old, line, 1),
+        // One that is only written when it is set.
+        None => format!("{line}\n{text}"),
+    }
+}
+
+/// Every field of the view, with a value that can't be read.
+const UNREADABLE: [(&str, &str); 18] = [
+    ("zoom", "\"fit-height\""),
+    ("scale", "\"big\""),
+    ("continuous", "\"sideways\""),
+    ("dual", "3"),
+    ("odd_left", "\"auto\""),
+    ("gapless", "0.5"),
+    ("page", "\"iv\""),
+    ("x", "\"left\""),
+    ("y", "true"),
+    ("anchor_part", "-1"),
+    ("anchor_char", "\"a\""),
+    ("layout", "7"),
+    ("sidebar_open", "\"half\""),
+    ("sidebar_width", "\"wide\""),
+    ("sidebar_tab", "\"notes\""),
+    ("scale_to_fit", "\"width\""),
+    ("pagelet", "\"corner\""),
+    ("frame", "\"left half\""),
+];
+
+#[test]
+fn a_view_field_that_cannot_be_read_costs_only_itself() {
+    for (field, value) in UNREADABLE {
+        let dir = TempDir::new().unwrap();
+        let key = DocKey::new(b"pdf a", key_path());
+        let line = format!("{field} = {value}");
+        let (store, original) = damaged(&dir, &key, |text| {
+            with_field(&text, field, &line).into_bytes()
+        });
+        let (slot, loaded) = store.load(key.clone());
+        let loaded = loaded.unwrap_or_else(|| panic!("refused for {line}"));
+        assert_eq!(loaded.annotations.len(), 2, "{line}");
+        assert_eq!(loaded.pins, Pins::from_sorted([2, 7]), "{line}");
+        if field != "page" {
+            assert_eq!(loaded.view.centre.page, 3, "{line}");
+        }
+
+        // Saved as it was given, with a new note: the value is still there.
+        let mut state = loaded.clone();
+        state.annotations.push(spot(3, 1, "new"));
+        store.save(&slot, &state).unwrap();
+        store.flush();
+        let text = fs::read_to_string(file_of(&dir, &key)).unwrap();
+        assert!(text.lines().any(|l| l == line), "{line} went:\n{text}");
+        assert!(copies(&dir).is_empty(), "{line}: copied for nothing");
+        assert_ne!(text.as_bytes(), original);
+        assert_eq!(store.load(key).1, Some(state), "{line}");
+    }
+}
+
+#[test]
+fn a_view_field_that_is_missing_is_its_default() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", key_path());
+    let (store, _) = damaged(&dir, &key, |text| {
+        text.lines()
+            .filter(|l| {
+                !UNREADABLE
+                    .iter()
+                    .any(|(f, _)| l.starts_with(&format!("{f} = ")))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes()
+    });
+    let loaded = loaded(&store, &key).expect("refused");
+    assert_eq!(loaded.annotations.len(), 2);
+    assert_eq!(
+        loaded.view,
+        ViewState {
+            zoom: ZoomMode::FitWidth,
+            scale: 1.0,
+            continuous: true,
+            dual: false,
+            odd_left: true,
+            gapless: false,
+            centre: DocPoint {
+                page: 0,
+                x: 0.0,
+                y: 0.0
+            },
+        }
+    );
+}
+
+#[test]
+fn an_unread_value_goes_with_one_copy_once_the_reader_sets_another() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", key_path());
+    let (store, _) = damaged(&dir, &key, |text| {
+        with_field(&text, "zoom", "zoom = \"fit-height\"").into_bytes()
+    });
+    let (slot, loaded) = store.load(key.clone());
+    let loaded = loaded.unwrap();
+    assert_eq!(loaded.view.zoom, ZoomMode::FitWidth);
+    let text = || fs::read_to_string(file_of(&dir, &key)).unwrap();
+    store.save(&slot, &loaded).unwrap();
+    store.flush();
+    let newer = text();
+    assert!(copies(&dir).is_empty());
+
+    let mut state = loaded.clone();
+    state.view.zoom = ZoomMode::FitPage;
+    store.save(&slot, &state).unwrap();
+    store.flush();
+    assert!(text().contains("zoom = \"fit-page\""), "{}", text());
+    assert_eq!(copies(&dir).len(), 1);
+    assert_eq!(fs::read_to_string(copy_of(&dir, &key)).unwrap(), newer);
+
+    // Fit width is now the reader's choice, not what was made of the other.
+    state.annotations.push(spot(3, 1, "new"));
+    state.view.zoom = ZoomMode::FitWidth;
+    store.save(&slot, &state).unwrap();
+    store.flush();
+    assert!(text().contains("zoom = \"fit-width\""), "{}", text());
+    assert_eq!(copies(&dir).len(), 1);
+}
+
+#[test]
+fn an_unread_page_goes_with_its_place() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", key_path());
+    let (store, _) = damaged(&dir, &key, |text| {
+        with_field(&text, "page", "page = \"iv\"").into_bytes()
+    });
+    let (slot, loaded) = store.load(key.clone());
+    let mut state = loaded.unwrap();
+    // Read on, on the first page.
+    state.view.centre.y += 50.0;
+    store.save(&slot, &state).unwrap();
+    store.flush();
+    let text = fs::read_to_string(file_of(&dir, &key)).unwrap();
+    assert!(text.contains("\npage = 0\n"), "{text}");
+    assert_eq!(copies(&dir).len(), 1);
+}
+
+#[test]
+fn an_unread_value_that_a_move_would_replace_is_copied() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", key_path());
+    let (store, original) = damaged(&dir, &key, |text| {
+        with_field(&text, "zoom", "zoom = \"fit-height\"").into_bytes()
+    });
+    let mut other = slot(&store, &DocKey::new(b"pdf b", Path::new("/papers/b.pdf")));
+    // It has every annotation there, and not the zoom.
+    let (_, state) = store.load(key.clone());
+    store.save(&other, &state.unwrap()).unwrap();
+    store.rekey(
+        &mut other,
+        DocKey::new(b"pdf a", Path::new("/papers/b.pdf")),
+    );
+    store.flush();
+    assert_eq!(copies(&dir).len(), 1);
+    assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), original);
 }
