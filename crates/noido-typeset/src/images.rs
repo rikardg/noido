@@ -61,9 +61,17 @@ struct Cache {
     deciding: HashMap<ImageId, Arc<Decoding>>,
 }
 
-/// A decoded image, or that it can't be, remembered: with the stamp the
-/// file had, if it was one. It may have been read while it was written.
-type Decoded = Result<Arc<RgbaImage>, Option<FileStamp>>;
+/// What was made of an image, remembered.
+#[derive(Clone)]
+struct Decoded {
+    /// `None` when it can't be drawn.
+    image: Option<Arc<RgbaImage>>,
+    /// The stamp of a file that may have been read while it was written:
+    /// it was no picture, or one cut off, or its stamp was another after it
+    /// was read. When it is next drawn, the file is read again if it has
+    /// another stamp than this. `None` when what was read stands.
+    doubted: Option<FileStamp>,
+}
 
 /// A decode that one thread makes and the others wait for.
 type Decoding = OnceLock<Result<Decoded, Unread>>;
@@ -104,9 +112,9 @@ impl Cache {
 
     fn put(&mut self, key: Key, image: Decoded) {
         self.clock += 1;
-        self.bytes += image.as_ref().map_or(0, |i| bytes_of(i));
+        self.bytes += bytes_of(&image);
         // A key put again is counted once: the old image's bytes go.
-        if let Some((Ok(old), _)) = self.held.insert(key, (image, self.clock)) {
+        if let Some((old, _)) = self.held.insert(key, (image, self.clock)) {
             self.bytes -= bytes_of(&old);
         }
         // The newest stays, even alone over the limit.
@@ -116,7 +124,7 @@ impl Cache {
                 .iter()
                 .min_by_key(|(_, (_, used))| *used)
                 .map(|(key, _)| *key);
-            if let Some((Ok(gone), _)) = oldest.and_then(|key| self.held.remove(&key)) {
+            if let Some((gone, _)) = oldest.and_then(|key| self.held.remove(&key)) {
                 self.bytes -= bytes_of(&gone);
             }
         }
@@ -124,14 +132,30 @@ impl Cache {
 }
 
 impl Cache {
-    /// The stamp of `id`'s file, if it was read and could not be decoded.
-    fn broken(&mut self, id: ImageId) -> Option<FileStamp> {
-        self.get(Key::Decoded(id))?.err()?
+    /// The stamp of `id`'s file, if what is held to draw it from at `sized`
+    /// is in doubt.
+    fn doubted(&mut self, id: ImageId, sized: Key) -> Option<FileStamp> {
+        let held = self.get(sized).or_else(|| self.get(Key::Decoded(id)))?;
+        held.doubted
+    }
+
+    /// Lets go of all that was made of `id` when its file had the stamp
+    /// `was`.
+    fn forget(&mut self, id: ImageId, was: FileStamp) {
+        self.held.retain(|key, (held, _)| {
+            let (Key::Decoded(its) | Key::Sized(its, ..)) = *key;
+            let stays = its != id || held.doubted != Some(was);
+            if !stays {
+                self.bytes -= bytes_of(held);
+            }
+            stays
+        });
     }
 }
 
-fn bytes_of(image: &RgbaImage) -> usize {
-    image.width() as usize * image.height() as usize * 4
+fn bytes_of(decoded: &Decoded) -> usize {
+    let image = decoded.image.as_ref();
+    image.map_or(0, |i| i.width() as usize * i.height() as usize * 4)
 }
 
 /// Where a document's images are.
@@ -293,10 +317,14 @@ impl Folder {
 }
 
 impl Folder {
-    /// The bytes of the image file at `path`, and its stamp.
-    fn data(&self, path: &str) -> Result<(Vec<u8>, FileStamp), Unread> {
-        let read = self.read_data.clone();
-        self.wait_for(path, move |path, reading| read(path, reading))
+    /// The bytes of the image file at `path`, its stamp from before they
+    /// were read, and whether it had the same after.
+    fn data(&self, path: &str) -> Result<(Vec<u8>, FileStamp, bool), Unread> {
+        let (read, read_stamp) = (self.read_data.clone(), self.read_stamp.clone());
+        self.wait_for(path, move |path, reading| {
+            let (data, stamp) = read(path, reading)?;
+            Some((data, stamp, read_stamp(path) == Some(stamp)))
+        })
     }
 
     /// Whether the image file at `path` has another stamp than `was`. Not
@@ -529,8 +557,9 @@ impl Images {
 
 impl Images {
     /// The image drawn `width` x `height` pixels, premultiplied; `None`
-    /// when it cannot be decoded, which is remembered until its file is seen
-    /// to have been written since. Decoded once, as large as it can be,
+    /// when it cannot be decoded. What was made of it is remembered; if its
+    /// file may have been read while it was written, until that is seen to
+    /// have been written since. Decoded once, as large as it can be,
     /// however many threads ask. One that could not be read is read again
     /// each time it is asked for, unless its folder was slow to fail: it is
     /// the caller that keeps a page from asking more than once.
@@ -538,18 +567,18 @@ impl Images {
         let sized = Key::Sized(id, width, height);
         let whole = {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(Ok(hit)) = cache.get(sized) {
-                return Ok(Some(hit));
-            }
-            if let Some(was) = cache.broken(id) {
+            if let Some(was) = cache.doubted(id, sized) {
                 // Not under the lock: the disk may be slow.
                 drop(cache);
                 let changed = self.changed(id, was);
                 cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                // Another thread may have read it again meanwhile.
-                if changed && cache.broken(id) == Some(was) {
-                    cache.held.remove(&Key::Decoded(id));
+                // What another thread has read meanwhile stays.
+                if changed {
+                    cache.forget(id, was);
                 }
+            }
+            if let Some(hit) = cache.get(sized) {
+                return Ok(hit.image);
             }
             match cache.get(Key::Decoded(id)) {
                 Some(held) => Ok(held),
@@ -559,7 +588,7 @@ impl Images {
                     let cell = cache.deciding.entry(id).or_default().clone();
                     drop(cache);
                     cell.get_or_init(|| {
-                        let made = self.decode(id).map(|image| image.map(Arc::new));
+                        let made = self.decode(id);
                         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                         if let Ok(made) = &made {
                             cache.put(Key::Decoded(id), made.clone());
@@ -571,7 +600,8 @@ impl Images {
                 }
             }
         }?;
-        let Ok(whole) = whole else {
+        let Decoded { image, doubted } = whole;
+        let Some(whole) = image else {
             return Ok(None);
         };
         if whole.dimensions() == (width, height) {
@@ -582,10 +612,11 @@ impl Images {
         let drawn = Arc::new(self.resize(&whole, width, height));
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         // Another thread may have made it meanwhile; keep that one.
-        if let Some(Ok(made)) = cache.get(sized) {
-            return Ok(Some(made));
+        if let Some(made) = cache.get(sized) {
+            return Ok(made.image);
         }
-        cache.put(sized, Ok(drawn.clone()));
+        let image = Some(drawn.clone());
+        cache.put(sized, Decoded { image, doubted });
         Ok(Some(drawn))
     }
 
@@ -607,26 +638,34 @@ impl Images {
         }
     }
 
-    fn decode(&self, id: ImageId) -> Result<Result<RgbaImage, Option<FileStamp>>, Unread> {
+    fn decode(&self, id: ImageId) -> Result<Decoded, Unread> {
+        let none = |doubted| Decoded {
+            image: None,
+            doubted,
+        };
         #[cfg(test)]
         {
             self.decodes
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let decoder = self.decoder.lock().unwrap().clone();
             if let Some(decoder) = decoder {
-                return Ok(decoder(id).ok_or(None));
+                let image = decoder(id).map(Arc::new);
+                return Ok(Decoded {
+                    image,
+                    doubted: None,
+                });
             }
         }
         let Some((path, size)) = self.found.get(id.0 as usize) else {
-            return Ok(Err(None));
+            return Ok(none(None));
         };
-        let (data, stamp) = match &self.source {
-            Source::None => return Ok(Err(None)),
+        let (data, stamp, settled) = match &self.source {
+            Source::None => return Ok(none(None)),
             // The archive's bytes do not come back: once they break, the
             // book is made anew from others (see `readable`).
             Source::Epub(bytes) => match noido_epub::image_data(bytes, path) {
-                Some(data) => (data, None),
-                None => return Ok(Err(None)),
+                Some(data) => (data, None, true),
+                None => return Ok(none(None)),
             },
             Source::Folder(folder) => {
                 let data = folder.data(path);
@@ -635,21 +674,27 @@ impl Images {
                 // leave it be.
                 let same = data
                     .as_ref()
-                    .is_ok_and(|(data, _)| noido_image::size_as_file(data) == Some(*size));
+                    .is_ok_and(|(data, ..)| noido_image::size_as_file(data) == Some(*size));
                 if !same {
                     self.outdated.store(true, Ordering::Relaxed);
                 }
-                let (data, stamp) = data?;
-                (data, Some(stamp))
+                let (data, stamp, settled) = data?;
+                (data, Some(stamp), settled)
             }
         };
         // A file may have changed since the pages were laid out: one of
         // another size would be drawn out of shape. By its header, as a
         // large JPEG is decoded at a part of its size.
         if noido_image::dimensions(&data) != Some(*size) {
-            return Ok(Err(stamp));
+            return Ok(none(stamp));
         }
-        Ok(noido_image::decode(&data).map_err(|_| stamp))
+        let Ok(decoded) = noido_image::decode_file(&data) else {
+            return Ok(none(stamp));
+        };
+        Ok(Decoded {
+            image: Some(Arc::new(decoded.image)),
+            doubted: stamp.filter(|_| decoded.cut_off || !settled),
+        })
     }
 }
 
@@ -720,7 +765,10 @@ mod tests {
     }
 
     fn image(side: u32) -> Decoded {
-        Ok(Arc::new(RgbaImage::new(side, side)))
+        Decoded {
+            image: Some(Arc::new(RgbaImage::new(side, side))),
+            doubted: None,
+        }
     }
 
     #[test]
@@ -730,8 +778,30 @@ mod tests {
         cache.put(key, image(4));
         cache.put(key, image(4));
         assert_eq!(cache.bytes, 64);
-        cache.put(key, Err(None));
+        let none = Decoded {
+            image: None,
+            doubted: None,
+        };
+        cache.put(key, none);
         assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn what_was_made_of_a_file_that_changed_is_let_go() {
+        let mut cache = Cache::with_budget(1000);
+        let doubted = |side| Decoded {
+            doubted: Some(stamp()),
+            ..image(side)
+        };
+        let (id, other) = (ImageId(0), ImageId(1));
+        cache.put(Key::Decoded(id), doubted(8));
+        cache.put(Key::Sized(id, 4, 4), doubted(4));
+        // Read again meanwhile, and another image.
+        cache.put(Key::Sized(id, 2, 2), image(2));
+        cache.put(Key::Decoded(other), doubted(3));
+        cache.forget(id, stamp());
+        assert_eq!(cache.bytes, 16 + 36);
+        assert_eq!(cache.held.len(), 2);
     }
 
     #[test]
@@ -1096,7 +1166,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_broken_file_is_looked_at_again() {
+    fn only_a_broken_file_is_looked_at_at_each_drawing() {
         use std::sync::atomic::Ordering;
         let (dir, path) = with_image();
         let source = "![a](a.png) ![a](a.png)\n";
@@ -1111,11 +1181,12 @@ mod tests {
                 noido_image::file_stamp(path)
             });
             shows_blue(&book, 1.0);
-            assert_eq!(looks.load(Ordering::SeqCst), 0, "it was just read");
+            assert_eq!(looks.load(Ordering::SeqCst), 1, "after it was read");
             for n in 1..=3 {
                 // At another size each time, so that none is held.
                 shows_blue(&book, 1.0 + n as f32);
-                assert_eq!(looks.load(Ordering::SeqCst), n * looks_each, "{len} bytes");
+                let looks = looks.load(Ordering::SeqCst);
+                assert_eq!(looks, 1 + n * looks_each, "{len} bytes");
             }
             assert_eq!(book.images.decodes.load(Ordering::SeqCst), 1);
         }
@@ -1138,6 +1209,107 @@ mod tests {
         file.set_modified(later).unwrap();
         assert!(shows_blue(&book, 1.0));
         assert_eq!(book.images.decodes.load(Ordering::SeqCst), 2);
+    }
+
+    /// The image file `name` in a new folder, holding `data`, on a clock
+    /// that stands still, and the count of the looks at its stamp.
+    fn a_file(name: &str, data: &[u8]) -> (tempfile::TempDir, Images, ImageId, Arc<AtomicU64>) {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(name), data).unwrap();
+        let mut images = Images::in_folder(dir.path().to_path_buf());
+        let (now, looks) = (Instant::now(), Arc::new(AtomicU64::new(0)));
+        let counted = looks.clone();
+        let folder = folder_of(&mut images);
+        folder.now = Box::new(move || now);
+        folder.read_stamp = Arc::new(move |path| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            noido_image::file_stamp(path)
+        });
+        let (id, _) = images.size(name).unwrap();
+        (dir, images, id, looks)
+    }
+
+    #[test]
+    fn a_jpeg_read_while_half_written_is_drawn_in_full_once_it_is_finished() {
+        use std::sync::atomic::Ordering;
+        for progressive in [false, true] {
+            let whole = noido_image::test_util::jpeg_of_a_pattern(progressive);
+            let finished = noido_image::decode(&whole).unwrap();
+            let half = &whole[..whole.len() * 2 / 3];
+            let (dir, images, id, looks) = a_file("a.jpg", half);
+            let counts = || {
+                let decodes = images.decodes.swap(0, Ordering::SeqCst);
+                (decodes, looks.swap(0, Ordering::SeqCst))
+            };
+            // As far as it goes, at its size and at another.
+            let part = pixels(&images, id, 64, 64).expect("it is drawn");
+            assert!(*part != finished, "progressive: {progressive}");
+            assert!(pixels(&images, id, 32, 32).is_some());
+            counts();
+            // One that stays so is looked at, and not decoded again.
+            for side in [64, 32, 16] {
+                assert!(pixels(&images, id, side, side).is_some());
+                assert_eq!(counts(), (0, 1), "progressive: {progressive}");
+            }
+            std::fs::write(dir.path().join("a.jpg"), &whole).unwrap();
+            let small = pixels(&images, id, 32, 32).unwrap();
+            assert!(*small == noido_image::resized_from(&finished, 32, 32));
+            assert_eq!(counts(), (1, 2));
+            assert!(*pixels(&images, id, 64, 64).unwrap() == finished);
+            assert_eq!(counts(), (0, 0), "it is whole");
+        }
+    }
+
+    #[test]
+    fn a_whole_file_is_looked_at_once_after_it_is_read() {
+        use std::sync::atomic::Ordering;
+        let mut png = std::io::Cursor::new(Vec::new());
+        side(64)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let jpeg = noido_image::test_util::jpeg_of_a_pattern(true);
+        // As many are, with something after its end.
+        let trailed = [&jpeg[..], b"more"].concat();
+        for (name, data) in [
+            ("a.png", png.into_inner()),
+            ("a.jpg", jpeg),
+            ("a.jpg", trailed),
+        ] {
+            let (_dir, images, id, looks) = a_file(name, &data);
+            for side in [64, 32, 64, 16] {
+                assert!(pixels(&images, id, side, side).is_some());
+            }
+            assert_eq!(looks.load(Ordering::SeqCst), 1, "{name}");
+            assert_eq!(images.decodes.load(Ordering::SeqCst), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_file_written_while_it_was_read_is_read_again() {
+        use std::sync::atomic::Ordering;
+        let png = |level| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            // Another length for another level.
+            image::RgbaImage::from_fn(8, 8, |x, y| image::Rgba([(x * y * level) as u8; 4]))
+                .write_to(&mut out, image::ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        };
+        let (before, after) = (png(0), png(5));
+        assert_ne!(before.len(), after.len());
+        let (_dir, mut images, id, _) = a_file("a.png", &before);
+        let written = after.clone();
+        folder_of(&mut images).read_data = Arc::new(move |path, _| {
+            let read = noido_image::file_data(path, || true);
+            std::fs::write(path, &written).unwrap();
+            read
+        });
+        let decoded = |data: &[u8]| noido_image::decode(data).unwrap();
+        // It can be read, but may be a part of the old and the new.
+        assert!(*pixels(&images, id, 8, 8).unwrap() == decoded(&before));
+        assert!(*pixels(&images, id, 8, 8).unwrap() == decoded(&after));
+        assert_eq!(images.decodes.load(Ordering::SeqCst), 2);
     }
 
     /// The pixels drawn 8 x 8 of the image file `data`, when it was laid
