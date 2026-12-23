@@ -14,6 +14,10 @@ use crate::{
 /// How much of a file is read first. Most headers are in it.
 const FIRST_BYTES: u64 = 4096;
 
+/// How much of a file is read at a time: little enough that a slow disk
+/// that still answers gives one in less than a few seconds.
+const PIECE: usize = 256 * 1024;
+
 /// The size as shown of the image file at `path`, read from its header
 /// alone. `None` when it is not there or may not be read, is no regular
 /// file, is empty or over [`MAX_ENTRY_BYTES`], or when its header is no
@@ -150,16 +154,34 @@ impl<R: Seek> Seek for Noting<R> {
 }
 
 /// The whole of the image file at `path`, under the same limits, whatever
-/// is in it.
-pub fn file_data(path: &Path) -> Option<Vec<u8>> {
-    let mut data = Vec::new();
+/// is in it. After each piece of it `go_on` is asked whether to read the
+/// next; `None` when not.
+pub fn file_data(path: &Path, go_on: impl FnMut() -> bool) -> Option<Vec<u8>> {
+    let file = open(path).ok()??;
+    let len = file.metadata().ok()?.len();
+    in_pieces(file, len, go_on)
+}
+
+/// What `file` holds, `len` bytes as far as is known, read in pieces while
+/// `go_on` says so.
+fn in_pieces(file: impl Read, len: u64, mut go_on: impl FnMut() -> bool) -> Option<Vec<u8>> {
     // A file that grows while it is read is read no further.
-    open(path)
-        .ok()??
-        .take(MAX_ENTRY_BYTES)
-        .read_to_end(&mut data)
-        .ok()?;
-    Some(data)
+    let mut file = file.take(MAX_ENTRY_BYTES);
+    // With room for the read that finds the end.
+    let mut data = Vec::with_capacity(len.min(MAX_ENTRY_BYTES) as usize + PIECE);
+    loop {
+        let before = data.len();
+        data.resize(before + PIECE, 0);
+        let read = file.read(&mut data[before..]);
+        data.truncate(before + *read.as_ref().unwrap_or(&0));
+        match read {
+            Ok(0) => return Some(data),
+            Ok(_) if !go_on() => return None,
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
 }
 
 /// The file at `path`, if it may be read. Looked at before it is opened,
@@ -212,6 +234,10 @@ mod tests {
         file_size(path).expect("the disk answers")
     }
 
+    fn data_of(path: &Path) -> Option<Vec<u8>> {
+        file_data(path, || true)
+    }
+
     fn file(dir: &tempfile::TempDir, name: &str, data: &[u8]) -> PathBuf {
         let path = dir.path().join(name);
         std::fs::write(&path, data).unwrap();
@@ -224,7 +250,25 @@ mod tests {
         let data = png(7, 5);
         let path = file(&dir, "a.png", &data);
         assert_eq!(size(&path), Some((7, 5)));
-        assert_eq!(file_data(&path), Some(data));
+        assert_eq!(data_of(&path), Some(data));
+    }
+
+    #[test]
+    fn a_file_is_read_in_pieces_while_someone_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let data: Vec<_> = (0..PIECE as u32).flat_map(u32::to_le_bytes).collect();
+        let path = file(&dir, "a.png", &data);
+        let mut pieces = 0;
+        let mut until = |last| {
+            pieces = 0;
+            let read = file_data(&path, || {
+                pieces += 1;
+                pieces < last
+            });
+            (read, pieces)
+        };
+        assert_eq!(until(u32::MAX), (Some(data), 4));
+        assert_eq!(until(2), (None, 2));
     }
 
     #[test]
@@ -233,7 +277,7 @@ mod tests {
         assert_eq!(size(&dir.path().join("no.png")), None);
         assert_eq!(size(&file(&dir, "text.png", b"not a picture")), None);
         assert_eq!(size(&file(&dir, "empty.png", b"")), None);
-        assert_eq!(file_data(&file(&dir, "empty2.png", b"")), None);
+        assert_eq!(data_of(&file(&dir, "empty2.png", b"")), None);
     }
 
     #[test]
@@ -335,6 +379,27 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_read_in_few_reads() {
+        let data: Vec<_> = (0..20 * PIECE + 7).map(|n| (n % 251) as u8).collect();
+        // One that grew since it was looked at is read to its end too.
+        for len in [data.len() as u64, 7] {
+            let mut file = Counts {
+                data: Cursor::new(data.clone()),
+                reads: 0,
+                bytes: 0,
+            };
+            let mut pieces = 0;
+            let go_on = || {
+                pieces += 1;
+                true
+            };
+            assert!(in_pieces(&mut file, len, go_on) == Some(data.clone()));
+            // The last finds the end.
+            assert_eq!((pieces, file.reads), (21, 22));
+        }
+    }
+
+    #[test]
     fn a_large_tiff_has_a_size() {
         let data = tiff(3000, 3000);
         assert!(data.len() as u64 > MAX_HEADER_BYTES);
@@ -394,14 +459,14 @@ mod tests {
         let grown = File::options().write(true).open(&path).unwrap();
         grown.set_len(MAX_ENTRY_BYTES + 1).unwrap();
         assert_eq!(size(&path), None);
-        assert_eq!(file_data(&path), None);
+        assert_eq!(data_of(&path), None);
     }
 
     #[test]
     fn a_folder_is_not_an_image() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(size(dir.path()), None);
-        assert_eq!(file_data(dir.path()), None);
+        assert_eq!(data_of(dir.path()), None);
     }
 
     /// What `read` gives, from a thread of its own: a read that hangs fails
@@ -428,12 +493,9 @@ mod tests {
     fn a_fifo_or_a_device_is_not_read() {
         let dir = tempfile::tempdir().unwrap();
         let path = fifo(&dir);
-        assert_eq!(
-            in_time(move || (size(&path), file_data(&path))),
-            (None, None)
-        );
+        assert_eq!(in_time(move || (size(&path), data_of(&path))), (None, None));
         let device = Path::new("/dev/zero");
-        assert_eq!(in_time(|| (size(device), file_data(device))), (None, None));
+        assert_eq!(in_time(|| (size(device), data_of(device))), (None, None));
     }
 
     /// A FIFO put in a file's place after it was looked at: the open does

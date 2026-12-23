@@ -15,6 +15,7 @@ mod links;
 mod local;
 mod pages;
 mod paragraphs;
+mod patience;
 mod runs;
 mod tables;
 
