@@ -65,7 +65,7 @@ fn plain(path: &str) -> String {
 /// Not for the host `folder` itself is on. By the names alone, with those
 /// links to the root that every machine has: another symbolic link can get
 /// round it.
-pub(crate) fn contacts_a_host(folder: &Path, path: &str) -> bool {
+pub fn contacts_a_host(folder: &Path, path: &str) -> bool {
     let path = folder.join(path);
     if !cfg!(unix) || !path.is_absolute() {
         return false;

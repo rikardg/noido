@@ -141,6 +141,9 @@ pub enum LinkTarget {
     Web(String),
     /// A page beside the current one, or at an end of the document.
     Step(PageStep),
+    /// Another file, as the document names it, and a place in it if it
+    /// gives one.
+    File { file: String, place: Option<Target> },
 }
 
 /// Where a page button goes.

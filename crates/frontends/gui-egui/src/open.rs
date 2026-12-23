@@ -1,8 +1,11 @@
 //! Opening another document: the desktop's own file picker, and the
 //! window a picked file opens in.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+use noido_core::Target;
 
 /// Shows a file's folder in the desktop's file manager. Fakes in tests,
 /// which record the file rather than open anything.
@@ -14,8 +17,11 @@ pub type ShowFolder = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
 /// and a picked file is handed to [`OnPicked`].
 pub type Pick = Box<dyn Fn(Option<&eframe::Frame>, Option<PathBuf>, OnPicked) + Send>;
 
-/// What a picked file opens in: a new window.
+/// Takes a picked file.
 pub type OnPicked = Arc<dyn Fn(&Path) + Send + Sync>;
+
+/// Opens a document in a new window, at a place if one is given.
+pub type Open = Arc<dyn Fn(&Path, Option<Target>) + Send + Sync>;
 
 /// Picks a PDF or comic in the desktop's own file dialog, handing it to
 /// `on_picked`; nothing when cancelled.
@@ -82,11 +88,11 @@ pub type Unopened = Arc<Mutex<Option<String>>>;
 /// process hands over to the window that has it and exits. Unused on
 /// macOS, where every window opens files through the shell instead
 /// ([`crate::app::NoidoApp::with_requests`]).
-pub fn in_new_process(unopened: Unopened) -> OnPicked {
+pub fn in_new_process(unopened: Unopened) -> Open {
     // Looked up when a document is picked, as noido may be replaced while
     // it runs: the new one is started then.
     let exe = || std::env::current_exe().map_or_else(|_| PathBuf::from("noido"), as_replaced);
-    Arc::new(move |path| start(&exe(), path, &unopened))
+    Arc::new(move |path, target| start(&exe(), path, target, &unopened))
 }
 
 /// `exe`, as [`std::env::current_exe`] gives it, by the name of the file that
@@ -100,11 +106,19 @@ fn as_replaced(exe: PathBuf) -> PathBuf {
     }
 }
 
-/// Starts `exe` for the document `path`.
-fn start(exe: &Path, path: &Path, unopened: &Unopened) {
+/// The argument that has noido open `path` at `target`: a link, if there
+/// is one.
+fn argument(path: &Path, target: Option<Target>) -> OsString {
+    target
+        .and_then(|target| noido_core::place_link(path, &target))
+        .map_or_else(|| path.into(), OsString::from)
+}
+
+/// Starts `exe` for the document `path`, at `target`.
+fn start(exe: &Path, path: &Path, target: Option<Target>, unopened: &Unopened) {
     // Detached: the new window's output is not ours to show.
     let started = std::process::Command::new(exe)
-        .arg(path)
+        .arg(argument(path, target))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -164,8 +178,30 @@ mod tests {
     /// What is told of starting `exe` for a document.
     fn told(exe: &Path) -> String {
         let unopened = Unopened::default();
-        start(exe, Path::new("/books/x.pdf"), &unopened);
+        start(exe, Path::new("/books/x.pdf"), None, &unopened);
         unopened.lock().unwrap().take().expect("nothing told")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_noido_is_told_the_file_and_the_place() {
+        // As the new process reads it.
+        let read = |path: &str, target: Option<Target>| {
+            noido_core::parse_argument(&argument(Path::new(path), target)).unwrap()
+        };
+        let places = [
+            None,
+            Some(Target::Page(3)),
+            Some(Target::Page(usize::MAX - 1)),
+            Some(Target::Named("sec 2.1&page=9".into())),
+        ];
+        for path in ["/books/x.pdf", "/books/a#b (1)?%20.pdf"] {
+            for place in &places {
+                let opening = read(path, place.clone());
+                assert_eq!(opening.path, Path::new(path), "{place:?}");
+                assert_eq!(&opening.target, place, "{path}");
+            }
+        }
     }
 
     #[test]
