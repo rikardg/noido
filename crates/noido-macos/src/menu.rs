@@ -11,8 +11,8 @@
 //! and ⌘C and the rest go on to egui; in the Open panel's fields they
 //! work. About noido shows its panel from here, with or without a
 //! document. The rest is queued for the shell, which [`take_commands`]
-//! drains; Settings and Document Info, which go to the focused document
-//! window, are disabled while none is key, and while the one that is has
+//! drains; Settings, Edit Presets and Document Info, which go to the
+//! focused document window, are disabled while none is key, and while the one that is has
 //! no document yet or can't open it ([`set_document_shown`]). AppKit
 //! takes an enabled item's key before the window sees it, so the keymap
 //! doesn't act on it as well.
@@ -40,6 +40,8 @@ use crate::about::{self, About};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuCommand {
     Settings,
+    /// The page that makes and changes typeset presets.
+    EditPresets,
     /// The document window's document info.
     DocumentInfo,
     Open,
@@ -96,7 +98,7 @@ pub struct Item {
 /// end of the Window menu.
 pub fn menu_items() -> Vec<Item> {
     use Does::{About, AppKit, Recent, Separator, Services, Shell};
-    use MenuCommand::{DocumentInfo, Open, Settings};
+    use MenuCommand::{DocumentInfo, EditPresets, Open, Settings};
     let item = |menu, title, key, does| Item {
         menu,
         title,
@@ -109,6 +111,7 @@ pub fn menu_items() -> Vec<Item> {
         item("noido", "About noido", "", About),
         separator("noido"),
         item("noido", "Settings…", ",", Shell(Settings)),
+        item("noido", "Edit Presets…", "", Shell(EditPresets)),
         separator("noido"),
         item("noido", "Services", "", Services),
         separator("noido"),
@@ -171,8 +174,9 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 static DOCUMENT_SHOWN: AtomicBool = AtomicBool::new(false);
 
 /// The commands a shell item can carry, by its tag.
-const COMMANDS: [MenuCommand; 6] = [
+const COMMANDS: [MenuCommand; 7] = [
     MenuCommand::Settings,
+    MenuCommand::EditPresets,
     MenuCommand::DocumentInfo,
     MenuCommand::Open,
     MenuCommand::Reopen,
@@ -211,11 +215,13 @@ fn chosen(tag: isize) {
 }
 
 /// Whether the item tagged `tag` is enabled, with or without a document
-/// window `key`, and that window with its `document` or not: Settings and
-/// Document Info are the document's.
+/// window `key`, and that window with its `document` or not: Settings,
+/// Edit Presets and Document Info are the document's.
 fn enabled(tag: isize, key: bool, document: bool) -> bool {
     command_of(tag).is_none_or(|command| match command {
-        MenuCommand::Settings | MenuCommand::DocumentInfo => key && document,
+        MenuCommand::Settings | MenuCommand::EditPresets | MenuCommand::DocumentInfo => {
+            key && document
+        }
         MenuCommand::Open | MenuCommand::Reopen | MenuCommand::ClearRecent | MenuCommand::Quit => {
             true
         }
@@ -300,7 +306,7 @@ define_class!(
             }
         }
 
-        /// Disables Settings and Document Info with no document to carry
+        /// Disables Settings, Edit Presets and Document Info with no document to carry
         /// them out; AppKit asks before showing the menu and before a key
         /// equivalent.
         #[unsafe(method(validateMenuItem:))]
@@ -629,13 +635,15 @@ mod tests {
     }
 
     #[test]
-    fn settings_and_document_info_need_a_window_with_its_document() {
+    fn settings_presets_and_document_info_need_a_window_with_its_document() {
         for item in menu_items() {
             let tag = tag_of(item.does);
             assert!(enabled(tag, true, true), "{}", item.title);
             let windows = matches!(
                 item.does,
-                Does::Shell(MenuCommand::Settings | MenuCommand::DocumentInfo)
+                Does::Shell(
+                    MenuCommand::Settings | MenuCommand::EditPresets | MenuCommand::DocumentInfo
+                )
             );
             // No window, or one whose document is opening or couldn't be.
             for (key, document) in [(false, true), (true, false), (false, false)] {
@@ -659,13 +667,14 @@ mod tests {
     #[test]
     fn menu_items_are_the_minimal_menu() {
         use Does::{AppKit, Shell};
-        use MenuCommand::{DocumentInfo, Open, Settings};
+        use MenuCommand::{DocumentInfo, EditPresets, Open, Settings};
         assert_eq!(
             menu_items(),
             vec![
                 item("noido", "About noido", "", Does::About),
                 separator("noido"),
                 item("noido", "Settings…", ",", Shell(Settings)),
+                item("noido", "Edit Presets…", "", Shell(EditPresets)),
                 separator("noido"),
                 item("noido", "Services", "", Does::Services),
                 separator("noido"),
