@@ -13,7 +13,7 @@ use directories::ProjectDirs;
 use names::Found;
 use noido_core::{
     Annotation, AnnotationTarget, Annotations, DocPoint, HighlightColour, History, Location, Note,
-    PageTransform, PageTransforms, Pins, Place, Quote, Rotation, SIDEBAR_DEFAULT_WIDTH,
+    PageTransform, PageTransforms, Pins, Place, PresetId, Quote, Rotation, SIDEBAR_DEFAULT_WIDTH,
     SidebarState, SidebarTab, ViewAnchor, ViewState, ZoomMode,
 };
 use serde::{Deserialize, Serialize};
@@ -254,6 +254,9 @@ pub struct DocState {
     /// Where the document's window was; absent from entries written before
     /// frames moved into the state.
     pub frame: Option<Frame>,
+    /// The preset it is typeset by; `None` for a document that isn't
+    /// typeset, and in entries from before there were presets.
+    pub preset: Option<PresetId>,
 }
 
 /// What the reader put on a document: what they would miss if it were lost,
@@ -1022,7 +1025,7 @@ fn take_unread(entry: &mut toml::Table) -> toml::Table {
         value.clone().try_into::<T>().is_ok()
     }
     type Reads = fn(&toml::Value) -> bool;
-    let fields: [(&str, Reads); 18] = [
+    let fields: [(&str, Reads); 19] = [
         ("zoom", reads::<Zoom>),
         ("scale", reads::<f32>),
         ("continuous", reads::<bool>),
@@ -1039,6 +1042,7 @@ fn take_unread(entry: &mut toml::Table) -> toml::Table {
         ("sidebar_width", reads::<f32>),
         ("sidebar_tab", |value| value.as_str().is_some_and(is_tab)),
         ("scale_to_fit", reads::<bool>),
+        ("preset", reads::<String>),
         ("pagelet", reads::<StoredPagelet>),
         ("frame", reads::<Frame>),
     ];
@@ -1115,6 +1119,10 @@ struct Entry {
     // when it is off. Before the tables, which end the file's scalars.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     scale_to_fit: bool,
+    // The id of the document's typeset preset. Absent from files written
+    // before presets, and for documents that aren't typeset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preset: Option<String>,
     // Absent from files written before history existed. Old entries carry
     // the view fields too; serde ignores them.
     #[serde(default)]
@@ -1495,6 +1503,7 @@ impl Entry {
             }
             .to_owned(),
             scale_to_fit: doc.transforms.scale_to_fit(),
+            preset: doc.preset.as_ref().map(|id| id.0.clone()),
             back: places(doc.history.back_entries()),
             forward: places(doc.history.forward_entries()),
             highlights: doc
@@ -1693,6 +1702,7 @@ impl Entry {
                 transforms
             },
             frame: self.frame.filter(Frame::has_size),
+            preset: self.preset.clone().map(PresetId),
         }
     }
 }
@@ -2031,6 +2041,7 @@ mod writer_tests {
 
     fn state(page: usize) -> DocState {
         DocState {
+            preset: None,
             view: ViewState {
                 zoom: ZoomMode::Custom,
                 scale: 1.5,

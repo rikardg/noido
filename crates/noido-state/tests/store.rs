@@ -4,14 +4,15 @@ use std::time::{Duration, SystemTime};
 
 use noido_core::{
     Annotation, Caret, DocPoint, HighlightColour, History, Location, Note, PageTransform,
-    PageTransforms, Pins, Place, Quote, Rotation, SidebarState, SidebarTab, ViewAnchor, ViewState,
-    ZoomMode,
+    PageTransforms, Pins, Place, PresetId, Quote, Rotation, SidebarState, SidebarTab, ViewAnchor,
+    ViewState, ZoomMode,
 };
 use noido_state::{DocKey, DocState, Frame, Pagelet, Slot, Store};
 use tempfile::TempDir;
 
 fn state(page: usize) -> DocState {
     DocState {
+        preset: None,
         view: ViewState {
             zoom: ZoomMode::Custom,
             scale: 1.5,
@@ -679,6 +680,49 @@ fn sidebar_round_trips() {
     };
     store.save(&slot(&store, &key), &saved).unwrap();
     assert_eq!(loaded(&store, &key), Some(saved));
+}
+
+#[test]
+fn the_preset_round_trips() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"# a", Path::new("/papers/a.md"));
+    let saved = DocState {
+        preset: Some(PresetId::a4()),
+        ..state(3)
+    };
+    store.save(&slot(&store, &key), &saved).unwrap();
+    assert_eq!(loaded(&store, &key), Some(saved));
+    assert!(written(&dir, &key).contains("preset = \"a4\""));
+}
+
+#[test]
+fn no_preset_writes_no_key() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    store.save(&slot(&store, &key), &state(3)).unwrap();
+    assert_eq!(loaded(&store, &key).unwrap().preset, None);
+    assert!(!written(&dir, &key).contains("preset"));
+}
+
+#[test]
+fn a_preset_that_is_no_text_goes_once_another_is_chosen() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"# a", key_path());
+    let (store, _) = damaged(&dir, &key, |text| {
+        with_field(&text, "preset", "preset = 3").into_bytes()
+    });
+    let (slot, loaded) = store.load(key.clone());
+    let chosen = DocState {
+        preset: Some(PresetId::a4()),
+        ..loaded.unwrap()
+    };
+    store.save(&slot, &chosen).unwrap();
+    store.flush();
+    let text = fs::read_to_string(file_of(&dir, &key)).unwrap();
+    assert!(text.contains("preset = \"a4\""), "{text}");
+    assert_eq!(copies(&dir).len(), 1);
 }
 
 #[test]
@@ -3187,7 +3231,8 @@ fn with_field(text: &str, field: &str, line: &str) -> String {
 }
 
 /// Every field of the view, with a value that can't be read.
-const UNREADABLE: [(&str, &str); 18] = [
+const UNREADABLE: [(&str, &str); 19] = [
+    ("preset", "3"),
     ("zoom", "\"fit-height\""),
     ("scale", "\"big\""),
     ("continuous", "\"sideways\""),
