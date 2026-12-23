@@ -10,6 +10,11 @@ use noido_core::PageTransform;
 use noido_render::{Counted, SearchUpdate, TextSearcher};
 use noido_text::PageText;
 
+/// What a search in a document without text says, and the short form of it
+/// for the title bar.
+pub const NO_TEXT: &str = "This document has no text to search";
+const NO_TEXT_SHORT: &str = "No text";
+
 /// Seconds after the last change to the field before it is searched.
 pub const DELAY: f64 = 0.2;
 /// The alpha of the fill over a match, and over the current one.
@@ -76,6 +81,8 @@ pub struct Search {
     pages_searched: usize,
     /// Set when the search finished: whether it was cut short.
     done: Option<bool>,
+    /// A search read every page and found no text on any: so will the next.
+    no_text: bool,
     first: First,
     /// The view is where the current hit put it: next and previous go from
     /// that hit rather than from the view.
@@ -100,6 +107,7 @@ impl Search {
             from_page: 0,
             pages_searched: 0,
             done: None,
+            no_text: false,
             first: First::Done,
             at_hit: false,
             texts: Vec::new(),
@@ -109,11 +117,13 @@ impl Search {
 
     /// Searches with `searcher` from now on, as after a reload. The counts
     /// are the old document's: they go, and the new one is asked for them.
+    /// So is its having no text.
     pub fn set_searcher(&mut self, searcher: TextSearcher) {
         if self.counting {
             searcher.count();
         }
         self.counts = None;
+        self.no_text = false;
         // Answers of the old document's text thread do not apply.
         self.anchored.clear();
         self.searcher = Some(searcher);
@@ -281,9 +291,10 @@ impl Search {
                 SearchUpdate::Done {
                     generation,
                     cut_short,
-                    ..
+                    no_text,
                 } if generation == self.generation && self.searched.is_some() => {
                     self.done = Some(cut_short);
+                    self.no_text = no_text;
                     if self.first == First::Back {
                         self.first = First::Done;
                         let from = self.from_page;
@@ -358,8 +369,17 @@ impl Search {
         self.first = First::Done;
     }
 
+    /// Whether there is something to search for and known to be no text to
+    /// search.
+    pub fn no_text(&self) -> bool {
+        self.no_text && self.wanted()
+    }
+
     /// The match counter for the title bar.
     pub fn counter(&self) -> String {
+        if self.no_text() {
+            return NO_TEXT_SHORT.into();
+        }
         counter_text(
             self.searched.is_none(),
             self.hits.current(),
@@ -370,6 +390,9 @@ impl Search {
 
     /// The line above the results, for a document of `page_count` pages.
     pub fn status(&self, page_count: usize) -> String {
+        if self.no_text() {
+            return NO_TEXT.into();
+        }
         status_text(
             self.wanted().then_some(self.pages_searched),
             page_count,
