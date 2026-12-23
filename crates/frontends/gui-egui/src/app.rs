@@ -310,7 +310,8 @@ pub struct NoidoApp {
     /// Where the reader was before a reload to fewer pages moved them, and
     /// where that left them: a version cut short mid-write mustn't cost
     /// them their place, so the next reload returns there unless they moved.
-    clamped: Option<(ViewState, ViewState)>,
+    /// [`NoidoApp::refit`] keeps the second where the reader is.
+    clamped: Option<(Wanted, ViewState)>,
     settings: Settings,
     /// Where settings changes are saved; `None` without a config directory.
     settings_file: Option<SettingsFile>,
@@ -760,6 +761,8 @@ impl NoidoApp {
         self.clicked_entry = None;
         self.search_state.reader_moved();
         self.searched_away = false;
+        // Now, as another move in this frame may lead back.
+        self.refit(|_| {});
     }
 
     /// Puts a link to the page the title bar shows on the clipboard: bare,
@@ -789,6 +792,10 @@ impl NoidoApp {
     /// was; the screen edge and the flash marked that place, and go.
     fn moved(&mut self, go: impl FnOnce(&mut View)) -> Option<Stop> {
         let from = self.view.stop(&self.locations);
+        // Whoever calls this was asked for a place by the reader, who then
+        // wants that one and not the one a short version took: also when
+        // it is the place they are at.
+        self.clamped = None;
         if !self.view.moves(go) {
             return None;
         }
@@ -1397,7 +1404,7 @@ impl NoidoApp {
             .iter()
             .map(|&page| (page, new.get(page).size(engine_sizes[page])))
             .collect();
-        self.view.set_page_sizes(&sizes, remap);
+        self.refit(|view| view.set_page_sizes(&sizes, remap));
         for &page in &changed {
             self.history.map_points(page, |p| remap(page, p));
             // An end waiting for the page's text, or the bar hanging from
@@ -1443,11 +1450,20 @@ impl NoidoApp {
     fn reload(&mut self, reload: Reload, ctx: &egui::Context) {
         // Text being written goes in before the text it hangs on moves.
         self.cards.commit(&mut self.annotations);
+        let page_count = reload.info.engine_sizes.len();
+        let old_count = self.view.layout().page_count();
         let current = self.view.state();
-        let state = match (self.clamped, current) {
-            (Some((wanted, left)), Some(current)) if same_place(&current, &left) => Some(wanted),
-            _ => current,
-        };
+        let wanted = self.wanted_place();
+        // A version no longer than this one has nothing to go back to: the
+        // reader stays where they are, and the place stays remembered.
+        let back = wanted.filter(|_| page_count > old_count);
+        let remembered = wanted.or_else(|| {
+            current.map(|state| Wanted {
+                state,
+                shown: (state.centre.page < old_count)
+                    .then(|| self.transforms.get(state.centre.page)),
+            })
+        });
         // A place restored before the window had a size still waits for
         // one: it is restored again from what it was restored from, so
         // the new version makes the same choice the open did.
@@ -1456,11 +1472,10 @@ impl NoidoApp {
                 .anchor(&self.locations, self.layout_key.as_deref())
         });
         // In text that reflows the anchor says where the place went.
-        let anchorless = matches!(waiting, Some(None));
+        let anchored = matches!(waiting, Some(Some(_)));
         let (width, height) = self.view.viewport_size();
         // The shared transforms take the new version's fit now that it is
         // the shown one, and not before.
-        let page_count = reload.info.engine_sizes.len();
         let mut fitted = self.transforms.snapshot();
         fitted.retain_below(page_count);
         fitted.refit(&reload.info.engine_sizes);
@@ -1471,6 +1486,9 @@ impl NoidoApp {
             .enumerate()
             .map(|(page, &size)| fitted.get(page).size(size))
             .collect();
+        let state = back
+            .map(|wanted| wanted.on(&fitted, &reload.info.engine_sizes))
+            .or(current);
         self.transforms.replace(fitted);
         self.engine_sizes = reload.info.engine_sizes;
         if self.locations != reload.info.locations {
@@ -1500,18 +1518,9 @@ impl NoidoApp {
         {
             self.close_pagelet();
         }
-        // Without a size yet the view reports the place it was given, not
-        // the one it will come to: `resize_view` puts that in when it has.
-        let left = view.state().map(|left| match view.place() {
-            Some(centre) if view.waits_to_restore() && anchorless => ViewState { centre, ..left },
-            _ => left,
-        });
-        self.clamped = match (state, left) {
-            (Some(wanted), Some(left)) if left.centre.page != wanted.centre.page => {
-                Some((wanted, left))
-            }
-            _ => None,
-        };
+        self.clamped = remembered
+            .filter(|_| !anchored)
+            .and_then(|wanted| moved_from(wanted, &view));
         self.view = view;
         self.tracker = RenderTracker::new(page_count);
         // Dropping the old renderer drops renders still on their way.
@@ -1686,21 +1695,28 @@ impl NoidoApp {
             // egui's offset belongs to the old size: record it before resizing,
             // so the resize can re-anchor from it.
             self.view.scrolled_to(last.offset.x, last.offset.y);
-            self.resize_view(last.inner.width(), last.inner.height());
+            self.refit(|view| view.set_viewport_size(last.inner.width(), last.inner.height()));
         }
     }
 
-    /// Gives the view its size. A place waiting for one is put on screen,
-    /// so that is where a reload to fewer pages left the reader.
-    fn resize_view(&mut self, width: f32, height: f32) {
-        let waited = self.view.waits_to_restore();
-        self.view.set_viewport_size(width, height);
-        if waited
-            && !self.view.waits_to_restore()
-            && let (Some((_, left)), Some(now)) = (&mut self.clamped, self.view.state())
-        {
-            *left = now;
-        }
+    /// Where the reader was before a reload to fewer pages moved them, if
+    /// they are still where it left them.
+    fn wanted_place(&self) -> Option<Wanted> {
+        let (wanted, left) = self.clamped?;
+        same_place(&stands(&self.view)?, &left).then_some(wanted)
+    }
+
+    /// Lays the pages out anew because their room or their shape changed.
+    /// A fit gets another scale, and the end of the document may push the
+    /// view: that is not the reader moving, so a place remembered over a
+    /// short version stays remembered. Everything but the reader's own
+    /// moves, zooms and modes goes through here. One of those since the
+    /// last call forgets the place; every frame calls this, so coming back
+    /// later doesn't bring it back.
+    fn refit(&mut self, change: impl FnOnce(&mut View)) {
+        let wanted = self.wanted_place();
+        change(&mut self.view);
+        self.clamped = wanted.and_then(|wanted| moved_from(wanted, &self.view));
     }
 
     /// Asks the window for the size fitting the page to it asked for: the page
@@ -4855,8 +4871,8 @@ impl NoidoApp {
         // And the pages get the window's whole area: the margins around
         // them, the desk's and the pages' own, go.
         let tight = fullscreen && !cfg!(target_os = "macos");
-        self.view
-            .set_margin(if tight { 0.0 } else { noido_core::MARGIN });
+        let margin = if tight { 0.0 } else { noido_core::MARGIN };
+        self.refit(|view| view.set_margin(margin));
         self.update_search(&ctx);
         self.update_anchoring();
         for (page, text, transform) in self.search_state.take_texts() {
@@ -5023,7 +5039,7 @@ impl NoidoApp {
         });
         if self.last_scroll.is_some() {
             let (width, height) = solid.map_or((area.width(), area.height()), |(_, room)| room);
-            self.resize_view(width, height);
+            self.refit(|view| view.set_viewport_size(width, height));
             self.settle_shrink(&ctx);
         }
 
@@ -5288,6 +5304,60 @@ impl NoidoApp {
         }
         page.error = saved.err().map(|e| format!("Couldn't save settings: {e}"));
     }
+}
+
+/// A place to go back to once a longer version has its page again.
+#[derive(Clone, Copy)]
+struct Wanted {
+    state: ViewState,
+    /// How the page was shown then, which the centre is a point on; `None`
+    /// for a page the document didn't have. The page may be shown at
+    /// another scale by the time it is back, and nothing can be worked out
+    /// while it is gone: its size is gone too.
+    shown: Option<noido_core::PageTransform>,
+}
+
+impl Wanted {
+    /// The place in a version whose pages are shown as `transforms` say
+    /// and have these `engine_sizes`.
+    fn on(
+        self,
+        transforms: &noido_core::PageTransforms,
+        engine_sizes: &[noido_engine::Size],
+    ) -> ViewState {
+        let mut state = self.state;
+        let centre = &mut state.centre;
+        if let (Some(shown), Some(&size)) = (self.shown, engine_sizes.get(centre.page)) {
+            let point = noido_core::PageTransform::remap(
+                noido_engine::Point {
+                    x: centre.x,
+                    y: centre.y,
+                },
+                shown,
+                transforms.get(centre.page),
+                size,
+            );
+            (centre.x, centre.y) = (point.x, point.y);
+        }
+        state
+    }
+}
+
+/// Where `view` stands. One that waits for the window's size reports the
+/// place it was given; this is the one it has in the document as it is.
+fn stands(view: &View) -> Option<ViewState> {
+    let state = view.state()?;
+    let centre = view.place()?;
+    Some(ViewState { centre, ..state })
+}
+
+/// `wanted` and where `view` stands instead, to remember for the next
+/// reload; `None` when the page is the wanted one after all. Before the
+/// view has a size that can't be told yet.
+fn moved_from(wanted: Wanted, view: &View) -> Option<(Wanted, ViewState)> {
+    let left = stands(view)?;
+    let moved = left.centre.page != wanted.state.centre.page;
+    (moved || view.waits_to_restore()).then_some((wanted, left))
 }
 
 /// Whether the reader is still where `b` left them: same page and modes.
@@ -12346,6 +12416,376 @@ pub(crate) mod tests {
         h.reload(Arc::new(SizedEngine::letter(10)), test_key());
         h.frames(3, vec![]);
         assert_eq!(h.centre().page, moved);
+    }
+
+    /// Where the reader comes to on ten pages after `while_short` ran on
+    /// the first four of them: they were on page 8 before.
+    fn page_after_short(h: &mut Harness, while_short: impl FnOnce(&mut Harness)) -> usize {
+        go_to(h, 8);
+        h.reload(Arc::new(SizedEngine::letter(4)), recompiled_key());
+        h.frames(3, vec![]);
+        while_short(h);
+        h.frames(3, vec![]);
+        h.reload(Arc::new(SizedEngine::letter(10)), test_key());
+        h.frames(3, vec![]);
+        h.centre().page
+    }
+
+    /// A window of another size, a sidebar and full screen change the scale
+    /// of a page fitted to the width. The reader did not move.
+    #[test]
+    fn another_fit_scale_on_a_short_version_keeps_the_place() {
+        type Change = fn(&mut Harness);
+        let changes: [(&str, Change); 5] = [
+            ("wider", |h| h.size.x += 400.0),
+            // So tall that more than one page shows.
+            ("taller", |h| h.size = vec2(500.0, 2400.0)),
+            ("sidebar", |h| {
+                let shown = h.app.sidebar.open;
+                h.press(egui::Key::F9, Modifiers::NONE);
+                assert_ne!(h.app.sidebar.open, shown);
+            }),
+            ("fullscreen", |h| h.fullscreen = true),
+            ("a page turned", |h| {
+                h.app.set_rotation(0, noido_core::Rotation::R90);
+            }),
+        ];
+        for (name, change) in changes {
+            let mut h = Harness::new();
+            let page = page_after_short(&mut h, |h| {
+                let scale = h.app.view.scale();
+                change(h);
+                h.frames(3, vec![]);
+                // Off macOS only, full screen takes the margins away.
+                if name != "fullscreen" || !cfg!(target_os = "macos") {
+                    assert_ne!(h.app.view.scale(), scale, "{name}: the same fit");
+                }
+            });
+            assert_eq!(page, 8, "{name}");
+        }
+    }
+
+    /// Off macOS, a new view starts with margins that full screen takes
+    /// away in the same frame.
+    #[test]
+    fn a_short_version_in_full_screen_keeps_the_place() {
+        let mut h = Harness::new();
+        h.fullscreen = true;
+        h.frames(3, vec![]);
+        assert_eq!(page_after_short(&mut h, |_| {}), 8);
+    }
+
+    #[test]
+    fn moving_on_a_short_version_counts_whatever_the_window_does() {
+        let mut h = Harness::new();
+        let page = page_after_short(&mut h, |h| {
+            h.size.x += 400.0;
+            h.frames(3, vec![]);
+            for _ in 0..3 {
+                h.press(egui::Key::PageUp, Modifiers::NONE);
+            }
+            h.frames(3, vec![]);
+            assert_eq!(h.centre().page, 1);
+            h.size.x -= 200.0;
+        });
+        assert_eq!(page, 1);
+        // A zoom of the reader's own is a move, also between two sizes.
+        let mut h = Harness::new();
+        let page = page_after_short(&mut h, |h| {
+            h.size.x += 400.0;
+            h.frames(3, vec![]);
+            let scale = h.app.view.scale();
+            h.press(egui::Key::Plus, Modifiers::COMMAND);
+            h.frames(1, vec![]);
+            assert_ne!(h.app.view.scale(), scale, "not zoomed");
+            h.size.x -= 200.0;
+        });
+        assert_eq!(page, 3);
+    }
+
+    /// Moved is moved, also once the reader is back on the page where the
+    /// short version left them.
+    #[test]
+    fn moving_away_and_back_on_a_short_version_counts() {
+        let mut h = Harness::new();
+        let page = page_after_short(&mut h, |h| {
+            h.press(egui::Key::Home, Modifiers::NONE);
+            h.frames(3, vec![]);
+            assert_eq!(h.centre().page, 0);
+            h.press(egui::Key::End, Modifiers::NONE);
+            h.frames(3, vec![]);
+            assert_eq!(h.centre().page, 3);
+        });
+        assert_eq!(page, 3, "by jumps");
+
+        let mut h = Harness::new();
+        let page = page_after_short(&mut h, |h| {
+            h.app.queued.extend([Action::FirstPage, Action::LastPage]);
+            h.frames(1, vec![]);
+            assert_eq!(h.centre().page, 3);
+        });
+        assert_eq!(page, 3, "by jumps within one frame");
+
+        let mut h = Harness::new();
+        let page = page_after_short(&mut h, |h| {
+            for _ in 0..6 {
+                h.app.queued.push(Action::ScrollScreenUp);
+            }
+            for _ in 0..8 {
+                h.app.queued.push(Action::ScrollScreenDown);
+            }
+            h.frames(1, vec![]);
+            assert_eq!(h.centre().page, 3);
+        });
+        assert_eq!(page, 3, "by scrolling within one frame");
+
+        // The move and the reload come between the same two frames.
+        let mut h = Harness::new();
+        go_to(&mut h, 8);
+        h.reload(Arc::new(SizedEngine::letter(4)), recompiled_key());
+        h.frames(3, vec![]);
+        h.press(egui::Key::Home, Modifiers::NONE);
+        h.reload(Arc::new(SizedEngine::letter(10)), test_key());
+        h.frames(3, vec![]);
+        assert_eq!(h.centre().page, 0, "just before the reload");
+    }
+
+    /// To ask for the page one is already on is to choose it, though the
+    /// view has nowhere to go.
+    #[test]
+    fn asking_for_the_page_shown_on_a_short_version_counts() {
+        type Ask = fn(&mut Harness);
+        let asks: [(&str, Ask); 3] = [
+            ("a link to it", |h| {
+                let target = noido_engine::Destination {
+                    page: 3,
+                    x: None,
+                    y: None,
+                };
+                let ctx = h.ctx.clone();
+                h.app
+                    .follow_target(&ctx, noido_engine::LinkTarget::Internal(target));
+            }),
+            ("the last page", |h| {
+                h.press(egui::Key::End, Modifiers::NONE);
+            }),
+            ("its thumbnail", |h| click_thumbnail(h, 3)),
+        ];
+        for (name, ask) in asks {
+            let mut h = Harness::new();
+            let mut centre = 0;
+            let page = page_after_short(&mut h, |h| {
+                // The last page is in view as a whole, below the centre.
+                h.size = vec2(700.0, 1200.0);
+                h.app.sidebar.open = true;
+                h.frames(3, vec![]);
+                let before = h.app.view.offset();
+                ask(h);
+                h.frames(3, vec![]);
+                assert_eq!(h.app.view.offset(), before, "{name}: the view moved");
+                centre = h.centre().page;
+            });
+            assert_eq!(page, centre, "{name}");
+        }
+    }
+
+    /// The pages stay gone, and the file is saved again and again: the
+    /// reader reads the last page there is, undisturbed.
+    #[test]
+    fn a_version_as_short_as_the_last_leaves_the_reader_where_they_are() {
+        let mut h = Harness::new();
+        let page = page_after_short(&mut h, |h| {
+            for pages in [4, 4] {
+                let before = h.centre();
+                h.press(egui::Key::ArrowUp, Modifiers::NONE);
+                h.frames(3, vec![]);
+                let read = h.centre();
+                assert_eq!(read.page, 3);
+                assert!(read.y < before.y - 10.0, "{before:?} to {read:?}");
+                h.reload(Arc::new(SizedEngine::letter(pages)), recompiled_key());
+                h.frames(3, vec![]);
+                let now = h.centre();
+                assert_eq!(now.page, 3);
+                assert!((now.y - read.y).abs() < 1.0, "{read:?} to {now:?}");
+            }
+        });
+        assert_eq!(page, 8, "forgotten");
+    }
+
+    /// Each longer version shows the page nearest to the wanted one.
+    #[test]
+    fn a_place_is_remembered_over_several_short_versions() {
+        let mut h = Harness::new();
+        go_to(&mut h, 8);
+        let wanted = h.centre();
+        for (pages, shown) in [(4, 3), (6, 5), (2, 1), (4, 3), (4, 3), (10, 8)] {
+            h.reload(Arc::new(SizedEngine::letter(pages)), recompiled_key());
+            h.frames(3, vec![]);
+            assert_eq!(h.centre().page, shown, "of {pages} pages");
+        }
+        assert!((h.centre().y - wanted.y).abs() < 0.5, "{:?}", h.centre());
+    }
+
+    /// Scale to fit shows a large page at half its size. Switched while the
+    /// page is gone, the place is still the same spot on the paper.
+    #[test]
+    fn scale_to_fit_switched_on_a_short_version_keeps_the_spot() {
+        let engine = |pages: usize| {
+            let mut sizes = vec![page_of(595.0, 842.0); 10];
+            sizes[8] = page_of(1190.0, 1684.0);
+            sizes.truncate(pages);
+            let words = vec![&["the cat sat"] as &[&str]; pages];
+            TextEngine::new(&words).with_sizes(sizes)
+        };
+        for on in [true, false] {
+            let mut h = fitting(&engine(10));
+            if on {
+                toggle_scale_to_fit(&mut h);
+            }
+            go_to(&mut h, 8);
+            let before = h.centre();
+            let size = shown(&h, 8);
+            h.reload(Arc::new(engine(4)), recompiled_key());
+            h.frames(3, vec![]);
+            toggle_scale_to_fit(&mut h);
+            h.reload(Arc::new(engine(10)), test_key());
+            h.frames(3, vec![]);
+            let after = h.centre();
+            let factor = shown(&h, 8).height / size.height;
+            assert_eq!(factor, if on { 2.0 } else { 0.5 });
+            assert_eq!(after.page, 8);
+            assert!(
+                (after.y - before.y * factor).abs() < 1.0,
+                "{before:?} to {after:?}, by {factor}"
+            );
+        }
+    }
+
+    /// Opened while short, the size a page past the end was shown at isn't
+    /// known: its place is taken as the file has it.
+    #[test]
+    fn a_place_past_the_end_at_the_open_is_not_scaled() {
+        let sizes = |pages: usize| {
+            let mut sizes = vec![page_of(595.0, 842.0); 10];
+            sizes[7] = page_of(1190.0, 1684.0);
+            sizes.truncate(pages);
+            let words = vec![&["the cat sat"] as &[&str]; pages];
+            TextEngine::new(&words).with_sizes(sizes)
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut state = keyed_flow_state();
+        state.anchor = None;
+        state.view.zoom = noido_core::ZoomMode::FitWidth;
+        state.view.centre = noido_core::DocPoint {
+            page: 7,
+            x: 297.5,
+            y: 500.0,
+        };
+        state.transforms.set_scale_to_fit(true);
+        let mut h = Harness::build_unshown(Arc::new(sizes(4)), |app| {
+            app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), Some(state))
+        });
+        for pages in [3, 4, 10] {
+            h.reload(Arc::new(sizes(pages)), recompiled_key());
+        }
+        h.frames(3, vec![]);
+        assert_eq!(shown(&h, 7).height, 842.0);
+        assert_eq!(h.centre().page, 7);
+        assert!((h.centre().y - 500.0).abs() < 1.0, "{:?}", h.centre());
+    }
+
+    /// An app on ten pages with no frame run yet, restored to page 7 as
+    /// `view` has it.
+    fn unshown_on_page_7(
+        dir: &tempfile::TempDir,
+        view: impl FnOnce(&mut noido_core::ViewState),
+    ) -> Harness {
+        let mut state = keyed_flow_state();
+        state.anchor = None;
+        state.view.zoom = noido_core::ZoomMode::FitWidth;
+        state.view.centre.page = 7;
+        view(&mut state.view);
+        Harness::build_unshown(Arc::new(SizedEngine::letter(10)), |app| {
+            app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), Some(state))
+        })
+    }
+
+    /// A window can get two sizes as it opens: its own, then maximised.
+    #[test]
+    fn a_second_size_after_an_early_short_version_keeps_the_place() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = unshown_on_page_7(&dir, |_| {});
+        h.reload(Arc::new(SizedEngine::letter(3)), recompiled_key());
+        h.frames(2, vec![]);
+        h.size = vec2(1500.0, 1100.0);
+        h.frames(3, vec![]);
+        assert_eq!(h.centre().page, 2);
+        h.reload(Arc::new(SizedEngine::letter(10)), test_key());
+        h.frames(3, vec![]);
+        assert_eq!(h.centre().page, 7);
+    }
+
+    /// The page is still there, but so near the new end that it can't be
+    /// in the middle of the window.
+    #[test]
+    fn an_early_short_version_that_ends_near_the_place_keeps_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = unshown_on_page_7(&dir, |view| {
+            view.zoom = noido_core::ZoomMode::Custom;
+            view.scale = 0.3;
+        });
+        h.reload(Arc::new(SizedEngine::letter(8)), recompiled_key());
+        h.frames(3, vec![]);
+        assert!(h.centre().page < 7, "not pushed back: {:?}", h.centre());
+        h.reload(Arc::new(SizedEngine::letter(10)), test_key());
+        h.frames(3, vec![]);
+        assert_eq!(h.centre().page, 7);
+    }
+
+    /// A place that an early version did not move is not gone back to: the
+    /// reader may have read on, on the same page.
+    #[test]
+    fn an_early_version_that_does_not_move_the_reader_is_not_remembered() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = unshown_on_page_7(&dir, |_| {});
+        h.reload(Arc::new(SizedEngine::letter(9)), recompiled_key());
+        h.frames(3, vec![]);
+        let before = h.centre();
+        h.press(egui::Key::ArrowDown, Modifiers::NONE);
+        h.frames(2, vec![]);
+        let read_on = h.centre();
+        assert_eq!(read_on.page, 7);
+        assert!(read_on.y > before.y + 10.0, "{before:?} to {read_on:?}");
+        h.reload(Arc::new(SizedEngine::letter(10)), test_key());
+        h.frames(3, vec![]);
+        assert!((h.centre().y - read_on.y).abs() < 1.0, "{:?}", h.centre());
+    }
+
+    #[test]
+    fn a_zoom_or_mode_chosen_before_the_window_has_a_size_is_kept() {
+        type Choice = fn(&mut View);
+        let choices: [(&str, Choice); 2] = [
+            ("zoom", |view| view.apply(Action::FitPage)),
+            ("mode", |view| {
+                view.set_view_mode(ViewMode {
+                    dual: true,
+                    ..view.view_mode()
+                });
+            }),
+        ];
+        for (name, choose) in choices {
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut h = unshown_on_page_7(&dir, |_| {});
+            h.reload(Arc::new(SizedEngine::letter(3)), recompiled_key());
+            assert_eq!(h.app.view.viewport_size(), (0.0, 0.0));
+            choose(&mut h.app.view);
+            h.frames(3, vec![]);
+            let chosen = (h.app.view.mode(), h.app.view.view_mode());
+            h.reload(Arc::new(SizedEngine::letter(10)), test_key());
+            h.frames(3, vec![]);
+            let now = (h.app.view.mode(), h.app.view.view_mode());
+            assert_eq!(now, chosen, "{name}: undone");
+        }
     }
 
     /// Pages whose renders always fail.
