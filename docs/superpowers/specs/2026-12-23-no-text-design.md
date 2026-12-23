@@ -38,14 +38,15 @@ Wherever "No matches" is said:
 
 - **The results list:** the whole sentence, in place of the status line.
   It wraps in a narrow sidebar.
-- **Beside the search field:** with the sidebar closed, the whole sentence
-  where the title bar has room for it and still 200 points for the title;
-  else "No text". With the sidebar open, "No text": the sentence is just
-  below. The short form has the sentence as its tooltip, and as its name for
-  a screen reader.
+- **Beside the search field:** the whole sentence, where the title bar
+  has room for it and still 320 points for the title and the buttons;
+  else "No text". When the sidebar shows the results, "No text": the
+  sentence is just below. On another tab of the sidebar it is not. The
+  short form has the sentence as its tooltip, and as its name for a
+  screen reader.
 
-Both are plain labels, read as "No matches" is. Nothing is announced when a
-search ends, today or after this.
+Both are plain labels, read as "No matches" is. Nothing is announced
+when a search ends, today or after this.
 
 ## Left as it is
 
@@ -59,6 +60,6 @@ once.
 
 - The text thread: blank pages; one page with text; a page that fails; no
   pages; a comic with broken pages.
-- The window: both places, sidebar open and closed, a narrow window; the
-  search under way; the next query; some text; a reload with text; the
-  names in the tree.
+- The window: both places, sidebar open and closed, on the results and on
+  another tab, a narrow window; the search under way; the next query; some
+  text; a reload with text; the names in the tree.

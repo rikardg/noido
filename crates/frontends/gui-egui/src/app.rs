@@ -2128,6 +2128,7 @@ impl NoidoApp {
             select_tool: self.select.tool,
             keymap: &self.keymap,
             counter: self.search_state.counter(),
+            counter_means: self.search_state.no_text().then_some(search::NO_TEXT),
             recent: &self.recent,
         };
         let focus = std::mem::take(&mut self.search_focus_requested);
@@ -19177,6 +19178,151 @@ pub(crate) mod tests {
         assert_eq!(h.app.search_state.counter(), "1 of 4");
         search_for(&mut h, "zebra");
         assert_eq!(h.app.search_state.counter(), "No matches");
+    }
+
+    const NO_TEXT: &str = "This document has no text to search";
+
+    fn no_pages_with_text() -> TextEngine {
+        TextEngine::new(&[&[], &[" "], &[]])
+    }
+
+    fn drawn(h: &Harness, text: &str) -> usize {
+        h.texts().iter().filter(|t| *t == text).count()
+    }
+
+    #[test]
+    fn a_search_without_text_to_search_says_so_in_the_results() {
+        let mut h = searching(&no_pages_with_text());
+        search_for(&mut h, "cat");
+        h.frames(2, vec![]);
+        assert!(h.app.sidebar.open);
+        assert_eq!(drawn(&h, NO_TEXT), 1, "{:?}", h.texts());
+        assert_eq!(drawn(&h, "No text"), 1);
+        assert_eq!(drawn(&h, "No matches"), 0);
+        // Gone with the search.
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert_eq!(drawn(&h, NO_TEXT) + drawn(&h, "No text"), 0);
+    }
+
+    #[test]
+    fn the_sentence_wraps_in_a_narrow_sidebar() {
+        let mut h = searching(&no_pages_with_text());
+        search_for(&mut h, "cat");
+        h.app.sidebar.width = noido_core::SIDEBAR_MIN_WIDTH;
+        h.frames(3, vec![]);
+        let at = h.text_rect(NO_TEXT).expect("said");
+        assert!(at.right() < h.app.sidebar.width, "{at:?}");
+    }
+
+    #[test]
+    fn with_the_sidebar_closed_the_title_bar_says_there_is_no_text() {
+        let mut h = searching(&no_pages_with_text());
+        search_for(&mut h, "cat");
+        h.press(egui::Key::F9, Modifiers::NONE);
+        h.frames(3, vec![]);
+        assert!(!h.app.sidebar.open);
+        assert_eq!(drawn(&h, NO_TEXT), 1, "{:?}", h.texts());
+        let said = h.text_rect(NO_TEXT).unwrap();
+        assert!(said.left() >= h.app.bar.search.right());
+        assert!(said.right() < h.app.bar.menu.left() - 200.0, "{said:?}");
+        // In a narrow window the short form, named by the sentence.
+        h.size.x = 480.0;
+        h.frames(3, vec![]);
+        assert_eq!(drawn(&h, NO_TEXT), 0);
+        let said = h.text_rect("No text").expect("the short form");
+        assert!(said.right() < h.app.bar.menu.left(), "{said:?}");
+        h.node(egui::Role::Label, NO_TEXT);
+    }
+
+    #[test]
+    fn on_another_tab_than_the_results_the_title_bar_says_there_is_no_text() {
+        let mut h = searching(&no_pages_with_text());
+        search_for(&mut h, "cat");
+        h.frames(2, vec![]);
+        click_tab(&mut h, SidebarTab::Thumbnails);
+        h.frames(3, vec![]);
+        assert!(h.app.sidebar.open);
+        assert_eq!(drawn(&h, NO_TEXT), 1, "{:?}", h.texts());
+        assert_eq!(drawn(&h, "No text"), 0);
+        let said = h.text_rect(NO_TEXT).unwrap();
+        assert!(said.left() >= h.app.bar.search.right(), "{said:?}");
+        // Back in the results, said there.
+        click_tab(&mut h, SidebarTab::Results);
+        h.frames(3, vec![]);
+        assert_eq!(drawn(&h, NO_TEXT), 1);
+        assert_eq!(drawn(&h, "No text"), 1);
+        // No room for it: the short form, named by the sentence.
+        click_tab(&mut h, SidebarTab::Thumbnails);
+        h.size.x = 640.0;
+        h.frames(3, vec![]);
+        assert_eq!(drawn(&h, NO_TEXT), 0);
+        assert_eq!(drawn(&h, "No text"), 1, "{:?}", h.texts());
+        h.node(egui::Role::Label, NO_TEXT);
+    }
+
+    #[test]
+    fn no_text_is_not_said_before_every_page_is_read() {
+        let engine = no_pages_with_text().gated_pages(&[2]);
+        let mut h = searching(&engine);
+        focus_search(&mut h);
+        h.typed("cat");
+        h.until(|h| h.app.search_state.status(3) == "Searching… page 2 of 3");
+        h.frames(2, vec![]);
+        assert_eq!(drawn(&h, NO_TEXT) + drawn(&h, "No text"), 0);
+        engine.open_gate();
+        h.until(|h| h.app.search_state.finished());
+        h.frames(2, vec![]);
+        assert_eq!(drawn(&h, NO_TEXT), 1);
+        // The next letter doesn't take it away while its search runs.
+        h.typed("s");
+        h.frames(1, vec![]);
+        assert_eq!(drawn(&h, NO_TEXT), 1);
+        h.until(|h| h.app.search_state.searched() == Some("cats"));
+        assert_eq!(h.app.search_state.status(3), NO_TEXT);
+    }
+
+    #[test]
+    fn text_on_one_page_is_an_ordinary_no_matches() {
+        let mut h = searching(&TextEngine::new(&[&[], &["3"], &[]]));
+        search_for(&mut h, "cat");
+        h.frames(2, vec![]);
+        // In the results, and beside the field.
+        assert_eq!(drawn(&h, "No matches"), 2);
+        assert_eq!(drawn(&h, NO_TEXT), 0);
+    }
+
+    #[test]
+    fn a_reload_that_brings_text_is_searched() {
+        let mut h = searching(&no_pages_with_text());
+        search_for(&mut h, "cat");
+        assert_eq!(h.app.search_state.status(3), NO_TEXT);
+        let new = TextEngine::cats().gated();
+        h.reload(Arc::new(new.clone()), recompiled_key());
+        assert!(h.app.search_state.status(10).starts_with("Searching"));
+        assert_eq!(h.app.search_state.counter(), "");
+        new.open_gate();
+        h.until(|h| h.app.search_state.finished() && !h.app.search_state.hits.is_empty());
+        h.frames(2, vec![]);
+        assert_eq!(drawn(&h, NO_TEXT) + drawn(&h, "No text"), 0);
+    }
+
+    /// Also a comic with pages that can't be shown.
+    #[test]
+    fn a_comic_has_no_text_to_search() {
+        for name in ["comic.cbz", "comic-broken.cbz"] {
+            let path = format!("{}/../../../fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+            let bytes = PdfBytes::from(std::fs::read(path).unwrap());
+            let mut h = Harness::new();
+            h.app.search_state.set_searcher(TextSearcher::start(
+                Arc::new(engine_comic::ComicEngine),
+                bytes,
+                noido_render::Transforms::default(),
+                Box::new(|| {}),
+            ));
+            search_for(&mut h, "cat");
+            assert_eq!(h.app.search_state.status(1), NO_TEXT, "{name}");
+        }
     }
 
     #[test]

@@ -1325,7 +1325,9 @@ impl SidebarView {
             ui.add_space(RESULT_MARGIN);
             ui.horizontal(|ui| {
                 ui.add_space(RESULT_MARGIN);
-                ui.weak(&results.status);
+                ui.set_max_width(ui.max_rect().width() - RESULT_MARGIN);
+                let status = egui::RichText::new(&results.status).weak();
+                ui.add(egui::Label::new(status).wrap());
             });
             ui.add_space(RESULT_MARGIN / 2.0);
         }

@@ -10,7 +10,7 @@ use eframe::egui::{
     TextStyle, TextWrapMode, ViewportCommand, WidgetText, pos2, vec2,
 };
 use noido_core::{
-    Action, Check, Keymap, PageNumbers, Platform, SidebarState, menu, shortcut_label,
+    Action, Check, Keymap, PageNumbers, Platform, SidebarState, SidebarTab, menu, shortcut_label,
 };
 
 use crate::{frame, theme};
@@ -29,6 +29,9 @@ const SEARCH_HEIGHT: f32 = 24.0;
 const SEARCH_MIN_WIDTH: f32 = 160.0;
 /// The search field's width while the sidebar is hidden.
 const SEARCH_HIDDEN_WIDTH: f32 = 200.0;
+/// What a sentence in the counter's place leaves for the title and the
+/// buttons right of it.
+const LEFT_BY_COUNTER: f32 = 320.0;
 /// Side of the square icon buttons.
 const ICON_BUTTON: f32 = 28.0;
 /// Space between the name and the page and zoom text.
@@ -62,6 +65,9 @@ pub struct Bar<'a> {
     pub keymap: &'a Keymap,
     /// The match counter, shown beside the search field; empty for none.
     pub counter: String,
+    /// What the counter is short for, if it is: said in its place where
+    /// nothing else says it and there is room.
+    pub counter_means: Option<&'static str>,
     /// The recently opened files, newest first.
     pub recent: &'a [PathBuf],
 }
@@ -279,9 +285,7 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
             state.store(ui.ctx(), field.id);
         }
         output.rects.search = field.rect;
-        if !bar.counter.is_empty() {
-            ui.weak(&bar.counter);
-        }
+        counter(ui, bar);
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if cfg!(target_os = "macos") {
@@ -338,6 +342,28 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
         });
     });
     output
+}
+
+/// The match counter, or what it is short for where there is room, unless
+/// the results in the sidebar say that.
+fn counter(ui: &mut egui::Ui, bar: &Bar) {
+    if bar.counter.is_empty() {
+        return;
+    }
+    let Some(means) = bar.counter_means else {
+        ui.weak(&bar.counter);
+        return;
+    };
+    let room = ui.available_width() - LEFT_BY_COUNTER;
+    let listed = bar.sidebar.open && bar.sidebar.tab == SidebarTab::Results;
+    if !listed && width_of(ui)(means) <= room {
+        ui.weak(means);
+        return;
+    }
+    let short = theme::hover_text(ui.weak(&bar.counter), means);
+    // A label is known by its value.
+    ui.ctx()
+        .accesskit_node_builder(short.id, |node| node.set_value(means));
 }
 
 /// The mark beside a checked menu entry. Not the heavy ✔: SF Pro has
