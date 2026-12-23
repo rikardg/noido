@@ -2667,6 +2667,29 @@ fn a_damaged_file_mended_while_its_document_is_open_is_copied() {
     assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), mended);
 }
 
+/// A window's frame is looked up in every entry there is, those of open
+/// documents too. No document is given what was read, so none has to be
+/// kept from replacing it.
+#[test]
+fn looking_a_frame_up_while_a_file_cannot_be_read_makes_no_copy() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    let slot = slot(&store, &key);
+    store.save(&slot, &annotated(3)).unwrap();
+    store.flush();
+    let own = fs::read(file_of(&dir, &key)).unwrap();
+    fs::write(file_of(&dir, &key), "not toml {{").unwrap();
+    for path in ["/papers/a.pdf", "/papers/b.pdf"] {
+        assert_eq!(store.frame_for(Path::new(path)), None, "{path}");
+    }
+    fs::write(file_of(&dir, &key), own).unwrap();
+    // The reader takes the note away: nothing is lost that was theirs.
+    store.save(&slot, &state(3)).unwrap();
+    store.flush();
+    assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
+}
+
 /// `cp final.pdf draft.pdf` while the draft is open: its state moves to
 /// the hash that final.pdf's annotations are under.
 #[test]
