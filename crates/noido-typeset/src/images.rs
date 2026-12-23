@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use image::RgbaImage;
 use noido_engine::PdfBytes;
 
+use crate::local::contacts_a_host;
+
 /// Points to a CSS pixel.
 const POINT: f32 = 0.75;
 
@@ -200,6 +202,9 @@ impl Folder {
     }
 
     fn size(&mut self, path: &str) -> Option<(u32, u32)> {
+        if contacts_a_host(&self.dir, path) {
+            return None;
+        }
         self.ask(path).unwrap_or_else(|Unread| {
             self.unread = true;
             None
@@ -756,6 +761,17 @@ mod tests {
         assert_eq!(folder.size("bad.png"), None);
         assert_eq!(folder.size("b.png"), Some((1, 2)));
         assert!(!folder.unread, "it would panic again");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_under_net_is_not_looked_for() {
+        let mut folder = folder(|_| Some((1, 2)));
+        folder.left = Duration::from_secs(30);
+        assert_eq!(folder.size("/net/host/a.png"), None);
+        assert_eq!(folder.size("../net/host/a.png"), None);
+        assert!(!folder.unread, "it is as if it weren't there");
+        assert_eq!(folder.size("a.png"), Some((1, 2)));
     }
 
     #[test]
