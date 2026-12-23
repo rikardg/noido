@@ -17,6 +17,7 @@ use crate::app::NoidoApp;
 use crate::info;
 use crate::load::load_document;
 use crate::presets::PresetsFeed;
+use crate::relayout::Typesetting;
 use crate::watch::{self, Watcher};
 
 /// Documents whose state is kept; older ones are forgotten unless they
@@ -191,10 +192,16 @@ pub fn open(
         kind,
         &presets,
     );
-    let typography = &presets.resolve(kind, Some(&preset)).typography;
-
+    let folder = real.to_owned();
+    let typesetting = Typesetting::new(
+        shared.presets.clone(),
+        kind,
+        preset,
+        Box::new(move |typography| Arc::new(AnyEngine::for_document(&folder, typography))),
+        shared_waker(ctx, viewport),
+    );
     // One engine for every thread: a text file is laid out once.
-    let engine = Arc::new(AnyEngine::for_document(real, typography));
+    let engine = typesetting.engine();
     // Shares the document bytes with the renderer; opens it in the background.
     let thumbnailer = Thumbnailer::start(
         engine.clone(),
@@ -256,12 +263,7 @@ pub fn open(
         .with_searcher(searcher)
         .with_linker(linker)
         .with_source(source)
-        .with_presets(
-            shared.presets.clone(),
-            kind,
-            preset,
-            shared_waker(ctx, viewport),
-        );
+        .with_typesetting(typesetting);
     let app = match watcher {
         Some(watcher) => app.with_watcher(watcher),
         None => app,

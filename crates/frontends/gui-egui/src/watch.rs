@@ -28,8 +28,15 @@ const POLL: Duration = Duration::from_secs(3);
 /// Wakes the UI.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
-/// A new version of the document, opened and ready to show.
+/// The document's file as it is now, opened and ready to show.
 pub struct Reload {
+    pub version: Version,
+    pub key: DocKey,
+}
+
+/// The document opened, with the threads that read it: another file's
+/// contents, or the same laid out anew.
+pub struct Version {
     pub renderer: Renderer,
     pub thumbnailer: Thumbnailer,
     /// Renders the sidebar's thumbnails.
@@ -37,8 +44,9 @@ pub struct Reload {
     pub searcher: TextSearcher,
     pub linker: Linker,
     pub info: DocumentInfo,
-    pub key: DocKey,
-    /// The new version's file contents, for reading its properties.
+    /// What it was opened with.
+    pub engine: Arc<dyn PdfEngine>,
+    /// The file's contents, for reading its properties.
     pub bytes: PdfBytes,
 }
 
@@ -119,6 +127,17 @@ fn open_new(
     if !force && key.hex() == current.hex() {
         return Err(NoReload::Same);
     }
+    let version = open_bytes(engine, transforms, bytes, waker)?;
+    Ok(Reload { version, key })
+}
+
+/// Opens `bytes` with `engine` and starts the threads that read them.
+pub fn open_bytes(
+    engine: &Arc<dyn PdfEngine>,
+    transforms: &Transforms,
+    bytes: PdfBytes,
+    waker: &Waker,
+) -> Result<Version, NoReload> {
     let boxed = |waker: &Waker| -> Box<dyn Fn() + Send> {
         let waker = waker.clone();
         Box::new(move || waker())
@@ -157,14 +176,14 @@ fn open_new(
         transforms.clone(),
         boxed(waker),
     );
-    Ok(Reload {
+    Ok(Version {
         renderer,
         thumbnailer,
         sidebar,
         searcher,
         linker,
         info,
-        key,
+        engine: engine.clone(),
         bytes,
     })
 }
@@ -273,6 +292,8 @@ pub struct Watcher {
     /// `None` for a fake.
     _watcher: Option<RecommendedWatcher>,
     newest: Newest,
+    /// What new versions are opened with.
+    engine: Arc<Mutex<Arc<dyn PdfEngine>>>,
     /// Whether the file was to be read when watching started.
     #[cfg(test)]
     changed: bool,
@@ -294,6 +315,8 @@ impl Watcher {
         transforms: Transforms,
         waker: Waker,
     ) -> Result<Watcher, String> {
+        let engine = Arc::new(Mutex::new(engine));
+        let opened_with = engine.clone();
         let path = path.to_owned();
         let (dir, name) = match (path.parent(), path.file_name()) {
             (Some(dir), Some(name)) => (dir.to_path_buf(), name.to_owned()),
@@ -315,6 +338,8 @@ impl Watcher {
             .name("noido-watch".into())
             .spawn(move || {
                 let open = |current: &DocKey, force| {
+                    // Not locked while it opens, which can take long.
+                    let engine = lock(&opened_with).clone();
                     open_new(&engine, &transforms, &path, current, force, &waker)
                 };
                 let look = || FileStamp::of(&path);
@@ -327,11 +352,23 @@ impl Watcher {
         Ok(Watcher {
             _watcher: Some(watcher),
             newest,
+            engine,
             #[cfg(test)]
             changed,
             #[cfg(test)]
             dir,
         })
+    }
+
+    /// Opens new versions with `engine` from now on.
+    pub fn set_engine(&self, engine: Arc<dyn PdfEngine>) {
+        *lock(&self.engine) = engine;
+    }
+
+    /// What new versions are opened with.
+    #[cfg(test)]
+    pub fn engine(&self) -> Arc<dyn PdfEngine> {
+        lock(&self.engine).clone()
     }
 
     pub fn try_recv(&self) -> Option<Reload> {
@@ -345,11 +382,16 @@ impl Watcher {
         let watcher = Watcher {
             _watcher: None,
             newest: newest.clone(),
+            engine: Arc::new(Mutex::new(Arc::new(crate::document::AnyEngine::new()))),
             changed: false,
             dir: std::path::PathBuf::new(),
         };
         (newest, watcher)
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The watching thread: ends when the watcher or the app goes away. With
@@ -430,7 +472,7 @@ fn run(
         if let Ok(reload) = opened {
             shown_as = stamp;
             current = reload.key.clone();
-            shown = reload.bytes.clone();
+            shown = reload.version.bytes.clone();
             // The app has gone.
             let Some(slot) = newest.upgrade() else {
                 return;
@@ -649,8 +691,11 @@ mod tests {
         fs::write(&image, bmp(40, 400)).unwrap();
         assert_eq!(version(&text, &first.key).err(), Some(NoReload::Same));
         let second = version(&format!("{text}More.\n"), &first.key).unwrap();
-        assert!(second.info.page_sizes.len() > first.info.page_sizes.len());
-        assert_ne!(second.info.layout_key, first.info.layout_key);
+        assert!(second.version.info.page_sizes.len() > first.version.info.page_sizes.len());
+        assert_ne!(
+            second.version.info.layout_key,
+            first.version.info.layout_key
+        );
     }
 
     /// While the window is hidden, versions wait unshown: only the newest
@@ -675,7 +720,7 @@ mod tests {
                 .unwrap(),
             );
         }
-        assert_eq!(newest.take().unwrap().info.page_sizes.len(), 6);
+        assert_eq!(newest.take().unwrap().version.info.page_sizes.len(), 6);
         assert!(newest.take().is_none());
     }
 
@@ -733,11 +778,11 @@ mod tests {
         let transforms = Transforms::default();
         transforms.set_scale_to_fit(true);
         let reload = open_new(&engine(), &transforms, &path, &current, false, &no_waker()).unwrap();
-        assert_eq!(reload.info.engine_sizes.len(), 7);
-        assert!(reload.info.transforms.scale_to_fit());
+        assert_eq!(reload.version.info.engine_sizes.len(), 7);
+        assert!(reload.version.info.transforms.scale_to_fit());
         // The big first page is fitted in the reload's transforms...
-        assert_eq!(reload.info.transforms.get(0).scale, 0.5);
-        assert_eq!(reload.info.page_sizes[0].width, 100.0);
+        assert_eq!(reload.version.info.transforms.get(0).scale, 0.5);
+        assert_eq!(reload.version.info.page_sizes[0].width, 100.0);
         // ...and the shared ones are left as they were.
         assert_eq!(transforms.snapshot().iter().count(), 0);
     }
@@ -759,7 +804,7 @@ mod tests {
         .unwrap();
         assert_ne!(reload.key.hex(), current.hex());
         assert_eq!(reload.key.hex(), DocKey::new(b"seven!!", &path).hex());
-        assert_eq!(reload.info.page_sizes.len(), 7);
+        assert_eq!(reload.version.info.page_sizes.len(), 7);
     }
 
     /// A broken mapping has to be replaced even when the content is the
@@ -877,7 +922,7 @@ mod tests {
                     .unwrap()
                 })
             },
-            |newest, _| assert!(wait_for_reload(newest).bytes.readable()),
+            |newest, _| assert!(wait_for_reload(newest).version.bytes.readable()),
         );
         assert_eq!(calls, 3);
     }
@@ -1337,7 +1382,7 @@ mod tests {
         )
         .unwrap();
         let reload = next_reload(&watcher, Duration::from_secs(30)).expect("missed change");
-        assert_eq!(reload.info.page_sizes.len(), 4);
+        assert_eq!(reload.version.info.page_sizes.len(), 4);
     }
 
     /// The next reload from `watcher` within `limit`.
@@ -1379,7 +1424,7 @@ mod tests {
 
         write_by_rename(&path, b"two!");
         let reload = next_reload(&watcher, Duration::from_secs(30)).expect("rename over");
-        assert_eq!(reload.info.page_sizes.len(), 4);
+        assert_eq!(reload.version.info.page_sizes.len(), 4);
         assert!(next_reload(&watcher, 500 * MS).is_none(), "reloaded twice");
 
         fs::remove_file(&path).unwrap();
@@ -1389,6 +1434,6 @@ mod tests {
         );
         fs::write(&path, b"three").unwrap();
         let reload = next_reload(&watcher, Duration::from_secs(30)).expect("recreated");
-        assert_eq!(reload.info.page_sizes.len(), 5);
+        assert_eq!(reload.version.info.page_sizes.len(), 5);
     }
 }
