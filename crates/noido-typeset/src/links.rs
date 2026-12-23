@@ -9,7 +9,7 @@ use noido_engine::{
 use noido_epub::{Epub, PartKind, TocEntry};
 
 use crate::book::{Book, SetPart};
-use crate::house::{LEFT, turn};
+use crate::house::Style;
 use crate::lines::SetLine;
 use crate::pages::Placed;
 use crate::paragraphs::{Front, Para, Role};
@@ -81,6 +81,7 @@ pub(crate) struct Marks {
 /// `placed` says) to `raw`, by page; `first_line` sees each paragraph's
 /// first line.
 fn gather(
+    style: &Style,
     paras: &[Para],
     set: &[Vec<SetLine>],
     placed: &[Placed],
@@ -96,7 +97,7 @@ fn gather(
         for (dest, x0, x1) in &line.links {
             let area = if turned.get(at.flow).copied().unwrap_or(false) {
                 // Turned: the line runs up the page.
-                let (x, y) = turn(LEFT + x1, at.y);
+                let (x, y) = style.turn(style.left + x1, at.y);
                 Rect {
                     x,
                     y,
@@ -105,7 +106,7 @@ fn gather(
                 }
             } else {
                 Rect {
-                    x: LEFT + x0,
+                    x: style.left + x0,
                     y: at.y,
                     width: x1 - x0,
                     height: line.height,
@@ -131,7 +132,9 @@ fn gather(
 
 /// Gathers the marks of a typeset book: `placed` says where each line of
 /// `set` (the lines of `paras`) went.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn marks(
+    style: &Style,
     paras: &[Para],
     set: &[Vec<SetLine>],
     placed: &[Placed],
@@ -144,7 +147,7 @@ pub(crate) fn marks(
     let mut notes = HashMap::new();
     let mut headings = Vec::new();
     let mut raw: Vec<Vec<RawLink>> = (0..pages).map(|_| Vec::new()).collect();
-    gather(paras, set, placed, turned, &mut raw, |at, para| {
+    gather(style, paras, set, placed, turned, &mut raw, |at, para| {
         let here = Destination {
             page: at.page,
             x: None,
@@ -198,12 +201,19 @@ pub(crate) fn marks(
 
 /// The marks of an EPUB set as `parts`, over `pages` pages: its links
 /// and outline go where `map` puts the ids they name.
-pub(crate) fn epub_marks(epub: &Epub, parts: &[SetPart], map: &LocationMap, pages: usize) -> Marks {
+pub(crate) fn epub_marks(
+    style: &Style,
+    epub: &Epub,
+    parts: &[SetPart],
+    map: &LocationMap,
+    pages: usize,
+) -> Marks {
     // Each part's links, by page, with the part they were written in.
     let mut links: Vec<Vec<Link>> = (0..pages).map(|_| Vec::new()).collect();
     for (number, part) in parts.iter().enumerate() {
         let mut raw: Vec<Vec<RawLink>> = (0..pages).map(|_| Vec::new()).collect();
         gather(
+            style,
             &part.paras,
             &part.set,
             &part.placed,

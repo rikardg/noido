@@ -6,12 +6,11 @@ use hypher::Lang;
 
 use crate::book::{ASCENT, DESCENT, drawn};
 use crate::draw::PageInk;
-use crate::house::{FOLIO, FOLIO_BOTTOM, MEASURE, PAPER};
 use crate::lines::{SetLine, Shaper};
 use crate::paragraphs::{Notes, Role};
 
 /// The number's line, centered in the measure, and the top that puts its
-/// baseline `FOLIO_BOTTOM` above the trim.
+/// baseline `folio_bottom` above the trim.
 pub(crate) fn line(number: usize, shaper: &mut Shaper) -> (SetLine, f32) {
     let para = drawn(Role::Folio, &number.to_string());
     let mut set = shaper
@@ -19,11 +18,12 @@ pub(crate) fn line(number: usize, shaper: &mut Shaper) -> (SetLine, f32) {
         .into_iter()
         .next()
         .unwrap_or_default();
+    let style = shaper.style();
     let width = set.glyphs.last().map_or(0.0, |g| g.x + g.advance);
     for glyph in &mut set.glyphs {
-        glyph.x += (MEASURE - width) / 2.0;
+        glyph.x += (style.measure - width) / 2.0;
     }
-    let top = PAPER.height - FOLIO_BOTTOM - set.ascent;
+    let top = style.paper.height - style.folio_bottom - set.ascent;
     (set, top)
 }
 
@@ -31,18 +31,20 @@ pub(crate) fn line(number: usize, shaper: &mut Shaper) -> (SetLine, f32) {
 pub(crate) fn add(ink: &mut PageInk, number: usize, shaper: &mut Shaper) {
     let (set, top) = line(number, shaper);
     let baseline = top + set.ascent;
-    let (above, below) = (ASCENT * FOLIO, DESCENT * FOLIO);
+    let style = shaper.style();
+    let (above, below) = (ASCENT * style.folio, DESCENT * style.folio);
     // A point of white on every side, so the number never crowds what is
     // already there.
     const CLEARANCE: f32 = 1.0;
     if ink.free_between(baseline - above - CLEARANCE, baseline + below + CLEARANCE) {
-        ink.add_line(&set, top);
+        ink.add_line(style, &set, top);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::house::{FOLIO, FOLIO_BOTTOM, MEASURE, PAPER};
 
     fn set(number: usize) -> (SetLine, f32) {
         line(number, &mut Shaper::new())
