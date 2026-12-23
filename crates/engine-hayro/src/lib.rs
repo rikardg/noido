@@ -1,5 +1,6 @@
 //! noido PDF engine backed by hayro, a pure-Rust PDF rasterizer.
 
+mod entries;
 mod labels;
 mod links;
 mod outline;

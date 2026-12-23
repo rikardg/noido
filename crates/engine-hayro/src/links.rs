@@ -11,6 +11,8 @@ use hayro::hayro_syntax::object::{
 use hayro::kurbo::{Affine, Point};
 use noido_engine::{Destination, Link, LinkTarget, Rect};
 
+use crate::entries::Entries;
+
 /// Name trees deeper than this are treated as broken (or cyclic).
 const MAX_TREE_DEPTH: usize = 32;
 
@@ -38,8 +40,13 @@ pub(crate) fn page_links(pdf: &Pdf, index: &PageIndex, page: usize) -> Vec<Link>
     };
     let transform = this.initial_transform(true).to_kurbo();
     let (width, height) = this.render_dimensions();
+    let mut entries = Entries::new(pdf);
     annots
-        .iter::<Dict>()
+        .raw_iter()
+        .filter_map(|annot| match entries.object(annot) {
+            Some(Object::Dict(annot)) => Some(annot),
+            _ => None,
+        })
         .filter(|annot| {
             annot
                 .get::<Name>(b"Subtype")
@@ -174,7 +181,10 @@ fn named<'a>(pdf: &'a Pdf, name: &[u8]) -> Option<Array<'a>> {
     let value = catalog
         .get::<Dict>(b"Names")
         .and_then(|names| names.get::<Dict>(b"Dests"))
-        .and_then(|tree| lookup(pdf, &tree, name, 0, &mut HashSet::new()))
+        .and_then(|tree| {
+            let mut entries = Entries::new(pdf);
+            lookup(pdf, &tree, name, 0, &mut HashSet::new(), &mut entries)
+        })
         .or_else(|| catalog.get::<Dict>(b"Dests")?.get::<Object>(name))?;
     match value {
         Object::Array(array) => Some(array),
@@ -191,6 +201,7 @@ fn lookup<'a>(
     name: &[u8],
     depth: usize,
     visited: &mut HashSet<ObjectIdentifier>,
+    entries: &mut Entries<'a>,
 ) -> Option<Object<'a>> {
     if depth > MAX_TREE_DEPTH {
         return None;
@@ -204,12 +215,12 @@ fn lookup<'a>(
         }
     }
     if let Some(names) = node.get::<Array>(b"Names") {
-        let mut entries = names.iter::<Object>();
-        while let (Some(key), Some(value)) = (entries.next(), entries.next()) {
-            if let Object::String(key) = key
+        let mut names = names.raw_iter();
+        while let (Some(key), Some(value)) = (names.next(), names.next()) {
+            if let Some(Object::String(key)) = entries.object(key)
                 && key.as_bytes() == name
             {
-                return Some(value);
+                return entries.object(value);
             }
         }
     }
@@ -226,7 +237,9 @@ fn lookup<'a>(
             MaybeRef::NotRef(Object::Dict(dict)) => Some(dict),
             MaybeRef::NotRef(_) => None,
         };
-        if let Some(found) = kid.and_then(|kid| lookup(pdf, &kid, name, depth + 1, visited)) {
+        if let Some(found) =
+            kid.and_then(|kid| lookup(pdf, &kid, name, depth + 1, visited, entries))
+        {
             return Some(found);
         }
     }
@@ -237,13 +250,6 @@ fn lookup<'a>(
 /// four arguments.
 const MAX_DEST_ENTRIES: usize = 5;
 
-#[cfg(test)]
-thread_local! {
-    /// How many references in destination arrays were followed, for the
-    /// tests.
-    static FOLLOWED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// An explicit destination: `[page kind args…]`.
 fn explicit(pdf: &Pdf, index: &PageIndex, array: &Array<'_>) -> Option<Destination> {
     let mut items = array.raw_iter();
@@ -253,16 +259,10 @@ fn explicit(pdf: &Pdf, index: &PageIndex, array: &Array<'_>) -> Option<Destinati
         MaybeRef::NotRef(_) => return None,
     };
     let target = pdf.pages().get(page)?;
-    // Not hayro's resolving iterator: it ends at a reference to the page
-    // the array was read from, which a link to its own page starts with.
-    let mut items = items.take(MAX_DEST_ENTRIES).map(|item| match item {
-        MaybeRef::Ref(r) => {
-            #[cfg(test)]
-            FOLLOWED.set(FOLLOWED.get() + 1);
-            pdf.xref().get::<Object>(ObjectIdentifier::from(r))
-        }
-        MaybeRef::NotRef(object) => Some(object),
-    });
+    let mut entries = Entries::new(pdf);
+    let mut items = items
+        .take(MAX_DEST_ENTRIES)
+        .map(|item| entries.object(item));
     let kind = items.next().flatten();
     let args: Vec<Option<f64>> = items
         .map(|item| match item {
@@ -309,6 +309,7 @@ fn to_page(transform: Affine, x: Option<f64>, y: Option<f64>) -> (Option<f32>, O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entries::FOLLOWED;
     use crate::test_pdf::pdf_of;
     use hayro::hayro_syntax::object::FromBytes;
 
@@ -337,6 +338,93 @@ mod tests {
         ];
         objects.extend(more.iter().map(|o| o.to_string()));
         pdf_of(&objects)
+    }
+
+    /// How far down the page each of its links goes.
+    fn ys(pdf: &Pdf) -> Vec<Option<f32>> {
+        let links = page_links(pdf, &page_index(pdf), 0);
+        let y = |link: &Link| match link.target {
+            LinkTarget::Internal(to) => to.y,
+            LinkTarget::Web(_) => None,
+        };
+        links.iter().map(y).collect()
+    }
+
+    /// A link to `y` from the page's foot.
+    fn link_to(y: u32) -> String {
+        format!("<< /Subtype /Link /Rect [0 0 9 9] /Dest [3 0 R /FitH {y}] >>")
+    }
+
+    #[test]
+    fn an_annotation_that_cant_be_read_is_left_out_alone() {
+        // Object 9 is missing, 4 is a text, 5 a link.
+        let (a, b) = (link_to(700), link_to(600));
+        for between in ["9 0 R", "4 0 R", "/x", "null", "9 0 R 4 0 R 12"] {
+            let annots = format!("/Annots [{a} {between} 5 0 R {b}]");
+            let pdf = one_page(&annots, &["(x)", &link_to(650)]);
+            assert_eq!(
+                ys(&pdf),
+                [Some(92.0), Some(142.0), Some(192.0)],
+                "{between}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_whose_place_cant_be_read_leaves_the_others() {
+        let names = |entries: &str| {
+            let mut objects = vec![
+                format!(
+                    "<< /Type /Catalog /Pages 2 0 R \
+                     /Names << /Dests << /Names [{entries}] >> >> >>"
+                ),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_string(),
+            ];
+            objects.push("(b)".to_string());
+            pdf_of(&objects)
+        };
+        let place = "[3 0 R /FitH 700]";
+        for entries in [
+            format!("(a) 9 0 R (b) {place}"),
+            format!("9 0 R {place} (b) {place}"),
+            format!("(a) null 12 {place} 4 0 R {place}"),
+        ] {
+            let pdf = names(&entries);
+            let to = named_destination(&pdf, &page_index(&pdf), b"b");
+            assert_eq!(to.and_then(|to| to.y), Some(92.0), "{entries}");
+        }
+        let pdf = names(&format!("(a) 9 0 R (b) {place}"));
+        assert_eq!(named_destination(&pdf, &page_index(&pdf), b"a"), None);
+    }
+
+    #[test]
+    fn only_the_place_of_the_name_looked_up_is_read() {
+        let names: String = (0..1000)
+            .map(|n| format!("(n{n}) {} 0 R ", 4 + n))
+            .collect();
+        let mut objects = vec![
+            format!(
+                "<< /Type /Catalog /Pages 2 0 R \
+                 /Names << /Dests << /Names [{names}] >> >> >>"
+            ),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_string(),
+        ];
+        objects.extend((0..1000).map(|_| "[3 0 R /FitH 700]".to_string()));
+        let pdf = pdf_of(&objects);
+        FOLLOWED.set(0);
+        assert!(named_destination(&pdf, &page_index(&pdf), b"n999").is_some());
+        assert_eq!(FOLLOWED.get(), 1);
+    }
+
+    #[test]
+    fn an_object_an_array_refers_to_again_and_again_is_read_once() {
+        let annots = format!("/Annots [{}]", "4 0 R 5 0 R 9 0 R ".repeat(1000));
+        let pdf = one_page(&annots, &["(x)", "[1 2 3]"]);
+        FOLLOWED.set(0);
+        assert_eq!(ys(&pdf), []);
+        assert_eq!(FOLLOWED.get(), 3);
     }
 
     #[test]

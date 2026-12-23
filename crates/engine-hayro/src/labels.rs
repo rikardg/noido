@@ -8,6 +8,7 @@ use hayro::hayro_syntax::object::{
     Array, Dict, MaybeRef, Name, Number, Object, ObjectIdentifier, String as PdfString,
 };
 
+use crate::entries::Entries;
 use crate::pdf_string::decode_untrimmed;
 
 /// Number trees deeper than this are treated as broken.
@@ -32,7 +33,8 @@ pub(crate) fn page_labels(pdf: &Pdf) -> Vec<Option<String>> {
     };
     let mut ranges = Vec::new();
     let mut visited: HashSet<ObjectIdentifier> = tree.obj_id().into_iter().collect();
-    collect(pdf, &tree, 0, &mut visited, &mut ranges);
+    let mut entries = Entries::new(pdf);
+    collect(pdf, &tree, 0, &mut visited, &mut entries, &mut ranges);
     ranges.sort_by_key(|(first, _)| *first);
 
     let count = pdf.pages().len();
@@ -59,15 +61,17 @@ fn collect<'a>(
     node: &Dict<'a>,
     depth: usize,
     visited: &mut HashSet<ObjectIdentifier>,
+    entries: &mut Entries<'a>,
     ranges: &mut Vec<(usize, Dict<'a>)>,
 ) {
     if depth > MAX_TREE_DEPTH {
         return;
     }
     if let Some(nums) = node.get::<Array>(b"Nums") {
-        let mut entries = nums.iter::<Object>();
-        while let (Some(key), Some(value)) = (entries.next(), entries.next()) {
-            if let (Object::Number(key), Object::Dict(range)) = (key, value)
+        let mut nums = nums.raw_iter();
+        while let (Some(key), Some(value)) = (nums.next(), nums.next()) {
+            if let Some(Object::Number(key)) = entries.object(key)
+                && let Some(Object::Dict(range)) = entries.object(value)
                 && let Ok(first) = usize::try_from(key.as_i64())
             {
                 ranges.push((first, range));
@@ -90,7 +94,7 @@ fn collect<'a>(
             MaybeRef::NotRef(_) => None,
         };
         if let Some(kid) = kid {
-            collect(pdf, &kid, depth + 1, visited, ranges);
+            collect(pdf, &kid, depth + 1, visited, entries, ranges);
         }
     }
 }
@@ -172,6 +176,27 @@ fn letters(number: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_pdf::pdf_of;
+
+    #[test]
+    fn a_range_that_cant_be_read_leaves_the_others() {
+        // Object 9 is missing, 7 is a text.
+        for bad in ["1 9 0 R", "1 7 0 R", "9 0 R << /S /D >>", "/x null"] {
+            let nums = format!("[0 << /S /r >> {bad} 2 << /S /A >>]");
+            let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>";
+            let pdf = pdf_of(&[
+                format!("<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums {nums} >> >>"),
+                "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>".to_string(),
+                page.to_string(),
+                page.to_string(),
+                page.to_string(),
+                page.to_string(),
+                "(x)".to_string(),
+            ]);
+            let labels: Vec<String> = page_labels(&pdf).into_iter().flatten().collect();
+            assert_eq!(labels, ["i", "ii", "A", "B"], "{bad}");
+        }
+    }
 
     #[test]
     fn long_prefixes_are_cut_on_a_char_boundary() {
