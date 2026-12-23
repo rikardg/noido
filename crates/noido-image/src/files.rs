@@ -4,6 +4,7 @@
 use std::fs::{File, Metadata};
 use std::io::{self, BufReader, Cursor, ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::time::SystemTime;
 
 use image::ImageFormat;
 
@@ -26,7 +27,7 @@ const PIECE: usize = 256 * 1024;
 /// a read that failed.
 pub fn file_size(path: &Path) -> io::Result<Option<(u32, u32)>> {
     match open(path) {
-        Ok(Some(file)) => header_size(file),
+        Ok(Some((file, _))) => header_size(file),
         Ok(None) => Ok(None),
         Err(e) if is_an_answer(&e) => Ok(None),
         Err(e) => Err(e),
@@ -153,13 +154,36 @@ impl<R: Seek> Seek for Noting<R> {
     }
 }
 
+/// What tells a file from the same one written since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileStamp {
+    fn of(meta: &Metadata) -> Self {
+        FileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+}
+
+/// The stamp of the file at `path` as it is now, without opening it; `None`
+/// when it can't be looked at.
+pub fn file_stamp(path: &Path) -> Option<FileStamp> {
+    Some(FileStamp::of(&std::fs::metadata(path).ok()?))
+}
+
 /// The whole of the image file at `path`, under the same limits, whatever
 /// is in it. After each piece of it `go_on` is asked whether to read the
-/// next; `None` when not.
-pub fn file_data(path: &Path, go_on: impl FnMut() -> bool) -> Option<Vec<u8>> {
-    let file = open(path).ok()??;
-    let len = file.metadata().ok()?.len();
-    in_pieces(file, len, go_on)
+/// next; `None` when not. The stamp is from before the first: one that is
+/// written meanwhile gets another.
+pub fn file_data(path: &Path, go_on: impl FnMut() -> bool) -> Option<(Vec<u8>, FileStamp)> {
+    let (file, meta) = open(path).ok()??;
+    let data = in_pieces(file, meta.len(), go_on)?;
+    Some((data, FileStamp::of(&meta)))
 }
 
 /// What `file` holds, `len` bytes as far as is known, read in pieces while
@@ -184,15 +208,16 @@ fn in_pieces(file: impl Read, len: u64, mut go_on: impl FnMut() -> bool) -> Opti
     }
 }
 
-/// The file at `path`, if it may be read. Looked at before it is opened,
-/// since opening a device can do something, and after: it may be another
-/// file by then.
-fn open(path: &Path) -> io::Result<Option<File>> {
+/// The file at `path` and what it is, if it may be read. Looked at before
+/// it is opened, since opening a device can do something, and after: it may
+/// be another file by then.
+fn open(path: &Path) -> io::Result<Option<(File, Metadata)>> {
     if !readable(&std::fs::metadata(path)?) {
         return Ok(None);
     }
     let file = open_at_once(path)?;
-    Ok(readable(&file.metadata()?).then_some(file))
+    let meta = file.metadata()?;
+    Ok(readable(&meta).then_some((file, meta)))
 }
 
 /// A regular file with something in it, but not too much. One that says it
@@ -235,7 +260,7 @@ mod tests {
     }
 
     fn data_of(path: &Path) -> Option<Vec<u8>> {
-        file_data(path, || true)
+        Some(file_data(path, || true)?.0)
     }
 
     fn file(dir: &tempfile::TempDir, name: &str, data: &[u8]) -> PathBuf {
@@ -265,10 +290,24 @@ mod tests {
                 pieces += 1;
                 pieces < last
             });
-            (read, pieces)
+            (read.map(|(data, _)| data), pieces)
         };
         assert_eq!(until(u32::MAX), (Some(data), 4));
         assert_eq!(until(2), (None, 2));
+    }
+
+    #[test]
+    fn a_file_written_while_it_is_read_has_another_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "a.png", b"half");
+        let (_, whole) = file_data(&path, || true).unwrap();
+        assert_eq!(file_stamp(&path), Some(whole));
+        let write = || std::fs::write(&path, b"finished").is_ok();
+        let (_, half) = file_data(&path, write).unwrap();
+        assert_eq!(half, whole);
+        assert_ne!(file_stamp(&path), Some(half));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(file_stamp(&path), None);
     }
 
     #[test]

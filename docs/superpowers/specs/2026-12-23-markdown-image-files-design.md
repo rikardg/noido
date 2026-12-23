@@ -105,6 +105,9 @@ at the same length, is taken for unchanged.
 Redrawing a page on screen when a disk is back or a file is finished: it
 shows at the next drawing (another zoom, or coming back to the page).
 
+A JPEG cut short: libjpeg-turbo decodes one, with grey where the rest
+should be, so it counts as a picture and is not looked at again.
+
 ## Tests
 
 - Paths: each rule for `/net`.
