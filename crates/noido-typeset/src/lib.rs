@@ -21,3 +21,4 @@ mod tables;
 
 pub use book::{Book, typeset, typeset_epub, typeset_in};
 pub use engine::TypesetEngine;
+pub use local::contacts_a_host;

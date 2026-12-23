@@ -427,6 +427,33 @@ mod tests {
         assert_eq!(error, format!("{}: no pages", path.display()));
     }
 
+    /// What a link in a PDF can name: only its name was looked at.
+    #[test]
+    fn a_pdf_by_name_only_says_what_is_wrong_with_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let program = dir.path().join("program.pdf");
+        std::fs::write(&program, b"\x7fELF\x02\x01\xff\xfe").unwrap();
+        let folder = dir.path().join("folder.pdf");
+        std::fs::create_dir(&folder).unwrap();
+        let missing = dir.path().join("missing.pdf");
+        let shared = Shared {
+            settings_file: None,
+            settings: Settings::default(),
+            store: None,
+        };
+        for (path, why) in [
+            (program, "not a readable document"),
+            (folder, "is a directory"),
+            (missing, "no such file"),
+        ] {
+            let ctx = egui::Context::default();
+            let place = Some(Target::Page(3));
+            let opened = open(&path, &path, place, &ctx, ViewportId::ROOT, &shared);
+            let error = opened.err().expect("opened");
+            assert_eq!(error, format!("{}: {why}", path.display()));
+        }
+    }
+
     #[test]
     fn a_window_gives_every_thread_the_same_engine() {
         let ctx = egui::Context::default();

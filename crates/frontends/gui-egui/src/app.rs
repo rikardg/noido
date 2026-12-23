@@ -465,9 +465,9 @@ pub struct NoidoApp {
     /// dialog never blocks, so the window keeps painting while it is up.
     /// Fakes in tests.
     pick: open::Pick,
-    /// Opens a picked document in a new window; `Arc` so the picker's
+    /// Opens another document in a new window; `Arc` so the picker's
     /// thread can call it. Fakes in tests.
-    open: open::OnPicked,
+    open: open::Open,
     /// Where `open` says that it couldn't.
     unopened: open::Unopened,
     /// That it couldn't, while the window says so.
@@ -707,7 +707,10 @@ impl NoidoApp {
     }
 
     /// Links copied from the window point at `canonical`.
+    /// Its links to other files are followed from the folder it is in.
     pub fn with_link_path(mut self, canonical: std::path::PathBuf) -> Self {
+        self.links
+            .set_folder(canonical.parent().map(Path::to_path_buf));
         self.link_path = Some(canonical);
         self
     }
@@ -1350,10 +1353,10 @@ impl NoidoApp {
     /// tells it about saved settings.
     pub fn with_requests(mut self, requests: crate::shell::Requests) -> Self {
         let to_open = requests.clone();
-        self.open = Arc::new(move |path| {
+        self.open = Arc::new(move |path, target| {
             to_open.send(crate::shell::Request::Open {
                 path: path.to_path_buf(),
-                target: None,
+                target,
                 reply: None,
             });
         });
@@ -2369,7 +2372,7 @@ impl NoidoApp {
         }
         if let Some(path) = output.recent {
             self.note_recent(&path);
-            (self.open)(&path);
+            (self.open)(&path, None);
         }
         let ctx = ui.ctx().clone();
         for action in output.actions {
@@ -2500,7 +2503,7 @@ impl NoidoApp {
                 // frame: the window may have to say that it can't open it.
                 let (open, ctx, window) = (self.open.clone(), ctx.clone(), ctx.viewport_id());
                 let on_picked = Arc::new(move |path: &Path| {
-                    open(path);
+                    open(path, None);
                     ctx.request_repaint_of(window);
                 });
                 (self.pick)(parent, directory, on_picked);
@@ -3259,8 +3262,15 @@ impl NoidoApp {
             {
                 self.clicked_link = Some(link.clone());
             }
-            if let noido_engine::LinkTarget::Web(uri) = &link.target {
-                crate::theme::hover_text_at_pointer(response, crate::links::shown(uri));
+            match &link.target {
+                noido_engine::LinkTarget::Web(uri) => {
+                    crate::theme::hover_text_at_pointer(response, crate::links::shown(uri));
+                }
+                noido_engine::LinkTarget::File { file, place } => {
+                    let shown = crate::links::shown_file(file, place.as_ref());
+                    crate::theme::hover_text_at_pointer(response, shown);
+                }
+                noido_engine::LinkTarget::Internal(_) | noido_engine::LinkTarget::Step(_) => {}
             }
             self.hovered_link = Some(link);
         }
@@ -4563,7 +4573,8 @@ impl NoidoApp {
     }
 
     /// Goes to `target` if it is in the document, flashing a place, or opens
-    /// it if it is a web or mail address: for a link and an outline entry.
+    /// it if it is a web or mail address, or in noido if it is another file:
+    /// for a link and an outline entry.
     fn follow_target(&mut self, ctx: &egui::Context, target: noido_engine::LinkTarget) {
         match target {
             noido_engine::LinkTarget::Internal(target) => {
@@ -4582,6 +4593,11 @@ impl NoidoApp {
                 let from = self.current_page();
                 if let Some(page) = from.and_then(|from| self.view.page_after_step(step, from)) {
                     self.jump_to_page(page);
+                }
+            }
+            noido_engine::LinkTarget::File { file, place } => {
+                if let Some(path) = self.links.opened_file(&file) {
+                    (self.open)(&path, place);
                 }
             }
         }
@@ -9594,7 +9610,7 @@ pub(crate) mod tests {
     fn unopened(h: &mut Harness, why: &str) {
         let slot = h.app.unopened.clone();
         let told = why.to_owned();
-        h.app.open = Arc::new(move |_| *slot.lock().unwrap() = Some(told.clone()));
+        h.app.open = Arc::new(move |_, _| *slot.lock().unwrap() = Some(told.clone()));
         h.app.pick = Box::new(|_, _, on_picked| on_picked(Path::new("/books/x.pdf")));
         h.press(egui::Key::O, Modifiers::COMMAND);
         h.frames(3, vec![]);
@@ -9638,7 +9654,7 @@ pub(crate) mod tests {
         let mut h = Harness::new();
         let picked: Arc<Mutex<Option<open::OnPicked>>> = Arc::default();
         let into = picked.clone();
-        h.app.open = Arc::new(|_| {});
+        h.app.open = Arc::new(|_, _| {});
         h.app.pick = Box::new(move |_, _, on_picked| {
             *into.lock().unwrap() = Some(on_picked);
         });
@@ -10269,7 +10285,7 @@ pub(crate) mod tests {
         let mut h = recent_harness(&["/papers/a.pdf"]);
         let opened: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
         let into = opened.clone();
-        h.app.open = Arc::new(move |path| into.lock().unwrap().push(path.to_path_buf()));
+        h.app.open = Arc::new(move |path, _| into.lock().unwrap().push(path.to_path_buf()));
         open_menu(&mut h);
         open_recent(&mut h);
         let entry = h.text_rect("a.pdf").expect("a.pdf not offered");
@@ -10306,7 +10322,7 @@ pub(crate) mod tests {
         store.note_recent(&a).unwrap();
         store.note_recent(&b).unwrap();
         let mut h = persisting_harness(&store, &b);
-        h.app.open = Arc::new(|_| {});
+        h.app.open = Arc::new(|_, _| {});
         open_menu(&mut h);
         open_recent(&mut h);
         let entry = h.text_rect("a.pdf").expect("a.pdf not offered");
@@ -10776,8 +10792,8 @@ pub(crate) mod tests {
         let mut h = Harness::new();
         let opened: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
         let picked = opened.clone();
-        let open: open::OnPicked =
-            Arc::new(move |path| picked.lock().unwrap().push(path.to_path_buf()));
+        let open: open::Open =
+            Arc::new(move |path, _| picked.lock().unwrap().push(path.to_path_buf()));
         h.app.open = open;
         // The window comes along as the dialog's parent; `None` only in tests.
         h.app.pick = Box::new(|_, _, on_picked| on_picked(Path::new("/tmp/picked.pdf")));
@@ -10793,8 +10809,8 @@ pub(crate) mod tests {
         let mut h = Harness::new();
         let opened: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
         let picked = opened.clone();
-        let open: open::OnPicked =
-            Arc::new(move |path| picked.lock().unwrap().push(path.to_path_buf()));
+        let open: open::Open =
+            Arc::new(move |path, _| picked.lock().unwrap().push(path.to_path_buf()));
         h.app.open = open;
         h.app.pick = Box::new(|_, _, on_picked| on_picked(Path::new("/tmp/from-menu.pdf")));
         let entry = noido_core::menu()
@@ -10815,8 +10831,8 @@ pub(crate) mod tests {
         let mut h = Harness::new();
         let opened: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
         let picked = opened.clone();
-        let open: open::OnPicked =
-            Arc::new(move |path| picked.lock().unwrap().push(path.to_path_buf()));
+        let open: open::Open =
+            Arc::new(move |path, _| picked.lock().unwrap().push(path.to_path_buf()));
         h.app.open = open;
         // A cancelled pick hands nothing over.
         h.app.pick = Box::new(|_, _, _| {});
@@ -21266,6 +21282,124 @@ pub(crate) mod tests {
         assert!(h.app.history.back_entries().is_empty());
     }
 
+    fn file_target(file: &str, place: Option<Target>) -> noido_engine::LinkTarget {
+        noido_engine::LinkTarget::File {
+            file: file.into(),
+            place,
+        }
+    }
+
+    fn file_link(y: f32, file: &str, place: Option<Target>) -> noido_engine::Link {
+        noido_engine::Link {
+            areas: vec![area(72.0, y, 100.0, 12.0)],
+            target: file_target(file, place),
+        }
+    }
+
+    type Opened = Arc<Mutex<Vec<(PathBuf, Option<Target>)>>>;
+
+    /// A harness on [`file_engine`], or another, that is `/books/this.pdf`,
+    /// and what it opens.
+    fn in_books(engine: TextEngine, setup: impl FnOnce(NoidoApp) -> NoidoApp) -> (Harness, Opened) {
+        let linker = engine.clone();
+        let mut h = Harness::build_with(Arc::new(engine), move |app| {
+            setup(app)
+                .with_link_path("/books/this.pdf".into())
+                .with_linker(noido_render::Linker::start(
+                    Arc::new(linker),
+                    PdfBytes::default(),
+                    noido_render::Transforms::default(),
+                    Box::new(|| {}),
+                ))
+        });
+        let opened = Opened::default();
+        let into = opened.clone();
+        h.app.open = Arc::new(move |path, target| {
+            into.lock().unwrap().push((path.to_path_buf(), target));
+        });
+        (h, opened)
+    }
+
+    fn file_engine() -> TextEngine {
+        TextEngine::new(&[&["text"] as &[&str]; 3]).with_links(
+            0,
+            vec![
+                file_link(100.0, "parts/two.pdf", Some(Target::Page(3))),
+                file_link(200.0, "two.pdf", Some(Target::Named("sec.2".into()))),
+                file_link(300.0, "two.pdf", None),
+                web(
+                    "https://under.example/",
+                    vec![area(72.0, 400.0, 100.0, 12.0)],
+                ),
+                file_link(400.0, "//host/two.pdf", None),
+                file_link(500.0, "two.exe", None),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_link_to_another_file_says_where_and_opens_it_there_on_a_click() {
+        let (mut h, opened) = in_books(file_engine(), |app| app);
+        let at = screen_pos(&h, 0, 100.0, 106.0);
+        hover_link(&mut h, at);
+        h.until(|h| h.text_rect("parts/two.pdf, page 4").is_some());
+        assert!(opened.lock().unwrap().is_empty(), "without a click");
+        for y in [106.0, 206.0, 306.0] {
+            click_link(&mut h, 0, 100.0, y);
+        }
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [
+                ("/books/parts/two.pdf".into(), Some(Target::Page(3))),
+                ("/books/two.pdf".into(), Some(Target::Named("sec.2".into()))),
+                ("/books/two.pdf".into(), None),
+            ]
+        );
+        // Nothing for the system to open, and this document stays put.
+        assert!(h.opened.is_empty());
+        assert!(h.app.history.back_entries().is_empty());
+    }
+
+    #[test]
+    fn a_link_to_a_file_noido_does_not_open_is_no_link() {
+        let (mut h, opened) = in_books(file_engine(), |app| app);
+        h.until(|h| h.app.links.at(0, 100.0, 306.0).is_some());
+        let at = screen_pos(&h, 0, 100.0, 506.0);
+        h.frames(3, vec![Event::PointerMoved(at)]);
+        assert_eq!(h.cursor, egui::CursorIcon::Grab);
+        assert!(link_outlines(&h).is_empty());
+        h.click(at);
+        h.frames(2, vec![]);
+        assert!(opened.lock().unwrap().is_empty());
+        // It is not in the way of one under it either.
+        click_link(&mut h, 0, 100.0, 406.0);
+        assert_eq!(h.opened, ["https://under.example/"]);
+    }
+
+    #[test]
+    fn a_new_version_still_finds_files_from_its_folder() {
+        let (mut h, opened) = in_books(file_engine(), |app| app);
+        h.reload(Arc::new(file_engine()), recompiled_key());
+        h.frames(2, vec![]);
+        click_link(&mut h, 0, 100.0, 306.0);
+        assert_eq!(opened.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn with_requests_a_link_to_a_file_asks_the_shell() {
+        let (requests, rx, _) = shell_end();
+        let (mut h, _) = in_books(file_engine(), |app| app);
+        h.app = h.app.with_requests(requests);
+        click_link(&mut h, 0, 100.0, 106.0);
+        match rx.try_recv() {
+            Ok(crate::shell::Request::Open { path, target, .. }) => {
+                assert_eq!(path, PathBuf::from("/books/parts/two.pdf"));
+                assert_eq!(target, Some(Target::Page(3)));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn click_sets_target_as_current_page() {
         let mut h = linking(&link_engine());
@@ -26634,6 +26768,33 @@ pub(crate) mod tests {
         assert_eq!(h.app.chosen, None);
         assert_eq!(h.app.clicked_entry, None);
         assert!(h.app.history.back_entries().is_empty());
+    }
+
+    #[test]
+    fn an_outline_entry_can_lead_to_another_file() {
+        let engine = TextEngine::new(&[&["x"] as &[&str]; 10]).with_outline(vec![branch(
+            untargeted("Parts"),
+            true,
+            vec![
+                entry("Two", Some(file_target("two.pdf", None))),
+                entry("Away", Some(file_target("//host/two.pdf", None))),
+            ],
+        )]);
+        let (mut h, opened) = in_books(engine, |mut app| {
+            app.sidebar.open = true;
+            app.sidebar.choose(SidebarTab::Outline);
+            app
+        });
+        h.until(|h| h.app.links.outline.is_some());
+        h.frames(3, vec![]);
+        hover_row(&mut h, "Away");
+        assert_ne!(h.cursor, egui::CursorIcon::PointingHand);
+        click_row(&mut h, "Away");
+        assert!(opened.lock().unwrap().is_empty());
+        hover_row(&mut h, "Two");
+        assert_eq!(h.cursor, egui::CursorIcon::PointingHand);
+        click_row(&mut h, "Two");
+        assert_eq!(*opened.lock().unwrap(), [("/books/two.pdf".into(), None)]);
     }
 
     #[test]

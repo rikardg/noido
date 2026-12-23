@@ -1,8 +1,10 @@
 //! The links on the pages, as the links thread reads them: asked for once
 //! per page when it shows, kept for the whole document (they are small).
 
-use noido_core::{OutlineTree, PageNumbers};
-use noido_engine::{Destination, Link, Rect};
+use std::path::{Path, PathBuf};
+
+use noido_core::{OutlineTree, PageNumbers, Target};
+use noido_engine::{Destination, Link, LinkTarget, OutlineEntry, Rect};
 use noido_render::{LinkReply, Linker, Transforms};
 
 enum PageLinks {
@@ -25,6 +27,8 @@ pub enum Named {
 
 pub struct Links {
     linker: Option<Linker>,
+    /// The folder the document is in: other files are named from there.
+    folder: Option<PathBuf>,
     pages: Vec<PageLinks>,
     /// The target whose flash was asked for last.
     pending: Option<Destination>,
@@ -50,6 +54,7 @@ impl Links {
     pub fn new(page_count: usize) -> Links {
         Links {
             linker: None,
+            folder: None,
             pages: unasked(page_count),
             pending: None,
             flash: None,
@@ -82,13 +87,46 @@ impl Links {
         self.named_replies
     }
 
+    /// Finds the files that links name from `folder`; without one, none is
+    /// a link.
+    pub fn set_folder(&mut self, folder: Option<PathBuf>) {
+        self.folder = folder;
+    }
+
+    /// The file a link's `file` opens, if it may: see [`opened_file`].
+    pub fn opened_file(&self, file: &str) -> Option<PathBuf> {
+        opened_file(file, self.folder.as_deref()?)
+    }
+
+    /// Whether `target` can be a link: a file that isn't opened can't.
+    fn goes(&self, target: &LinkTarget) -> bool {
+        match target {
+            LinkTarget::File { file, .. } => self.opened_file(file).is_some(),
+            LinkTarget::Internal(_) | LinkTarget::Web(_) | LinkTarget::Step(_) => true,
+        }
+    }
+
+    /// `entries` without the targets that can't be links.
+    fn followable(&self, entries: Vec<OutlineEntry>) -> Vec<OutlineEntry> {
+        entries
+            .into_iter()
+            .map(|entry| OutlineEntry {
+                target: entry.target.filter(|target| self.goes(target)),
+                children: self.followable(entry.children),
+                ..entry
+            })
+            .collect()
+    }
+
     /// Reads links with `linker` from now on, forgetting those known: a
     /// new version of the document has its own. The numbers and outline
     /// stay until the new version's replies.
     pub fn set_linker(&mut self, linker: Linker, page_count: usize) {
         let numbers = std::mem::take(&mut self.numbers);
         let outline = self.outline.take();
+        let folder = self.folder.take();
         *self = Links::new(page_count);
+        self.folder = folder;
         self.numbers = numbers;
         self.outline = outline;
         linker.request_labels();
@@ -149,9 +187,10 @@ impl Links {
     }
 
     /// Takes in what the links thread sent; a flash starts at `now`. Gives
-    /// the answer for the name asked for, once it comes. Links read before
-    /// their page last turned (`transforms` says how it is now) are
-    /// dropped.
+    /// the answer for the name asked for, once it comes. A link to a file
+    /// that isn't opened is dropped, so that it never looks like one. Links
+    /// read before their page last turned (`transforms` says how it is now)
+    /// are dropped.
     pub fn receive(&mut self, now: f64, transforms: &Transforms) -> Option<Named> {
         let Some(linker) = &self.linker else {
             return None;
@@ -161,12 +200,13 @@ impl Links {
             match reply {
                 LinkReply::Links {
                     page,
-                    links,
+                    mut links,
                     transform,
                 } => {
                     if transform != transforms.get(page) {
                         continue;
                     }
+                    links.retain(|link| self.goes(&link.target));
                     if let Some(state) = self.pages.get_mut(page) {
                         *state = PageLinks::Known(links);
                     }
@@ -198,6 +238,7 @@ impl Links {
                 LinkReply::Outline(Err(_)) => self.outline_replies += 1,
                 LinkReply::Outline(Ok(entries)) => {
                     self.outline_replies += 1;
+                    let entries = self.followable(entries);
                     match &mut self.outline {
                         Some(tree) => self.outline_changed |= !tree.replace(entries),
                         None => self.outline = Some(OutlineTree::new(entries)),
@@ -260,6 +301,56 @@ pub fn opened(uri: &str) -> Option<&str> {
 /// `uri` without the spaces and control characters around it.
 fn trimmed(uri: &str) -> &str {
     uri.trim_matches(|c: char| c <= ' ')
+}
+
+/// What noido's own links start with: they are for other programs to write,
+/// and no name of a file in a PDF.
+const NOIDO: &str = "noido://";
+
+/// The file that a link's `file` opens in a document in `folder`, if it may.
+/// By its name alone, without a look at the disk: a PDF of this machine,
+/// with nothing in its path that would have the system contact another.
+pub fn opened_file(file: &str, folder: &Path) -> Option<PathBuf> {
+    let of_noido = file
+        .get(..NOIDO.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(NOIDO));
+    // An address is read without the line breaks in it.
+    if of_noido || file.contains(char::is_control) {
+        return None;
+    }
+    // Reads a `file://` address, and refuses one of another host.
+    let path = noido_core::parse_argument(file.as_ref()).ok()?.path;
+    // Windows programs write either slash.
+    let path = path.to_str()?.replace('\\', "/");
+    // Its escapes are decoded now.
+    if path.contains(char::is_control) {
+        return None;
+    }
+    let name = path.rsplit('/').next()?;
+    let (stem, extension) = name.rsplit_once('.')?;
+    let shared = path.starts_with("//");
+    if stem.is_empty()
+        || !extension.eq_ignore_ascii_case("pdf")
+        || shared
+        || noido_typeset::contacts_a_host(folder, &path)
+    {
+        return None;
+    }
+    Some(folder.join(path))
+}
+
+/// A link to `file` as its tooltip shows it, with the page of a `place`
+/// that is one. Of a long name the end is kept, where the file's own is.
+pub fn shown_file(file: &str, place: Option<&Target>) -> String {
+    let end = match file.char_indices().nth_back(SHOWN_CHARS - 1) {
+        Some((start @ 1.., _)) => &file[start..],
+        _ => file,
+    };
+    let cut = if end.len() < file.len() { "…" } else { "" };
+    match place {
+        Some(Target::Page(page)) => format!("{cut}{end}, page {}", page.saturating_add(1)),
+        Some(Target::Named(_)) | None => format!("{cut}{end}"),
+    }
 }
 
 /// The most characters of a web link's address its tooltip shows.
@@ -359,6 +450,108 @@ mod tests {
             x: None,
             y: None,
         }))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pdf_of_this_machine_is_opened() {
+        for (file, path) in [
+            ("other.pdf", "/books/math/other.pdf"),
+            ("Other.PDF", "/books/math/Other.PDF"),
+            ("parts/two.pdf", "/books/math/parts/two.pdf"),
+            (r"parts\two.pdf", "/books/math/parts/two.pdf"),
+            ("./two.pdf", "/books/math/./two.pdf"),
+            ("../two.pdf", "/books/math/../two.pdf"),
+            ("/papers/a.pdf", "/papers/a.pdf"),
+            ("file:///papers/a%20b.pdf", "/papers/a b.pdf"),
+            ("file://localhost/papers/a.pdf", "/papers/a.pdf"),
+            // No host, only one slash more.
+            ("file:////papers/a.pdf", "/papers/a.pdf"),
+            // Not escapes, but the name itself.
+            ("100%25 #1?.pdf", "/books/math/100%25 #1?.pdf"),
+            ("Part 2: sums.pdf", "/books/math/Part 2: sums.pdf"),
+            ("-rf.pdf", "/books/math/-rf.pdf"),
+        ] {
+            let opened = opened_file(file, Path::new("/books/math"));
+            assert_eq!(opened.as_deref(), Some(Path::new(path)), "{file}");
+        }
+    }
+
+    #[test]
+    fn what_is_no_pdf_of_this_machine_is_not_opened() {
+        for file in [
+            "",
+            ".",
+            "..",
+            "/",
+            ".pdf",
+            "other",
+            "other.pdf/",
+            "other.exe",
+            "other.pdf.command",
+            "Calculator.app",
+            "other.html",
+            "//host/share/a.pdf",
+            r"\\host\share\a.pdf",
+            r"\/host\share\a.pdf",
+            r"\\?\UNC\host\share\a.pdf",
+            "file://host/share/a.pdf",
+            "FILE://host/a.pdf",
+            "file:///%5C%5Chost/a.pdf",
+            "http://example.org/a.pdf",
+            "https://example.org/a.pdf",
+            "smb://host/share/a.pdf",
+            "x-apple.systempreferences://a.pdf",
+            "a\nb.pdf",
+            "a.pdf\0",
+            "a\0.pdf",
+            // Of an address, what its escapes stand for.
+            "file:///a%0Ab.pdf",
+            "file:///a%00b.pdf",
+            "file:///a%1Bb.pdf",
+            "file:///a%7Fb.pdf",
+            "file:///a%C2%85b.pdf",
+            "file:///a\nb.pdf",
+            "file:///a%0A/b.pdf",
+            // The command line takes these, a PDF has no use for them.
+            "noido:///papers/a.pdf",
+            "NOIDO://localhost/papers/a.pdf",
+        ] {
+            let opened = opened_file(file, Path::new("/books/math"));
+            assert_eq!(opened, None, "{file:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_the_automounter_would_look_for_is_not_opened() {
+        for file in [
+            "/net/host/a.pdf",
+            "../../net/host/a.pdf",
+            r"..\..\net\host\a.pdf",
+            "file:///net/host/a.pdf",
+        ] {
+            let opened = opened_file(file, Path::new("/books/math"));
+            assert_eq!(opened, None, "{file}");
+        }
+        // On the host the document is on itself.
+        let opened = opened_file("b.pdf", Path::new("/net/host"));
+        assert_eq!(opened, Some("/net/host/b.pdf".into()));
+    }
+
+    #[test]
+    fn a_link_to_a_file_shows_the_file_and_the_page() {
+        let named = Target::Named("sec.2".into());
+        assert_eq!(shown_file("../a.pdf", None), "../a.pdf");
+        assert_eq!(shown_file("a.pdf", Some(&named)), "a.pdf");
+        assert_eq!(shown_file("a.pdf", Some(&Target::Page(3))), "a.pdf, page 4");
+        // Two bytes a letter: a cut by bytes would split one.
+        let long = format!("{}/evil.pdf", "å".repeat(500));
+        let shown = shown_file(&long, Some(&Target::Page(3)));
+        assert_eq!(
+            shown,
+            format!("…{}/evil.pdf, page 4", "å".repeat(SHOWN_CHARS - 9))
+        );
     }
 
     #[test]

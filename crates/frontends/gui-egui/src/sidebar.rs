@@ -711,7 +711,8 @@ impl SidebarView {
         let target = tree.target(row.entry);
         // A row acts when a click on it goes somewhere or folds a branch.
         let goes = match target {
-            Some(LinkTarget::Internal(_) | LinkTarget::Step(_)) => true,
+            // One to a file that isn't opened was dropped.
+            Some(LinkTarget::Internal(_) | LinkTarget::Step(_) | LinkTarget::File { .. }) => true,
             Some(LinkTarget::Web(uri)) => crate::links::opens(uri),
             None => false,
         };
