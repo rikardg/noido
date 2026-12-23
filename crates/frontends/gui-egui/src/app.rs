@@ -5943,6 +5943,11 @@ pub(crate) mod tests {
         NoidoApp::new(renderer, info)
     }
 
+    /// The state of a blank document, for tests outside this module.
+    pub(crate) fn blank_state() -> DocState {
+        blank_app().doc_state().expect("a blank document has pages")
+    }
+
     /// Where `app` is going once its window shows, for tests outside this
     /// module.
     pub(crate) fn arrival_of(app: &NoidoApp) -> Option<&Target> {

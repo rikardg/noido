@@ -10,7 +10,7 @@ use noido_core::Target;
 use noido_engine::{Document, EngineError, PdfBytes, PdfEngine};
 use noido_render::{Linker, Renderer, TextSearcher, Thumbnailer};
 use noido_settings::{Settings, SettingsFile};
-use noido_state::Store;
+use noido_state::{DocKey, DocState, Slot, Store};
 use noido_typeset::TypesetEngine;
 
 use crate::app::NoidoApp;
@@ -129,6 +129,15 @@ pub fn shared_waker(ctx: &egui::Context, viewport: egui::ViewportId) -> watch::W
     Arc::new(move || ctx.request_repaint_of(viewport))
 }
 
+/// Where the state of the document `key` is saved, and the one saved last.
+/// `wake` wakes its window when a save fails: the next try is then timed
+/// from the failure, not from whatever pass comes next.
+fn session(store: &Store, key: DocKey, wake: watch::Waker) -> (Store, Slot, Option<DocState>) {
+    let (mut slot, restored) = store.load(key);
+    store.wake_on_failure(&mut slot, wake);
+    (store.clone(), slot, restored)
+}
+
 /// Loads `path`, whose real path is `real`, starts its threads and watcher,
 /// and builds its app.
 pub fn open(
@@ -144,10 +153,10 @@ pub fn open(
     let bytes = load_document(path)?;
     let key = crate::load::doc_key(&bytes, real);
     // Read before the app is built: `with_persistence` takes the state.
-    let session = shared.store.as_ref().map(|store| {
-        let (slot, restored) = store.load(key.clone());
-        (store.clone(), slot, restored)
-    });
+    let session = shared
+        .store
+        .as_ref()
+        .map(|store| session(store, key.clone(), shared_waker(ctx, viewport)));
 
     // The reader's turns, from the start: the threads hand out pages turned.
     let transforms = noido_render::Transforms::new(
@@ -246,6 +255,25 @@ mod tests {
         let _ = ctx.run_logic(&egui::RawInput::default(), |_| {});
         waker(&ctx, id)();
         assert!(ctx.has_requested_repaint_for(&id));
+    }
+
+    #[test]
+    fn a_failed_save_wakes_the_documents_window() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // A file where the store's `docs` directory belongs.
+        std::fs::write(dir.path().join("docs"), "not a directory").unwrap();
+        let ctx = egui::Context::default();
+        let [id, other] = ["doc", "other"].map(ViewportId::from_hash_of);
+        let _ = ctx.run_logic(&egui::RawInput::default(), |_| {});
+        let key = DocKey::new(b"x", Path::new("/x.pdf"));
+        let store = Store::at(dir.path());
+        let (store, slot, _) = session(&store, key, shared_waker(&ctx, id));
+        assert!(!ctx.has_requested_repaint_for(&id));
+        let state = crate::app::tests::blank_state();
+        store.save(&slot, &state).unwrap();
+        store.flush();
+        assert!(ctx.has_requested_repaint_for(&id), "not woken");
+        assert!(!ctx.has_requested_repaint_for(&other), "woke another");
     }
 
     fn fixture(name: &str) -> std::path::PathBuf {
