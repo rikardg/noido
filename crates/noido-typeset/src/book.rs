@@ -910,10 +910,10 @@ fn is_caption(role: &Role) -> bool {
 }
 
 /// Which figure or table the captions in `run` belong to, as one run or
-/// two: a table's own `<caption>` to that table; others to what they
-/// directly follow, or, when that is no figure or table, to what they
-/// directly precede, if it does not start a page. Between two tables they
-/// belong to the second when the first is `captioned` over it.
+/// two: those that open their `<table>` or `<figure>` to that; others to
+/// what they directly follow, or, when that is no figure or table, to what
+/// they directly precede, if it does not start a page. Between two tables
+/// they belong to the second when the first is `captioned` over it.
 fn runs_of_captions(
     paras: &[Para],
     run: Range<usize>,
@@ -1600,6 +1600,43 @@ mod tests {
         let images = images_in(&set);
         assert_eq!((images[1].0, images[1].2), (1, 300.0));
         assert_eq!(pages_with(&set, "Caption"), [1]);
+    }
+
+    #[test]
+    fn a_caption_over_a_figures_image_goes_with_it_not_the_image_before() {
+        let caption = "<figcaption>Caption</figcaption>";
+        let img = "<img src=\"300.png\"/>";
+        let heading = "<h1><img src=\"400.png\"/></h1>";
+        let before = "<figure><img src=\"400.png\"/><figcaption>First</figcaption></figure>";
+        // The page of the second image, and of the caption.
+        let pages = |body: &str| {
+            let set = set_with(body, &mut Images::of_heights(&[300, 400]));
+            assert_on_the_page(&set, body);
+            let images = images_in(&set);
+            (images[1].0, pages_with(&set, "Caption"))
+        };
+        for over in [heading, before] {
+            for figure in [
+                format!("{caption}{img}"),
+                format!("{img}{caption}"),
+                format!("{caption}{img}{img}"),
+            ] {
+                let body = format!("{over}<figure>{figure}</figure>");
+                assert_eq!(pages(&body), (1, vec![1]), "{body}");
+            }
+            // With several over it, the caption is the last one's.
+            let several = format!("{over}<figure>{img}{img}{caption}</figure>");
+            assert_eq!(pages(&several), (1, vec![2]), "{several}");
+        }
+        // Without an image of its own it is the one's before it.
+        let none = format!("{heading}<figure>{caption}<p>Text.</p></figure>{img}");
+        assert_eq!(pages(&none), (1, vec![0]));
+        // First, the figure before it still has its own.
+        let set = set_with(
+            &format!("{before}<figure>{caption}{img}</figure>"),
+            &mut Images::of_heights(&[300, 400]),
+        );
+        assert_eq!(pages_with(&set, "First"), [0]);
     }
 
     #[test]
