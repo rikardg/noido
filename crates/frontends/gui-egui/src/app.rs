@@ -28010,6 +28010,29 @@ pub(crate) mod tests {
         choices
     }
 
+    /// "90°" alone doesn't say what it is the angle of.
+    #[test]
+    fn the_page_menus_choices_are_in_named_groups() {
+        let mut h = Harness::new();
+        h.app.set_rotation(0, Rotation::R90);
+        h.frames(2, vec![]);
+        h.right_click(screen_pos(&h, 0, 306.0, 300.0));
+        let on = |name: &str, on| (name.to_owned(), Some(Toggled::from(on)));
+        assert_eq!(
+            choices(&mut h, "View mode"),
+            [
+                on("Single page, continuous scrolling", true),
+                on("Single page, one at a time", false),
+                on("Spread, continuous scrolling", false),
+                on("Spread, one page at a time", false),
+            ]
+        );
+        open_rotation(&mut h);
+        let mut angles: Vec<_> = ANGLES.map(|angle| on(angle, angle == "90°")).into();
+        angles.sort_by(|(a, _), (b, _)| a.cmp(b));
+        assert_eq!(choices(&mut h, "Rotate page"), angles);
+    }
+
     /// A paper square is heard as its colour, whether it is chosen, and
     /// one of the Paper choices; the zoom's likewise.
     #[test]

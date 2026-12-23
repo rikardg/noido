@@ -106,6 +106,15 @@ fn one_of_several(response: &egui::Response) {
     });
 }
 
+/// Tells a screen reader that the choices in `ui` are one group, called
+/// `name`: nothing drawn says it for them all.
+fn name_group(ui: &egui::Ui, name: &str) {
+    ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
+        node.set_role(egui::Role::RadioGroup);
+        node.set_label(name);
+    });
+}
+
 /// The four view modes in one row of icons, the current one filled;
 /// gives the one chosen.
 fn view_mode_row(ui: &mut egui::Ui, current: ViewMode) -> Option<ViewMode> {
@@ -113,6 +122,7 @@ fn view_mode_row(ui: &mut egui::Ui, current: ViewMode) -> Option<ViewMode> {
     let inset = label_inset(ui);
     let mut chosen = None;
     ui.horizontal(|ui| {
+        name_group(ui, "View mode");
         ui.add_space(inset);
         for mode in ViewMode::ALL {
             let response = crate::icons::button_with_glyph(
@@ -238,24 +248,29 @@ fn page_menu(ui: &mut egui::Ui, state: State, keymap: &Keymap) -> Option<Choice>
     // four rows of degrees would keep the links apart.
     let turn = turn_label(state.rotation);
     let angles = ui.menu_button((mark(false), RichText::new(&turn).color(text)), |ui| {
-        let mut chosen = None;
-        for rotation in Rotation::ALL {
-            // The checks stand at the submenu's left, the degrees at
-            // its right.
-            let label = format!("{}°", rotation.degrees());
-            let current = rotation == state.rotation;
-            let text = RichText::new(&label).color(text);
-            let response = ui.add(egui::Button::new(mark(current)).right_text(text));
-            name_entry(&response, &label, "", Some(current));
-            one_of_several(&response);
-            if response.clicked() {
-                if rotation != state.rotation {
-                    chosen = Some(rotation);
+        // In a Ui of their own: the submenu's stays a menu.
+        ui.scope(|ui| {
+            name_group(ui, "Rotate page");
+            let mut chosen = None;
+            for rotation in Rotation::ALL {
+                // The checks stand at the submenu's left, the degrees at
+                // its right.
+                let label = format!("{}°", rotation.degrees());
+                let current = rotation == state.rotation;
+                let text = RichText::new(&label).color(text);
+                let response = ui.add(egui::Button::new(mark(current)).right_text(text));
+                name_entry(&response, &label, "", Some(current));
+                one_of_several(&response);
+                if response.clicked() {
+                    if rotation != state.rotation {
+                        chosen = Some(rotation);
+                    }
+                    ui.close();
                 }
-                ui.close();
             }
-        }
-        chosen
+            chosen
+        })
+        .inner
     });
     name_entry(&angles.response, &turn, "", None);
     if let Some(Some(rotation)) = angles.inner {
