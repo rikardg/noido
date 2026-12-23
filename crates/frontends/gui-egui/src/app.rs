@@ -13824,7 +13824,7 @@ pub(crate) mod tests {
         let mut h = Harness::new();
         let palette = h.theme().palette(egui::Theme::Dark);
         h.click(h.app.bar.menu.center());
-        h.frames(1, vec![]);
+        faded_in(&mut h);
         assert_eq!(h.text_color("Open…"), Some(palette.menu_text));
     }
 
@@ -25165,6 +25165,397 @@ pub(crate) mod tests {
                 "{mode:?}"
             );
         }
+    }
+
+    // ---- The highlighted menu row ----
+
+    /// The themes the desktops noido runs on give it.
+    const DESKTOPS: [&str; 5] = [
+        "adwaita",
+        "kde-breeze",
+        "macos-monterey",
+        "macos-tahoe",
+        "windows-11",
+    ];
+
+    /// A menu row's colours as they show: the fill laid over what is under
+    /// it, and the ink of everything on the row over that.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Row {
+        fill: Color32,
+        label: Color32,
+        /// `None` for a mark that is there but transparent.
+        mark: Option<Color32>,
+        shortcut: Option<Color32>,
+    }
+
+    impl Row {
+        fn contrast(&self, ink: Color32) -> f32 {
+            crate::theme::contrast(ink, self.fill)
+        }
+
+        /// The least contrast of anything the row shows.
+        fn least(&self) -> f32 {
+            [Some(self.label), self.mark, self.shortcut]
+                .into_iter()
+                .flatten()
+                .map(|ink| self.contrast(ink))
+                .fold(f32::INFINITY, f32::min)
+        }
+    }
+
+    /// What the last frame's rectangles come to at `at`, without shadows.
+    fn fill_at(h: &Harness, at: egui::Pos2) -> Color32 {
+        fn lay(shape: &egui::Shape, at: egui::Pos2, under: &mut Color32) {
+            match shape {
+                egui::Shape::Rect(r) if r.rect.contains(at) && r.blur_width == 0.0 => {
+                    *under = under.blend(r.fill);
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| lay(s, at, under)),
+                _ => {}
+            }
+        }
+        let mut fill = Color32::BLACK;
+        for clipped in h.shapes.iter().filter(|c| c.clip_rect.contains(at)) {
+            lay(&clipped.shape, at, &mut fill);
+        }
+        fill
+    }
+
+    /// The row with `label`, which has `shortcut` unless that is empty.
+    fn row(h: &Harness, label: &str, shortcut: &str) -> Row {
+        let rect = h.text_rect(label).unwrap_or_else(|| panic!("no {label}"));
+        let fill = fill_at(h, rect.center());
+        let (_, mark) = mark_beside(h, rect).unwrap_or_else(|| panic!("no mark by {label}"));
+        let ink = |text| fill.blend(h.text_color(text).unwrap_or_else(|| panic!("no {text}")));
+        Row {
+            fill,
+            label: ink(label),
+            mark: (mark.a() > 0).then(|| fill.blend(mark)),
+            shortcut: (!shortcut.is_empty()).then(|| ink(shortcut)),
+        }
+    }
+
+    /// The key drawn beside the entry for `action`.
+    fn key_of(h: &Harness, action: Action) -> String {
+        let platform = if cfg!(target_os = "macos") {
+            noido_core::Platform::Mac
+        } else {
+            noido_core::Platform::Other
+        };
+        let press = h.app.keymap.key_for(action).expect("the action has a key");
+        noido_core::shortcut_label(press, platform)
+    }
+
+    /// Moves the pointer to the middle of `label`'s row.
+    fn point_at(h: &mut Harness, label: &str) {
+        let rect = h.text_rect(label).unwrap_or_else(|| panic!("no {label}"));
+        h.frames(1, vec![Event::PointerMoved(rect.center())]);
+        h.frames(2, vec![]);
+    }
+
+    /// A window with a recent file under `theme`, in `mode`.
+    fn themed(theme: &crate::theme::Theme, mode: egui::Theme) -> Harness {
+        let mut h = recent_harness(&["/papers/a.pdf"]);
+        theme.install(&h.ctx);
+        h.ctx.set_theme(mode);
+        h.frames(2, vec![]);
+        h
+    }
+
+    /// Runs the frames a menu just opened fades in over: until then every
+    /// colour in it is mixed with the page's.
+    fn faded_in(h: &mut Harness) {
+        h.frames(30, vec![]);
+    }
+
+    fn open_page_menu(h: &mut Harness) {
+        h.right_click(screen_pos(h, 0, 306.0, 400.0));
+        faded_in(h);
+    }
+
+    /// Runs `check` on every desktop's theme, light and dark.
+    fn on_every_desktop(check: impl Fn(&crate::theme::Theme, egui::Theme, &str)) {
+        for name in DESKTOPS {
+            let theme = crate::theme::Theme::preset(name).expect(name);
+            for mode in [egui::Theme::Light, egui::Theme::Dark] {
+                check(&theme, mode, &format!("{name}, {mode:?}"));
+            }
+        }
+    }
+
+    /// The entries every test below points at: one that is checked, one
+    /// that isn't and one that can't be, with their keys.
+    fn some_entries(h: &Harness) -> [(&'static str, String); 3] {
+        [
+            ("Continuous", key_of(h, Action::ToggleContinuous)),
+            ("Gapless mode", key_of(h, Action::ToggleGapless)),
+            ("Fit width", key_of(h, Action::FitWidth)),
+        ]
+    }
+
+    #[test]
+    fn a_highlighted_row_of_the_title_bars_menu_can_be_read() {
+        on_every_desktop(|theme, mode, name| {
+            let mut h = themed(theme, mode);
+            open_menu(&mut h);
+            faded_in(&mut h);
+            for (label, key) in some_entries(&h) {
+                let at_rest = row(&h, label, &key);
+                point_at(&mut h, label);
+                let row = row(&h, label, &key);
+                assert_ne!(row.fill, at_rest.fill, "{name}, {label}: no highlight");
+                assert_eq!(row.mark.is_some(), label == "Continuous", "{name}, {label}");
+                assert!(row.least() >= 4.5, "{name}, {label}: {row:?}");
+                h.frames(2, vec![Event::PointerMoved(pos2(2.0, 2.0))]);
+            }
+        });
+    }
+
+    #[test]
+    fn a_highlighted_row_of_the_page_menu_can_be_read() {
+        on_every_desktop(|theme, mode, name| {
+            let mut h = themed(theme, mode);
+            open_page_menu(&mut h);
+            let [continuous, gapless, _] = some_entries(&h);
+            let copy = ("Copy link to page", key_of(&h, Action::CopyLink));
+            for (label, key) in [continuous, gapless, copy] {
+                let at_rest = row(&h, label, &key);
+                point_at(&mut h, label);
+                let row = row(&h, label, &key);
+                assert_ne!(row.fill, at_rest.fill, "{name}, {label}: no highlight");
+                assert_eq!(row.mark.is_some(), label == "Continuous", "{name}, {label}");
+                assert!(row.least() >= 4.5, "{name}, {label}: {row:?}");
+                assert_eq!(row.shortcut, Some(row.label), "{name}, {label}");
+                h.frames(2, vec![Event::PointerMoved(pos2(2.0, 2.0))]);
+            }
+        });
+    }
+
+    /// The accent fills the row on macOS. White stays on it down to 3:1, as
+    /// it does on a selected row of the sidebar.
+    #[test]
+    fn a_highlighted_row_on_another_accent_can_be_read() {
+        let (white, black) = (Color32::WHITE, Color32::BLACK);
+        for (accent, light, dark, ink) in [
+            ("yellow", (0xe1, 0xac, 0x15), (0xd1, 0x9e, 0x00), black),
+            ("green", (0x4d, 0xa0, 0x33), (0x43, 0x93, 0x2a), white),
+            ("orange", (0xd9, 0x6b, 0x0a), (0xc9, 0x60, 0x03), white),
+        ] {
+            let rgba = |(r, g, b)| native_theme::Rgba::rgb(r, g, b);
+            let theme = crate::theme::Theme::preset("macos-tahoe")
+                .unwrap()
+                .with_accent(rgba(light), rgba(dark));
+            for (mode, (r, g, b)) in [(egui::Theme::Light, light), (egui::Theme::Dark, dark)] {
+                let mut h = themed(&theme, mode);
+                open_menu(&mut h);
+                faded_in(&mut h);
+                let key = key_of(&h, Action::ToggleContinuous);
+                point_at(&mut h, "Continuous");
+                let row = row(&h, "Continuous", &key);
+                let want = Row {
+                    fill: Color32::from_rgb(r, g, b),
+                    label: ink,
+                    mark: Some(ink),
+                    shortcut: Some(ink),
+                };
+                assert_eq!(row, want, "{accent}, {mode:?}");
+                assert!(row.least() >= 3.0, "{accent}, {mode:?}: {row:?}");
+            }
+        }
+    }
+
+    /// At rest the shortcut is muted and the label isn't: no highlight.
+    #[test]
+    fn a_menu_row_at_rest_has_a_muted_shortcut() {
+        on_every_desktop(|theme, mode, name| {
+            let mut h = themed(theme, mode);
+            let muted = theme.palette(mode).muted;
+            open_menu(&mut h);
+            faded_in(&mut h);
+            let key = key_of(&h, Action::FitWidth);
+            assert_eq!(h.text_color(&key), Some(muted), "{name}");
+        });
+    }
+
+    /// The fill and the text change in the same frame, whichever that is.
+    #[test]
+    fn a_menu_rows_text_and_fill_change_in_one_frame() {
+        for mode in [egui::Theme::Light, egui::Theme::Dark] {
+            let theme = crate::theme::Theme::preset("macos-tahoe").unwrap();
+            let mut h = themed(&theme, mode);
+            open_menu(&mut h);
+            faded_in(&mut h);
+            let entries = some_entries(&h);
+            let resting: Vec<Row> = entries.iter().map(|(l, k)| row(&h, l, k)).collect();
+            let mut lit = Vec::new();
+            for (label, key) in &entries {
+                point_at(&mut h, label);
+                lit.push(row(&h, label, key));
+            }
+            for (label, _) in entries.iter().rev() {
+                let to = h.text_rect(label).unwrap().center();
+                for events in [vec![Event::PointerMoved(to)], vec![], vec![]] {
+                    h.frames(1, events);
+                    for (i, (label, key)) in entries.iter().enumerate() {
+                        let now = row(&h, label, key);
+                        assert!(
+                            now == resting[i] || now == lit[i],
+                            "{mode:?}, {label}: {now:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_menu_row_reached_with_the_keyboard_can_be_read() {
+        on_every_desktop(|theme, mode, name| {
+            for page_menu in [false, true] {
+                let mut h = themed(theme, mode);
+                if page_menu {
+                    open_page_menu(&mut h);
+                } else {
+                    open_menu(&mut h);
+                    faded_in(&mut h);
+                }
+                let [(label, key), ..] = some_entries(&h);
+                let at_rest = row(&h, label, &key);
+                let mut reached = None;
+                for _ in 0..40 {
+                    h.press(egui::Key::ArrowDown, Modifiers::NONE);
+                    h.frames(2, vec![]);
+                    // The menu scrolls to the entry in a low window.
+                    let now = row(&h, label, &key);
+                    if now.fill != at_rest.fill {
+                        reached = Some(now);
+                        break;
+                    }
+                }
+                let row = reached.unwrap_or_else(|| panic!("{name}: {label} not reached"));
+                assert!(row.least() >= 4.5, "{name}, page {page_menu}: {row:?}");
+                assert_eq!(row.shortcut, Some(row.label), "{name}, page {page_menu}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_submenus_rows_and_the_entry_that_opened_it_can_be_read() {
+        on_every_desktop(|theme, mode, name| {
+            let mut h = themed(theme, mode);
+            open_menu(&mut h);
+            faded_in(&mut h);
+            let at_rest = row(&h, "Open Recent", "");
+            open_recent(&mut h);
+            faded_in(&mut h);
+            for label in ["a.pdf", "Clear recent"] {
+                let resting = row(&h, label, "");
+                point_at(&mut h, label);
+                let lit = row(&h, label, "");
+                assert_ne!(lit.fill, resting.fill, "{name}, {label}: no highlight");
+                assert_eq!(lit.mark, None, "{name}, {label}");
+                assert!(lit.least() >= 4.5, "{name}, {label}: {lit:?}");
+            }
+            let open = row(&h, "Open Recent", "");
+            assert_ne!(open.fill, at_rest.fill, "{name}: not shown open");
+            assert_eq!(open.mark, None, "{name}");
+            assert!(open.least() >= 4.5, "{name}, open: {open:?}");
+
+            let mut h = themed(theme, mode);
+            open_page_menu(&mut h);
+            open_rotation(&mut h);
+            faded_in(&mut h);
+            for label in ["0°", "90°"] {
+                point_at(&mut h, label);
+                let lit = row(&h, label, "");
+                assert_eq!(lit.mark.is_some(), label == "0°", "{name}, {label}");
+                assert!(lit.least() >= 4.5, "{name}, {label}: {lit:?}");
+            }
+            let open = row(&h, "Rotate page", "");
+            assert_eq!(open.mark, None, "{name}");
+            assert!(open.least() >= 4.5, "{name}, open: {open:?}");
+        });
+    }
+
+    /// The accent fills the entry of an open submenu on Windows, with the
+    /// same white text whatever the accent.
+    #[test]
+    fn the_entry_of_an_open_submenu_can_be_read_on_a_light_accent() {
+        let yellow = native_theme::Rgba::rgb(0xff, 0xb9, 0x00);
+        let theme = crate::theme::Theme::preset("windows-11")
+            .unwrap()
+            .with_checked_fill(yellow, yellow);
+        for mode in [egui::Theme::Light, egui::Theme::Dark] {
+            let mut h = themed(&theme, mode);
+            open_menu(&mut h);
+            open_recent(&mut h);
+            faded_in(&mut h);
+            point_at(&mut h, "a.pdf");
+            let recent = row(&h, "Open Recent", "");
+            let mut h = themed(&theme, mode);
+            open_page_menu(&mut h);
+            open_rotation(&mut h);
+            faded_in(&mut h);
+            point_at(&mut h, "90°");
+            for open in [recent, row(&h, "Rotate page", "")] {
+                assert_eq!(open.fill, Color32::from_rgb(0xff, 0xb9, 0x00), "{mode:?}");
+                assert!(open.least() >= 3.0, "{mode:?}: {open:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_disabled_menu_row_does_not_light_up() {
+        on_every_desktop(|theme, mode, name| {
+            let mut h = themed(theme, mode);
+            h.app.set_recent(vec![]);
+            open_menu(&mut h);
+            faded_in(&mut h);
+            let resting = row(&h, "Open Recent", "");
+            point_at(&mut h, "Open Recent");
+            assert_eq!(row(&h, "Open Recent", ""), resting, "{name}");
+            // The page has no text to put a note in.
+            let mut h = themed(theme, mode);
+            open_page_menu(&mut h);
+            let resting = row(&h, "Add note here", "");
+            point_at(&mut h, "Add note here");
+            assert_eq!(row(&h, "Add note here", ""), resting, "{name}");
+        });
+    }
+
+    /// The icons take their colour from the look that fills them.
+    #[test]
+    fn a_highlighted_view_mode_icon_can_be_read() {
+        fn strokes(shape: &egui::Shape, inside: Rect, out: &mut Vec<Color32>) {
+            match shape {
+                egui::Shape::Rect(r) if inside.contains_rect(r.rect) && r.stroke.width > 0.0 => {
+                    out.push(r.stroke.color);
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| strokes(s, inside, out)),
+                _ => {}
+            }
+        }
+        on_every_desktop(|theme, mode, name| {
+            let mut h = themed(theme, mode);
+            open_page_menu(&mut h);
+            for view_mode in ViewMode::ALL {
+                let id = crate::rotation_menu::view_mode_button_id(view_mode);
+                let rect = h.widget_rect(id);
+                h.frames(1, vec![Event::PointerMoved(rect.center())]);
+                h.frames(2, vec![]);
+                let mut inks = Vec::new();
+                for clipped in &h.shapes {
+                    strokes(&clipped.shape, rect.shrink(1.0), &mut inks);
+                }
+                assert!(!inks.is_empty(), "{name}, {view_mode:?}: no icon");
+                let fill = fill_at(&h, rect.left_top() + vec2(6.0, 6.0));
+                for ink in inks {
+                    let contrast = crate::theme::contrast(fill.blend(ink), fill);
+                    assert!(contrast >= 3.0, "{name}, {view_mode:?}: {contrast}");
+                }
+            }
+        });
     }
 
     #[test]

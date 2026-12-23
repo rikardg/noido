@@ -1,7 +1,7 @@
 //! The global egui style built from a resolved native theme.
 
 use eframe::egui::{self, Color32, FontFamily, FontId, Frame, Margin, Stroke, TextStyle, Vec2};
-use native_theme::ResolvedTheme;
+use native_theme::{ResolvedTheme, Rgba};
 
 use super::{Layout, Role, Surface, convert, fonts::Fonts};
 
@@ -78,7 +78,14 @@ pub(super) fn global(
     active.bg_fill = convert::color(button.active_background.unwrap_or(button.background_color));
     active.weak_bg_fill = active.bg_fill;
     active.bg_stroke = convert::stroke(button.border.line_width, button.border.color);
-    active.fg_stroke = Stroke::new(2.0, convert::color(button.active_text_color));
+    active.fg_stroke = Stroke::new(
+        2.0,
+        text_on(
+            theme,
+            button.active_text_color,
+            button.active_background.unwrap_or(button.background_color),
+        ),
+    );
     active.corner_radius = convert::corner_radius(button.border.corner_radius);
 
     let open = &mut style.visuals.widgets.open;
@@ -87,7 +94,11 @@ pub(super) fn global(
     open.bg_stroke = convert::stroke(button.border.line_width, button.border.color);
     open.fg_stroke = Stroke::new(
         1.0,
-        convert::color(button.checked_text_color.unwrap_or(button.font.color)),
+        text_on(
+            theme,
+            button.checked_text_color.unwrap_or(button.font.color),
+            button.checked_background.unwrap_or(button.background_color),
+        ),
     );
     open.corner_radius = convert::corner_radius(button.border.corner_radius);
 
@@ -148,6 +159,14 @@ pub(super) fn global(
     style
 }
 
+/// `text` on a button's `fill`, which may have the accent in it while the
+/// text on it is fixed: black where it can't be read. A fill that lets
+/// something through is judged over the window's background; what buttons
+/// lie on otherwise, a dialog or a menu, is close to that in every theme.
+fn text_on(theme: &ResolvedTheme, text: Rgba, fill: Rgba) -> Color32 {
+    convert::selection_text_over(text, fill, theme.defaults.background_color)
+}
+
 /// Applies one role's native widget definition to a scoped style.
 pub(super) fn role(theme: &ResolvedTheme, style: &mut egui::Style, role: Role) {
     match role {
@@ -186,7 +205,14 @@ fn button(theme: &ResolvedTheme, style: &mut egui::Style) {
     active.bg_fill = convert::color(button.active_background.unwrap_or(button.background_color));
     active.weak_bg_fill = active.bg_fill;
     active.bg_stroke = stroke;
-    active.fg_stroke = Stroke::new(2.0, convert::color(button.active_text_color));
+    active.fg_stroke = Stroke::new(
+        2.0,
+        text_on(
+            theme,
+            button.active_text_color,
+            button.active_background.unwrap_or(button.background_color),
+        ),
+    );
     active.corner_radius = radius;
 
     let open = &mut style.visuals.widgets.open;
@@ -195,7 +221,11 @@ fn button(theme: &ResolvedTheme, style: &mut egui::Style) {
     open.bg_stroke = stroke;
     open.fg_stroke = Stroke::new(
         1.0,
-        convert::color(button.checked_text_color.unwrap_or(button.font.color)),
+        text_on(
+            theme,
+            button.checked_text_color.unwrap_or(button.font.color),
+            button.checked_background.unwrap_or(button.background_color),
+        ),
     );
     open.corner_radius = radius;
 
@@ -315,7 +345,14 @@ fn menu(theme: &ResolvedTheme, style: &mut egui::Style) {
     hovered.weak_bg_fill = convert::color(menu.hover_background);
     hovered.bg_fill = hovered.weak_bg_fill;
     hovered.bg_stroke = Stroke::NONE;
-    hovered.fg_stroke = Stroke::new(1.5, convert::color(menu.hover_text_color));
+    hovered.fg_stroke = Stroke::new(
+        1.5,
+        convert::selection_text_over(
+            menu.hover_text_color,
+            menu.hover_background,
+            menu.background_color,
+        ),
+    );
     hovered.corner_radius = radius;
 
     let active = &mut style.visuals.widgets.active;
@@ -588,6 +625,89 @@ mod tests {
             style.visuals.widgets.inactive.fg_stroke.color,
             Color32::WHITE
         );
+    }
+
+    /// The menu's highlight and its text, as they show over the menu.
+    fn menu_highlight(theme: &Theme, mode: egui::Theme) -> (Color32, Color32) {
+        let mut style = theme.style(mode);
+        theme.apply_role(mode, &mut style, Role::Menu);
+        let hovered = style.visuals.widgets.hovered;
+        assert_eq!(hovered, {
+            let active = style.visuals.widgets.active;
+            egui::style::WidgetVisuals {
+                expansion: hovered.expansion,
+                ..active
+            }
+        });
+        let fill = style.visuals.window_fill.blend(hovered.weak_bg_fill);
+        (fill, fill.blend(hovered.fg_stroke.color))
+    }
+
+    #[test]
+    fn text_on_the_menus_highlight_can_be_read_in_every_bundled_theme() {
+        for name in native_theme::Theme::list_presets().iter().map(|p| p.key) {
+            let theme = Theme::preset(name).unwrap_or_else(|| panic!("no {name}"));
+            for mode in [egui::Theme::Light, egui::Theme::Dark] {
+                let (fill, text) = menu_highlight(&theme, mode);
+                let contrast = crate::theme::contrast(text, fill);
+                assert!(contrast >= 3.0, "{name}, {mode:?}: {contrast}");
+            }
+        }
+    }
+
+    /// Windows fills what is open with the accent, KDE what is pressed with
+    /// a mix of it, and neither changes the text on it.
+    #[test]
+    fn text_on_an_open_or_pressed_button_can_be_read_on_any_accent() {
+        let white = native_theme::Rgba::rgb(0xff, 0xff, 0xff);
+        for (accent, ink) in [
+            ((0xff, 0xb9, 0x00), Color32::BLACK),
+            ((0x00, 0x5f, 0xb8), Color32::WHITE),
+        ] {
+            let (r, g, b) = accent;
+            let fill = native_theme::Rgba::rgb(r, g, b);
+            let mut theme = Theme::preset("windows-11")
+                .expect("windows-11")
+                .with_checked_fill(fill, fill);
+            for variant in [&mut theme.light, &mut theme.dark] {
+                variant.button.checked_text_color = Some(white);
+                variant.button.active_background = Some(fill);
+                variant.button.active_text_color = white;
+            }
+            for mode in [egui::Theme::Light, egui::Theme::Dark] {
+                for role in [None, Some(Role::Button), Some(Role::Dialog)] {
+                    let mut style = theme.style(mode);
+                    if let Some(role) = role {
+                        theme.apply_role(mode, &mut style, role);
+                    }
+                    let widgets = &style.visuals.widgets;
+                    for (look, widget) in [("open", widgets.open), ("pressed", widgets.active)] {
+                        assert_eq!(widget.weak_bg_fill, Color32::from_rgb(r, g, b));
+                        assert_eq!(
+                            widget.fg_stroke.color, ink,
+                            "{look}, {mode:?}, {role:?}, {accent:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Windows 11 lays a few percent of black over a light menu: taken for
+    /// black itself, its black text would seem unreadable.
+    #[test]
+    fn the_menus_highlight_is_judged_as_it_shows() {
+        let mut theme = Theme::preset("windows-11").expect("windows-11");
+        // Text that reads on the highlight as it shows, not on its colour.
+        let text = native_theme::Rgba::rgb(0x30, 0x30, 0x30);
+        theme.light.menu.hover_text_color = text;
+        let (_, drawn) = menu_highlight(&theme, egui::Theme::Light);
+        assert_eq!(drawn, Color32::from_rgb(0x30, 0x30, 0x30));
+        // And the other way round: a veil of white over a light menu.
+        theme.light.menu.hover_background = native_theme::Rgba::new(0xff, 0xff, 0xff, 0x10);
+        theme.light.menu.hover_text_color = native_theme::Rgba::rgb(0xff, 0xff, 0xff);
+        let (_, drawn) = menu_highlight(&theme, egui::Theme::Light);
+        assert_eq!(drawn, Color32::BLACK);
     }
 
     #[test]
