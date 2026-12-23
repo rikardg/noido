@@ -228,7 +228,8 @@ fn on_page(
         at(icon.x - GAP - width, icon.y),
     ];
     let within = |a: &Area| page.is_none_or(|p| a.y >= p.rect.y && a.bottom() <= p.rect.bottom());
-    let free = |a: &Area| lowest_in_the_way(a, placed).is_none();
+    // Beside the icon, a card held within the document can lie over it.
+    let free = |a: &Area| lowest_in_the_way(a, placed).is_none() && !a.overlaps(&icon);
     let area = candidates
         .into_iter()
         .find(|a| within(a) && free(a))
@@ -321,6 +322,21 @@ mod tests {
         let cards = [card(0, 0, 200.0, 100.0), card(1, 0, 300.0, 110.0)];
         let out = lay_out(&[page(0, 0.0, Side::Right)], &cards, WIDE, DOC, tall);
         assert_eq!(place(&out, 1).y, place(&out, 0).bottom() + GAP);
+    }
+
+    /// Kept within the document's width, a place beside an icon near its
+    /// edge would lie over the icon.
+    #[test]
+    fn a_card_on_a_page_never_covers_its_own_icon() {
+        let doc = (PAGE.x, PAGE.right());
+        let pages = [page(0, 0.0, Side::Right)];
+        for x in [PAGE.x + 4.0, PAGE.right() - 20.0] {
+            // So high that neither below nor above keeps to the page.
+            let cards = [card(0, 0, x, 395.0)];
+            let out = lay_out(&pages, &cards, NARROW, doc, |_, _| 390.0);
+            let at = place(&out, 0);
+            assert!(!at.overlaps(&cards[0].icon), "icon at {x}: {at:?}");
+        }
     }
 
     #[test]
