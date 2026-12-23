@@ -63,10 +63,9 @@ pressed button's fill, which these menus share with every other button.
   So 4.5:1 holds for every desktop's own colours, not for every accent:
   with orange, green, or graphite and pink in light mode, the row is as
   AppKit draws it, white.
-- **The page menu's colours stay the theme's.** Its label is at least 4.5:1
-  in every look on every desktop's theme. Some of the other themes bundled
-  with `native-theme` (Solarized, One Dark, Tokyo Night, iOS) are lower,
-  but noido never loads those.
+- **The page menu's rows are the title bar menu's.** At first they kept the
+  theme's button colours; 2026-12-23-page-menu-accent-design.md gives both
+  menus the same.
 - **An open entry keeps its fill**, the theme's checked button. It is not
   the accent on macOS. It is on Windows, where the theme's text for it is
   fixed, white in light mode, whatever the accent: by the rule above it is
