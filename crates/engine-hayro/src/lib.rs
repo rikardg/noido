@@ -75,14 +75,13 @@ fn finds_table(bytes: &[u8]) -> bool {
     listed().unwrap_or(false)
 }
 
-/// Where the end of a PDF says its cross-reference table is. hayro reads the
-/// place as an `i32`.
+/// Where the end of a PDF says its cross-reference table is.
 fn table_place(bytes: &[u8]) -> Option<usize> {
     let end = &bytes[bytes.len().saturating_sub(1024)..];
     let word = b"startxref";
     let from = end.windows(word.len()).rposition(|w| w == word)? + word.len();
     let end = str::from_utf8(end[from..].split(|&b| b == b'%').next()?).ok()?;
-    usize::try_from(end.trim().parse::<i32>().ok()?).ok()
+    end.trim().parse().ok()
 }
 
 /// What to tell the reader when a PDF can't be opened: a sentence for the
@@ -381,12 +380,10 @@ mod tests {
         assert!(!finds_table(b""));
     }
 
-    /// hayro reads the place as an `i32`, and gives up on a larger one.
     #[test]
-    fn a_table_past_two_gigabytes_is_not_found() {
+    fn a_table_past_two_gigabytes_is_found() {
         let end = |at: &str| format!("startxref\n{at}\n%%EOF");
-        assert_eq!(table_place(end("2147483647").as_bytes()), Some(2147483647));
-        assert_eq!(table_place(end("2147483648").as_bytes()), None);
+        assert_eq!(table_place(end("4413447763").as_bytes()), Some(4413447763));
     }
 
     #[test]

@@ -94,6 +94,15 @@ resvg = { version = "0.50", default-features = false }
 # resvg's own, with the PNG encoder the macOS app's icon needs.
 tiny-skia = { version = "0.12", default-features = false, features = ["png-format"] }
 
+# hayro with two changes of ours: the pages' entries are fetched in
+# parallel, which large PDFs on a share open faster by, and PDFs over 2 GB
+# are opened by their table. A branch for each release of hayro, `noido-0.10`
+# for 0.10, has them on top of it. To upgrade hayro, make the next branch
+# from its tag, cherry-pick them there, and tag that. A tag stays as it is:
+# older versions of noido build from it.
+[patch.crates-io]
+hayro-syntax = { git = "https://github.com/rikardg/hayro", tag = "noido-v0.10.0-1" }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

@@ -3,6 +3,8 @@
 use engine_hayro::HayroEngine;
 use hayro::hayro_syntax::Pdf;
 use noido_engine::{PdfBytes, PdfEngine};
+use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 
 fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(format!(
@@ -62,4 +64,25 @@ fn the_encrypted_fixture_opens_with_its_password() {
         pdf.pages()[0].page_stream(),
         Some(&b"0 0 0 rg 100 100 100 100 re f"[..])
     );
+}
+
+/// A PDF that keeps which threads read it.
+struct Read(Vec<u8>, Mutex<Vec<ThreadId>>);
+
+impl AsRef<[u8]> for Read {
+    fn as_ref(&self) -> &[u8] {
+        self.1.lock().unwrap().push(std::thread::current().id());
+        &self.0
+    }
+}
+
+/// Our own change to hayro. With an unchanged hayro everything works, only a
+/// large PDF on a share opens in seconds: a `[patch]` in Cargo.toml that no
+/// longer fits hayro's version is no more than a warning from cargo.
+#[test]
+fn the_hayro_used_fetches_the_pages_in_parallel() {
+    let bytes = Arc::new(Read(fixture("mixed-sizes.pdf"), Mutex::default()));
+    Pdf::new(bytes.clone()).unwrap();
+    let me = std::thread::current().id();
+    assert!(bytes.1.lock().unwrap().iter().any(|&thread| thread != me));
 }
