@@ -1,6 +1,6 @@
 //! Drawing a typeset page: glyph outlines from skrifa, filled by tiny-skia.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use noido_engine::{EngineError, PixelRect, Rgba8Image};
@@ -15,7 +15,7 @@ use tiny_skia::{
 use crate::book::{ASCENT, Book, DESCENT};
 use crate::fonts::{FaceId, fonts};
 use crate::house::{LEFT, turn};
-use crate::images::ImageId;
+use crate::images::{ImageId, Unread};
 use crate::lines::{Decoration, SetGlyph, SetLine};
 
 /// The text colour, #1b1b1b.
@@ -292,8 +292,12 @@ impl Book {
         let view = Rect::from_xywh(0.0, 0.0, w as f32, h as f32);
 
         let thick = (HAIRLINE * scale).max(1.0);
+        // An image that can't be read is asked for once each time the page
+        // is drawn, and not once for every place it has there: each may
+        // take as long as the disk does to say no.
+        let mut unread = HashSet::new();
         for image in &ink.images {
-            self.draw_image(&mut pixmap, image, scale, (dx, dy), thick);
+            self.draw_image(&mut pixmap, image, scale, (dx, dy), thick, &mut unread);
         }
 
         for g in &ink.glyphs {
@@ -376,6 +380,7 @@ impl Book {
         scale: f32,
         origin: (f32, f32),
         thick: f32,
+        unread: &mut HashSet<ImageId>,
     ) {
         // Rounded on the page, so that a tile's image is the page's.
         let edge = |at: f32| (at * scale).round();
@@ -393,12 +398,17 @@ impl Book {
         {
             return;
         }
-        let pixels = if (w as u64) * (h as u64) > MAX_PIXELS {
+        let pixels = if (w as u64) * (h as u64) > MAX_PIXELS || unread.contains(&image.id) {
             None
         } else {
             // Made upright: its own width runs up a turned page.
             let (across, down) = if image.turned { (h, w) } else { (w, h) };
-            self.images.pixels(image.id, across as u32, down as u32)
+            self.images
+                .pixels(image.id, across as u32, down as u32)
+                .unwrap_or_else(|Unread| {
+                    unread.insert(image.id);
+                    None
+                })
         };
         let drawn = pixels
             .as_ref()
@@ -962,7 +972,7 @@ mod tests {
                 height: h,
             };
             let tile = book.render_tile(0, scale, rect).unwrap();
-            let upright = book.images.pixels(ink.id, h, w).unwrap();
+            let upright = book.images.pixels(ink.id, h, w).unwrap().unwrap();
             for (x, y, px) in upright.enumerate_pixels() {
                 // Premultiplied, over white.
                 let [r, g, b, a] = px.0;
