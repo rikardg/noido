@@ -206,6 +206,10 @@ pub struct NoidoApp {
     /// The pages whose renders have come back, in order, so a test can wait.
     #[cfg(test)]
     renders_received: Vec<usize>,
+    /// The page and scale of every render asked for, so a test can count
+    /// them without waiting for the render thread.
+    #[cfg(test)]
+    renders_asked: Vec<(usize, f32)>,
     /// Full renders fading in over their thumbnails.
     fades: Fades,
     keymap: Keymap,
@@ -509,6 +513,8 @@ impl NoidoApp {
             render_cost: None,
             #[cfg(test)]
             renders_received: Vec::new(),
+            #[cfg(test)]
+            renders_asked: Vec::new(),
             fades: Fades::default(),
             keymap: Keymap::native(),
             last_scroll: None,
@@ -2450,7 +2456,10 @@ impl NoidoApp {
         }
     }
 
-    fn pages(&mut self, ui: &mut egui::Ui, viewport: Rect) {
+    /// The pages in the part of the scroll content that `viewport` shows.
+    /// `outer` is the room for them and the solid scroll bars, each `bar`
+    /// thick.
+    fn pages(&mut self, ui: &mut egui::Ui, viewport: Rect, outer: Vec2, bar: Option<f32>) {
         // The pages next and previous would go to, rendered ahead so a far
         // hit is sharp at once, and so is the one left behind.
         let hit_pages: Vec<usize> = [true, false]
@@ -2580,8 +2589,22 @@ impl NoidoApp {
 
         let focus = layout.spread_of(self.focus.unwrap_or(visible.start));
         let display_scale = self.view.scale() * ui.ctx().pixels_per_point();
+        // A page off screen is rendered, and counted, at the scale it will be
+        // shown at: in paged mode a fit gives each spread its own.
+        let mut spread_scales = self.view.spread_scales((outer.x, outer.y), bar);
+        let mut scale_of = |page: usize| {
+            if visible.contains(&page) {
+                display_scale
+            } else {
+                spread_scales.of(layout.spread_of(page)) * ui.ctx().pixels_per_point()
+            }
+        };
+        let mut bytes_of = |page: usize| {
+            let size = layout.page_size(page).expect("page in range");
+            render_bytes(size, scale_of(page), max_side)
+        };
         // What is kept is bounded by bytes as much as by spreads: a page costs
-        // its size at the display scale. A document whose pages are ready
+        // its size at its display scale. A document whose pages are ready
         // within a frame makes them again for less than a turn would wait, so
         // it keeps only what is on screen. The renderer reports its cost per
         // megapixel, which is what makes the answer hold when a zoom changes
@@ -2590,27 +2613,26 @@ impl NoidoApp {
             .ctx()
             .input(|i| i.predicted_dt.max(DEFAULT_FRAME_SECONDS))
             * 1000.0;
-        let spread_megapixels: f32 = layout
-            .spread_pages(focus)
-            .map(|page| {
-                let size = layout.page_size(page).expect("page in range");
-                render_bytes(size, display_scale, max_side) as f32 / 4.0 / 1e6
-            })
-            .sum();
+        // In paged mode the spreads can differ in what they take, each at its
+        // own scale: a small one on screen says nothing of those around it.
+        let judged = if self.view.continuous() {
+            focus..focus + 1
+        } else {
+            window_keep(spread_count, focus, KEEP)
+        };
+        let spread_megapixels = judged
+            .map(|spread| layout.spread_pages(spread).map(&mut bytes_of).sum::<u64>())
+            .max()
+            .unwrap_or(0) as f32
+            / 4.0
+            / 1e6;
         let cheap = self
             .render_cost_per_megapixel()
             .is_none_or(|per_megapixel| per_megapixel * spread_megapixels < frame_ms);
         let kept = if cheap {
             KEEP_MIN_SPREADS
         } else {
-            kept_spreads(
-                self.texture_budget,
-                spread_count,
-                focus,
-                layout,
-                display_scale,
-                max_side,
-            )
+            kept_spreads(self.texture_budget, spread_count, focus, layout, bytes_of)
         };
         let window = window_keep(spread_count, focus, kept);
         let window = if window.is_empty() {
@@ -2725,13 +2747,15 @@ impl NoidoApp {
                             0.0
                         })
                     }
-                    _ => display_scale,
+                    _ => scale_of(page),
                 };
                 let wanted = self.tracker.wanted(page..page + 1, |page| {
                     let size = layout.page_size(page).expect("page in range");
                     render_scale(size, scale, max_side)
                 });
                 for (page, scale) in wanted {
+                    #[cfg(test)]
+                    self.renders_asked.push((page, scale));
                     self.renderer.request(RenderRequest { page, scale });
                 }
             }
@@ -4705,25 +4729,21 @@ impl NoidoApp {
     }
 }
 
-/// The spreads on each side of `focus` whose renders fit `budget`: as many as
-/// [`KEEP`] allows, and never fewer than [`KEEP_MIN_SPREADS`].
+/// The spreads on each side of `focus` whose renders fit `budget`, a page's
+/// taking `bytes_of` it: as many as [`KEEP`] allows, and never fewer than
+/// [`KEEP_MIN_SPREADS`].
 fn kept_spreads(
     budget: u64,
     spread_count: usize,
     focus: usize,
     layout: &noido_core::Layout,
-    scale: f32,
-    max_side: u32,
+    mut bytes_of: impl FnMut(usize) -> u64,
 ) -> usize {
-    let bytes_of = |page: usize| {
-        let size = layout.page_size(page).expect("page in range");
-        render_bytes(size, scale, max_side)
-    };
     let mut spreads = KEEP;
     while spreads > KEEP_MIN_SPREADS {
         let bytes: u64 = window_keep(spread_count, focus, spreads)
             .flat_map(|spread| layout.spread_pages(spread))
-            .map(bytes_of)
+            .map(&mut bytes_of)
             .sum();
         if bytes <= budget {
             break;
@@ -5322,7 +5342,9 @@ impl NoidoApp {
                 if let Some((bars, _)) = solid {
                     crate::theme::paint_grooves(ui, ui.available_rect_before_wrap(), bars);
                 }
-                let shown = scroll_area.show_viewport(ui, |ui, viewport| self.pages(ui, viewport));
+                let shown = scroll_area.show_viewport(ui, |ui, viewport| {
+                    self.pages(ui, viewport, area.size(), bar)
+                });
                 if let Some((bars, _)) = solid {
                     crate::theme::paint_thumbs(ui, &shown, bars);
                 }
@@ -19498,6 +19520,174 @@ pub(crate) mod tests {
         assert!(engine.rendered.lock().unwrap().contains(&150));
         h.until(|h| h.app.textures.contains_key(&150));
         assert!(h.app.textures.contains_key(&150));
+    }
+
+    /// Six pages, each of another shape, one spread at a time under `fit`:
+    /// a document slow enough to keep all of them.
+    fn mixed_pages(fit: egui::Key) -> Harness {
+        let size = |width, height| Size { width, height };
+        let engine = TextEngine::new(&[&["a dog"][..]; 6]).with_sizes(vec![
+            size(612.0, 792.0),
+            size(842.0, 595.0),
+            size(300.0, 2000.0),
+            size(300.0, 200.0),
+            size(1200.0, 900.0),
+            size(612.0, 792.0),
+        ]);
+        let mut h = Harness::build_with(Arc::new(engine), |app| app.with_render_cost(1000.0));
+        h.press(egui::Key::C, Modifiers::NONE);
+        h.press(fit, Modifiers::NONE);
+        h
+    }
+
+    /// The scale each page was last asked for at.
+    fn asked_last(h: &Harness, page: usize) -> Option<f32> {
+        let asked = h.app.renders_asked.iter().rev();
+        asked.clone().find(|(p, _)| *p == page).map(|(_, s)| *s)
+    }
+
+    /// Flips through the document and back: every page was asked for at the
+    /// scale it is shown at (or so near that it is not made again) before it
+    /// was shown, and nothing is asked again.
+    fn flips_ask_for_nothing(h: &mut Harness, what: &str) {
+        h.press(egui::Key::Home, Modifiers::NONE);
+        h.frames(3, vec![]);
+        let before = h.app.renders_asked.len();
+        let count = h.app.view.layout().spread_count();
+        let there = (1..count).map(|spread| (egui::Key::PageDown, spread));
+        let back = (0..count - 1)
+            .rev()
+            .map(|spread| (egui::Key::PageUp, spread));
+        for (key, spread) in there.chain(back) {
+            // A tall spread is scrolled through first.
+            while h.app.view.current_spread() != Some(spread) {
+                h.press(key, Modifiers::NONE);
+            }
+            h.frames(2, vec![]);
+            let scale = h.app.view.scale() * h.ctx.pixels_per_point();
+            for page in h.app.view.layout().spread_pages(spread) {
+                let asked = asked_last(h, page).expect("shown and never asked for");
+                assert!(
+                    (asked / scale - 1.0).abs() < 0.02,
+                    "{what}: page {page} asked for at {asked}, shown at {scale}"
+                );
+            }
+            let again = &h.app.renders_asked[before..];
+            assert!(again.is_empty(), "{what}: at spread {spread}: {again:?}");
+        }
+    }
+
+    #[test]
+    fn a_flip_among_mixed_pages_renders_none_of_them_again() {
+        let mut h = mixed_pages(egui::Key::F);
+        flips_ask_for_nothing(&mut h, "fit page");
+        // They do arrive, and stay.
+        h.until(|h| (0..6).all(|page| h.app.textures.contains_key(&page)));
+        h.app.set_rotation(1, noido_core::Rotation::R90);
+        flips_ask_for_nothing(&mut h, "a turned page");
+        h.press(egui::Key::D, Modifiers::NONE);
+        flips_ask_for_nothing(&mut h, "two pages");
+        h.press(egui::Key::O, Modifiers::NONE);
+        flips_ask_for_nothing(&mut h, "page 1 alone");
+        h.press(egui::Key::W, Modifiers::NONE);
+        flips_ask_for_nothing(&mut h, "fit width");
+        h.press(egui::Key::Minus, Modifiers::COMMAND);
+        flips_ask_for_nothing(&mut h, "a manual zoom");
+    }
+
+    /// At fit width a tall page has a bar and is narrower for it.
+    #[test]
+    fn a_flip_to_a_page_with_a_solid_bar_renders_nothing_again() {
+        let mut h = mixed_pages(egui::Key::W).solid_bars();
+        // Narrow, so that the bar takes more than the scale's tolerance.
+        h.size = vec2(560.0, 420.0);
+        h.press(egui::Key::W, Modifiers::NONE);
+        h.frames(3, vec![]);
+        flips_ask_for_nothing(&mut h, "solid bars, fit width");
+        h.press(egui::Key::F, Modifiers::NONE);
+        flips_ask_for_nothing(&mut h, "solid bars, fit page");
+    }
+
+    #[test]
+    fn a_resized_window_renders_each_mixed_page_once_at_its_new_scale() {
+        let mut h = mixed_pages(egui::Key::F);
+        h.frames(3, vec![]);
+        let before = h.app.renders_asked.len();
+        h.size = vec2(640.0, 560.0);
+        h.frames(3, vec![]);
+        let mut asked: Vec<usize> = h.app.renders_asked[before..]
+            .iter()
+            .map(|(page, _)| *page)
+            .collect();
+        asked.sort_unstable();
+        assert_eq!(asked, (0..6).collect::<Vec<_>>());
+        flips_ask_for_nothing(&mut h, "resized");
+    }
+
+    #[test]
+    fn a_step_between_hits_on_mixed_pages_renders_neither_again() {
+        let mut pages: Vec<&[&str]> = vec![&["a dog"]; 60];
+        pages[0] = &["cat"];
+        pages[40] = &["cat"];
+        let mut sizes = vec![
+            Size {
+                width: 612.0,
+                height: 792.0
+            };
+            60
+        ];
+        sizes[40] = Size {
+            width: 1200.0,
+            height: 500.0,
+        };
+        let engine = TextEngine::new(&pages).with_sizes(sizes);
+        let mut h = searching(&engine);
+        h.press(egui::Key::C, Modifiers::NONE);
+        h.press(egui::Key::F, Modifiers::NONE);
+        search_for(&mut h, "cat");
+        assert_eq!(h.app.view.current_spread(), Some(0));
+        h.until(|h| h.app.textures.contains_key(&40) && h.app.textures.contains_key(&0));
+        h.frames(2, vec![]);
+        let before = h.app.renders_asked.len();
+        for there in [40, 0, 40] {
+            h.press(egui::Key::G, Modifiers::COMMAND);
+            h.frames(3, vec![]);
+            assert_eq!(h.app.view.current_spread(), Some(there));
+            let scale = h.app.view.scale() * h.ctx.pixels_per_point();
+            let asked = asked_last(&h, there).unwrap();
+            assert!((asked / scale - 1.0).abs() < 0.001, "{asked} {scale}");
+            let mut again = h.app.renders_asked[before..].iter();
+            assert!(
+                !again.any(|(page, _)| [0, 40].contains(page)),
+                "at page {there}: {:?}",
+                &h.app.renders_asked[before..]
+            );
+        }
+    }
+
+    /// A small page on screen is drawn at a large scale, which the large
+    /// ones after it don't get: they are no reason to keep fewer.
+    #[test]
+    fn the_budget_counts_each_page_at_its_own_scale() {
+        let mut sizes = vec![
+            Size {
+                width: 1700.0,
+                height: 2200.0
+            };
+            10
+        ];
+        sizes[0] = Size {
+            width: 200.0,
+            height: 200.0,
+        };
+        let engine = TextEngine::new(&[&["a dog"][..]; 10]).with_sizes(sizes);
+        let mut h = Harness::build_with(Arc::new(engine), |app| app.with_render_cost(1000.0));
+        h.press(egui::Key::C, Modifiers::NONE);
+        h.press(egui::Key::F, Modifiers::NONE);
+        h.press(egui::Key::Home, Modifiers::NONE);
+        h.frames(3, vec![]);
+        assert_eq!(h.app.view.current_spread(), Some(0));
+        assert_eq!(h.app.renderer.keep(), Keep::from(0..KEEP + 1));
     }
 
     #[test]
