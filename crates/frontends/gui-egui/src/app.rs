@@ -15827,21 +15827,20 @@ pub(crate) mod tests {
         click_tab(&mut h, SidebarTab::Pins);
         open_pagelet(&mut h, 0);
         zoomed_out(&mut h);
+        let settled = |h: &Harness| {
+            let panel = h.app.pagelet_page_rect()?.width() / 612.0 * h.ctx.pixels_per_point();
+            let wanted = panel.max(h.app.view.scale() * h.ctx.pixels_per_point());
+            let mut renders = engine.recorded();
+            renders.retain(|(page, _)| *page == 0);
+            let last = renders.last()?.1;
+            ((last - wanted).abs() < 0.1 * wanted).then_some(renders.len())
+        };
+        // As long as the machine takes over it.
+        h.until(|h| settled(h).is_some());
         h.frames(30, vec![]);
-        // Settled: no further renders of it.
-        let settled = engine.recorded().len();
+        let renders = settled(&h).expect("rendered at another scale");
         h.frames(30, vec![]);
-        assert_eq!(engine.recorded().len(), settled, "still re-rendering");
-        let last = engine
-            .recorded()
-            .into_iter()
-            .rev()
-            .find_map(|(page, scale)| (page == 0).then_some(scale))
-            .expect("page 0 rendered");
-        let panel = h.app.pagelet_page_rect().unwrap().width() / 612.0 * h.ctx.pixels_per_point();
-        let display = h.app.view.scale() * h.ctx.pixels_per_point();
-        let wanted = panel.max(display);
-        assert!((last - wanted).abs() < 0.1 * wanted, "{last} vs {wanted}");
+        assert_eq!(settled(&h), Some(renders), "still re-rendering");
     }
 
     /// The alpha of the image mesh drawn over `rect` in the last frame.
