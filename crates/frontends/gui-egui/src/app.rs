@@ -9,9 +9,8 @@ use noido_core::note_layout::Margins;
 use noido_core::{
     Action, Annotation, Annotations, Defaults, Direction, DragKind, HighlightColour, History, Keep,
     Key, KeyPress, Keymap, OFFSET_EPSILON, PageRect, PageTextState, Pins, PresetId, RenderTracker,
-    SidebarState, Spot, Stop, THUMBNAIL_BUDGET, Target, TextKind, View, ViewMode, ViewState,
-    drag_kind, fit_page, page_point, render_bytes, render_scale, render_side_limit, window_keep,
-    window_order,
+    SidebarState, Spot, Stop, THUMBNAIL_BUDGET, Target, View, ViewMode, ViewState, drag_kind,
+    fit_page, page_point, render_bytes, render_scale, render_side_limit, window_keep, window_order,
 };
 use noido_render::{DocumentInfo, RenderRequest, Renderer, TextSearcher, Thumbnailer};
 use noido_settings::{LoadError, Settings, SettingsFile};
@@ -26,7 +25,7 @@ use crate::leave::{Question, Unsaved};
 use crate::links::{FLASH_SECONDS, Links, Named};
 use crate::notes;
 use crate::open;
-use crate::presets::PresetsFeed;
+use crate::relayout::Typesetting;
 use crate::search::{self, Search};
 use crate::select;
 use crate::settings;
@@ -34,7 +33,7 @@ use crate::shrink::{self, Shrink};
 use crate::sidebar::{self, SidebarView};
 use crate::texts::Texts;
 use crate::titlebar;
-use crate::watch::{Reload, Watcher};
+use crate::watch::{Reload, Version, Watcher};
 
 /// Spreads (pages in single mode) rendered at full resolution around the
 /// current one, after the visible ones: the current spread, then six ahead
@@ -303,13 +302,12 @@ pub struct NoidoApp {
     locations: noido_engine::LocationMap,
     /// The settings the text was laid out under: the key of its anchors.
     layout_key: Option<String>,
-    /// The typeset presets, and the document's: the one it names, which may
-    /// be gone. Nothing to a document that isn't typeset.
-    presets: Option<Arc<PresetsFeed>>,
-    /// What the presets wake the window with when they change.
-    presets_waker: Option<crate::watch::Waker>,
-    preset: Option<PresetId>,
-    kind: TextKind,
+    /// How the document is typeset. Nothing to one that isn't.
+    typesetting: Option<Typesetting>,
+    /// The page the pagelet came to in a new layout, and the text it shows:
+    /// the page may start before it, and layouts in a row would walk
+    /// backwards.
+    pagelet_text: Option<(usize, noido_core::Place)>,
     /// The document's highlights.
     annotations: Annotations,
     /// The pages the reader pinned.
@@ -614,10 +612,8 @@ impl NoidoApp {
             history: History::default(),
             locations: info.locations,
             layout_key: info.layout_key,
-            presets: None,
-            presets_waker: None,
-            preset: None,
-            kind: TextKind::Markdown,
+            typesetting: None,
+            pagelet_text: None,
             annotations: Annotations::default(),
             pins: Pins::default(),
             pagelet: None,
@@ -755,27 +751,70 @@ impl NoidoApp {
         }
     }
 
-    /// The document has the preset `preset` of these, and is of this
-    /// `kind`, for when that one is gone; `waker` wakes the window when
-    /// they change.
-    pub fn with_presets(
-        mut self,
-        presets: Arc<PresetsFeed>,
-        kind: TextKind,
-        preset: PresetId,
-        waker: crate::watch::Waker,
-    ) -> Self {
-        presets.wake(&waker);
-        self.presets_waker = Some(waker);
-        self.presets = Some(presets);
-        self.kind = kind;
-        self.preset = Some(preset);
+    /// Lays the document out again as `typesetting` comes to say.
+    pub fn with_typesetting(mut self, typesetting: Typesetting) -> Self {
+        self.typesetting = Some(typesetting);
         self
     }
 
     /// Whether the document is laid out by a preset: an EPUB or markdown.
     fn is_typeset(&self) -> bool {
         self.layout_key.is_some()
+    }
+
+    /// Typesets the document by the preset `id` from now on.
+    #[cfg_attr(not(test), allow(dead_code))] // until `Typeset as`
+    pub fn choose_preset(&mut self, id: PresetId) {
+        if let Some(typesetting) = &mut self.typesetting {
+            typesetting.preset = id;
+        }
+    }
+
+    /// Has the document laid out again when its preset is another, or has
+    /// other values, and shows the new pages when they are ready.
+    fn follow_presets(&mut self, ctx: &egui::Context) {
+        let (true, Some(typesetting), Some(source)) =
+            (self.is_typeset(), &mut self.typesetting, &self.source)
+        else {
+            return;
+        };
+        let engine = typesetting.follow(&source.engine, &source.bytes, &self.transforms);
+        if let (Some(engine), Some(watcher)) = (engine, &self.watcher) {
+            watcher.set_engine(engine);
+        }
+        if let Some(version) = typesetting.take() {
+            self.relaid(version, ctx);
+        }
+    }
+
+    /// Shows the same contents laid out anew, at the same place. No change
+    /// of the document: highlights, Undo and the file's key stay.
+    fn relaid(&mut self, version: Version, ctx: &egui::Context) {
+        let pagelet = self.pin_preview.as_ref().map(|preview| {
+            let held = self.pagelet_text.filter(|(page, _)| *page == preview.page);
+            held.map_or_else(
+                || noido_core::Place::of_page(preview.page, &self.locations),
+                |(_, text)| text,
+            )
+        });
+        let old_sizes = self.view.layout().page_sizes().to_vec();
+        self.replace_version(version, |app, page_sizes, old| {
+            app.view.reflow(page_sizes, old, &app.locations);
+            // A page of the old layout.
+            app.clamped = None;
+        });
+        // A page of another size would be drawn stretched until its render
+        // is there.
+        let sizes = self.view.layout().page_sizes();
+        self.textures
+            .retain(|&page, _| sizes.get(page) == old_sizes.get(page));
+        // The pagelet goes with its text, at its place and width.
+        if let Some(text) = pagelet {
+            self.close_pagelet();
+            self.pending_pagelet = text.page(&self.locations);
+            self.pagelet_text = self.pending_pagelet.map(|page| (page, text));
+        }
+        self.settle_version(ctx);
     }
 
     /// Reads the document's info from `source` when asked.
@@ -1777,7 +1816,14 @@ impl NoidoApp {
         self.cards.commit(&mut self.annotations);
         // While the text they were made in is at hand.
         self.quote_at_hand();
-        let page_count = reload.info.engine_sizes.len();
+        let Reload { version, key } = reload;
+        // Laid out by another preset than the pages shown, which follow it or
+        // have gone before: the place is then the text's, not the page's.
+        let other_preset = self.typesetting.is_some()
+            && !self.view.waits_to_restore()
+            && (self.source.as_ref())
+                .is_some_and(|source| !Arc::ptr_eq(&source.engine, &version.engine));
+        let page_count = version.info.engine_sizes.len();
         let old_count = self.view.layout().page_count();
         let current = self.view.state();
         let wanted = self.wanted_place();
@@ -1801,42 +1847,88 @@ impl NoidoApp {
         // In text that reflows the anchor says where the place went.
         let anchored = matches!(waiting, Some(Some(_)));
         let (width, height) = self.view.viewport_size();
+        self.replace_version(version, |app, page_sizes, old| {
+            if other_preset {
+                app.view.reflow(page_sizes, old, &app.locations);
+                // A page of the other layout.
+                app.clamped = None;
+                return;
+            }
+            let state = back
+                .map(|wanted| wanted.on(&app.transforms.snapshot(), &app.engine_sizes))
+                .or(current);
+            let mut view = View::new(page_sizes);
+            view.set_viewport_size(width, height);
+            match (&state, waiting) {
+                (Some(state), Some(anchor)) => view.restore_in(
+                    state,
+                    anchor.as_ref(),
+                    app.layout_key.as_deref(),
+                    &app.locations,
+                ),
+                // Clamps to the last page when pages were lost.
+                (Some(state), None) => view.restore(state),
+                (None, _) => {}
+            }
+            app.clamped = remembered
+                .filter(|_| !anchored)
+                .and_then(|wanted| moved_from(wanted, &view));
+            app.view = view;
+        });
+        self.old_steps = true;
+        // Also under the same key: a sampled one doesn't see every change.
+        self.annotations.contents_changed();
+        // Before the highlights are looked for: they are for the new key.
+        if let Some(persistence) = &mut self.persistence {
+            persistence.store.rekey(&mut persistence.slot, key);
+            // Also under the same key, where no move says so in the file: it
+            // is saved though nothing else is new.
+            persistence.slot.set_unanchored();
+            persistence.saved = None;
+        }
+        self.anchor(true);
+        self.settle_version(ctx);
+    }
+
+    /// Takes `version`'s pages and threads for those there are; `place` puts
+    /// the view on the new pages, given their sizes and where the
+    /// characters were. [`Self::settle_version`] comes after it.
+    fn replace_version(
+        &mut self,
+        version: Version,
+        place: impl FnOnce(&mut Self, Vec<noido_engine::Size>, &noido_engine::LocationMap),
+    ) {
+        let Version {
+            renderer,
+            thumbnailer,
+            sidebar,
+            searcher,
+            linker,
+            info,
+            engine,
+            bytes,
+        } = version;
+        let page_count = info.engine_sizes.len();
         // The shared transforms take the new version's fit now that it is
         // the shown one, and not before.
         // Turns past its end wait there for a longer version.
         let mut fitted = self.transforms.snapshot();
-        fitted.refit(&reload.info.engine_sizes);
-        let page_sizes = reload
-            .info
+        fitted.refit(&info.engine_sizes);
+        let page_sizes = info
             .engine_sizes
             .iter()
             .enumerate()
             .map(|(page, &size)| fitted.get(page).size(size))
             .collect();
-        let state = back
-            .map(|wanted| wanted.on(&fitted, &reload.info.engine_sizes))
-            .or(current);
         self.transforms.replace(fitted);
-        self.engine_sizes = reload.info.engine_sizes;
-        if self.locations != reload.info.locations {
+        self.engine_sizes = info.engine_sizes;
+        if self.locations != info.locations {
             self.history.forget_centres();
         }
-        self.locations = reload.info.locations;
-        self.layout_key = reload.info.layout_key;
+        let old_locations = std::mem::replace(&mut self.locations, info.locations);
+        self.layout_key = info.layout_key;
         let old_sizes = self.view.layout().page_sizes().to_vec();
-        let mut view = View::new(page_sizes);
-        view.set_viewport_size(width, height);
-        match (&state, waiting) {
-            (Some(state), Some(anchor)) => view.restore_in(
-                state,
-                anchor.as_ref(),
-                self.layout_key.as_deref(),
-                &self.locations,
-            ),
-            // Clamps to the last page when pages were lost.
-            (Some(state), None) => view.restore(state),
-            (None, _) => {}
-        }
+        place(self, page_sizes, &old_locations);
         // Pins past the end stay, out of sight: see `Pins::pages`.
         if self
             .pin_preview
@@ -1845,18 +1937,14 @@ impl NoidoApp {
         {
             self.close_pagelet();
         }
-        self.clamped = remembered
-            .filter(|_| !anchored)
-            .and_then(|wanted| moved_from(wanted, &view));
-        self.view = view;
         self.tracker = RenderTracker::new(page_count);
         // Dropping the old renderer drops renders still on their way.
-        self.renderer = reload.renderer;
+        self.renderer = renderer;
         // The old images stay in the new layout until new renders replace
         // them, so the page doesn't flash white.
         self.textures.retain(|&page, _| page < page_count);
         if let Some(thumbnails) = &mut self.thumbnails {
-            thumbnails.thumbnailer = reload.thumbnailer;
+            thumbnails.thumbnailer = thumbnailer;
             thumbnails.sent = None;
             thumbnails.loading.clear();
             // A thumbnail of a page whose size changed would be drawn
@@ -1869,23 +1957,20 @@ impl NoidoApp {
             });
         }
         self.sidebar_view
-            .replace(reload.sidebar, &old_sizes, self.view.layout().page_sizes());
-        self.search_state.set_searcher(reload.searcher);
+            .replace(sidebar, &old_sizes, self.view.layout().page_sizes());
+        self.search_state.set_searcher(searcher);
         self.anchoring = Anchoring::default();
-        self.old_steps = true;
-        // Also under the same key: a sampled one doesn't see every change.
-        self.annotations.contents_changed();
-        // Before the highlights are looked for: they are for the new key.
-        if let Some(persistence) = &mut self.persistence {
-            persistence.store.rekey(&mut persistence.slot, reload.key);
-            // Also under the same key, where no move says so in the file: it
-            // is saved though nothing else is new.
-            persistence.slot.set_unanchored();
-            persistence.saved = None;
-        }
-        self.links.set_linker(reload.linker, page_count);
+        self.links.set_linker(linker, page_count);
         self.texts.reset(page_count);
-        self.anchor(true);
+        if let Some(source) = &mut self.source {
+            source.engine = engine;
+            source.bytes = bytes;
+        }
+    }
+
+    /// Drops what meant something on the pages there were, and searches the
+    /// new ones.
+    fn settle_version(&mut self, ctx: &egui::Context) {
         self.select.clear();
         let from = self.view.centre_page().unwrap_or(0);
         if self.search_state.rerun(from) {
@@ -1902,9 +1987,6 @@ impl NoidoApp {
         self.clicked_target = None;
         self.hovered_link = None;
         self.drop_flashes();
-        if let Some(source) = &mut self.source {
-            source.bytes = reload.bytes;
-        }
         // An open info page reads the new version.
         if self.info_page.is_some() {
             self.open_info_page(ctx);
@@ -1982,7 +2064,9 @@ impl NoidoApp {
     /// What is remembered about the document now; `None` without pages.
     fn doc_state(&self) -> Option<DocState> {
         Some(DocState {
-            preset: self.preset.clone().filter(|_| self.is_typeset()),
+            preset: (self.typesetting.as_ref())
+                .filter(|_| self.is_typeset())
+                .map(|typesetting| typesetting.preset.clone()),
             frame: self.frame,
             view: self.view.state()?,
             sidebar: self.sidebar,
@@ -4729,6 +4813,8 @@ impl NoidoApp {
 
     /// Closes the pagelet, remembering where it was for the next one.
     fn close_pagelet(&mut self) {
+        // The next one is at a text of its own.
+        self.pagelet_text = None;
         if let Some(preview) = self.pin_preview.take() {
             self.pagelet = Some(Pagelet {
                 x: preview.rect.min.x,
@@ -5311,6 +5397,7 @@ impl NoidoApp {
             self.turn_page(page, rotation);
         }
         self.receive_reload(&ctx);
+        self.follow_presets(&ctx);
         // After a reload, so an answer about the old version is dropped; and
         // after egui's scrolling is taken in, which would undo a jump.
         if let Some(named) = self.links.receive(ctx.input(|i| i.time), &self.transforms) {
@@ -6866,6 +6953,10 @@ pub(crate) mod tests {
             }
         }
 
+        fn put(&mut self, version: crate::watch::Version, key: DocKey) {
+            self.reloads.put(crate::watch::Reload { version, key });
+        }
+
         /// Hands the app a new version of the document, opened with `engine`
         /// and identified by `key`, and runs a frame.
         fn reload(&mut self, engine: Arc<dyn PdfEngine>, key: DocKey) {
@@ -6896,22 +6987,24 @@ pub(crate) mod tests {
                 Box::new(|| {}),
             );
             let searcher = TextSearcher::start(
-                engine,
+                engine.clone(),
                 bytes.clone(),
                 self.app.transforms.clone(),
                 Box::new(|| {}),
             );
-            let reload = crate::watch::Reload {
-                renderer,
-                thumbnailer,
-                sidebar,
-                searcher,
-                linker,
-                info,
+            self.put(
+                crate::watch::Version {
+                    renderer,
+                    thumbnailer,
+                    sidebar,
+                    searcher,
+                    linker,
+                    info,
+                    engine,
+                    bytes,
+                },
                 key,
-                bytes,
-            };
-            self.reloads.put(reload);
+            );
             self.frames(1, vec![]);
         }
 
@@ -6949,21 +7042,24 @@ pub(crate) mod tests {
                 Box::new(|| {}),
             );
             let searcher = TextSearcher::start(
-                engine,
+                engine.clone(),
                 bytes.clone(),
                 self.app.transforms.clone(),
                 Box::new(|| {}),
             );
-            self.reloads.put(crate::watch::Reload {
-                renderer,
-                thumbnailer,
-                sidebar,
-                searcher,
-                linker,
-                info,
+            self.put(
+                crate::watch::Version {
+                    renderer,
+                    thumbnailer,
+                    sidebar,
+                    searcher,
+                    linker,
+                    info,
+                    engine,
+                    bytes,
+                },
                 key,
-                bytes,
-            });
+            );
             self.frames(1, vec![]);
         }
 
@@ -12802,7 +12898,8 @@ pub(crate) mod tests {
     fn info_shown_during_a_reload_reads_the_new_version() {
         let mut h = with_info_source(b"Info Title");
         show_info(&mut h);
-        h.reload(Arc::new(BlankEngine), recompiled_key());
+        let engine = h.app.source_engine().unwrap();
+        h.reload(engine, recompiled_key());
         h.until(|h| h.text_rect("new version").is_some());
         assert!(h.text_rect("new version").is_some());
         assert!(h.text_rect("Info Title").is_none());
@@ -24136,6 +24233,531 @@ pub(crate) mod tests {
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/sample.md");
         PdfBytes::from(std::fs::read(path).unwrap())
+    }
+
+    // Presets: the document laid out again.
+
+    /// The engines an app has asked for, and whether they may lay out.
+    #[derive(Clone, Default)]
+    struct Engines {
+        made: Arc<std::sync::Mutex<Vec<noido_core::Typography>>>,
+        shut: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    struct GatedAny(crate::document::AnyEngine, Engines);
+
+    impl PdfEngine for GatedAny {
+        fn open(&self, bytes: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
+            let (shut, changed) = &*self.1.shut;
+            let shut = shut.lock().unwrap();
+            drop(changed.wait_while(shut, |shut| *shut).unwrap());
+            self.0.open(bytes)
+        }
+    }
+
+    impl Engines {
+        fn shut(&self, shut: bool) {
+            *self.shut.0.lock().unwrap() = shut;
+            self.shut.1.notify_all();
+        }
+
+        fn count(&self) -> usize {
+            self.made.lock().unwrap().len()
+        }
+
+        fn maker(&self) -> crate::relayout::EngineFor {
+            let engines = self.clone();
+            Box::new(move |typography| {
+                engines.made.lock().unwrap().push(typography.clone());
+                let path = std::path::Path::new("/nowhere/text.md");
+                let any = crate::document::AnyEngine::for_document(path, typography);
+                Arc::new(GatedAny(any, engines.clone()))
+            })
+        }
+    }
+
+    /// Forty pages or so of Pocketbook, each sentence with its number.
+    fn numbered_markdown(sentences: usize) -> PdfBytes {
+        let text: String = (0..sentences)
+            .map(|n| {
+                let end = if n % 5 == 4 { "\n\n" } else { " " };
+                format!("Sentence number{n} says a little about nothing much at all.{end}")
+            })
+            .collect();
+        markdown_bytes(&text)
+    }
+
+    fn typeset_harness(
+        bytes: &PdfBytes,
+        feed: &Arc<crate::presets::PresetsFeed>,
+        preset: PresetId,
+        dir: &std::path::Path,
+    ) -> (Harness, Engines) {
+        let engines = Engines::default();
+        let typesetting = Typesetting::new(
+            feed.clone(),
+            noido_core::TextKind::Markdown,
+            preset,
+            engines.maker(),
+            Arc::new(|| {}),
+        );
+        let engine = typesetting.engine();
+        let source = info::Source {
+            engine: engine.clone(),
+            bytes: bytes.clone(),
+            path: "/nowhere/text.md".into(),
+        };
+        let (searcher, text) = (engine.clone(), bytes.clone());
+        let store = Store::at(dir);
+        let (slot, restored) = store.load(test_key());
+        let mut h = Harness::build_over(
+            engine,
+            bytes.clone(),
+            "adwaita",
+            noido_render::Transforms::default(),
+            MAX_RENDER_SIDE as usize,
+            move |app| {
+                app.with_searcher(TextSearcher::start(
+                    searcher,
+                    text,
+                    noido_render::Transforms::default(),
+                    Box::new(|| {}),
+                ))
+                .with_source(source)
+                .with_typesetting(typesetting)
+                .with_persistence(store, slot, restored)
+            },
+        );
+        h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+        (h, engines)
+    }
+
+    fn page_width(h: &Harness) -> f32 {
+        h.app.view.layout().page_size(0).unwrap().width
+    }
+
+    fn is_a4(h: &Harness) -> bool {
+        (page_width(h) - 595.28).abs() < 0.01
+    }
+
+    fn is_pocketbook(h: &Harness) -> bool {
+        (page_width(h) - 365.67).abs() < 0.01
+    }
+
+    fn feed() -> Arc<crate::presets::PresetsFeed> {
+        crate::presets::PresetsFeed::load(None)
+    }
+
+    fn first_in_view(h: &Harness) -> noido_engine::Location {
+        h.app.view.first_in_view(&h.app.locations).unwrap().0
+    }
+
+    /// Where on screen the top of the line with the character `at` is.
+    fn line_top(h: &Harness, at: noido_engine::Location) -> f32 {
+        let (page, line) = h.app.locations.line(at).unwrap();
+        screen_pos(h, page, 0.0, line.top).y
+    }
+
+    /// The page the character `at` is on.
+    fn page_with(h: &Harness, at: noido_engine::Location) -> usize {
+        h.app.locations.page_char(at).unwrap().0
+    }
+
+    /// Mine, with text of `size`.
+    fn my_preset(size: f64) -> noido_core::Preset {
+        noido_core::Preset {
+            id: PresetId("mine".into()),
+            name: "Mine".into(),
+            typography: noido_core::Typography {
+                size,
+                ..noido_core::Typography::a4()
+            },
+        }
+    }
+
+    #[test]
+    fn choosing_a_preset_lays_out_again_and_keeps_the_place() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bytes = numbered_markdown(1500);
+        let (mut h, engines) = typeset_harness(&bytes, &feed(), PresetId::pocketbook(), dir.path());
+        let pages = h.app.view.layout().page_count();
+        assert!(pages >= 30, "{pages}");
+        go_to(&mut h, 20);
+        let place = first_in_view(&h);
+        let height = line_top(&h, place);
+        assert!(page_with(&h, place) >= 19);
+        engines.shut(true);
+        h.app.choose_preset(PresetId::a4());
+        h.frames(5, vec![]);
+        assert!(is_pocketbook(&h), "the old pages stay meanwhile");
+        assert_eq!(h.app.doc_state().unwrap().preset, Some(PresetId::a4()));
+        engines.shut(false);
+        h.until(is_a4);
+        h.frames(3, vec![]);
+        let pages_a4 = h.app.view.layout().page_count();
+        assert!(pages_a4 < pages);
+        // Where no text is above it now, the lines before it can be.
+        let now = line_top(&h, place);
+        assert!((now - height).abs() < 1.0, "{place:?}: {height}, {now}");
+        h.app.choose_preset(PresetId::pocketbook());
+        h.until(is_pocketbook);
+        h.frames(3, vec![]);
+        assert_eq!(first_in_view(&h), place);
+    }
+
+    #[test]
+    fn the_last_of_two_quick_choices_wins() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let feed = feed();
+        let _ = feed.change(noido_settings::Change::Add(my_preset(20.0)));
+        let bytes = numbered_markdown(300);
+        let (mut h, engines) = typeset_harness(&bytes, &feed, PresetId::pocketbook(), dir.path());
+        engines.shut(true);
+        h.app.choose_preset(PresetId::a4());
+        h.frames(2, vec![]);
+        let a4_pages = {
+            let any = crate::document::AnyEngine::for_document(
+                std::path::Path::new("/nowhere/text.md"),
+                &noido_core::Typography::a4(),
+            );
+            any.open(bytes.clone()).unwrap().page_count()
+        };
+        h.app.choose_preset(my_preset(20.0).id);
+        h.frames(2, vec![]);
+        engines.shut(false);
+        let old = h.app.view.layout().page_count();
+        h.until(|h| {
+            let pages = h.app.view.layout().page_count();
+            assert_ne!(pages, a4_pages, "the first choice was shown");
+            pages != old
+        });
+        assert_eq!(engines.count(), 3);
+        // And back before anything is ready: nothing is laid out.
+        engines.shut(true);
+        let pages = h.app.view.layout().page_count();
+        h.app.choose_preset(PresetId::a4());
+        h.frames(2, vec![]);
+        h.app.choose_preset(my_preset(20.0).id);
+        h.frames(2, vec![]);
+        engines.shut(false);
+        h.frames(20, vec![]);
+        assert_eq!(h.app.view.layout().page_count(), pages);
+        assert_eq!(engines.count(), 4);
+    }
+
+    #[test]
+    fn highlights_notes_and_undo_survive_a_new_layout() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, _) = typeset_harness(
+            &numbered_markdown(300),
+            &feed(),
+            PresetId::pocketbook(),
+            dir.path(),
+        );
+        let page = 3;
+        go_to(&mut h, page);
+        h.until(|h| matches!(h.app.texts.get(page), noido_core::PageTextState::Known(_)));
+        let words = |h: &Harness| -> String {
+            let item = &h.app.annotations.items()[0];
+            let mut words = String::new();
+            for page in item.pages(&h.app.locations) {
+                if let noido_core::PageTextState::Known(text) = h.app.texts.get(page)
+                    && let Some(range) = item.on_page(page, text.char_count(), &h.app.locations)
+                {
+                    words += &text
+                        .text()
+                        .chars()
+                        .skip(range.start)
+                        .take(range.len())
+                        .collect::<String>();
+                }
+            }
+            words.replace('\n', "")
+        };
+        let at = |char| Caret { page, char };
+        let highlight =
+            Annotation::from_carets(at(40), at(60), HighlightColour::Pink, &h.app.locations);
+        h.app.annotations.add(highlight.unwrap());
+        let covered = words(&h);
+        assert!(covered.contains("much at all"), "{covered}");
+        h.app.save_now();
+        let items = h.app.annotations.items().to_vec();
+        let edited = |h: &Harness| h.app.persistence.as_ref().unwrap().slot.edited();
+        let before = edited(&h);
+        h.app.choose_preset(PresetId::a4());
+        h.until(is_a4);
+        h.until(|h| {
+            let item = &h.app.annotations.items()[0];
+            item.pages(&h.app.locations)
+                .all(|page| matches!(h.app.texts.get(page), noido_core::PageTextState::Known(_)))
+        });
+        assert_eq!(words(&h), covered);
+        assert_eq!(h.app.annotations.items(), items);
+        assert_eq!(h.app.anchoring.sent, None);
+        assert!(!h.app.old_steps);
+        assert_eq!(edited(&h), before);
+        h.app.apply(&h.ctx.clone(), None, Action::Undo);
+        assert!(h.app.annotations.items().is_empty());
+    }
+
+    #[test]
+    fn a_changed_preset_reaches_every_window_that_uses_it() {
+        let dirs = [(); 2].map(|()| tempfile::TempDir::new().unwrap());
+        let feed = feed();
+        let mine = my_preset(12.0);
+        let _ = feed.change(noido_settings::Change::Add(mine.clone()));
+        let bytes = numbered_markdown(300);
+        let (mut h, engines) = typeset_harness(&bytes, &feed, mine.id.clone(), dirs[0].path());
+        let (mut other, others) = typeset_harness(&bytes, &feed, PresetId::a4(), dirs[1].path());
+        let pages = h.app.view.layout().page_count();
+        let larger = my_preset(20.0);
+        let _ = feed.change(noido_settings::Change::Edit {
+            old: mine,
+            new: larger.clone(),
+        });
+        h.until(|h| h.app.view.layout().page_count() > pages);
+        other.frames(5, vec![]);
+        assert_eq!((engines.count(), others.count()), (2, 1));
+        // A name or a default lays out nothing.
+        let named = noido_core::Preset {
+            name: "Ours".into(),
+            ..larger.clone()
+        };
+        let _ = feed.change(noido_settings::Change::Edit {
+            old: larger.clone(),
+            new: named,
+        });
+        let kind = noido_core::TextKind::Markdown;
+        let _ = feed.change(noido_settings::Change::Default(kind, larger.id));
+        h.frames(5, vec![]);
+        other.frames(5, vec![]);
+        assert_eq!((engines.count(), others.count()), (2, 1));
+    }
+
+    #[test]
+    fn deleting_the_preset_in_use_goes_to_the_default() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let feed = feed();
+        let mut mine = my_preset(12.0);
+        mine.typography.set_paper(148.0, 210.0);
+        let _ = feed.change(noido_settings::Change::Add(mine.clone()));
+        let bytes = numbered_markdown(100);
+        let (mut h, _) = typeset_harness(&bytes, &feed, mine.id.clone(), dir.path());
+        assert!(!is_a4(&h));
+        let _ = feed.change(noido_settings::Change::Delete(mine.id.clone()));
+        h.until(is_a4);
+        assert_eq!(h.app.doc_state().unwrap().preset, Some(mine.id));
+    }
+
+    #[test]
+    fn a_file_that_changes_during_a_new_layout_ends_in_both() {
+        let (old, new) = (numbered_markdown(300), numbered_markdown(900));
+        let pages_of = |typography: &noido_core::Typography, bytes: &PdfBytes| {
+            let path = std::path::Path::new("/nowhere/text.md");
+            crate::document::AnyEngine::for_document(path, typography)
+                .open(bytes.clone())
+                .unwrap()
+                .page_count()
+        };
+        let both = pages_of(&noido_core::Typography::a4(), &new);
+        for with_the_old_engine in [true, false] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (mut h, engines) =
+                typeset_harness(&old, &feed(), PresetId::pocketbook(), dir.path());
+            let engine = h.app.source_engine().unwrap();
+            engines.shut(true);
+            h.app.choose_preset(PresetId::a4());
+            h.frames(2, vec![]);
+            engines.shut(false);
+            // The watcher read the file before the choice, or after it.
+            let engine = match with_the_old_engine {
+                true => engine,
+                false => h.app.watcher.as_ref().unwrap().engine(),
+            };
+            let transforms = h.app.transforms.clone();
+            let waker: crate::watch::Waker = Arc::new(|| {});
+            let version = crate::watch::open_bytes(&engine, &transforms, new.clone(), &waker).ok();
+            h.put(version.unwrap(), recompiled_key());
+            h.until(|h| is_a4(h) && h.app.view.layout().page_count() == both);
+            // It stays so.
+            h.frames(20, vec![]);
+            assert_eq!(h.app.view.layout().page_count(), both);
+        }
+        // The new layout first, then the file.
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, _) = typeset_harness(&old, &feed(), PresetId::pocketbook(), dir.path());
+        let engine = h.app.source_engine().unwrap();
+        h.app.choose_preset(PresetId::a4());
+        h.until(is_a4);
+        let waker: crate::watch::Waker = Arc::new(|| {});
+        let transforms = h.app.transforms.clone();
+        let version = crate::watch::open_bytes(&engine, &transforms, new, &waker).ok();
+        h.put(version.unwrap(), recompiled_key());
+        h.until(|h| is_a4(h) && h.app.view.layout().page_count() == both);
+    }
+
+    #[test]
+    fn a_new_pagelet_on_the_same_page_number_follows_its_own_text() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, _) = typeset_harness(
+            &numbered_markdown(1500),
+            &feed(),
+            PresetId::pocketbook(),
+            dir.path(),
+        );
+        h.app.pending_pagelet = Some(20);
+        h.frames(3, vec![]);
+        h.app.choose_preset(PresetId::a4());
+        h.until(is_a4);
+        h.frames(3, vec![]);
+        let page = h.app.pin_preview.as_ref().unwrap().page;
+        // The reader closes it, and goes back to Pocketbook.
+        h.app.close_pagelet();
+        h.app.choose_preset(PresetId::pocketbook());
+        h.until(is_pocketbook);
+        h.frames(3, vec![]);
+        // Another pagelet, on the page with that number.
+        h.app.pending_pagelet = Some(page);
+        h.frames(3, vec![]);
+        let text = h.app.locations.page_start(page).unwrap();
+        h.app.choose_preset(PresetId::a4());
+        h.until(is_a4);
+        h.frames(3, vec![]);
+        assert_eq!(
+            h.app.pin_preview.as_ref().unwrap().page,
+            page_with(&h, text)
+        );
+    }
+
+    /// Has the preset and the file change at once, the file read with the
+    /// engine from before, after the new layout is shown, or with the new
+    /// one, before.
+    fn both_changed(late_old_engine: bool) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let old = numbered_markdown(1500);
+        let new = PdfBytes::from([&old[..], &b"\n\nOne more line.\n"[..]].concat());
+        let (mut h, engines) = typeset_harness(&old, &feed(), PresetId::pocketbook(), dir.path());
+        go_to(&mut h, 20);
+        let place = first_in_view(&h);
+        let pocketbook = h.app.source_engine().unwrap();
+        let waker: crate::watch::Waker = Arc::new(|| {});
+        let transforms = h.app.transforms.clone();
+        let engine = if late_old_engine {
+            h.app.choose_preset(PresetId::a4());
+            h.until(is_a4);
+            h.frames(3, vec![]);
+            pocketbook
+        } else {
+            engines.shut(true);
+            h.app.choose_preset(PresetId::a4());
+            h.frames(3, vec![]);
+            engines.shut(false);
+            h.app.watcher.as_ref().unwrap().engine()
+        };
+        let version = crate::watch::open_bytes(&engine, &transforms, new, &waker).ok();
+        h.put(version.unwrap(), recompiled_key());
+        h.frames(1, vec![]);
+        h.until(is_a4);
+        h.frames(20, vec![]);
+        h.until(is_a4);
+        let first = first_in_view(&h);
+        assert!(
+            first.char.abs_diff(place.char) < 1500,
+            "{first:?} {place:?}"
+        );
+    }
+
+    #[test]
+    fn the_place_is_kept_when_the_file_and_the_preset_change_at_once() {
+        both_changed(false);
+        both_changed(true);
+    }
+
+    #[test]
+    fn a_new_layout_leaves_nothing_of_the_old_pages() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bytes = numbered_markdown(1500);
+        let (mut h, _) = typeset_harness(&bytes, &feed(), PresetId::pocketbook(), dir.path());
+        go_to(&mut h, 20);
+        h.until(|h| h.app.textures.contains_key(&20));
+        // A place past the end of a file that got shorter.
+        let engine = h.app.source_engine().unwrap();
+        let transforms = h.app.transforms.clone();
+        let waker: crate::watch::Waker = Arc::new(|| {});
+        let short = numbered_markdown(300);
+        let version = crate::watch::open_bytes(&engine, &transforms, short, &waker).ok();
+        h.put(version.unwrap(), recompiled_key());
+        h.frames(2, vec![]);
+        assert!(h.app.clamped.is_some());
+        h.until(|h| !h.app.textures.is_empty());
+        h.app.choose_preset(PresetId::a4());
+        h.until(is_a4);
+        assert!(h.app.clamped.is_none());
+        // The file is read by it from now on.
+        let reads = h.app.watcher.as_ref().unwrap().engine();
+        assert!(Arc::ptr_eq(&reads, &h.app.source_engine().unwrap()));
+    }
+
+    #[test]
+    fn a_page_of_the_old_size_is_not_drawn_on_the_new_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bytes = numbered_markdown(1500);
+        let (mut h, _) = typeset_harness(&bytes, &feed(), PresetId::pocketbook(), dir.path());
+        h.until(|h| h.app.textures.contains_key(&0));
+        h.app.choose_preset(PresetId::a4());
+        h.until(is_a4);
+        for (page, image) in &h.app.textures {
+            let page = h.app.view.layout().page_size(*page).unwrap();
+            let size = image.texture.size_vec2();
+            let (drawn, wanted) = (size.x / size.y, page.width / page.height);
+            assert!((drawn - wanted).abs() < 0.01, "{drawn} for {wanted}");
+        }
+    }
+
+    #[test]
+    fn a_new_layout_needs_no_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("text.md");
+        std::fs::write(&path, &*numbered_markdown(100)).unwrap();
+        let bytes = crate::load::load_document(&path).unwrap();
+        let state = tempfile::TempDir::new().unwrap();
+        let (mut h, _) = typeset_harness(&bytes, &feed(), PresetId::pocketbook(), state.path());
+        std::fs::remove_file(&path).unwrap();
+        h.app.choose_preset(PresetId::a4());
+        h.until(is_a4);
+    }
+
+    #[test]
+    fn fewer_pages_keep_pins_turns_and_the_pagelet_for_later() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, _) = typeset_harness(
+            &numbered_markdown(1500),
+            &feed(),
+            PresetId::pocketbook(),
+            dir.path(),
+        );
+        let last = h.app.view.layout().page_count() - 1;
+        assert!(h.app.pins.toggle(last, &h.app.locations));
+        let turned = noido_core::Rotation::R90;
+        h.app.set_rotation(last, turned);
+        h.app.pending_pagelet = Some(last);
+        h.frames(3, vec![]);
+        let text = h.app.locations.page_start(last).unwrap();
+        for _ in 0..2 {
+            h.app.choose_preset(PresetId::a4());
+            h.until(is_a4);
+            h.frames(3, vec![]);
+            assert!(h.app.view.layout().page_count() <= last);
+            let page = page_with(&h, text);
+            assert_eq!(pinned_pages(&h), [page]);
+            assert_eq!(h.app.pin_preview.as_ref().map(|p| p.page), Some(page));
+            h.app.choose_preset(PresetId::pocketbook());
+            h.until(is_pocketbook);
+            h.frames(3, vec![]);
+            assert_eq!(pinned_pages(&h), [last]);
+            assert_eq!(h.app.pin_preview.as_ref().map(|p| p.page), Some(last));
+            assert_eq!(h.app.transforms.get(last).rotation, turned);
+        }
     }
 
     #[test]
