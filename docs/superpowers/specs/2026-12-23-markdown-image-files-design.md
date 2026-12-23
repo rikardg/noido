@@ -17,8 +17,14 @@ for: it shows its alt text, as a remote image does.
 - On macOS, `/NET` and `/System/Volumes/Data/net` are the same folder.
   So is `/Volumes/<disk>/net`, as one of the disks is a link to the root.
   A folder `net` at the top of any other disk is refused with it.
-- Nothing in `/proc` (Linux) or `/.vol` (macOS) is looked for: links there
-  lead to the root and anywhere else.
+  The case of these names is folded in full, as the file system does:
+  `ſ` is an `s`, `ﬆ` is `st`.
+- Nothing in `/proc` (Linux) or `/.vol`, `/.nofollow` and `/.resolve`
+  (macOS) is looked for: these lead to the root and anywhere else.
+- `/afs/<cell>` is as `/net/<host>`: the cell is looked up in the DNS.
+  `/afs/.<cell>` is the same cell.
+- So are `/home/<user>` and `/Network/Servers/<host>`, on macOS only, where
+  they are the automounter's. On Linux, `/home` has the home folders.
 - `..` is folded by the names alone, so another symbolic link can get round
   it.
 
