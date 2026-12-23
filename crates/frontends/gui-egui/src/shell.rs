@@ -2,6 +2,7 @@
 //! macOS, the one process that holds every document window, each a
 //! deferred viewport of a hidden root.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError, Weak, mpsc};
@@ -28,6 +29,9 @@ pub enum Request {
         /// Where to say how it went, for a file asked for from outside.
         reply: Option<Reply>,
     },
+    /// Say that `link`, asked for from outside, can't be opened, and why:
+    /// it names no file that could have a window.
+    Unreadable { link: OsString, reason: String },
     /// Show the file picker.
     OpenPanel,
     /// Close every window and quit, but ask first if there is something
@@ -512,6 +516,7 @@ impl Shell {
                     reply.map(|mut reply| -> Answerer { Box::new(move |a| reply.send(a)) });
                 self.open(ctx, &path, target, answer);
             }
+            Request::Unreadable { link, reason } => self.unreadable(ctx, link, reason),
             Request::Resolved { load, real } => self.resolved(ctx, load, real),
             Request::Loaded(loaded) => self.loaded(ctx, loaded),
             // An earlier look may end after a later one.
@@ -850,6 +855,35 @@ impl Shell {
     ) {
         let found = self.find_file(path);
         self.open_found(ctx, path, found, target, answer);
+    }
+
+    /// Says in a window that `link` can't be opened, and the `reason`; in
+    /// the one it has, if it was tried before. The window is kept under the
+    /// link's text, as another is under its path: a real path starts with
+    /// `/`, so it isn't taken for one.
+    fn unreadable(&mut self, ctx: &egui::Context, link: OsString, reason: String) {
+        eprintln!("noido: {reason}");
+        // Asked for by the reader, like a document.
+        self.start_panel.opened();
+        let link = PathBuf::from(link);
+        self.requested = Some(link.clone());
+        if let Some(id) = self.windows.find(&link) {
+            self.forward(ctx, id, None);
+            return;
+        }
+        let pane = Pane::failed(reason, Some(self.requests.clone()));
+        let [width, height] = crate::MIN_WINDOW_SIZE;
+        let window = Window {
+            title: "noido".to_owned(),
+            ..Window::new(
+                "noido",
+                pane,
+                Activation::default(),
+                Some(Frame::sized(width, height)),
+                Opens::InFront,
+            )
+        };
+        self.insert(ctx, Windows::<Window>::id_for(&link), link, window);
     }
 
     /// Asks for the real path of `path`, off the main thread.
@@ -1349,7 +1383,7 @@ impl Shell {
                         target: opening.target,
                         reply: None,
                     }),
-                    Err(e) => eprintln!("noido: {e}"),
+                    Err(reason) => arrived.push(Request::Unreadable { link: arg, reason }),
                 }
             }
         }
@@ -3037,6 +3071,87 @@ mod tests {
         );
     }
 
+    /// Links that name no local file, as a browser hands them over.
+    const BAD_LINK: &str = "noido://example.com/x.pdf";
+    const OTHER_BAD_LINK: &str = "https://example.com/x.pdf";
+
+    #[test]
+    fn a_link_that_cannot_be_read_says_so_in_one_window() {
+        let ctx = egui::Context::default();
+        let probe = IncomingProbe::default();
+        let mut shell = shell_with(&ctx, None).with_incoming(probe.incoming());
+        let come = |shell: &mut Shell, links: &[&str]| {
+            let links = links.iter().map(|link| link.into());
+            probe.queue.lock().unwrap().extend(links);
+            shell.receive(&ctx);
+        };
+        come(&mut shell, &[BAD_LINK, BAD_LINK]);
+        let link = Path::new(BAD_LINK);
+        assert!(failed(&shell, link), "no window says so");
+        assert_eq!(shell.windows.iter().count(), 1);
+        let said = lock(&window_of(&shell, link).unwrap().pane)
+            .failure()
+            .map(str::to_owned);
+        assert_eq!(said, Some(format!("{BAD_LINK}: not a local file")));
+        assert_eq!(window_of(&shell, link).unwrap().title, "noido");
+        // Again later: the same window, in front.
+        shown(&shell, &ctx);
+        come(&mut shell, &[BAD_LINK]);
+        assert_eq!(shell.windows.iter().count(), 1);
+        assert!(brought_forward(&shell, &ctx, link));
+        // Another link is another failure.
+        come(&mut shell, &[OTHER_BAD_LINK]);
+        assert!(failed(&shell, Path::new(OTHER_BAD_LINK)));
+        assert_eq!(shell.windows.iter().count(), 2);
+    }
+
+    #[test]
+    fn a_link_that_cannot_be_read_leaves_nothing_behind() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let ctx = egui::Context::default();
+        let probe = IncomingProbe::default();
+        let mut shell = shell_with(&ctx, None)
+            .with_open_list(store.clone())
+            .with_incoming(probe.incoming());
+        probe.queue.lock().unwrap().push(BAD_LINK.into());
+        shell.receive(&ctx);
+        let id = id_of(Path::new(BAD_LINK));
+        first_frame(&shell, &ctx, id);
+        assert!(shell.open_paths().is_empty());
+        handle_now(&mut shell, &ctx, Request::Closed(id));
+        assert!(shell.windows.is_empty(), "not closed");
+        probe.queue.lock().unwrap().push(BAD_LINK.into());
+        shell.receive(&ctx);
+        assert!(failed(&shell, Path::new(BAD_LINK)), "not said again");
+        shell.shut_down();
+        assert_eq!(store.load_open(), Vec::<PathBuf>::new());
+        assert_eq!(store.recent(), Vec::<PathBuf>::new());
+        assert_eq!(store.frame_for(Path::new(BAD_LINK)), None);
+    }
+
+    #[test]
+    fn a_link_that_cannot_be_read_at_the_start_keeps_the_open_panel_away() {
+        let ctx = egui::Context::default();
+        let probe = IncomingProbe::default();
+        let mut shell = shell_with(&ctx, None)
+            .with_open_panel_at_start()
+            .with_incoming(probe.incoming());
+        let restored = fixture("text.pdf");
+        shell.open_at_start(&ctx, vec![restored.clone()], None);
+        probe.queue.lock().unwrap().push(BAD_LINK.into());
+        shell.receive(&ctx);
+        let now = Instant::now();
+        shell.settle_start(now);
+        shell.settle_start(now + START_QUIET);
+        assert!(shell.received.try_recv().is_err(), "the Open panel too");
+        // Not covered by the document restored after it.
+        let viewports = shown(&shell, &ctx);
+        assert_eq!(viewports[&id_of(&restored)].builder.active, Some(false));
+        let first = first_frame(&shell, &ctx, id_of(&restored));
+        assert!(commands_to(&first, id_of(Path::new(BAD_LINK))).contains(&ViewportCommand::Focus));
+    }
+
     #[test]
     fn no_document_by_the_deadline_shows_the_open_panel_once() {
         let now = Instant::now();
@@ -3142,7 +3257,11 @@ mod tests {
         output.drop_without_applying_deltas();
     }
 
+    /// The window of `path`, or of a link that couldn't be read.
     fn id_of(path: &Path) -> ViewportId {
+        if path.to_str().is_some_and(|text| text.contains("://")) {
+            return Windows::<Window>::id_for(path);
+        }
         Windows::<Window>::id_for(&Windows::<Window>::canonical(path))
     }
 
