@@ -113,7 +113,9 @@ pub fn fit_scales(sizes: &[Size]) -> Vec<f32> {
 }
 
 /// Each page's transform; pages without one are as the PDF shows them.
-/// Also whether the document is scaled to fit.
+/// Also whether the document is scaled to fit. It doesn't know how many
+/// pages there are: a turned page past the end of a version cut short
+/// keeps its turn for when the page is back.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PageTransforms {
     pages: BTreeMap<usize, PageTransform>,
@@ -188,11 +190,6 @@ impl PageTransforms {
             transform.scale = 1.0;
             self.set(page, transform);
         }
-    }
-
-    /// Drops transforms at or past `page_count`.
-    pub fn retain_below(&mut self, page_count: usize) {
-        self.pages.retain(|&page, _| page < page_count);
     }
 }
 
@@ -398,15 +395,16 @@ mod tests {
         assert!(PageTransform::default().is_identity());
     }
 
+    /// The document may be a version cut short.
     #[test]
-    fn retain_below_drops_past_the_end() {
-        let mut transforms =
-            PageTransforms::from_records([(1, turned(Rotation::R90)), (5, turned(Rotation::R180))]);
-        transforms.retain_below(5);
-        assert_eq!(
-            transforms.iter().collect::<Vec<_>>(),
-            vec![(1, turned(Rotation::R90))]
-        );
+    fn refit_keeps_a_turn_past_the_end_and_fits_by_the_pages_there() {
+        let sizes = [sz(600.0, 800.0), sz(600.0, 800.0), sz(1200.0, 1600.0)];
+        let records = [(2, turned(Rotation::R180)), (5, turned(Rotation::R90))];
+        let mut transforms = PageTransforms::from_records(records);
+        transforms.set_scale_to_fit(true);
+        transforms.refit(&sizes);
+        assert!(close(transforms.get(2).scale, 0.5));
+        assert_eq!(transforms.get(5), turned(Rotation::R90));
     }
 
     #[test]

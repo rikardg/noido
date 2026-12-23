@@ -51,11 +51,6 @@ impl Transforms {
     pub fn refit(&self, engine_sizes: &[Size]) {
         self.0.write().unwrap().refit(engine_sizes);
     }
-
-    /// Drops transforms at or past `page_count`.
-    pub fn retain_below(&self, page_count: usize) {
-        self.0.write().unwrap().retain_below(page_count);
-    }
 }
 
 /// An engine document shown with the reader's transforms.

@@ -243,7 +243,7 @@ fn changes_apply_to_the_next_call() {
     );
     assert_eq!(doc.page_size(0).unwrap(), size(792.0, 612.0));
     assert_eq!(transforms.get(0).rotation, Rotation::R270);
-    transforms.retain_below(0);
+    transforms.set(0, PageTransform::default());
     assert_eq!(doc.page_size(0).unwrap(), size(612.0, 792.0));
 }
 
