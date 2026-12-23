@@ -14894,10 +14894,7 @@ pub(crate) mod tests {
         // The middle of the card, clear of the pin.
         h.click(thumb_rect(&h, 2).center());
         h.frames(2, vec![]);
-        assert!(
-            h.app.pins.pages(&h.app.locations).is_empty(),
-            "the card click pinned"
-        );
+        assert!(pinned_pages(&h).is_empty(), "the card click pinned");
         assert_eq!(h.app.current_page(), Some(2));
     }
 
@@ -14930,7 +14927,13 @@ pub(crate) mod tests {
         let h = Harness::build(|app| {
             app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), Some(restored))
         });
-        assert_eq!(h.app.pins.pages(&h.app.locations), [2, 7]);
+        assert_eq!(pinned_pages(&h), [2, 7]);
+    }
+
+    /// The pinned pages the document has now.
+    fn pinned_pages(h: &Harness) -> Vec<usize> {
+        let count = h.app.view.layout().page_count();
+        h.app.pins.pages(&h.app.locations, count)
     }
 
     /// A harness with pins set, the sidebar open, on the Pins tab.
@@ -16127,11 +16130,7 @@ pub(crate) mod tests {
         open_pagelet(&mut h, 9);
         h.reload(Arc::new(SizedEngine::letter(3)), recompiled_key());
         h.frames(2, vec![]);
-        assert!(
-            h.app.pins.pages(&h.app.locations).is_empty(),
-            "{:?}",
-            h.app.pins.pages(&h.app.locations)
-        );
+        assert!(pinned_pages(&h).is_empty(), "{:?}", pinned_pages(&h));
         assert!(h.app.pin_preview.is_none());
     }
 

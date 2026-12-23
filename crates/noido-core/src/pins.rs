@@ -44,10 +44,13 @@ impl Pins {
         &self.0
     }
 
-    /// The pinned pages as `map` lays the document out, in page order,
-    /// each once.
-    pub fn pages(&self, map: &LocationMap) -> Vec<usize> {
-        let mut pages: Vec<usize> = self.0.iter().filter_map(|p| p.page(map)).collect();
+    /// The pinned pages of a document of `page_count` pages, as `map` lays
+    /// it out, in page order, each once. A pin past the end, or in text
+    /// that isn't there, is kept but left out: a version cut short comes
+    /// whole again.
+    pub fn pages(&self, map: &LocationMap, page_count: usize) -> Vec<usize> {
+        let on_page = self.0.iter().filter_map(|p| p.page(map));
+        let mut pages: Vec<usize> = on_page.filter(|&page| page < page_count).collect();
         pages.sort_unstable();
         pages.dedup();
         pages
@@ -90,6 +93,9 @@ mod tests {
     use super::*;
     use crate::DocPoint;
 
+    /// More pages than any of these has.
+    const ALL: usize = usize::MAX;
+
     fn fixed() -> LocationMap {
         LocationMap::identity()
     }
@@ -123,7 +129,7 @@ mod tests {
         assert!(pins.toggle(7, &fixed()));
         assert!(pins.toggle(2, &fixed()));
         assert!(pins.toggle(5, &fixed()));
-        assert_eq!(pins.pages(&fixed()), [2, 5, 7]);
+        assert_eq!(pins.pages(&fixed(), ALL), [2, 5, 7]);
     }
 
     #[test]
@@ -146,13 +152,13 @@ mod tests {
         assert!(pins.toggle(3, &fixed()));
         assert!(!pins.toggle(3, &fixed()));
         assert!(!pins.contains(3, &fixed()));
-        assert!(pins.pages(&fixed()).is_empty());
+        assert!(pins.pages(&fixed(), ALL).is_empty());
     }
 
     #[test]
     fn from_sorted_sorts_and_drops_duplicates() {
         let pins = Pins::from_sorted([9, 2, 9, 2, 5]);
-        assert_eq!(pins.pages(&fixed()), [2, 5, 9]);
+        assert_eq!(pins.pages(&fixed(), ALL), [2, 5, 9]);
     }
 
     #[test]
@@ -186,7 +192,7 @@ mod tests {
         let mut pins = Pins::default();
         pins.toggle(2, &flowed(100, 5));
         // Smaller pages: character 200 is on page 3 now.
-        assert_eq!(pins.pages(&flowed(60, 9)), [3]);
+        assert_eq!(pins.pages(&flowed(60, 9), ALL), [3]);
     }
 
     #[test]
@@ -196,7 +202,7 @@ mod tests {
         pins.toggle(2, &flowed(100, 5));
         // Larger pages: characters 100 and 200 are both on page 0.
         let larger = flowed(300, 2);
-        assert_eq!(pins.pages(&larger), [0]);
+        assert_eq!(pins.pages(&larger, ALL), [0]);
         assert!(!pins.toggle(0, &larger));
         assert!(pins.places().is_empty());
     }
@@ -206,16 +212,16 @@ mod tests {
         let map = LocationMap::from_lines(vec![vec![], vec![line(0, 100)]]);
         let mut pins = Pins::default();
         assert!(pins.toggle(0, &map));
-        assert_eq!(pins.pages(&map), [0]);
+        assert_eq!(pins.pages(&map, ALL), [0]);
         assert!(pins.toggle(1, &map));
-        assert_eq!(pins.pages(&map), [0, 1]);
+        assert_eq!(pins.pages(&map, ALL), [0, 1]);
     }
 
     #[test]
     fn retain_below_drops_past_the_end() {
         let mut pins = Pins::from_sorted([0, 4, 5, 9]);
         pins.retain_below(5, &fixed());
-        assert_eq!(pins.pages(&fixed()), [0, 4]);
+        assert_eq!(pins.pages(&fixed(), ALL), [0, 4]);
     }
 
     #[test]
@@ -226,9 +232,36 @@ mod tests {
     }
 
     #[test]
+    fn pins_past_the_end_are_left_out_but_kept() {
+        let pins = Pins::from_sorted([0, 4, 5, 9]);
+        assert_eq!(pins.pages(&fixed(), 5), [0, 4]);
+        assert_eq!(pins.pages(&fixed(), 10), [0, 4, 5, 9]);
+        assert_eq!(pins.places().len(), 4);
+    }
+
+    #[test]
+    fn a_pin_in_text_that_is_gone_shows_when_the_text_is_back() {
+        let pins = Pins::from_places([text(100), text(450)]);
+        assert_eq!(pins.pages(&flowed(100, 3), 3), [1]);
+        assert_eq!(pins.pages(&flowed(100, 5), 5), [1, 4]);
+    }
+
+    /// A page without text is pinned by its number, also in a layout that
+    /// has fewer pages.
+    #[test]
+    fn a_page_pin_past_the_end_of_reflowed_text_is_left_out() {
+        let mut pins = Pins::from_sorted([4]);
+        let short = flowed(100, 3);
+        assert!(pins.toggle(1, &short));
+        assert_eq!(pins.pages(&short, 3), [1]);
+        assert!(!pins.toggle(1, &short));
+        assert_eq!(pins.pages(&fixed(), 5), [4]);
+    }
+
+    #[test]
     fn remove_leaves_the_rest_in_order() {
         let mut pins = Pins::from_sorted([1, 4, 6]);
         pins.remove(4, &fixed());
-        assert_eq!(pins.pages(&fixed()), [1, 6]);
+        assert_eq!(pins.pages(&fixed(), ALL), [1, 6]);
     }
 }

@@ -1237,13 +1237,7 @@ impl SidebarView {
     fn pins(&mut self, ui: &mut egui::Ui, input: &mut Input) -> Output {
         ui.spacing_mut().scroll.fade.strength = 0.0;
         ui.spacing_mut().scroll.kinetic.rubber_band = false;
-        let pinned: Vec<usize> = input
-            .pins
-            .pages(input.locations)
-            .iter()
-            .copied()
-            .filter(|&page| input.layout.page_size(page).is_some())
-            .collect();
+        let pinned = input.pins.pages(input.locations, input.layout.page_count());
         let outer = (ui.available_width(), ui.available_height());
         if pinned.is_empty() {
             let column = Column::new(&[], outer.0);
