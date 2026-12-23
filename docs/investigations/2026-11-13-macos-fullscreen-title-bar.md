@@ -2,7 +2,9 @@
 
 Date: 2026-11-13
 
-Status: tried and set aside. The bar stays shown in fullscreen.
+Status: tried and set aside. The bar stayed shown in fullscreen until
+`docs/superpowers/specs/2026-12-23-fullscreen-search-design.md`, which
+has no bar there and puts the search field in the sidebar.
 
 ## Question
 

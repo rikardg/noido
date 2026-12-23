@@ -1391,6 +1391,25 @@ fn with_the_sidebar_closed_the_title_bar_says_pages_were_missed() {
     }
 }
 
+/// The sidebar's row has the short form, named by the long one.
+#[test]
+fn in_fullscreen_the_counter_says_pages_were_missed() {
+    for (query, long, short) in [
+        ("cat", "1 of 3+ (some pages couldn't be read)", "1 of 3+"),
+        ("zebra", UNREAD, "Incomplete"),
+    ] {
+        let mut h = searching(&more_cats().unreadable(&[5]));
+        h.fullscreen = true;
+        search_for(&mut h, query);
+        h.frames(2, vec![]);
+        // Off the results, which say it themselves.
+        click_tab(&mut h, SidebarTab::Thumbnails);
+        h.frames(2, vec![]);
+        assert_eq!(drawn(&h, short), 1, "{:?}", h.texts());
+        h.node(egui::Role::Label, long);
+    }
+}
+
 #[test]
 fn missed_pages_are_told_when_the_search_is_done() {
     let engine = more_cats().unreadable(&[1]).gated_pages(&[9]);

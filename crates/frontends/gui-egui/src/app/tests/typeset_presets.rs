@@ -1156,6 +1156,24 @@ fn the_document_scrolls_behind_the_page_and_nothing_else_answers() {
 }
 
 #[test]
+fn the_fullscreen_search_field_does_not_answer_behind_the_page() {
+    let mut h = linking_everywhere();
+    h.app.typesetting = Some(pdf_typesetting());
+    h.fullscreen = true;
+    h.press(egui::Key::F9, Modifiers::NONE);
+    h.frames(20, vec![]);
+    let search = h.app.bar.search.center();
+    h.click(search);
+    h.frames(2, vec![]);
+    assert!(h.ctx.text_edit_focused(), "no field there to begin with");
+    h.app.queued.push(Action::EditPresets);
+    h.frames(4, vec![]);
+    h.click(search);
+    h.frames(2, vec![]);
+    assert!(!h.ctx.text_edit_focused(), "the search field took the keys");
+}
+
+#[test]
 fn the_wheel_flips_pages_behind_the_page() {
     let dir = tempfile::TempDir::new().unwrap();
     let bytes = numbered_markdown(300);

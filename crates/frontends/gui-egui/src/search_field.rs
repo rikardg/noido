@@ -42,6 +42,8 @@ pub fn show(ui: &mut egui::Ui, search: &mut String, width: f32, focus: bool) -> 
         ui.spacing_mut().interact_size.y = HEIGHT;
         ui.add(
             egui::TextEdit::singleline(search)
+                // Its own, so nothing drawn around it moves the cursor out.
+                .id_salt("search")
                 .hint_text("Search")
                 .desired_width(width)
                 .min_size(vec2(0.0, HEIGHT))

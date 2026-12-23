@@ -11,11 +11,11 @@ use noido_render::{Counted, SearchUpdate, TextSearcher};
 use noido_text::PageText;
 
 /// What a search in a document without text says, and the short form of it
-/// for the title bar.
+/// beside the search field.
 pub const NO_TEXT: &str = "This document has no text to search";
 const NO_TEXT_SHORT: &str = "No text";
 /// What a search that could not read every page says, and the short form of
-/// it for the title bar when it found nothing.
+/// it beside the search field when it found nothing.
 const UNREAD: &str = "Some pages couldn't be read";
 const UNREAD_SHORT: &str = "Incomplete";
 
@@ -415,7 +415,7 @@ impl Search {
         }
     }
 
-    /// The match counter for the title bar.
+    /// The match counter, shown beside the search field.
     pub fn counter(&self) -> String {
         if self.no_text() {
             return NO_TEXT_SHORT.into();
