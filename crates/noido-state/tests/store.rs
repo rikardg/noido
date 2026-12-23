@@ -3337,3 +3337,28 @@ fn an_unread_value_that_a_move_would_replace_is_copied() {
     assert_eq!(copies(&dir).len(), 1);
     assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), original);
 }
+
+#[test]
+fn prune_keeps_an_old_entry_with_something_it_does_not_know() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let keys: Vec<_> = ["plain", "drawn", "zoomed", "windowed", "kept"]
+        .iter()
+        .map(|name| DocKey::new(name.as_bytes(), Path::new("/papers/a.pdf")))
+        .collect();
+    for key in &keys {
+        plant(&dir, key, &state(1));
+    }
+    append(&dir, &keys[1], "[[drawings]]\npage = 2\n");
+    let zoomed = fs::read_to_string(file_of(&dir, &keys[2])).unwrap();
+    let zoomed = with_field(&zoomed, "zoom", "zoom = \"fit-height\"");
+    fs::write(file_of(&dir, &keys[2]), zoomed).unwrap();
+    // Older noidos wrote this one.
+    prepend(&dir, &keys[3], "window = \"a.window.ron\"\n");
+    for key in &keys[..4] {
+        set_age(&file_of(&dir, key), 60);
+    }
+    store.prune(1);
+    let there: Vec<_> = keys.iter().map(|k| file_of(&dir, k).exists()).collect();
+    assert_eq!(there, [false, true, true, false, true]);
+}

@@ -619,8 +619,8 @@ impl Store {
     /// along with the temp files a failed or interrupted save left behind
     /// and the window and frame files an older noido wrote, once they are
     /// an hour old. An older entry stays while it holds highlights, notes or
-    /// pins, or can't be read in full and so may hold some, or some value of
-    /// the view that a newer noido may have written: the annotations
+    /// pins, or can't be read in full and so may hold some, or has a key or
+    /// a value of a newer noido's, which may be some: the annotations
     /// cannot be recovered from the document, so age never drops them. Nor
     /// are the copies of damaged files removed.
     pub fn prune(&self, keep: usize) {
@@ -631,7 +631,10 @@ impl Store {
             let state = self.docs.join(format!("{hex}{STATE_SUFFIX}"));
             // An entry that can't be read in full may hold annotations.
             let bare = read_entry(&state).is_some_and(|entry| {
-                !entry.loses_annotations() && !entry.has_annotations() && entry.unread.is_empty()
+                !entry.loses_annotations()
+                    && !entry.has_annotations()
+                    && entry.unread.is_empty()
+                    && entry.unknown().is_empty()
             });
             if bare {
                 let _ = fs::remove_file(&state);
