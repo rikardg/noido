@@ -524,9 +524,9 @@ impl Images {
                 // By its header, as for the layout: whatever else is wrong
                 // with a file, the next layout must find it changed or
                 // leave it be.
-                let same = data.as_ref().is_ok_and(|data| {
-                    noido_image::read_header(&mut data.as_slice()).1 == Some(*size)
-                });
+                let same = data
+                    .as_ref()
+                    .is_ok_and(|data| noido_image::size_as_file(data) == Some(*size));
                 if !same {
                     self.outdated.store(true, Ordering::Relaxed);
                 }
@@ -978,6 +978,16 @@ mod tests {
         // Nor one that has the size the image laid out was decoded at.
         let (large, _) = drawn_from((8000, 6000), jpeg_claiming(6000, 4500, None));
         assert!(large.is_none());
+    }
+
+    #[test]
+    fn a_large_tiff_is_drawn_and_does_not_lay_the_document_out_again() {
+        // Its directory is past what is read of other images for a size.
+        let data = noido_image::test_util::tiff(3000, 3000);
+        assert_eq!(noido_image::size_as_file(&data), Some((3000, 3000)));
+        let (drawn, current) = drawn_from((3000, 3000), data);
+        assert!(drawn.is_some());
+        assert!(current);
     }
 
     /// `a.png` and `b.png` in a folder and `c.png` in another, on a clock
