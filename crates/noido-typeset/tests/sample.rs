@@ -42,7 +42,8 @@ fn texts<'a>(blocks: &'a [Block], out: &mut Vec<&'a Text>) {
             BlockKind::Quote(inner) | BlockKind::Footnote { blocks: inner, .. } => {
                 texts(inner, out);
             }
-            BlockKind::List { items, .. } => {
+            BlockKind::List { lead, items, .. } => {
+                texts(lead, out);
                 for item in items {
                     texts(&item.blocks, out);
                 }

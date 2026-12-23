@@ -326,7 +326,8 @@ impl<'a> Builder<'a> {
             }
             Frame::Quote { span, blocks } => self.block(BlockKind::Quote(blocks), span),
             Frame::List { span, start, items } => {
-                self.block(BlockKind::List { start, items }, span)
+                let lead = Vec::new();
+                self.block(BlockKind::List { start, lead, items }, span)
             }
             Frame::Footnote {
                 span,
@@ -745,7 +746,10 @@ mod tests {
     #[test]
     fn a_task_list_item_has_its_box() {
         let tree = parse("- [x] done\n- two\n");
-        let BlockKind::List { start: None, items } = &tree.blocks[0].kind else {
+        let BlockKind::List {
+            start: None, items, ..
+        } = &tree.blocks[0].kind
+        else {
             panic!("{tree:?}")
         };
         assert_eq!(items[0].task, Some(true));

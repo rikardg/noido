@@ -344,6 +344,15 @@ impl Out<'_> {
         }
     }
 
+    /// No first-line indent in the paragraphs from `from` on: a list's.
+    fn unindent(&mut self, from: usize) {
+        for para in &mut self.paras[from..] {
+            if let Role::Body { indent } = &mut para.role {
+                *indent = false;
+            }
+        }
+    }
+
     fn block(&mut self, block: &Block) {
         match &block.kind {
             BlockKind::Heading { level, text } => {
@@ -374,8 +383,9 @@ impl Out<'_> {
                 self.blocks(blocks);
                 self.indent = false;
             }
-            BlockKind::List { start, items } => {
-                let markers: Vec<String> = (0..items.len() as u64)
+            BlockKind::List { start, lead, items } => {
+                // One with a lead alone is inset as if it had an item.
+                let markers: Vec<String> = (0..items.len().max(1) as u64)
                     .map(|i| match start {
                         Some(start) => format!("{}.", start.saturating_add(i)),
                         None => "\u{2022}".to_string(),
@@ -386,6 +396,9 @@ impl Out<'_> {
                 let outer = self.inset;
                 let widest = self.widest(&markers);
                 self.inset = (outer + widest + MARKER_GAP).min(MEASURE / 2.0);
+                let from = self.paras.len();
+                self.blocks(lead);
+                self.unindent(from);
                 for (item, marker) in items.iter().zip(markers) {
                     let from = self.paras.len();
                     self.blocks(&item.blocks);
@@ -401,11 +414,7 @@ impl Out<'_> {
                         first.markers.insert(0, (marker, self.inset));
                     }
                     // The marker marks an item: none of it is indented.
-                    for para in &mut self.paras[from..] {
-                        if let Role::Body { indent } = &mut para.role {
-                            *indent = false;
-                        }
-                    }
+                    self.unindent(from);
                 }
                 self.inset = outer;
                 self.indent = false;
@@ -531,7 +540,8 @@ fn collect(blocks: &[Block], refs: &mut Vec<String>, defined: &mut Vec<String>) 
                 }
             }
             BlockKind::Quote(inner) => collect(inner, refs, defined),
-            BlockKind::List { items, .. } => {
+            BlockKind::List { lead, items, .. } => {
+                collect(lead, refs, defined);
                 for item in items {
                     collect(&item.blocks, refs, defined);
                 }
@@ -806,6 +816,95 @@ pub(crate) mod tests {
             [("1.".to_string(), n), ("•".to_string(), n + step("•"))]
         );
         assert_eq!(p[1].markers, [("2.".to_string(), n)]);
+    }
+
+    type Inset = (String, f32, Vec<(String, f32)>);
+
+    /// Each paragraph's text, inset and markers.
+    fn insets(body: &str) -> Vec<Inset> {
+        xhtml_paras(body, 10.0)
+            .iter()
+            .map(|p| (p.text.string.clone(), p.inset, p.markers.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_list_opening_a_list_is_nested_without_a_marker_for_it() {
+        let b = step("•");
+        let bullet = |inset: f32| vec![("•".to_string(), inset)];
+        assert_eq!(
+            insets("<ul><ul><li>a</li></ul><li>b</li></ul>"),
+            [
+                ("a".to_string(), 2.0 * b, bullet(2.0 * b)),
+                ("b".to_string(), b, bullet(b)),
+            ]
+        );
+        // With no item of its own the outer list nests it all the same.
+        assert_eq!(
+            insets("<ul><ul><li>a</li></ul></ul>"),
+            [("a".to_string(), 2.0 * b, bullet(2.0 * b))]
+        );
+    }
+
+    #[test]
+    fn what_opens_a_list_is_inset_as_its_items_without_a_marker() {
+        let n = step("1.");
+        let number = |s: &str| vec![(s.to_string(), n)];
+        assert_eq!(
+            insets("<p>Text.</p><ol><p>Note</p>more<li>a</li><li>b</li></ol><p>After.</p>"),
+            [
+                ("Text.".to_string(), 0.0, vec![]),
+                ("Note".to_string(), n, vec![]),
+                ("more".to_string(), n, vec![]),
+                ("a".to_string(), n, number("1.")),
+                ("b".to_string(), n, number("2.")),
+                ("After.".to_string(), 0.0, vec![]),
+            ]
+        );
+        assert_eq!(
+            insets("<ol><p>Note</p></ol>"),
+            [("Note".to_string(), n, vec![])]
+        );
+        // None of it is indented as running text is.
+        let p = xhtml_paras("<ul><p>a</p><p>b</p><li>c</li></ul>", 10.0);
+        assert!(p.iter().all(|p| p.role == Role::Body { indent: false }));
+        // An item opening with such a list keeps its own marker, on the
+        // first line in it.
+        let b = step("•");
+        let p = insets("<ul><li><ul><p>x</p><li>y</li></ul></li></ul>");
+        assert_eq!(p[0], ("x".to_string(), 2.0 * b, vec![("•".to_string(), b)]));
+    }
+
+    #[test]
+    fn what_opens_a_list_keeps_its_places() {
+        for body in [
+            "<ul><ul><li>ab</li></ul><li>cd</li></ul><p>ef</p>",
+            "<ul>\n <p>ab</p> cd <i>ef</i>\n<li>gh</li> <p>ij</p>\n<li>kl</li></ul>\n<p>mn</p>",
+            "<ol>ab<ol><li>cd</li>ef</ol><li>gh</li></ol>",
+        ] {
+            // What the reader counts: every character between the tags.
+            let mut source = Vec::new();
+            let mut tag = false;
+            for c in body.chars() {
+                match c {
+                    '<' => tag = true,
+                    '>' => tag = false,
+                    c if !tag => source.push(c),
+                    _ => {}
+                }
+            }
+            let mut read = Vec::new();
+            for p in xhtml_paras(body, 10.0) {
+                for (at, c) in p.text.string.char_indices() {
+                    let place = p.text.source_of(at);
+                    assert!(c == ' ' || source[place] == c, "{body}: {c} at {place}");
+                    read.push(place);
+                }
+            }
+            assert!(read.is_sorted(), "{body}: {read:?}");
+            let letters = source.iter().filter(|c| c.is_alphabetic()).count();
+            assert!(read.len() >= letters, "{body}: all of it is read");
+        }
     }
 
     /// A list nested `levels` deep, an item of words at each level.

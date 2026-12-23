@@ -273,12 +273,16 @@ fn draws(kind: &mut BlockKind) -> bool {
             drop_empty(inner);
             !inner.is_empty()
         }
-        BlockKind::List { items, .. } => {
+        BlockKind::List { lead, items, .. } => {
+            drop_empty(lead);
             for item in items.iter_mut() {
                 drop_empty(&mut item.blocks);
             }
-            // An item without blocks has no marker either.
-            items.iter().any(|i| !i.blocks.is_empty())
+            // Without a block in any item none has a marker either.
+            if items.iter().all(|i| i.blocks.is_empty()) {
+                items.clear();
+            }
+            !(lead.is_empty() && items.is_empty())
         }
         BlockKind::Table { head, rows, .. } => head
             .iter()
@@ -670,29 +674,29 @@ impl Reader {
         (!run.text.string.is_empty()).then_some(run.text)
     }
 
-    /// A list into `out`, after what sits in it before its first item.
+    /// A list into `out`.
     fn list(&mut self, node: Node, ordered: bool, out: &mut Vec<Block>) {
         let start = ordered.then(|| {
             node.attribute("start")
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(1)
         });
-        let mut items = Vec::new();
+        let (mut lead, mut items) = (Vec::new(), Vec::new());
         let mut from = self.pos;
         // Past the limit, its text is counted: an empty list.
         if self.descend(node) {
-            from = self.items(node, &mut items, out);
+            from = self.items(node, &mut items, &mut lead);
             self.depth -= 1;
         }
         out.push(Block {
-            kind: BlockKind::List { start, items },
+            kind: BlockKind::List { start, lead, items },
             span: from..self.pos,
         });
     }
 
-    /// A list's items; what comes before the first goes into `out`, as
-    /// browsers show it: unmarked and unnumbered. Where the items start.
-    fn items(&mut self, node: Node, items: &mut Vec<Item>, out: &mut Vec<Block>) -> usize {
+    /// A list's items; what comes before the first goes into `lead`, as
+    /// browsers show it: unmarked and unnumbered. Where either starts.
+    fn items(&mut self, node: Node, items: &mut Vec<Item>, lead: &mut Vec<Block>) -> usize {
         let mut first = None;
         // What sits in the list between its items, read as one flow, once
         // it has started.
@@ -700,7 +704,7 @@ impl Reader {
         for child in node.children() {
             if child.is_element() && child.tag_name().name() == "li" {
                 if let Some(loose) = loose.take() {
-                    self.close_loose(loose, items, out);
+                    self.close_loose(loose, items, lead);
                 }
                 self.note_id(child);
                 let from = self.pos;
@@ -728,19 +732,20 @@ impl Reader {
             }
         }
         if let Some(loose) = loose {
-            self.close_loose(loose, items, out);
+            self.close_loose(loose, items, lead);
         }
-        first.unwrap_or(self.pos)
+        let lead = lead.first().map(|block| block.span.start);
+        lead.or(first).unwrap_or(self.pos)
     }
 
     /// Closes what sat between a list's items: its blocks join the item
     /// before them, as browsers show it, or, before any item, go into
-    /// `out`.
+    /// `lead`.
     fn close_loose(
         &mut self,
         (mut run, mut blocks): (Run, Vec<Block>),
         items: &mut [Item],
-        out: &mut Vec<Block>,
+        lead: &mut Vec<Block>,
     ) {
         self.flush(&mut run, &mut blocks);
         match items.last_mut() {
@@ -748,7 +753,7 @@ impl Reader {
                 item.blocks.extend(blocks);
                 item.span.end = self.pos;
             }
-            None => out.extend(blocks),
+            None => lead.extend(blocks),
         }
     }
 
@@ -1258,7 +1263,7 @@ mod tests {
             panic!("{:?}", b[0])
         };
         assert_eq!(text(&inner[0]).string, "q");
-        let BlockKind::List { start, items } = &b[1].kind else {
+        let BlockKind::List { start, items, .. } = &b[1].kind else {
             panic!("{:?}", b[1])
         };
         assert_eq!(*start, None);
@@ -1266,7 +1271,7 @@ mod tests {
         assert_eq!(items[0].task, None);
         assert_eq!(items[0].span, 1..2);
         assert_eq!(text(&items[1].blocks[0]).string, "b");
-        let BlockKind::List { start, items } = &b[2].kind else {
+        let BlockKind::List { start, items, .. } = &b[2].kind else {
             panic!("{:?}", b[2])
         };
         assert_eq!(*start, Some(3));
@@ -1886,10 +1891,13 @@ mod tests {
             .map(|b| match &b.kind {
                 BlockKind::Paragraph(t) => t.string.clone(),
                 BlockKind::Quote(inner) => format!("quote{:?}", kinds(inner)),
-                BlockKind::List { items, .. } => format!(
-                    "list{:?}",
-                    items.iter().map(|i| kinds(&i.blocks)).collect::<Vec<_>>()
-                ),
+                BlockKind::List { lead, items, .. } => {
+                    let items: Vec<_> = items.iter().map(|i| kinds(&i.blocks)).collect();
+                    match lead.is_empty() {
+                        true => format!("list{items:?}"),
+                        false => format!("list{:?} then {items:?}", kinds(lead)),
+                    }
+                }
                 BlockKind::Table { .. } => "table".to_string(),
                 other => format!("{other:?}"),
             })
@@ -1951,48 +1959,48 @@ mod tests {
     }
 
     #[test]
-    fn content_before_a_lists_first_item_comes_before_the_list() {
-        let x = read("<ul><p>first</p><li>a</li></ul>");
+    fn content_before_a_lists_first_item_is_its_lead() {
+        let x = read("<ul>\n<p>first</p><li>a</li></ul>");
         let b = &x.tree.blocks;
-        assert_eq!(text(&b[0]).string, "first");
-        assert_eq!(b[0].span, 0..5);
-        assert_eq!(items(b, 1), [vec!["a"]]);
-        assert_eq!(b[1].span, 5..6);
-    }
-
-    #[test]
-    fn content_before_an_ols_first_item_takes_no_number() {
-        let x = read("<ol>\n<p>Note</p> and <i>more</i>\n<li>a</li>\n<p>b</p></ol>");
-        let b = &x.tree.blocks;
-        assert_eq!(text(&b[0]).string, "Note");
-        assert_eq!(text(&b[1]).string, "and more");
-        let BlockKind::List { start, .. } = &b[2].kind else {
-            panic!("not a list: {:?}", b[2].kind);
+        assert_eq!(kinds(b), [r#"list["first"] then [["a"]]"#]);
+        // From the lead's start.
+        assert_eq!(b[0].span, 1..7);
+        let BlockKind::List { lead, items, .. } = &b[0].kind else {
+            unreachable!()
         };
-        assert_eq!(*start, Some(1));
-        assert_eq!(items(b, 2), [vec!["a", "b"]]);
-        assert_eq!(b.len(), 3);
+        assert_eq!(lead[0].span, 1..6);
+        assert_eq!(items[0].span, 6..7);
     }
 
     #[test]
-    fn content_before_the_first_item_leaves_the_start_number_to_the_items() {
-        let x = read("<ol start=\"5\"><p>Note</p><li>a</li></ol>");
+    fn a_list_before_a_lists_first_item_is_its_lead() {
+        let x = read("<ul><ul><li>a</li></ul><li>b</li></ul>");
+        assert_eq!(
+            kinds(&x.tree.blocks),
+            [r#"list["list[[\"a\"]]"] then [["b"]]"#]
+        );
+        let x = read("<ul><ul><li>a</li></ul></ul>");
+        assert_eq!(kinds(&x.tree.blocks), [r#"list["list[[\"a\"]]"] then []"#]);
+    }
+
+    #[test]
+    fn a_lists_lead_takes_no_number() {
+        let x = read("<ol start=\"5\">\n<p>Note</p> and <i>more</i>\n<li>a</li>\n<p>b</p></ol>");
         let b = &x.tree.blocks;
-        assert_eq!(text(&b[0]).string, "Note");
-        let BlockKind::List { start, .. } = &b[1].kind else {
-            panic!("not a list: {:?}", b[1].kind);
+        assert_eq!(kinds(b), [r#"list["Note", "and more"] then [["a", "b"]]"#]);
+        let BlockKind::List { start, .. } = &b[0].kind else {
+            unreachable!()
         };
         assert_eq!(*start, Some(5));
-        assert_eq!(items(b, 1), [vec!["a"]]);
     }
 
     #[test]
-    fn a_list_of_only_loose_content_is_that_content_alone() {
-        // The list left with no items draws nothing, so it is left out.
+    fn a_list_of_only_loose_content_has_no_items() {
         let x = read("<ol><p>x</p></ol>");
-        let b = &x.tree.blocks;
-        assert_eq!(b.len(), 1);
-        assert_eq!(text(&b[0]).string, "x");
+        assert_eq!(kinds(&x.tree.blocks), [r#"list["x"] then []"#]);
+        // Items that draw nothing have no marker, as in a list of only those.
+        let x = read("<ol><p>x</p><li></li></ol><ol><blockquote></blockquote></ol>");
+        assert_eq!(kinds(&x.tree.blocks), [r#"list["x"] then []"#]);
     }
 
     #[test]
