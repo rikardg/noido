@@ -92,7 +92,9 @@ the page's raw dictionary and the xref):
 - `/Annots` entries with `/Subtype /Link`. Order kept; where links overlap,
   the last one is on top (PDF painting order).
 - Target from `/Dest`, or from `/A` with `/S /GoTo` (its `/D`) or `/S /URI`
-  (its `/URI`). Anything else: not a link, skipped.
+  (its `/URI`). Anything else: not a link, skipped. A file may not have
+  both, but some do: `/Dest` wins, and `/A` is read when it can't be
+  resolved (as PDFium does; changed 2026-12-23, #162).
 - A destination is an explicit array or a name (string or PDF name). Names
   are looked up in the catalog's `/Names /Dests` name tree (with `/Kids`
   and `/Limits`), then the older catalog `/Dests` dictionary. The value may
@@ -103,7 +105,7 @@ the page's raw dictionary and the xref):
   (left, none); `/FitR l b r t` → (l, t); `/Fit`, `/FitB` → none. `null`
   stays none. The point is transformed with the page's transform, like
   glyphs, so rotated and cropped pages land right.
-- A link whose destination can't be resolved is dropped.
+- A link that neither of them resolves is dropped.
 - Malformed input never panics; whatever can't be read is skipped.
 
 ### 2. The line at a target (`noido-text`)

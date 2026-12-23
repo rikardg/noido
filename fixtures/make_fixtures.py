@@ -45,6 +45,10 @@ links.pdf (no text):
     M  URI https://example.org/a/long/address, wrapped over two lines:
        M on the first                               Rect 72 340 300 360
     N  and N, the same URI, on the second           Rect 72 310 150 330
+    O  /Dest (missing), unresolvable, and /A: URI https://example.org/
+                                                    Rect 72 280 172 300
+    P  /Dest [page 1 /Fit] and /A: the same URI     Rect 72 250 172 270
+    Q  /Dest (missing) and /A: Launch               Rect 72 220 172 240
   page 1: 612x792 pt, no annotations
   page 2: 595x842 pt with /Rotate 90, no annotations
 
@@ -445,6 +449,12 @@ def links() -> bytes:
         b" /A << /S /URI /URI (https://example.org/a/long/address) >> >>",
         b"<< /Type /Annot /Subtype /Link /Rect [72 310 150 330]"
         b" /A << /S /URI /URI (https://example.org/a/long/address) >> >>",
+        b"<< /Type /Annot /Subtype /Link /Rect [72 280 172 300] /Dest (missing)"
+        b" /A << /S /URI /URI (https://example.org/) >> >>",
+        b"<< /Type /Annot /Subtype /Link /Rect [72 250 172 270] /Dest [4 0 R /Fit]"
+        b" /A << /S /URI /URI (https://example.org/) >> >>",
+        b"<< /Type /Annot /Subtype /Link /Rect [72 220 172 240] /Dest (missing)"
+        b" /A << /S /Launch /F (other.pdf) >> >>",
     ]
     return build_pdf(
         [
