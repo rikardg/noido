@@ -145,6 +145,48 @@ fn has_unknown_colour(row: &toml::Table) -> bool {
     row.get("colour").is_some_and(StoredColour::is_unknown)
 }
 
+/// Fields of the view that say one thing between them: with one given up,
+/// the others mean another place.
+const TOGETHER: &[&[&str]] = &[
+    &["page", "x", "y"],
+    &["anchor_part", "anchor_char", "layout"],
+];
+
+/// The view's values that this build couldn't read in an entry: kept while
+/// the document still has what they were read as, so that a newer noido
+/// finds them again. Once the reader has set another, that is what counts,
+/// whatever comes after it.
+#[derive(Debug, Default)]
+pub(crate) struct Unread {
+    values: toml::Table,
+    /// The entry as it was read, in the form of a save.
+    read_as: toml::Table,
+}
+
+impl Unread {
+    pub(crate) fn new(values: toml::Table, read_as: toml::Table) -> Self {
+        Self { values, read_as }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Puts the values into `table`, a save by this build, and forgets those
+    /// whose field has another value there than it was given.
+    pub(crate) fn merge_into(&mut self, table: &mut toml::Table) {
+        let same = |field: &str| table.get(field) == self.read_as.get(field);
+        self.values.retain(|field, _| {
+            let field: &str = field;
+            match TOGETHER.iter().find(|fields| fields.contains(&field)) {
+                Some(fields) => fields.iter().all(|field| same(field)),
+                None => same(field),
+            }
+        });
+        table.extend(self.values.clone());
+    }
+}
+
 /// `row` with its old field names given the new ones.
 fn unalias(mut row: toml::Table) -> toml::Table {
     for (old, new) in ALIASES {
