@@ -5,12 +5,12 @@ use std::fs::{File, Metadata};
 use std::io::{self, ErrorKind, Read};
 use std::path::Path;
 
-use crate::{MAX_ENTRY_BYTES, MAX_PIXELS, read_header};
+use crate::{MAX_ENTRY_BYTES, can_decode, read_header};
 
 /// The size as shown of the image file at `path`, read from its header
 /// alone. `None` when it is not there or may not be read, is no regular
 /// file, is empty or over [`MAX_ENTRY_BYTES`], or when its header is no
-/// image's, or gives a side of 0 or more than [`MAX_PIXELS`] pixels. An
+/// image's, or gives a size that isn't decoded (see [`can_decode`]). An
 /// error is the disk's, which told none of this: a share that is away, or
 /// a read that failed.
 pub fn file_size(path: &Path) -> io::Result<Option<(u32, u32)>> {
@@ -42,13 +42,11 @@ fn is_an_answer(error: &io::Error) -> bool {
 /// The size in `file`'s header, as [`file_size`] has it.
 fn header_size(file: impl Read) -> io::Result<Option<(u32, u32)>> {
     let mut file = Noting { file, failed: None };
-    let (_, size) = read_header(&mut file);
+    let (data, size) = read_header(&mut file);
     match file.failed {
         // What was read before may lack the orientation.
         Some(error) => Err(error),
-        None => {
-            Ok(size.filter(|&(w, h)| w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_PIXELS))
-        }
+        None => Ok(size.filter(|&size| can_decode(&data, size))),
     }
 }
 
@@ -119,7 +117,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::{MAX_ENTRY_BYTES, MAX_PIXELS};
+    use crate::test_util::jpeg_claiming;
+    use crate::{MAX_ENTRY_BYTES, MAX_JPEG_PIXELS, MAX_PIXELS};
 
     fn png(width: u32, height: u32) -> Vec<u8> {
         let mut out = Cursor::new(Vec::new());
@@ -203,6 +202,17 @@ mod tests {
             Some((8192, side as u32))
         );
         assert_eq!(size(&file(&dir, "over.bmp", &bmp(8192, side + 1))), None);
+    }
+
+    #[test]
+    fn a_jpeg_has_its_size_up_to_the_limit_for_jpegs() {
+        let of = |width, height, tag| header_size(&jpeg_claiming(width, height, tag)[..]).unwrap();
+        // 48 megapixels, and turned a quarter.
+        assert_eq!(of(8000, 6000, None), Some((8000, 6000)));
+        assert_eq!(of(8000, 6000, Some(6)), Some((6000, 8000)));
+        let most = (MAX_JPEG_PIXELS / 8192) as u16;
+        assert_eq!(of(8192, most, None), Some((8192, most.into())));
+        assert_eq!(of(8192, most + 1, None), None);
     }
 
     #[test]

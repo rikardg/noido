@@ -2,6 +2,7 @@ use std::io::{Cursor, Read, Write};
 
 use engine_comic::ComicEngine;
 use noido_engine::{Document, EngineError, Format, PdfBytes, PdfEngine, PixelRect, Size};
+use noido_image::test_util::jpeg_claiming;
 
 fn fixture_bytes(name: &str) -> PdfBytes {
     let path = format!("{}/../../fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -211,23 +212,13 @@ fn a_page_over_the_pixel_cap_is_refused_before_decoding() {
 /// A comic of one JPEG page whose header claims `width` x `height`: the
 /// decoder makes up the pixels missing.
 fn comic_of_a_jpeg(width: u16, height: u16) -> Box<dyn Document> {
-    let page = image::GrayImage::from_pixel(8, 8, image::Luma([90]));
-    let mut jpeg = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
-        .encode_image(&page)
-        .unwrap();
-    // The baseline frame header: FFC0, length, precision, height, width.
-    let sof = jpeg
-        .windows(2)
-        .position(|bytes| bytes == [0xff, 0xc0])
-        .unwrap();
-    jpeg[sof + 5..sof + 7].copy_from_slice(&height.to_be_bytes());
-    jpeg[sof + 7..sof + 9].copy_from_slice(&width.to_be_bytes());
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     writer
         .start_file("1.jpg", zip::write::SimpleFileOptions::default())
         .unwrap();
-    writer.write_all(&jpeg).unwrap();
+    writer
+        .write_all(&jpeg_claiming(width, height, None))
+        .unwrap();
     let bytes = writer.finish().unwrap().into_inner();
     ComicEngine.open(PdfBytes::from(bytes)).unwrap()
 }
@@ -257,25 +248,30 @@ fn a_jpeg_page_over_the_pixel_cap_renders_under_it() {
 
 /// Known from its header, so its up to 256 MB aren't read.
 #[test]
-fn a_png_page_over_the_pixel_cap_is_refused_unread() {
-    let mut png = fixture_entry_of_huge();
-    // Longer than what opening reads of it.
-    png.extend_from_slice(&[7; 100_000]);
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let stored =
-        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    writer.start_file("1.png", stored).unwrap();
-    writer.write_all(&png).unwrap();
-    let mut bytes = writer.finish().unwrap().into_inner();
-    // Read to its end, the entry fails its checksum.
-    bytes[90_000] ^= 1;
-    let doc = ComicEngine.open(PdfBytes::from(bytes)).unwrap();
-    let result = doc.render_page(0, 1, 1);
-    assert!(
-        matches!(result, Err(EngineError::TooLarge { width: 8000, .. })),
-        "{:?}",
-        result.err()
-    );
+fn a_page_that_cant_be_decoded_for_its_size_is_refused_unread() {
+    let jpeg = jpeg_claiming(12_000, 12_000, None);
+    for (name, mut image, side) in [
+        ("1.png", fixture_entry_of_huge(), 8000),
+        ("1.jpg", jpeg, 12_000),
+    ] {
+        // Longer than what opening reads of it.
+        image.extend_from_slice(&[7; 100_000]);
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file(name, stored).unwrap();
+        writer.write_all(&image).unwrap();
+        let mut bytes = writer.finish().unwrap().into_inner();
+        // Read to its end, the entry fails its checksum.
+        bytes[90_000] ^= 1;
+        let doc = ComicEngine.open(PdfBytes::from(bytes)).unwrap();
+        let result = doc.render_page(0, 1, 1);
+        assert!(
+            matches!(result, Err(EngineError::TooLarge { width, .. }) if width == side),
+            "{name}: {:?}",
+            result.err()
+        );
+    }
 }
 
 #[test]

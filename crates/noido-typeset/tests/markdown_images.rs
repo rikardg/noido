@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use noido_engine::{Glyph, LinkTarget, PdfBytes, PdfEngine, PixelRect};
+use noido_image::test_util::jpeg_claiming;
 use noido_typeset::{Book, TypesetEngine, typeset, typeset_in};
 
 const BLUE: [u8; 4] = [0, 0, 200, 255];
@@ -163,25 +164,56 @@ fn an_image_outside_the_folder_is_drawn() {
     }
 }
 
+/// The colour in the middle of the one image standing for `alt`, and its
+/// width over its height.
+fn middle(book: &Book, alt: &str) -> ([u8; 4], f32) {
+    let found = glyphs(book, alt);
+    assert_eq!(found.len(), 1, "{alt}");
+    let (x, y, w, h) = rect(&found[0].1);
+    (colour(book, found[0].0, x + w / 2.0, y + h / 2.0), w / h)
+}
+
+#[test]
+fn a_very_large_jpeg_is_drawn_and_a_png_is_its_alt_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, data: Vec<u8>| std::fs::write(dir.path().join(name), data).unwrap();
+    write("wide.jpg", jpeg_claiming(8000, 6000, None));
+    write("turned.jpg", jpeg_claiming(8000, 6000, Some(6)));
+    write("over.jpg", jpeg_claiming(12_000, 12_000, None));
+    let comic = std::fs::File::open(fixtures().join("comic-huge.cbz")).unwrap();
+    let mut comic = zip::ZipArchive::new(comic).unwrap();
+    let mut png = Vec::new();
+    std::io::copy(&mut comic.by_index(0).unwrap(), &mut png).unwrap();
+    write("over.png", png);
+    let source = "![a wide one](wide.jpg)\n\n![a turned one](turned.jpg)\n\n\
+                  ![no jpeg](over.jpg)\n\n![no png](over.png)\n";
+    let book = typeset_in(source, dir.path());
+    for (alt, shape) in [("a wide one", 8.0 / 6.0), ("a turned one", 6.0 / 8.0)] {
+        let (colour, drawn) = middle(&book, alt);
+        assert!((drawn - shape).abs() < 0.001, "{alt}: {drawn}");
+        assert_ne!(colour, [255; 4], "{alt} is a frame");
+    }
+    let text = all_text(&book);
+    for alt in ["no jpeg", "no png"] {
+        assert!(text.contains(alt), "{alt}: {text}");
+        assert!(glyphs(&book, alt).is_empty(), "{alt} is drawn");
+    }
+}
+
 #[test]
 fn an_image_that_changed_size_since_the_layout_is_a_frame() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.png");
     let green = [0, 150, 0, 255];
-    let middle = |book: &Book| {
-        let (page, g) = glyphs(book, "alt").remove(0);
-        let (x, y, w, h) = rect(&g);
-        colour(book, page, x + w / 2.0, y + h / 2.0)
-    };
     png(&path, 40, 20, [200, 0, 0]);
     // The pixels are read when a page is drawn: the same size will do.
     let book = typeset_in("![alt](a.png)\n", dir.path());
     png(&path, 40, 20, [0, 150, 0]);
-    assert_eq!(middle(&book), green);
+    assert_eq!(middle(&book, "alt").0, green);
     // Another size would be drawn out of shape.
     let book = typeset_in("![alt](a.png)\n", dir.path());
     png(&path, 20, 40, [200, 0, 0]);
-    assert_eq!(middle(&book), [255; 4]);
+    assert_eq!(middle(&book, "alt").0, [255; 4]);
 }
 
 #[test]
