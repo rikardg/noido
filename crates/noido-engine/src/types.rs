@@ -197,7 +197,16 @@ pub enum Format {
 pub struct Properties {
     pub format: Format,
     pub title: Option<String>,
+    /// The series a comic is of.
+    pub series: Option<String>,
+    /// The volume of the series, as written: "2", "2016".
+    pub volume: Option<String>,
+    /// The number in the series, as written: "5", "1.5", "Annual 1".
+    pub number: Option<String>,
+    /// How many numbers the series has.
+    pub count: Option<u32>,
     pub author: Option<String>,
+    pub publisher: Option<String>,
     pub subject: Option<String>,
     pub keywords: Option<String>,
     /// The application the document was made in.

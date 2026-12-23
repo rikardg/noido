@@ -348,6 +348,8 @@ fn parse_comic_info(xml: &str) -> Properties {
             .filter(|text| !text.is_empty())
             .map(str::to_owned)
     };
+    // ComicInfo writes -1 for a number that is not known.
+    let known = |tag: &str| text(tag).filter(|text| text != "-1");
     let number = |tag: &str| text(tag).and_then(|text| text.parse::<u16>().ok());
     let created = number("Year").map(|year| {
         // A day counts only within a month.
@@ -371,7 +373,12 @@ fn parse_comic_info(xml: &str) -> Properties {
     Properties {
         format: Format::Comic,
         title: text("Title"),
+        series: text("Series"),
+        volume: known("Volume"),
+        number: known("Number"),
+        count: known("Count").and_then(|count| count.parse().ok()),
         author: text("Writer"),
+        publisher: text("Publisher"),
         subject: text("Summary"),
         keywords: text("Genre").or_else(|| text("Tags")),
         created,
@@ -450,6 +457,39 @@ mod tests {
             precision("<Year>2024</Year><Day>5</Day>"),
             Some(DatePrecision::Year)
         );
+    }
+
+    #[test]
+    fn a_comic_says_where_in_its_series_it_is() {
+        let read = |fields: &str| parse_comic_info(&format!("<ComicInfo>{fields}</ComicInfo>"));
+        let p = read(
+            "<Series> Harbour Lights </Series><Number>5</Number><Count>12</Count>\
+             <Volume>2</Volume><Publisher>Small &amp; Press</Publisher>",
+        );
+        assert_eq!(p.series.as_deref(), Some("Harbour Lights"));
+        assert_eq!(p.volume.as_deref(), Some("2"));
+        assert_eq!(p.number.as_deref(), Some("5"));
+        assert_eq!(p.count, Some(12));
+        assert_eq!(p.publisher.as_deref(), Some("Small & Press"));
+        // A number is text.
+        for number in ["1.5", "\u{bd}", "Annual 1", "0", "007"] {
+            let p = read(&format!("<Number>{number}</Number>"));
+            assert_eq!(p.number.as_deref(), Some(number));
+        }
+    }
+
+    #[test]
+    fn a_comic_s_unknown_numbers_are_left_out() {
+        for unknown in ["-1", " -1 ", "", " "] {
+            let p = parse_comic_info(&format!(
+                "<ComicInfo><Number>{unknown}</Number><Volume>{unknown}</Volume>\
+                 <Count>{unknown}</Count></ComicInfo>"
+            ));
+            assert_eq!((p.number, p.volume, p.count), (None, None, None));
+        }
+        let count = |text| parse_comic_info(&format!("<a><Count>{text}</Count></a>")).count;
+        assert_eq!(count("many"), None);
+        assert_eq!(count("99999999999"), None);
     }
 
     #[test]
