@@ -341,7 +341,11 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
             };
             let (left, avail) = t.room;
             let width = t.table.width.max(avail / 2.0).min(avail);
-            let x = (t.table.x + (t.table.width - width) / 2.0).clamp(left, left + avail - width);
+            // Not `clamp`: rounded, the most can be a hair under the least,
+            // and `clamp` panics on that.
+            let x = (t.table.x + (t.table.width - width) / 2.0)
+                .min(left + avail - width)
+                .max(left);
             set[c] = shaper.set_within(&paras[c], &notes, lang, x, width);
         }
         for (i, tie) in ties.iter().enumerate() {
@@ -1147,6 +1151,68 @@ mod tests {
         );
         // The table is narrower than the measure: centred, not at its left.
         assert!(table_left > LEFT + 10.0, "{table_left}");
+    }
+
+    /// `html` in `depth` lists, each opened by `list`, an item's text
+    /// before what it holds.
+    fn in_lists(list: &str, depth: usize, html: &str) -> String {
+        let close = if list.starts_with("<ul") {
+            "</li></ul>"
+        } else {
+            "</li></ol>"
+        };
+        format!(
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>t</title></head><body>\
+             {}{html}{}</body></html>",
+            format!("{list}<li><p>x</p>").repeat(depth),
+            close.repeat(depth)
+        )
+    }
+
+    /// A list of each kind of marker: a bullet, and the numbers 1 to 20.
+    fn list_kinds() -> Vec<String> {
+        std::iter::once("<ul>".to_string())
+            .chain((1..=20).map(|n| format!("<ol start=\"{n}\">")))
+            .collect()
+    }
+
+    /// Sets `html`; the pages' glyphs.
+    fn pages_of(html: &str) -> Vec<Vec<Glyph>> {
+        let x = noido_blocks::xhtml::parse(html.as_bytes()).unwrap();
+        let parts = [Content::Blocks(&x.tree, None)];
+        set_parts(&parts, Lang::English, &mut Images::none()).pages
+    }
+
+    #[test]
+    fn a_captioned_table_as_wide_as_its_list_is_set() {
+        // As wide as the room beside the marker: the room and its left,
+        // both rounded, need not add up to the measure again.
+        let mut failed = Vec::new();
+        for list in list_kinds() {
+            for depth in 1..=6 {
+                for columns in 2..=4 {
+                    let row = "<td>alpha beta gamma delta epsilon zeta eta theta</td>";
+                    let html = in_lists(
+                        &list,
+                        depth,
+                        &format!(
+                            "<table><caption>C</caption><tr>{}</tr></table>",
+                            row.repeat(columns)
+                        ),
+                    );
+                    let set = std::panic::catch_unwind(|| pages_of(&html));
+                    let fits = set.is_ok_and(|pages| {
+                        let glyphs = pages.iter().flatten();
+                        let mut captions = glyphs.filter(|g| g.text == "C");
+                        captions.any(|g| (LEFT..LEFT + MEASURE).contains(&g.origin.x))
+                    });
+                    if !fits {
+                        failed.push(format!("{list} x{depth}, {columns} columns"));
+                    }
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     #[test]
