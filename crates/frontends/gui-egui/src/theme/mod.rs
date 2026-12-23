@@ -43,6 +43,8 @@ pub enum Role {
     Button,
     Input,
     Menu,
+    /// Only the colours of a menu's rows, for a menu with its own metrics.
+    MenuRows,
     Dialog,
     Sidebar,
     Tooltip,
