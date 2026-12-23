@@ -31,10 +31,13 @@ pub enum SearchUpdate {
     },
     /// Every page searched, or `cut_short` at [`MAX_HITS`]. `no_text`:
     /// every page was read, and none has a character but spaces.
+    /// `unread`: the text of some page could not be read, so there may be
+    /// more to find.
     Done {
         generation: u64,
         cut_short: bool,
         no_text: bool,
+        unread: bool,
     },
     /// A page's text, as asked for with [`TextSearcher::request_text`],
     /// and the transform the page had when it was read.
@@ -372,6 +375,7 @@ impl<'a> Worker<'a> {
                         generation,
                         cut_short: false,
                         no_text: self.no_text(),
+                        unread: self.unread(),
                     });
                     return;
                 }
@@ -491,6 +495,7 @@ impl<'a> Worker<'a> {
                 generation,
                 cut_short,
                 no_text: self.no_text(),
+                unread: self.unread(),
             });
         }
         self.job = Some(job);
@@ -809,7 +814,12 @@ impl<'a> Worker<'a> {
         let blank = |counts: &Option<noido_text::Counts>| {
             counts.is_some_and(|counts| counts.chars_no_spaces == 0)
         };
-        self.counts.iter().all(blank) && !self.failed.contains(&true)
+        self.counts.iter().all(blank) && !self.unread()
+    }
+
+    /// Whether the text of some page could not be read. It counts as empty.
+    fn unread(&self) -> bool {
+        self.failed.contains(&true)
     }
 
     /// Sends the document's counts; false once nobody listens.

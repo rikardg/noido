@@ -2249,7 +2249,7 @@ impl NoidoApp {
             select_tool: self.select.tool,
             keymap: &self.keymap,
             counter: self.search_state.counter(),
-            counter_means: self.search_state.no_text().then_some(search::NO_TEXT),
+            counter_means: self.search_state.counter_means(),
             recent: &self.recent,
         };
         let focus = std::mem::take(&mut self.search_focus_requested);
@@ -19646,6 +19646,90 @@ pub(crate) mod tests {
         h.until(|h| h.app.search_state.finished() && !h.app.search_state.hits.is_empty());
         h.frames(2, vec![]);
         assert_eq!(drawn(&h, NO_TEXT) + drawn(&h, "No text"), 0);
+    }
+
+    const UNREAD: &str = "Some pages couldn't be read";
+
+    #[test]
+    fn a_search_that_missed_pages_says_so_above_its_hits() {
+        let mut h = searching(&more_cats().unreadable(&[5]));
+        search_for(&mut h, "cat");
+        h.frames(2, vec![]);
+        assert_eq!(h.app.sidebar_view.result_rows().len(), 3);
+        assert_eq!(drawn(&h, UNREAD), 1, "{:?}", h.texts());
+        assert_eq!(drawn(&h, "1 of 3+"), 1);
+        h.node(egui::Role::Label, "1 of 3+ (some pages couldn't be read)");
+        // Gone with the search.
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert_eq!(drawn(&h, UNREAD), 0);
+    }
+
+    #[test]
+    fn a_search_that_missed_pages_never_says_no_matches() {
+        for engine in [more_cats(), no_pages_with_text()] {
+            let mut h = searching(&engine.unreadable(&[1]));
+            search_for(&mut h, "zebra");
+            h.frames(2, vec![]);
+            assert_eq!(drawn(&h, UNREAD), 1, "{:?}", h.texts());
+            assert_eq!(drawn(&h, "Incomplete"), 1);
+            for untrue in ["No matches", "No text", NO_TEXT] {
+                assert_eq!(drawn(&h, untrue), 0, "{untrue}");
+            }
+        }
+    }
+
+    #[test]
+    fn with_the_sidebar_closed_the_title_bar_says_pages_were_missed() {
+        for (query, long, short) in [
+            ("cat", "1 of 3+ (some pages couldn't be read)", "1 of 3+"),
+            ("zebra", UNREAD, "Incomplete"),
+        ] {
+            let mut h = searching(&more_cats().unreadable(&[5]));
+            search_for(&mut h, query);
+            h.press(egui::Key::F9, Modifiers::NONE);
+            h.frames(3, vec![]);
+            assert!(!h.app.sidebar.open);
+            assert_eq!(drawn(&h, long), 1, "{:?}", h.texts());
+            assert_eq!(drawn(&h, short), 0);
+            // In a narrow window the short form, named by the long one.
+            h.size.x = 480.0;
+            h.frames(3, vec![]);
+            assert_eq!(drawn(&h, long), 0);
+            let said = h.text_rect(short).expect("the short form");
+            assert!(said.right() < h.app.bar.menu.left(), "{said:?}");
+            h.node(egui::Role::Label, long);
+        }
+    }
+
+    #[test]
+    fn missed_pages_are_told_when_the_search_is_done() {
+        let engine = more_cats().unreadable(&[1]).gated_pages(&[9]);
+        let mut h = searching(&engine);
+        focus_search(&mut h);
+        h.typed("cat");
+        h.until(|h| h.app.search_state.status(10) == "Searching… page 9 of 10");
+        assert_eq!(h.app.search_state.counter(), "1 of 4");
+        engine.open_gate();
+        h.until(|h| h.app.search_state.finished());
+        assert_eq!(h.app.search_state.status(10), UNREAD);
+        assert_eq!(h.app.search_state.counter(), "1 of 4+");
+        // The next query misses them too.
+        h.app.search = "one".into();
+        h.until(|h| h.app.search_state.searched() == Some("one") && h.app.search_state.finished());
+        assert_eq!(h.app.search_state.status(10), UNREAD);
+    }
+
+    #[test]
+    fn a_reload_that_reads_every_page_forgets_the_missed_ones() {
+        let mut h = searching(&more_cats().unreadable(&[5]));
+        search_for(&mut h, "cat");
+        assert_eq!(h.app.search_state.status(10), UNREAD);
+        h.reload(Arc::new(more_cats()), recompiled_key());
+        h.until(|h| h.app.search_state.finished());
+        assert_eq!(h.app.search_state.status(10), "");
+        assert_eq!(h.app.search_state.counter(), "1 of 4");
+        assert_eq!(h.app.search_state.counter_means(), None);
     }
 
     /// Also a comic with pages that can't be shown.

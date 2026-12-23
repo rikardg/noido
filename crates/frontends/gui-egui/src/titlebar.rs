@@ -67,7 +67,7 @@ pub struct Bar<'a> {
     pub counter: String,
     /// What the counter is short for, if it is: said in its place where
     /// nothing else says it and there is room.
-    pub counter_means: Option<&'static str>,
+    pub counter_means: Option<String>,
     /// The recently opened files, newest first.
     pub recent: &'a [PathBuf],
 }
@@ -350,7 +350,7 @@ fn counter(ui: &mut egui::Ui, bar: &Bar) {
     if bar.counter.is_empty() {
         return;
     }
-    let Some(means) = bar.counter_means else {
+    let Some(means) = bar.counter_means.as_deref() else {
         ui.weak(&bar.counter);
         return;
     };

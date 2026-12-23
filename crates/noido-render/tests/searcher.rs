@@ -430,6 +430,33 @@ fn a_page_that_fails_may_have_text() {
     assert!(!no_text(&engine));
 }
 
+/// Whether the search for `query` says some page could not be read.
+fn unread(searcher: &mut TextSearcher, query: &str) -> bool {
+    let generation = searcher.search(query, 0);
+    match until_done(searcher, generation).last() {
+        Some(SearchUpdate::Done { unread, .. }) => *unread,
+        other => panic!("not done: {other:?}"),
+    }
+}
+
+#[test]
+fn a_search_says_when_a_page_could_not_be_read() {
+    let mut engine = TextEngine::new(&["cat", "", "cat"]);
+    assert!(!unread(&mut start(&engine), "cat"));
+    engine.failing = Some(1);
+    let mut searcher = start(&engine);
+    // Every search misses it, not only the one that tried it.
+    assert!(unread(&mut searcher, "cat"));
+    assert!(unread(&mut searcher, "dog"));
+    // Also when it was tried before the search.
+    let mut searcher = start(&engine);
+    searcher.request_text(1);
+    assert!(unread(&mut searcher, "cat"));
+    engine.failing = None;
+    engine.panicking = Some(2);
+    assert!(unread(&mut start(&engine), "cat"));
+}
+
 #[test]
 fn a_search_cut_short_has_found_text() {
     let page = "x".repeat(MAX_HITS + 1);
