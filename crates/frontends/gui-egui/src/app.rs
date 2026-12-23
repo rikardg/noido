@@ -10957,6 +10957,11 @@ pub(crate) mod tests {
             noido_engine::Properties {
                 format: noido_engine::Format::Comic,
                 title: Some("The Test Comic".into()),
+                series: Some("Harbour Lights".into()),
+                volume: Some("2".into()),
+                number: Some("5".into()),
+                count: Some(12),
+                publisher: Some("Small Press".into()),
                 ..Default::default()
             }
         }
@@ -10971,6 +10976,26 @@ pub(crate) mod tests {
             path: "/docs/comic.cbz".into(),
         };
         Harness::build_with(engine, |app| app.with_source(source))
+    }
+
+    #[test]
+    fn comic_info_shows_where_in_its_series_the_comic_is() {
+        let mut h = with_comic_info_source();
+        h.press(egui::Key::I, Modifiers::COMMAND);
+        h.until(|h| h.text_rect("CBZ comic archive").is_some());
+        let mut above = h.text_rect("The Test Comic").expect("the title");
+        for (key, value) in [
+            ("Series", "Harbour Lights"),
+            ("Volume", "2"),
+            ("Number", "5 of 12"),
+            ("Publisher", "Small Press"),
+        ] {
+            let k = h.text_rect(key).unwrap_or_else(|| panic!("no {key}"));
+            let v = h.text_rect(value).unwrap_or_else(|| panic!("no {value}"));
+            assert!(k.top() > above.top(), "{key} out of order");
+            assert!((k.top() - v.top()).abs() < 1.0, "{value} not beside {key}");
+            above = k;
+        }
     }
 
     #[test]
@@ -11354,7 +11379,16 @@ pub(crate) mod tests {
     fn rows_without_values_are_left_out() {
         let mut h = with_info_source(b"Info Title");
         show_info(&mut h);
-        for text in ["Subject", "Keywords", "Modified", "Outline"] {
+        for text in [
+            "Series",
+            "Volume",
+            "Number",
+            "Publisher",
+            "Subject",
+            "Keywords",
+            "Modified",
+            "Outline",
+        ] {
             assert!(h.text_rect(text).is_none(), "{text:?} drawn");
         }
     }

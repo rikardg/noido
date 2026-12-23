@@ -200,7 +200,12 @@ fn contents(
             return;
         };
         row(ui, "Title", p.title.clone());
+        row(ui, "Series", p.series.clone());
+        row(ui, "Volume", p.volume.clone());
+        let number = p.number.as_deref();
+        row(ui, "Number", number.map(|n| issue_text(n, p.count)));
         row(ui, "Author", p.author.clone());
+        row(ui, "Publisher", p.publisher.clone());
         row(ui, "Subject", p.subject.clone());
         row(ui, "Keywords", p.keywords.clone());
         row(ui, "Creator", p.creator.clone());
@@ -403,6 +408,16 @@ fn format_text(format: Format) -> Option<String> {
     }
 }
 
+/// "5 of 12": a comic's number and how many its series has. A number that
+/// is not one of so many ("Annual 1", "1.5", the 13th of 12) stands alone.
+fn issue_text(number: &str, count: Option<u32>) -> String {
+    let nth = number.parse::<u32>().ok();
+    match count.filter(|&count| nth.is_some_and(|n| (1..=count).contains(&n))) {
+        Some(count) => format!("{number} of {count}"),
+        None => number.to_owned(),
+    }
+}
+
 /// "216 × 279 mm (612 × 792 pt)"; "mixed" when the pages differ by a
 /// point or more. A comic's pages are shown in pixels instead.
 fn page_size_text(sizes: &[Size], pixels: bool) -> String {
@@ -512,6 +527,18 @@ mod tests {
             page_size_text(&[size(595.276, 841.89)], false),
             "210 × 297 mm (595 × 842 pt)"
         );
+    }
+
+    #[test]
+    fn a_number_is_one_of_the_count_when_that_makes_sense() {
+        assert_eq!(issue_text("5", Some(12)), "5 of 12");
+        assert_eq!(issue_text("12", Some(12)), "12 of 12");
+        assert_eq!(issue_text("007", Some(12)), "007 of 12");
+        assert_eq!(issue_text("5", None), "5");
+        for alone in ["13", "0", "1.5", "\u{bd}", "Annual 1"] {
+            assert_eq!(issue_text(alone, Some(12)), alone);
+        }
+        assert_eq!(issue_text("0", Some(0)), "0");
     }
 
     #[test]
