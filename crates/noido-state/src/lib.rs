@@ -291,7 +291,9 @@ impl Store {
             .read_for_document(&file)
             .map(|(entry, content)| (file, entry, content));
         let edited = by_hash.is_none();
-        let Some((from, entry, content)) = by_hash.or_else(|| self.find_by_path(&key.path)) else {
+        let Some((from, entry, content)) =
+            by_hash.or_else(|| self.find_by_path(&key.path, |file| self.read_for_document(file)))
+        else {
             let slot = Slot {
                 key,
                 edited: false,
@@ -340,10 +342,12 @@ impl Store {
 
     /// The frame a document at `path`, its canonical path, opens with
     /// before its content is known: the one saved for the path, else the
-    /// last window's size.
+    /// last window's size. Only a lookup: no document is given what is
+    /// read, so every file keeps its owner, also one that can't be read.
     pub fn frame_for(&self, path: &Path) -> Option<Frame> {
         self.flush();
-        self.find_by_path(path)
+        let read = |file: &Path| read_hashed(&fs::read_to_string(file).ok()?);
+        self.find_by_path(path, read)
             .and_then(|(_, entry, _)| entry.state().frame)
             .or_else(|| self.last_frame())
     }
@@ -558,7 +562,7 @@ impl Store {
     /// the file before it is replaced, however well it reads by then.
     fn read_for_document(&self, file: &Path) -> Option<(Entry, blake3::Hash)> {
         let entry = match fs::read_to_string(file) {
-            Ok(text) => read_text(&text).map(|entry| (entry, blake3::hash(text.as_bytes()))),
+            Ok(text) => read_hashed(&text),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
             Err(_) => None,
         };
@@ -571,17 +575,22 @@ impl Store {
         entry
     }
 
-    /// The newest readable entry for `path`, with its file and the hash of
-    /// its text. Entries saved within the same second go by the file's
-    /// finer modification time, then by the greater hash, so the
-    /// directory's order never decides.
-    fn find_by_path(&self, path: &Path) -> Option<(PathBuf, Entry, blake3::Hash)> {
+    /// The newest entry for `path`, with its file and the hash of its
+    /// text, as `read` gives them: it is asked for every file there is.
+    /// Entries saved within the same second go by the file's finer
+    /// modification time, then by the greater hash, so the directory's
+    /// order never decides.
+    fn find_by_path(
+        &self,
+        path: &Path,
+        read: impl Fn(&Path) -> Option<(Entry, blake3::Hash)>,
+    ) -> Option<(PathBuf, Entry, blake3::Hash)> {
         let path = path.to_string_lossy();
         self.files_with(STATE_SUFFIX)
             .into_iter()
             .filter_map(|(hex, modified)| {
                 let file = self.docs.join(format!("{hex}{STATE_SUFFIX}"));
-                let (entry, content) = self.read_for_document(&file)?;
+                let (entry, content) = read(&file)?;
                 (entry.path == path).then_some((hex, modified, entry, content))
             })
             .max_by(|(a_hex, a_modified, a, _), (b_hex, b_modified, b, _)| {
@@ -637,6 +646,11 @@ fn read_entry(path: &Path) -> Option<Entry> {
 /// The entry `text` holds, if it is one this build reads.
 fn read_text(text: &str) -> Option<Entry> {
     parse_entry(text).filter(|entry| entry.version == VERSION)
+}
+
+/// The entry `text` holds, as [`read_text`] reads it, and the text's hash.
+fn read_hashed(text: &str) -> Option<(Entry, blake3::Hash)> {
+    read_text(text).map(|entry| (entry, blake3::hash(text.as_bytes())))
 }
 
 /// Why replacing a document's file that holds `bytes` with `new` may lose
