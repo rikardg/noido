@@ -60,11 +60,11 @@ fn plain(path: &str) -> String {
     plain
 }
 
-/// Whether looking for `path` from `folder` could have the automounter
-/// contact a host, as `/net/<host>/...` does where its `-hosts` map is on.
-/// Not for the host `folder` itself is on. By the names alone, with those
-/// links to the root that every machine has: another symbolic link can get
-/// round it.
+/// Whether looking for `path` from `folder` could have the system contact a
+/// host, as `/net/<host>/...` does where the automounter's `-hosts` map is
+/// on; see [`automounted`]. Not for the host `folder` itself is on. By the
+/// names alone, with those links to the root that every machine has:
+/// another symbolic link can get round it.
 pub fn contacts_a_host(folder: &Path, path: &str) -> bool {
     let path = folder.join(path);
     if !cfg!(unix) || !path.is_absolute() {
@@ -93,19 +93,31 @@ fn walk<'a>(steps: &mut Vec<&'a OsStr>, step: Component<'a>) {
     }
 }
 
-/// The host whose folder in `/net` the `steps` from the root lead to, or
-/// into; or the folder of the system's links, which lead anywhere.
-fn automounted<'a>(steps: &[&'a OsStr]) -> Option<&'a OsStr> {
+/// The host whose folder the `steps` from the root lead to, or into, with
+/// the folder that has it; or the folder of the system's links, which lead
+/// anywhere.
+///
+/// `/net` has hosts, and `/afs` the cells of AFS, found by name in the DNS.
+/// `/home` and `/Network/Servers` are the automounter's on macOS alone:
+/// elsewhere `/home` has the home folders themselves.
+fn automounted<'a>(steps: &[&'a OsStr]) -> Option<(&'static str, &'a OsStr)> {
     let macos = cfg!(target_os = "macos");
-    let is = |step: &OsStr, name: &str| {
-        // Its disks usually don't tell the case of a name.
-        step == name || macos && step.eq_ignore_ascii_case(name)
-    };
     let mut steps = steps;
     // As deep as links to the root are followed in one another.
     for _ in 0..8 {
         steps = match steps {
-            [net, host, ..] if is(net, "net") => return Some(host),
+            [net, host, ..] if is(net, "net") => return Some(("net", host)),
+            // A cell has a second name, with a dot before it.
+            [afs, cell, ..] if is(afs, "afs") => {
+                let plain = cell.to_str().and_then(|cell| cell.strip_prefix('.'));
+                return Some(("afs", plain.map_or(*cell, OsStr::new)));
+            }
+            [home, user, ..] if macos && is(home, "home") => return Some(("home", user)),
+            [network, servers, host, ..]
+                if macos && is(network, "Network") && is(servers, "Servers") =>
+            {
+                return Some(("Servers", host));
+            }
             // Where macOS has what `/net` is a link to.
             [a, b, c, rest @ ..]
                 if macos && is(a, "System") && is(b, "Volumes") && is(c, "Data") =>
@@ -114,13 +126,43 @@ fn automounted<'a>(steps: &[&'a OsStr]) -> Option<&'a OsStr> {
             }
             // One of them is a link to the root, by the name of its disk.
             [volumes, _, rest @ ..] if macos && is(volumes, "Volumes") => rest,
-            // Folders by number, and a process's links to its root and others.
-            [first, ..] if macos && is(first, ".vol") => return Some(first),
-            [first, ..] if cfg!(target_os = "linux") && is(first, "proc") => return Some(first),
+            // Folders by number, and any path once more, with flags.
+            [first, ..]
+                if macos
+                    && [".vol", ".nofollow", ".resolve"]
+                        .iter()
+                        .any(|n| is(first, n)) =>
+            {
+                return Some(("", first));
+            }
+            // A process's links to its root and others.
+            [first, ..] if cfg!(target_os = "linux") && is(first, "proc") => {
+                return Some(("", first));
+            }
             _ => return None,
         };
     }
-    steps.first().copied()
+    steps.first().map(|first| ("", *first))
+}
+
+/// Whether the system takes `step` for `name`, which is ASCII. The disks of
+/// macOS usually don't tell the case of a name, nor `ſ` from `s` or
+/// `ﬆ` from `st`: they fold it in full, as Unicode has it. (No letter
+/// with a mark is ASCII when taken apart, so normalising adds nothing but
+/// the Kelvin sign, which is folded to `k` too.)
+fn is(step: &OsStr, name: &str) -> bool {
+    if step == name {
+        return true;
+    }
+    // No letter that is folded to ASCII has more than three bytes; a long
+    // name is not gone through again for each step after it.
+    if !cfg!(target_os = "macos") || step.len() > 3 * name.len() {
+        return false;
+    }
+    // To lower case for the Kelvin sign, then to upper case for the others.
+    let folded = |s: &str| -> String { s.to_lowercase().to_uppercase() };
+    step.to_str()
+        .is_some_and(|step| folded(step) == folded(name))
 }
 
 /// The scheme `src` starts with. A single letter is a Windows drive.
@@ -253,10 +295,13 @@ mod tests {
             "../../net/host/a.png",
             "../../../../net/host/x/a.png",
             // Contacted on the way, wherever the path ends.
-            "/net/host/../../home/notes/a.png",
+            "/net/host/../../books/notes/a.png",
             "/net/x/../host/a.png",
+            // The cells of AFS are found by their names in the DNS.
+            "/afs/example.org/a.png",
+            "../../afs/example.org/a.png",
         ] {
-            assert!(from("/home/notes", path), "{path}");
+            assert!(from("/books/notes", path), "{path}");
         }
         for path in [
             "a.png",
@@ -264,9 +309,11 @@ mod tests {
             "../net/host/a.png",
             "/network/host/a.png",
             "/x/net/host/a.png",
-            "/net/../home/a.png",
+            "/net/../pics/a.png",
+            "/afsx/example.org/a.png",
+            "/pics/afs/example.org/a.png",
         ] {
-            assert!(!from("/home/notes", path), "{path}");
+            assert!(!from("/books/notes", path), "{path}");
         }
         // A folder that isn't known in full says nothing of the root.
         assert!(!from("", "net/host/a.png"));
@@ -279,9 +326,14 @@ mod tests {
         for path in ["a.png", "../pics/a.png", "/net/host/a.png", "/pics/a.png"] {
             assert!(!from(path), "{path}");
         }
-        for path in ["../../other/a.png", "/net/other/a.png"] {
+        for path in ["../../other/a.png", "/net/other/a.png", "/afs/host/a.png"] {
             assert!(from(path), "{path}");
         }
+        // The two names of one cell: as it is, and to write to.
+        let from = |path: &str| contacts_a_host(Path::new("/afs/example.org/notes"), path);
+        assert!(!from("/afs/example.org/a.png"));
+        assert!(!from("/afs/.example.org/a.png"));
+        assert!(from("/afs/example.com/a.png"));
     }
 
     #[cfg(target_os = "macos")]
@@ -295,15 +347,72 @@ mod tests {
             "/volumes/x/System/Volumes/Data/net/host/a.png",
             "/Volumes/x/Volumes/x/net/host/a.png",
             "/.vol/16777220/2/net/host/a.png",
+            "/.nofollow/System/Volumes/Data/net/host/a.png",
+            "/.resolve/1/System/Volumes/Data/net/host/a.png",
+            "/Volumes/x/.nofollow/net/host/a.png",
+            // One name to the file system: its case is folded as Unicode has it.
+            "/Sy\u{17f}tem/Volumes/Data/net/host/a.png",
+            "/Sy\u{fb06}em/Volumes/Data/net/host/a.png",
+            "/SY\u{fb05}EM/Volume\u{17f}/Data/net/host/a.png",
+            "/Volume\u{17f}/Macintosh HD/net/host/a.png",
         ] {
-            assert!(contacts_a_host(Path::new("/home/notes"), path), "{path}");
+            assert!(contacts_a_host(Path::new("/books/notes"), path), "{path}");
         }
         // Nested without end: more than is followed is not looked for.
         let nested = "/Volumes/x".repeat(100_000) + "/a.png";
-        assert!(contacts_a_host(Path::new("/home/notes"), &nested));
+        assert!(contacts_a_host(Path::new("/books/notes"), &nested));
         // A disk of its own, with no `net` at its top.
         for path in ["/Volumes/x/a.png", "/Volumes/x/pics/net/a/b.png"] {
-            assert!(!contacts_a_host(Path::new("/home/notes"), path), "{path}");
+            assert!(!contacts_a_host(Path::new("/books/notes"), path), "{path}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_has_more_automounts_than_net() {
+        let from = |folder: &str, path: &str| contacts_a_host(Path::new(folder), path);
+        for path in [
+            "/home/somebody/a.png",
+            "/HOME/somebody/a.png",
+            "/System/Volumes/Data/home/somebody/a.png",
+            "/Network/Servers/host/a.png",
+            "/Networ\u{212a}/\u{17f}ervers/host/a.png",
+            "/AF\u{17f}/example.org/a.png",
+        ] {
+            assert!(from("/Users/notes", path), "{path}");
+            // One name in two of them is not one host.
+            assert!(from("/net/host", path), "{path}");
+            assert!(from("/net/somebody", path), "{path}");
+        }
+        for path in [
+            "/Users/home/x/a.png",
+            "/Network/Library/x/a.png",
+            "/homes/x/a.png",
+        ] {
+            assert!(!from("/Users/notes", path), "{path}");
+        }
+        let home = "/System/Volumes/Data/home/me/notes";
+        assert!(!from(home, "../a.png"));
+        assert!(!from(home, "/home/me/a.png"));
+        assert!(from(home, "/home/you/a.png"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_home_folder_is_a_folder_on_linux() {
+        for path in [
+            "/home/me/a.png",
+            "/home/you/a.png",
+            "/Network/Servers/host/a.png",
+            "/.nofollow/x/a.png",
+            "/.resolve/1/a.png",
+            "/NET/host/a.png",
+            "/af\u{17f}/example.org/a.png",
+        ] {
+            assert!(
+                !contacts_a_host(Path::new("/home/me/notes"), path),
+                "{path}"
+            );
         }
     }
 
@@ -316,8 +425,11 @@ mod tests {
             "/proc/self/root/../../net/host/a.png",
             "/proc/thread-self/root/net/host/a.png",
         ] {
-            assert!(contacts_a_host(Path::new("/home/notes"), path), "{path}");
+            assert!(contacts_a_host(Path::new("/books/notes"), path), "{path}");
         }
-        assert!(!contacts_a_host(Path::new("/home/notes"), "/process/a.png"));
+        assert!(!contacts_a_host(
+            Path::new("/books/notes"),
+            "/process/a.png"
+        ));
     }
 }
