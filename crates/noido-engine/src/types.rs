@@ -141,6 +141,24 @@ pub enum LinkTarget {
     Web(String),
 }
 
+/// Where a page button goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageStep {
+    Next,
+    Previous,
+    First,
+    Last,
+}
+
+/// Where in a document to arrive, asked for from outside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// A page, from 0.
+    Page(usize),
+    /// A named destination.
+    Named(String),
+}
+
 /// A place in the document: a page, and optionally a point on it in page
 /// points. A missing coordinate means the destination doesn't say.
 #[derive(Clone, Copy, Debug, PartialEq)]
