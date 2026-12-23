@@ -41,6 +41,9 @@ pub enum BlockKind {
     List {
         /// The first number of an ordered list; `None` for bullets.
         start: Option<u64>,
+        /// What comes before its first item, inside it as the items are
+        /// but without a marker (XHTML only).
+        lead: Vec<Block>,
         items: Vec<Item>,
     },
     Table {
