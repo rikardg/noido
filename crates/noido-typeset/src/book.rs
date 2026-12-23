@@ -272,12 +272,15 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
     }
     let mut fits: Vec<Fit> = Vec::new();
     for (paras, notes, _) in prepared.iter().flatten() {
-        for para in paras.iter().filter(|p| matches!(p.role, Role::Table(_))) {
+        for (i, para) in paras.iter().enumerate() {
+            if !matches!(para.role, Role::Table(_)) {
+                continue;
+            }
             let want = wants(&mut shaper, para, notes, lang);
             fits.push(tables::fit(
                 &want,
                 MEASURE - para.inset,
-                LINES as f32 * LEADING,
+                TURNED_WIDTH - turned_inset(paras, i),
             ));
         }
     }
@@ -327,10 +330,12 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
             .expect("every part but a cover is prepared");
         let mut tables: Vec<Option<OnPage>> = paras
             .iter()
-            .map(|para| {
+            .enumerate()
+            .map(|(i, para)| {
                 matches!(para.role, Role::Table(_)).then(|| {
                     let place = placement(fits.next().unwrap_or_default(), tables_size);
-                    laid_out(&mut shaper, para, &notes, lang, place, (0.0, 0.0))
+                    let inset = turned_inset(&paras, i);
+                    laid_out(&mut shaper, para, &notes, lang, place, inset, (0.0, 0.0))
                 })
             })
             .collect();
@@ -361,7 +366,12 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
                 return (used + lines <= LINES / 2).then_some(lines);
             };
             let most = (t.frame() / 2.0 / LEADING) as usize;
-            let (left, avail) = t.room;
+            let (mut left, mut avail) = t.room;
+            // Clear of its marker, also under a table outside the list.
+            for para in paras[run.clone()].iter().filter(|p| !p.markers.is_empty()) {
+                let inset = (para.inset - left).max(0.0);
+                (left, avail) = (left + inset, avail - inset);
+            }
             let own = t.table.width.max(avail / 2.0).min(avail);
             for width in [own, avail] {
                 // Not `clamp`: rounded, the most can be a hair under the
@@ -390,7 +400,8 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
             let place = table.place;
             let captions = captions_room(&paras, &set, &ties, i, table);
             if captions != (0.0, 0.0) {
-                let table = laid_out(&mut shaper, para, &notes, lang, place, captions);
+                let inset = turned_inset(&paras, i);
+                let table = laid_out(&mut shaper, para, &notes, lang, place, inset, captions);
                 set[i] = table.table.lines.clone();
                 tables[i] = Some(table);
             }
@@ -558,6 +569,10 @@ struct OnPage {
     /// The left and width of the room it was set in: its x is from the
     /// measure's left (upright) or the turned frame's.
     room: (f32, f32),
+    /// Where the item's markers hang when it opens a list item: they are
+    /// the table's first line, in this unit, this far below its top. The
+    /// units don't list it.
+    markers: Option<(usize, f32)>,
 }
 
 impl OnPage {
@@ -576,18 +591,31 @@ fn frame(turned: bool) -> f32 {
     }
 }
 
-/// `captions`: the room those over and under it take.
+/// How far in table `i` is set when it is turned: as its item's text, if a
+/// marker hangs beside it or beside the captions over it; else it has the
+/// whole page.
+fn turned_inset(paras: &[Para], i: usize) -> f32 {
+    let over = paras[..i].iter().rev();
+    let hung = std::iter::once(&paras[i])
+        .chain(over.take_while(|p| is_caption(&p.role)))
+        .any(|p| !p.markers.is_empty());
+    if hung { paras[i].inset } else { 0.0 }
+}
+
+/// `turned_inset`: its inset if it is turned. `captions`: the room those
+/// over and under it take.
 fn laid_out(
     shaper: &mut Shaper,
     para: &Para,
     notes: &Notes,
     lang: Lang,
     place: Placement,
+    turned_inset: f32,
     captions: (f32, f32),
 ) -> OnPage {
     let turned = !matches!(place, Placement::Upright(_));
     let (left, avail) = if turned {
-        (0.0, TURNED_WIDTH)
+        (turned_inset, TURNED_WIDTH - turned_inset)
     } else {
         (para.inset, MEASURE - para.inset)
     };
@@ -599,12 +627,40 @@ fn laid_out(
         }
         table.x += left;
     }
+    let markers = hang_markers(&mut table, para, shaper.markers(para, lang));
     OnPage {
         table,
         place,
         turned,
         room: (left, avail),
+        markers,
     }
+}
+
+/// Puts a list item's `markers` before the lines of the `table` that `para`
+/// is, as a line of their own, on the baseline of its first; the unit they
+/// go in, and how far below its top.
+fn hang_markers(table: &mut SetTable, para: &Para, markers: Vec<SetGlyph>) -> Option<(usize, f32)> {
+    // A table without lines is not drawn.
+    let first = table.lines.first().filter(|_| !markers.is_empty())?;
+    let s = spacing(table.size);
+    let line = SetLine {
+        glyphs: markers,
+        height: first.height,
+        ascent: first.ascent,
+        ..SetLine::default()
+    };
+    table.lines.insert(0, line);
+    for (line, _) in table.units.iter_mut().flat_map(|u| &mut u.lines) {
+        *line += 1;
+    }
+    let header = matches!(&para.role, Role::Table(spec) if spec.head);
+    Some(if header {
+        (0, s.top_rule + s.after_top)
+    } else {
+        // The first row, after the top rule's unit.
+        (table.head_units, s.pad)
+    })
 }
 
 /// A table's rule: across `x0..x1` (from the measure's left), its top at
@@ -638,7 +694,10 @@ fn expand(units: &[Placed], tables: &[Option<OnPage>], rules: &mut Vec<Rule>) ->
         let table = &t.table;
         let unit = &table.units[at.line];
         let (x0, x1) = (table.x, table.x + table.width);
-        for &(line, dy) in &unit.lines {
+        // Not beside a header repeated.
+        let markers = t.markers.filter(|m| m.0 == at.line && !at.repeat);
+        let markers = markers.map(|(_, dy)| (0, dy));
+        for (line, dy) in markers.into_iter().chain(unit.lines.iter().copied()) {
             out.push(Placed {
                 line,
                 y: at.y + dy,
@@ -2092,6 +2151,300 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// The markers "•" and "N." on the pages, joined where they touch:
+    /// text, page, left and baseline, on a turned page in its frame.
+    fn markers_in(set: &SetBook) -> Vec<(String, usize, f32, f32)> {
+        let mut out: Vec<(String, usize, f32, f32)> = Vec::new();
+        let part = &set.parts[0];
+        for at in &part.placed {
+            let line = &part.set[at.flow][at.line];
+            let mut end = f32::NEG_INFINITY;
+            let hung = |g: &&SetGlyph| g.drawn.is_none() && g.text != "\u{ad}";
+            for g in line.glyphs.iter().filter(hung) {
+                match out.last_mut() {
+                    Some(last) if (g.x - end).abs() < 0.01 => last.0.push_str(&g.text),
+                    _ => out.push((g.text.clone(), at.page, g.x, at.y + line.ascent - g.rise)),
+                }
+                end = g.x + g.advance;
+            }
+        }
+        out
+    }
+
+    /// Where `text`'s first glyph is, in the frame of its page: page, left
+    /// and baseline.
+    fn place_of(set: &SetBook, text: &str) -> (usize, f32, f32) {
+        let part = &set.parts[0];
+        let found = part.placed.iter().find_map(|at| {
+            let line = &part.set[at.flow][at.line];
+            let drawn: Vec<_> = line.glyphs.iter().filter(|g| g.drawn.is_some()).collect();
+            let string: String = drawn.iter().map(|g| g.text.as_str()).collect();
+            let y = at.y + line.ascent;
+            string.starts_with(text).then(|| (at.page, drawn[0].x, y))
+        });
+        found.unwrap_or_else(|| panic!("no {text:?}"))
+    }
+
+    const TWO_ROWS: &str = "<tr><td>Alpha</td><td>one</td></tr><tr><td>Beta</td><td>two</td></tr>";
+    const HEADED: &str = "<tr><th>Alpha</th><th>one</th></tr><tr><td>Beta</td><td>two</td></tr>";
+
+    #[test]
+    fn an_item_that_opens_with_a_table_has_its_marker_beside_the_first_line() {
+        let cases = [
+            (format!("<table>{TWO_ROWS}</table>"), "Alpha"),
+            (format!("<table>{HEADED}</table>"), "Alpha"),
+            (
+                format!("<table><caption>Cap</caption>{TWO_ROWS}</table>"),
+                "Cap",
+            ),
+            (
+                format!("<table>{TWO_ROWS}<caption>Cap</caption></table>"),
+                "Alpha",
+            ),
+            (
+                format!("<p class=\"caption\">Cap</p><table>{HEADED}</table>"),
+                "Cap",
+            ),
+            // The first cell, or the whole first row, says nothing.
+            (
+                "<table><tr><td/><td>Alpha</td></tr></table>".to_string(),
+                "Alpha",
+            ),
+        ];
+        for (item, first) in cases {
+            let plain = format!("<ol start=\"9\"><li>Plain</li><li>{item}</li></ol>");
+            let set = set_html(&plain);
+            let markers = markers_in(&set);
+            let texts: Vec<_> = markers.iter().map(|m| m.0.as_str()).collect();
+            assert_eq!(texts, ["9.", "10."], "{item}");
+            let (page, left, y) = place_of(&set, first);
+            assert_eq!(markers[1].1, page, "{item}");
+            assert!((markers[1].3 - y).abs() < 1e-3, "{item}: {markers:?}, {y}");
+            // The widest number is flush with the margin, as before text.
+            assert!(markers[1].2.abs() < 1e-3, "{item}: {markers:?}");
+            assert!(left > markers[1].2 + 11.0, "{item}: {left}");
+        }
+    }
+
+    #[test]
+    fn a_blank_first_row_has_the_marker_beside_it() {
+        let set = set_html("<ul><li><table><tr><td/></tr><tr><td>Beta</td></tr></table></li></ul>");
+        let markers = markers_in(&set);
+        assert_eq!(markers.len(), 1, "{markers:?}");
+        // A row over Beta's.
+        let (_, _, y) = place_of(&set, "Beta");
+        assert!((y - markers[0].3 - 19.0).abs() < 1e-3, "{markers:?}, {y}");
+    }
+
+    #[test]
+    fn both_markers_of_nested_items_that_open_with_a_table_are_beside_it() {
+        for caption in ["", "<caption>Alpha over</caption>"] {
+            let set = set_html(&format!(
+                "<ol><li><ul><li><table>{caption}{TWO_ROWS}</table></li></ul></li></ol>"
+            ));
+            let paragraph = set_html("<ol><li><ul><li>Alpha</li></ul></li></ol>");
+            let (markers, plain) = (markers_in(&set), markers_in(&paragraph));
+            assert_eq!(markers.len(), 2, "{caption}: {markers:?}");
+            let (_, _, y) = place_of(&set, "Alpha");
+            for (marker, plain) in markers.iter().zip(&plain) {
+                assert_eq!((&marker.0, marker.1), (&plain.0, 0), "{caption}");
+                assert!((marker.2 - plain.2).abs() < 1e-3, "{caption}: {markers:?}");
+                assert!((marker.3 - y).abs() < 1e-3, "{caption}: {markers:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_over_several_pages_has_its_marker_once() {
+        for (words, rows) in [(0, 60), (300, 2)] {
+            for head in [true, false] {
+                let rows = rows_of(rows, words, head);
+                let set = set_html(&format!(
+                    "{}<ul><li><table>{rows}</table></li></ul>",
+                    filler(3)
+                ));
+                assert!(set.pages.len() > 1);
+                let markers = markers_in(&set);
+                let first = place_of(&set, if head { "Head" } else { "First" });
+                let found: Vec<_> = markers.iter().map(|m| (m.0.as_str(), m.1)).collect();
+                assert_eq!(found, [("\u{2022}", first.0)], "{words} words, {head}");
+                assert!((markers[0].3 - first.2).abs() < 1e-3);
+                // In the glyphs as well, the repeated headers among them.
+                let drawn = set.pages.iter().flatten();
+                assert_eq!(drawn.filter(|g| g.text == "\u{2022}").count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_sideways_table_has_its_marker_in_the_lists_margin() {
+        let row = "<td>internationalization</td>".repeat(5);
+        for caption in ["", "<caption>Cap</caption>"] {
+            let set = set_html(&format!(
+                "<ol><li><table>{caption}<tr>{row}</tr></table></li></ol>"
+            ));
+            assert!(set.parts[0].turned.contains(&true), "sideways");
+            let markers = markers_in(&set);
+            assert_eq!(markers.len(), 1, "{markers:?}");
+            let first = if caption.is_empty() { "inter" } else { "Cap" };
+            let (page, _, y) = place_of(&set, first);
+            assert_eq!((markers[0].0.as_str(), markers[0].1), ("1.", page));
+            assert!((markers[0].3 - y).abs() < 1e-3, "{markers:?}, {y}");
+            assert!(markers[0].2.abs() < 1e-3, "{markers:?}");
+            // Nothing is set over it, nor past the frame.
+            let part = &set.parts[0];
+            let inset = part.paras.last().unwrap().inset;
+            let cells = part.set.iter().flatten().flat_map(|l| &l.glyphs);
+            for g in cells.filter(|g| g.drawn.is_some()) {
+                assert!(g.x >= inset - 1.0, "{caption}: {:?} at {}", g.text, g.x);
+                assert!(g.x + g.advance <= TURNED_WIDTH + 1.0, "{}", g.x);
+            }
+        }
+        // One that no marker is beside has the whole page.
+        let set = set_html(&format!(
+            "<ol><li><p>Text.</p><table><tr>{row}</tr></table></li></ol>"
+        ));
+        assert!(set.parts[0].turned.contains(&true), "sideways");
+        let outside = set_html(&format!("<table><tr>{row}</tr></table>"));
+        let left = place_of(&outside, "inter").1;
+        assert!((place_of(&set, "inter").1 - left).abs() < 1e-3);
+    }
+
+    /// Asserts that `html`, a list whose item opens with a table, is set
+    /// sideways at 8 to 9 points with `expected` markers beside `first`,
+    /// and in the middle of the room beside them.
+    fn assert_turned_beside(html: &str, first: &str, expected: &[&str]) -> SetBook {
+        let set = set_html(html);
+        let part = &set.parts[0];
+        assert!(part.turned.contains(&true), "sideways: {html}");
+        let markers = markers_in(&set);
+        let found: Vec<_> = markers.iter().map(|m| m.0.as_str()).collect();
+        assert_eq!(found, expected, "{html}");
+        let (page, _, y) = place_of(&set, first);
+        for (_, on, _, at) in &markers {
+            assert_eq!(*on, page, "{markers:?}");
+            assert!((at - y).abs() < 1e-3, "{markers:?}, {y}");
+        }
+        // The outermost has the margin the list has on an upright page.
+        assert!(markers[0].2.abs() < 1e-3, "{markers:?}");
+        let table = part.set.last().unwrap();
+        let cells = || (table.iter().flat_map(|l| &l.glyphs)).filter(|g| g.drawn.is_some());
+        assert!(cells().all(|g| (8.0..=9.0).contains(&g.size)), "{html}");
+        // It fits: no word is broken.
+        assert!(
+            !table
+                .iter()
+                .flat_map(|l| &l.glyphs)
+                .any(|g| g.text == "\u{ad}")
+        );
+        let left = cells().map(|g| g.x).fold(f32::MAX, f32::min);
+        let right = cells().map(|g| g.x + g.advance).fold(f32::MIN, f32::max);
+        let inset = part.paras.last().unwrap().inset;
+        let (before, after) = (left - inset, TURNED_WIDTH - right);
+        assert!(before > 2.0 && after > 2.0, "no room: {before}, {after}");
+        assert!((before - after).abs() < 1.0, "{before} is not {after}");
+        set
+    }
+
+    /// Rows of one long word to a cell: at 8 to 9 points they fit
+    /// sideways, with some points left.
+    fn wide_rows(columns: usize) -> String {
+        let row = |word: &str| format!("<tr>{}</tr>", format!("<td>{word}</td>").repeat(columns));
+        row("Counterrevolution") + &row("incomprehensible")
+    }
+
+    #[test]
+    fn a_sideways_table_with_room_is_centred_beside_its_marker() {
+        let rows = wide_rows(5);
+        for (list, end, marker) in [("<ol>", "</ol>", "1."), ("<ul>", "</ul>", "\u{2022}")] {
+            for (caption, first) in [("", "Counter"), ("<caption>Cap</caption>", "Cap")] {
+                let html = format!("{list}<li><table>{caption}{rows}</table></li>{end}");
+                assert_turned_beside(&html, first, &[marker]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_sideways_table_in_a_nested_list_has_both_markers() {
+        let html = format!(
+            "<ol><li><ul><li><table>{}</table></li></ul></li></ol>",
+            wide_rows(5)
+        );
+        let set = assert_turned_beside(&html, "Counter", &["1.", "\u{2022}"]);
+        let markers = markers_in(&set);
+        assert!(markers[1].2 > markers[0].2, "{markers:?}");
+    }
+
+    #[test]
+    fn a_turned_page_reads_its_marker_first_then_the_cells() {
+        let row = |a, b| format!("<tr>{a}{b}</tr>").replace('W', "Constitutionally");
+        let html = format!(
+            "<ol><li><table>{}{}</table></li></ol>",
+            row(
+                "<td>aW</td><td>bW</td>",
+                "<td>cW</td><td>dW</td><td>eW</td>"
+            ),
+            row("<td>f</td><td>g</td>", "<td>h</td><td>i</td><td>j</td>"),
+        );
+        let set = assert_turned_beside(&html, "aConst", &["1."]);
+        let (page, ..) = place_of(&set, "aConst");
+        let drawn: String = set.pages[page].iter().map(|g| g.text.as_str()).collect();
+        let cells = ["a", "b", "c", "d", "e"].map(|c| format!("{c}Constitutionally"));
+        assert_eq!(drawn, format!("1.{}fghij", cells.concat()));
+        // And as it is copied.
+        let text = PageText::new(set.pages[page].clone());
+        let copied = copy_text(&[(&text, 0..text.char_count())]);
+        let words: Vec<_> = copied.split_whitespace().collect();
+        let mut expected = vec!["1."];
+        expected.extend(cells.iter().map(String::as_str));
+        expected.extend(["f", "g", "h", "i", "j"]);
+        assert_eq!(words, expected);
+    }
+
+    #[test]
+    fn a_caption_of_the_table_before_its_list_is_clear_of_its_marker() {
+        let row = "<td>alpha beta gamma delta epsilon zeta eta theta</td>".repeat(3);
+        let set = set_html(&format!(
+            "<table><tr>{row}</tr></table>\
+             <ul><li><p class=\"caption\">Cap {}</p></li></ul>",
+            "word ".repeat(30)
+        ));
+        let markers = markers_in(&set);
+        assert_eq!(markers.len(), 1, "{markers:?}");
+        let (_, left, y) = place_of(&set, "Cap");
+        assert!((markers[0].3 - y).abs() < 1e-3);
+        let inset = set.parts[0].paras[1].inset;
+        assert!(left >= inset - 1e-3, "{left} in {inset}");
+    }
+
+    #[test]
+    fn a_marker_beside_a_table_is_read_as_one_beside_text() {
+        // The characters of the page, each with its source, up to the end
+        // of the first cell.
+        let read = |body: &str| {
+            let set = set_html(body);
+            let page = PageText::new(set.pages[0].clone());
+            let text = copy_text(&[(&page, 0..page.char_count())]);
+            let end = text.find("Alpha").unwrap() + "Alpha".len();
+            let at: Vec<_> = (0..text[..end].chars().count())
+                .map(|c| set.map.location(0, c))
+                .collect();
+            (text[..end].to_string(), at, set.map.page_start(0))
+        };
+        let plain = read("<ol><li>Alpha</li></ol>");
+        assert_eq!(
+            read(&format!("<ol><li><table>{TWO_ROWS}</table></li></ol>")),
+            plain
+        );
+        assert_eq!(
+            read(&format!("<ol><li><table>{HEADED}</table></li></ol>")),
+            plain
+        );
+        let captioned =
+            "<ol><li><table><caption>Alpha</caption><tr><td>x</td></tr></table></li></ol>";
+        assert_eq!(read(captioned), plain);
     }
 
     #[test]

@@ -107,12 +107,22 @@ impl Shaper {
         for line in &mut lines {
             shift(line, para.inset);
         }
-        let Some(first) = lines.first_mut() else {
-            return lines;
-        };
-        // Each its right edge MARKER_GAP before its inset, but not left
-        // of the margin; at a figure, its baseline where a line of text at
-        // the figure's top has it.
+        self.hang(para, &mut lines, lang);
+        lines
+    }
+
+    /// Hangs a list item's markers before the first of its `lines`.
+    fn hang(&mut self, para: &Para, lines: &mut [SetLine], lang: hypher::Lang) {
+        if let Some(first) = lines.first_mut() {
+            first.glyphs.splice(0..0, self.markers(para, lang));
+        }
+    }
+
+    /// A list item's markers, x from the left of the measure: each its
+    /// right edge MARKER_GAP before its inset, but not left of the margin;
+    /// at a figure, its baseline where a line of text at the figure's top
+    /// has it.
+    pub(crate) fn markers(&mut self, para: &Para, lang: hypher::Lang) -> Vec<SetGlyph> {
         let mut hung = Vec::new();
         for (marker, inset) in &para.markers {
             let Some(set) = self.marker_line(marker, lang) else {
@@ -131,8 +141,7 @@ impl Shaper {
                 ..g
             }));
         }
-        first.glyphs.splice(0..0, hung);
-        lines
+        hung
     }
 
     /// The lines of a table cell `width` wide, from its left.
@@ -147,7 +156,8 @@ impl Shaper {
     }
 
     /// The lines of a paragraph `width` wide, moved `x` to the right: a
-    /// caption over a table.
+    /// table's caption. A list item's marker hangs where it does before
+    /// any text.
     pub(crate) fn set_within(
         &mut self,
         para: &Para,
@@ -160,6 +170,7 @@ impl Shaper {
         for line in &mut lines {
             shift(line, x);
         }
+        self.hang(para, &mut lines, lang);
         lines
     }
 
