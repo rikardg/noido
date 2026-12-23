@@ -196,6 +196,84 @@ fn reflow_in_dual_reads_left_before_right() {
     assert!((h_now - h).abs() < 0.5, "{h} → {h_now}");
 }
 
+/// The page of a computer screen: 45 lines of 83, 3735 characters, 6 pages.
+fn large() -> (Vec<Size>, LocationMap) {
+    flow(
+        TEXT,
+        Size {
+            width: 600.0,
+            height: 972.0,
+        },
+        LINE,
+        83,
+    )
+}
+
+/// Views of [`narrow`], paged with a page in the window and continuous.
+fn paged_and_continuous() -> [View; 2] {
+    [false, true].map(|continuous| {
+        let defaults = Defaults {
+            zoom: StartZoom::FitPage,
+            continuous,
+            ..Defaults::default()
+        };
+        view_with(narrow().0, defaults)
+    })
+}
+
+#[test]
+fn there_and_back_ends_where_it_began() {
+    let ((narrow_sizes, narrow), (large_sizes, large)) = (narrow(), large());
+    for mut v in paged_and_continuous() {
+        v.go_to_page(10);
+        let first = v.first_in_view(&narrow).unwrap();
+        for _ in 0..10 {
+            v.reflow(large_sizes.clone(), &narrow, &large);
+            let shown = height_of(&v, &large, first.0);
+            assert!((0.0..600.0).contains(&shown), "{shown}");
+            v.reflow(narrow_sizes.clone(), &large, &narrow);
+            let now = v.first_in_view(&narrow).unwrap();
+            assert_eq!(now.0, first.0, "continuous: {}", v.continuous());
+            assert!((now.1 - first.1).abs() < 1.0, "{now:?} is not {first:?}");
+        }
+    }
+}
+
+#[test]
+fn moving_between_two_layouts_moves_the_held_place() {
+    let ((narrow_sizes, narrow), (large_sizes, large)) = (narrow(), large());
+    for mut v in paged_and_continuous() {
+        v.go_to_page(10);
+        v.reflow(large_sizes.clone(), &narrow, &large);
+        v.go_to_page(4);
+        let first = v.first_in_view(&large).unwrap().0;
+        assert_eq!(first, at(4 * 3735));
+        v.reflow(narrow_sizes.clone(), &large, &narrow);
+        let shown = height_of(&v, &narrow, first);
+        assert!((0.0..600.0).contains(&shown), "{shown}");
+        let now = v.first_in_view(&narrow).unwrap().0;
+        assert_eq!(
+            narrow.page_char(now).unwrap().0,
+            narrow.page_char(first).unwrap().0
+        );
+    }
+}
+
+#[test]
+fn a_place_held_without_a_viewport_is_kept() {
+    let ((narrow_sizes, narrow), (large_sizes, large)) = (narrow(), large());
+    let mut v = View::new(narrow_sizes.clone());
+    // In the middle of a line of the other layout.
+    let place = at(10 * 962 + 5 * 37);
+    v.go_to_place(&Place::Text(place), &narrow);
+    for _ in 0..3 {
+        v.reflow(large_sizes.clone(), &narrow, &large);
+        v.reflow(narrow_sizes.clone(), &large, &narrow);
+    }
+    v.set_viewport_size(800.0, 600.0);
+    assert_eq!(v.first_in_view(&narrow).unwrap().0, place);
+}
+
 #[test]
 fn reflow_without_a_viewport_waits_for_one() {
     let ((wide_sizes, wide), (narrow_sizes, narrow)) = (wide(), narrow());
