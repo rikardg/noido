@@ -1455,6 +1455,8 @@ impl NoidoApp {
             self.view
                 .anchor(&self.locations, self.layout_key.as_deref())
         });
+        // In text that reflows the anchor says where the place went.
+        let anchorless = matches!(waiting, Some(None));
         let (width, height) = self.view.viewport_size();
         // The shared transforms take the new version's fit now that it is
         // the shown one, and not before.
@@ -1498,7 +1500,13 @@ impl NoidoApp {
         {
             self.close_pagelet();
         }
-        self.clamped = match (state, view.state()) {
+        // Without a size yet the view reports the place it was given, not
+        // the one it will come to: `resize_view` puts that in when it has.
+        let left = view.state().map(|left| match view.place() {
+            Some(centre) if view.waits_to_restore() && anchorless => ViewState { centre, ..left },
+            _ => left,
+        });
+        self.clamped = match (state, left) {
             (Some(wanted), Some(left)) if left.centre.page != wanted.centre.page => {
                 Some((wanted, left))
             }
@@ -1678,8 +1686,20 @@ impl NoidoApp {
             // egui's offset belongs to the old size: record it before resizing,
             // so the resize can re-anchor from it.
             self.view.scrolled_to(last.offset.x, last.offset.y);
-            self.view
-                .set_viewport_size(last.inner.width(), last.inner.height());
+            self.resize_view(last.inner.width(), last.inner.height());
+        }
+    }
+
+    /// Gives the view its size. A place waiting for one is put on screen,
+    /// so that is where a reload to fewer pages left the reader.
+    fn resize_view(&mut self, width: f32, height: f32) {
+        let waited = self.view.waits_to_restore();
+        self.view.set_viewport_size(width, height);
+        if waited
+            && !self.view.waits_to_restore()
+            && let (Some((_, left)), Some(now)) = (&mut self.clamped, self.view.state())
+        {
+            *left = now;
         }
     }
 
@@ -5003,7 +5023,7 @@ impl NoidoApp {
         });
         if self.last_scroll.is_some() {
             let (width, height) = solid.map_or((area.width(), area.height()), |(_, room)| room);
-            self.view.set_viewport_size(width, height);
+            self.resize_view(width, height);
             self.settle_shrink(&ctx);
         }
 
@@ -5744,6 +5764,28 @@ pub(crate) mod tests {
                 "into {key}"
             );
             assert_eq!(h.app.view.centre_page(), Some(page), "into {key}");
+        }
+    }
+
+    /// A version cut short, arriving before the window has a size, moves the
+    /// reader when the size comes. The whole one takes them back.
+    #[test]
+    fn a_cut_short_version_before_the_window_has_a_size_keeps_the_place() {
+        for zoom in [noido_core::ZoomMode::FitWidth, noido_core::ZoomMode::Custom] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut state = keyed_flow_state();
+            state.anchor = None;
+            state.view.zoom = zoom;
+            state.view.centre.page = 7;
+            let mut h = Harness::build_unshown(Arc::new(SizedEngine::letter(10)), |app| {
+                app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), Some(state))
+            });
+            h.reload(Arc::new(SizedEngine::letter(3)), recompiled_key());
+            h.frames(3, vec![]);
+            assert_eq!(h.app.view.centre_page(), Some(2), "{zoom:?}");
+            h.reload(Arc::new(SizedEngine::letter(10)), test_key());
+            h.frames(3, vec![]);
+            assert_eq!(h.app.view.centre_page(), Some(7), "{zoom:?}");
         }
     }
 
