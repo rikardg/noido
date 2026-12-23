@@ -595,6 +595,7 @@ fn run_app(
                     .into_iter()
                     .map(|command| match command {
                         Native::Settings => MenuCommand::Settings,
+                        Native::EditPresets => MenuCommand::EditPresets,
                         Native::DocumentInfo => MenuCommand::DocumentInfo,
                         Native::Open => MenuCommand::Open,
                         Native::Reopen => MenuCommand::Reopen,

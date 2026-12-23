@@ -81,6 +81,8 @@ impl std::fmt::Debug for Loaded {
 pub enum MenuCommand {
     /// The focused window's settings.
     Settings,
+    /// The focused window's Typesetting page.
+    EditPresets,
     /// The focused window's document info.
     DocumentInfo,
     /// The Open panel.
@@ -815,6 +817,7 @@ impl Shell {
                 return;
             }
             MenuCommand::Settings => noido_core::Action::OpenSettings,
+            MenuCommand::EditPresets => noido_core::Action::EditPresets,
             MenuCommand::DocumentInfo => noido_core::Action::ShowDocumentInfo,
             MenuCommand::ClearRecent => {
                 self.handle(ctx, Request::ClearRecent);
@@ -3298,10 +3301,18 @@ mod tests {
         handle_now(&mut shell, &ctx, open(b.clone(), None));
         focus(&ctx, Some(id_of(&b)));
         shell.menu(&ctx, MenuCommand::Settings);
+        shell.menu(&ctx, MenuCommand::EditPresets);
         shell.menu(&ctx, MenuCommand::DocumentInfo);
         assert_eq!(
             queued(&shell),
-            vec![vec![], vec![Action::OpenSettings, Action::ShowDocumentInfo]]
+            vec![
+                vec![],
+                vec![
+                    Action::OpenSettings,
+                    Action::EditPresets,
+                    Action::ShowDocumentInfo
+                ]
+            ]
         );
         assert!(ctx.has_requested_repaint_for(&id_of(&b)));
     }
