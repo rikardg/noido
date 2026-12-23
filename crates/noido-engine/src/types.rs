@@ -139,6 +139,8 @@ pub enum LinkTarget {
     Internal(Destination),
     /// A URI, as the document gives it.
     Web(String),
+    /// A page beside the current one, or at an end of the document.
+    Step(PageStep),
 }
 
 /// Where a page button goes.

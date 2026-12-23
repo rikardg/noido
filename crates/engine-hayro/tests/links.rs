@@ -110,7 +110,7 @@ fn unresolvable_and_other_actions_are_skipped() {
         .iter()
         .map(|link| match link.target {
             LinkTarget::Internal(dest) => Some(dest.page),
-            LinkTarget::Web(_) => None,
+            _ => None,
         })
         .collect();
     // A, B, C, D, G, H, L, M, N, O, P, R, S.

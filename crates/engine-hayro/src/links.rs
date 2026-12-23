@@ -345,7 +345,7 @@ mod tests {
         let links = page_links(pdf, &page_index(pdf), 0);
         let y = |link: &Link| match link.target {
             LinkTarget::Internal(to) => to.y,
-            LinkTarget::Web(_) => None,
+            _ => None,
         };
         links.iter().map(y).collect()
     }
