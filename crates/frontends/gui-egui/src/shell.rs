@@ -81,6 +81,10 @@ pub enum MenuCommand {
 /// Where the shell takes the menu's commands from.
 pub type TakeMenu = Box<dyn FnMut() -> Vec<MenuCommand>>;
 
+/// Told, in each frame of the window in focus, whether it shows its
+/// document: the menu's items for one are disabled without.
+pub type SayDocument = Arc<dyn Fn(bool) + Send + Sync>;
+
 /// A way to send [`Request`]s to the shell and wake it: the shell's
 /// hidden root only runs when woken.
 #[derive(Clone)]
@@ -318,6 +322,7 @@ pub struct Shell {
     incoming: Option<Incoming>,
     /// The native menu's commands.
     menu: Option<TakeMenu>,
+    say_document: Option<SayDocument>,
     theme: Option<crate::theme::Live>,
     /// Root frames run so far, up to [`HIDE_FRAMES`].
     frames: u32,
@@ -361,6 +366,7 @@ impl Shell {
             windows: Windows::new(),
             incoming: None,
             menu: None,
+            say_document: None,
             theme: None,
             frames: 0,
             open_at_quit: None,
@@ -389,6 +395,12 @@ impl Shell {
     /// Carries out the native menu's commands.
     pub fn with_menu(mut self, take: TakeMenu) -> Self {
         self.menu = Some(take);
+        self
+    }
+
+    /// Tells `say` whether the window in focus shows its document.
+    pub fn with_document_said(mut self, say: SayDocument) -> Self {
+        self.say_document = Some(say);
         self
     }
 
@@ -1117,6 +1129,7 @@ impl Shell {
             let pane = window.pane.clone();
             let requests = self.requests.clone();
             let hand_focus = window.hand_focus.clone();
+            let say_document = self.say_document.clone();
             let mut builder = crate::own_title_bar(crate::frame::window_builder(
                 ViewportBuilder::default().with_title(window.title.clone()),
                 window.opens_at,
@@ -1141,6 +1154,13 @@ impl Shell {
                     requests.send(Request::Closed(id));
                 }
                 let mut pane = lock(&pane);
+                // A window that gains the focus gets a frame, and so does
+                // one whose document is there or can't be opened.
+                if let Some(say) = &say_document
+                    && focused(ui.ctx(), id)
+                {
+                    say(pane.app().is_some());
+                }
                 pane.logic_pass(ui.ctx());
                 pane.show(ui, None);
             });
@@ -2418,6 +2438,57 @@ mod tests {
         shell.menu(&ctx, MenuCommand::DocumentInfo);
         assert_eq!(queued(&shell), vec![Vec::<noido_core::Action>::new()]);
         assert!(shell.received.try_recv().is_err());
+    }
+
+    /// Runs a frame of the window `id`, which has the focus or not.
+    fn frame_of(shell: &Shell, ctx: &egui::Context, id: ViewportId, focused: bool) {
+        let callback = shown(shell, ctx)[&id].viewport_ui_cb.clone().unwrap();
+        crate::configure(ctx);
+        let info = egui::ViewportInfo {
+            focused: Some(focused),
+            ..Default::default()
+        };
+        let input = RawInput {
+            viewport_id: id,
+            viewports: std::iter::once((id, info)).collect(),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| callback(ui))
+            .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn the_menu_hears_whether_the_focused_window_has_its_document() {
+        let ctx = egui::Context::default();
+        let said: Arc<Mutex<Vec<bool>>> = Arc::default();
+        let (shell, jobs, _) = held_shell(&ctx);
+        let mut shell = shell.with_document_said({
+            let said = said.clone();
+            Arc::new(move |document| said.lock().unwrap().push(document))
+        });
+        let (_dir, gone) = absent("gone.pdf");
+        let path = fixture("text.pdf");
+        shell.open(&ctx, &path, None, None);
+        shell.open(&ctx, &gone, None, None);
+        let id = id_of(&path);
+        let failed = id_of(&gone);
+        let heard = || std::mem::take(&mut *said.lock().unwrap());
+        frame_of(&shell, &ctx, id, true);
+        assert_eq!(heard(), [false], "opening");
+        finish(&jobs, 0);
+        finish(&jobs, 0);
+        shell.receive(&ctx);
+        // The frame the finished load asks for, the focus where it was.
+        assert!(ctx.has_requested_repaint_for(&id));
+        frame_of(&shell, &ctx, id, true);
+        assert_eq!(heard(), [true], "open");
+        frame_of(&shell, &ctx, failed, false);
+        assert!(
+            heard().is_empty(),
+            "a window without the focus says nothing"
+        );
+        frame_of(&shell, &ctx, failed, true);
+        assert_eq!(heard(), [false], "cannot open");
     }
 
     #[test]

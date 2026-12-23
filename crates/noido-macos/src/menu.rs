@@ -12,8 +12,10 @@
 //! work. About noido shows its panel from here, with or without a
 //! document. The rest is queued for the shell, which [`take_commands`]
 //! drains; Settings and Document Info, which go to the focused document
-//! window, are disabled while none is key. AppKit takes an enabled item's
-//! key before the window sees it, so the keymap doesn't act on it as well.
+//! window, are disabled while none is key, and while the one that is has
+//! no document yet or can't open it ([`set_document_shown`]). AppKit
+//! takes an enabled item's key before the window sees it, so the keymap
+//! doesn't act on it as well.
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
@@ -163,6 +165,8 @@ fn modifier_mask(item: &Item) -> NSEventModifierFlags {
 static QUEUE: Mutex<Vec<MenuCommand>> = Mutex::new(Vec::new());
 static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+/// What [`set_document_shown`] said last.
+static DOCUMENT_SHOWN: AtomicBool = AtomicBool::new(false);
 
 /// The commands a shell item can carry, by its tag.
 const COMMANDS: [MenuCommand; 5] = [
@@ -204,12 +208,19 @@ fn chosen(tag: isize) {
 }
 
 /// Whether the item tagged `tag` is enabled, with or without a document
-/// window `key`: Settings and Document Info are the document window's.
-fn enabled(tag: isize, key: bool) -> bool {
+/// window `key`, and that window with its `document` or not: Settings and
+/// Document Info are the document's.
+fn enabled(tag: isize, key: bool, document: bool) -> bool {
     command_of(tag).is_none_or(|command| match command {
-        MenuCommand::Settings | MenuCommand::DocumentInfo => key,
+        MenuCommand::Settings | MenuCommand::DocumentInfo => key && document,
         MenuCommand::Open | MenuCommand::Reopen | MenuCommand::ClearRecent => true,
     })
+}
+
+/// Says whether the document window in focus shows its document, rather
+/// than that it is opening or can't be opened.
+pub fn set_document_shown(shown: bool) {
+    DOCUMENT_SHOWN.store(shown, Ordering::SeqCst);
 }
 
 /// Whether a document window is key: the root is never shown, so any
@@ -284,12 +295,13 @@ define_class!(
             }
         }
 
-        /// Disables Settings and Document Info with no document window to
-        /// carry them out; AppKit asks before showing the menu and before
-        /// a key equivalent.
+        /// Disables Settings and Document Info with no document to carry
+        /// them out; AppKit asks before showing the menu and before a key
+        /// equivalent.
         #[unsafe(method(validateMenuItem:))]
         fn validate(&self, item: &NSMenuItem) -> bool {
-            enabled(item.tag(), document_window_key())
+            let document = DOCUMENT_SHOWN.load(Ordering::SeqCst);
+            enabled(item.tag(), document_window_key(), document)
         }
     }
 );
@@ -612,18 +624,22 @@ mod tests {
     }
 
     #[test]
-    fn settings_and_document_info_need_a_document_window() {
+    fn settings_and_document_info_need_a_window_with_its_document() {
         for item in menu_items() {
             let tag = tag_of(item.does);
-            assert!(enabled(tag, true), "{}", item.title);
+            assert!(enabled(tag, true, true), "{}", item.title);
             let windows = matches!(
                 item.does,
                 Does::Shell(MenuCommand::Settings | MenuCommand::DocumentInfo)
             );
-            assert_eq!(enabled(tag, false), !windows, "{}", item.title);
+            // No window, or one whose document is opening or couldn't be.
+            for (key, document) in [(false, true), (true, false), (false, false)] {
+                assert_eq!(enabled(tag, key, document), !windows, "{}", item.title);
+            }
         }
         assert!(enabled(
             tag_of(Does::Shell(MenuCommand::ClearRecent)),
+            false,
             false
         ));
     }
