@@ -76,6 +76,55 @@ pub(crate) fn show(ui: &mut egui::Ui, message: &str) -> bool {
     close
 }
 
+/// The same said over a window that shows a document: another one the
+/// reader picked there couldn't be opened.
+pub(crate) struct Notice {
+    message: String,
+    /// Whether it has been drawn, with the focus on Close.
+    shown: bool,
+}
+
+impl Notice {
+    pub fn new(message: String) -> Self {
+        Self {
+            message,
+            shown: false,
+        }
+    }
+
+    /// Shows it; whether it was closed.
+    pub fn show(&mut self, ctx: &egui::Context) -> bool {
+        let theme = crate::theme::Theme::current(ctx);
+        let dialog = crate::theme::Surface::Dialog;
+        let frame = theme.frame(ctx.theme(), dialog, &ctx.global_style());
+        let room = ctx.content_rect().size();
+        let mut close = false;
+        let response = egui::Modal::new(egui::Id::unique("cannot open"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                crate::theme::scope(ui, crate::theme::Role::Dialog, |ui| {
+                    ui.set_width((WINDOW_SIZE.x - 100.0).min(room.x * 0.8));
+                    ui.heading(HEADING);
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(room.y * 0.6)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| ui.add(egui::Label::new(&self.message).wrap()));
+                    ui.add_space(12.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let button = ui.button("Close");
+                        if !self.shown {
+                            button.request_focus();
+                        }
+                        close = button.clicked();
+                    });
+                })
+            });
+        self.shown = true;
+        close || response.should_close()
+    }
+}
+
 /// The window's app: one message, until it is closed.
 struct Failure {
     message: String,

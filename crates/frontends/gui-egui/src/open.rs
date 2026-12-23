@@ -2,7 +2,7 @@
 //! window a picked file opens in.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Shows a file's folder in the desktop's file manager. Fakes in tests,
 /// which record the file rather than open anything.
@@ -70,21 +70,56 @@ pub fn pick_document(
     });
 }
 
-/// Opens `path` in a new noido window, a process of its own.
+/// Why a picked document couldn't be opened, until the window that asked
+/// for it has said so.
+pub type Unopened = Arc<Mutex<Option<String>>>;
+
+/// Opens documents in new noido windows, each a process of its own, which
+/// says itself what is wrong with its document. If the process can't be
+/// started, why goes to `unopened`.
 ///
 /// A file that is already open elsewhere is not opened twice: the new
 /// process hands over to the window that has it and exits. Unused on
 /// macOS, where every window opens files through the shell instead
 /// ([`crate::app::NoidoApp::with_requests`]).
-pub fn open(path: &Path) {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("noido"));
+pub fn in_new_process(unopened: Unopened) -> OnPicked {
+    // Looked up when a document is picked, as noido may be replaced while
+    // it runs: the new one is started then.
+    let exe = || std::env::current_exe().map_or_else(|_| PathBuf::from("noido"), as_replaced);
+    Arc::new(move |path| start(&exe(), path, &unopened))
+}
+
+/// `exe`, as [`std::env::current_exe`] gives it, by the name of the file that
+/// replaced it: Linux follows the file that was started, and says
+/// "/usr/bin/noido (deleted)" once another has its place.
+fn as_replaced(exe: PathBuf) -> PathBuf {
+    let name = exe.file_name().and_then(|name| name.to_str());
+    match name.and_then(|name| name.strip_suffix(" (deleted)")) {
+        Some(name) if !exe.exists() => exe.with_file_name(name),
+        _ => exe,
+    }
+}
+
+/// Starts `exe` for the document `path`.
+fn start(exe: &Path, path: &Path, unopened: &Unopened) {
     // Detached: the new window's output is not ours to show.
-    let _ = std::process::Command::new(exe)
+    let started = std::process::Command::new(exe)
         .arg(path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
+    if let Err(e) = started {
+        let path = path.display();
+        let why = if e.kind() == std::io::ErrorKind::NotFound {
+            // "No such file" would seem to be about the document.
+            let exe = exe.display();
+            format!("{path}: noido itself is no longer at {exe}, so it can't be started")
+        } else {
+            format!("{path}: cannot start noido: {e}")
+        };
+        *unopened.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
+    }
 }
 
 /// Shows the folder `path` is in, in the desktop's file manager. On macOS
@@ -124,7 +159,55 @@ fn show_folder_command(path: &Path) -> std::process::Command {
 
 #[cfg(test)]
 mod tests {
-    use super::show_folder_command;
+    use super::*;
+
+    /// What is told of starting `exe` for a document.
+    fn told(exe: &Path) -> String {
+        let unopened = Unopened::default();
+        start(exe, Path::new("/books/x.pdf"), &unopened);
+        unopened.lock().unwrap().take().expect("nothing told")
+    }
+
+    #[test]
+    fn a_noido_that_is_gone_is_said_to_be_what_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("noido");
+        assert_eq!(
+            told(&exe),
+            format!(
+                "/books/x.pdf: noido itself is no longer at {}, so it can't be started",
+                exe.display()
+            )
+        );
+    }
+
+    #[test]
+    fn a_noido_that_cannot_be_started_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        // A folder is no program.
+        let why = told(dir.path());
+        assert!(
+            why.starts_with("/books/x.pdf: cannot start noido: "),
+            "{why}"
+        );
+    }
+
+    /// Linux adds the suffix to the path of a program whose file was
+    /// replaced, by an update say, while it runs.
+    #[test]
+    fn a_replaced_noido_is_started_from_where_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("noido");
+        let replaced = dir.path().join("noido (deleted)");
+        // Gone altogether: said by its real name too.
+        assert_eq!(as_replaced(replaced.clone()), exe);
+        std::fs::write(&exe, "").unwrap();
+        assert_eq!(as_replaced(replaced.clone()), exe);
+        assert_eq!(as_replaced(exe.clone()), exe);
+        // One that is really called that.
+        std::fs::write(&replaced, "").unwrap();
+        assert_eq!(as_replaced(replaced.clone()), replaced);
+    }
 
     fn args(command: &std::process::Command) -> Vec<String> {
         command

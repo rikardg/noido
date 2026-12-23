@@ -15,6 +15,7 @@ use noido_render::{DocumentInfo, RenderRequest, Renderer, TextSearcher, Thumbnai
 use noido_settings::{LoadError, Settings, SettingsFile};
 use noido_state::{DocState, Frame, Pagelet, Slot, Store};
 
+use crate::failure::Notice;
 use crate::frame;
 use crate::image::{FAILED_PAGE, Fades, PageImage, UNREADABLE_PAGE, paint_failure, paint_page};
 use crate::info;
@@ -383,6 +384,10 @@ pub struct NoidoApp {
     /// Opens a picked document in a new window; `Arc` so the picker's
     /// thread can call it. Fakes in tests.
     open: open::OnPicked,
+    /// Where `open` says that it couldn't.
+    unopened: open::Unopened,
+    /// That it couldn't, while the window says so.
+    notice: Option<Notice>,
     /// Shows a file's folder in the desktop's file manager, as the info
     /// page asks. Fakes in tests.
     show_folder: open::ShowFolder,
@@ -489,6 +494,7 @@ impl Persistence {
 impl NoidoApp {
     pub fn new(renderer: Renderer, info: DocumentInfo) -> Self {
         let page_count = info.page_sizes.len();
+        let unopened = open::Unopened::default();
         Self {
             renderer,
             transforms: noido_render::Transforms::default(),
@@ -576,7 +582,9 @@ impl NoidoApp {
             pick: Box::new(open::pick_document),
             requests: None,
             question: None,
-            open: Arc::new(open::open),
+            open: open::in_new_process(unopened.clone()),
+            unopened,
+            notice: None,
             show_folder: Arc::new(open::show_folder),
             screen_edge: None,
             page_key_repeated: false,
@@ -1861,14 +1869,21 @@ impl NoidoApp {
         }
     }
 
-    /// Whether the settings or document info page is open, or the question
-    /// whether to leave unsaved changes behind: it covers the document, so the document's highlights must not change behind it.
+    /// Whether the settings or document info page is open, or a dialog: it
+    /// covers the document, so the document's highlights must not change
+    /// behind it.
     /// Presses (all but Quit and Close window) and the selection's bar wait
     /// for it to close, and Undo, Redo and the delete keys are held back;
     /// view actions still reach the document, from the menu and the title
     /// bar.
     fn page_open(&self) -> bool {
-        self.settings_page.is_some() || self.info_page.is_some() || self.question.is_some()
+        self.settings_page.is_some() || self.info_page.is_some() || self.dialog_open()
+    }
+
+    /// Whether the window asks or says something that has to be answered
+    /// first: the question, or that a picked document couldn't be opened.
+    fn dialog_open(&self) -> bool {
+        self.question.is_some() || self.notice.is_some()
     }
 
     /// Whether a plain Esc went down this frame from up, by noido's own
@@ -2154,7 +2169,7 @@ impl NoidoApp {
     /// window, for dialogs that ask for it.
     fn apply(&mut self, ctx: &egui::Context, parent: Option<&eframe::Frame>, action: Action) {
         // From the native menu too, whose keys come past the question.
-        if self.question.is_some() && !matches!(action, Action::Quit | Action::CloseWindow) {
+        if self.dialog_open() && !matches!(action, Action::Quit | Action::CloseWindow) {
             return;
         }
         match action {
@@ -2269,7 +2284,14 @@ impl NoidoApp {
                     .filter(|_| !cfg!(target_os = "macos"))
                     .and_then(std::path::Path::parent)
                     .map(std::path::Path::to_path_buf);
-                (self.pick)(parent, directory, self.open.clone());
+                // The dialog answers on its own thread, long after this
+                // frame: the window may have to say that it can't open it.
+                let (open, ctx, window) = (self.open.clone(), ctx.clone(), ctx.viewport_id());
+                let on_picked = Arc::new(move |path: &Path| {
+                    open(path);
+                    ctx.request_repaint_of(window);
+                });
+                (self.pick)(parent, directory, on_picked);
             }
             Action::OpenSettings => {
                 // With the page already open (Cmd+, from the macOS menu),
@@ -5282,7 +5304,17 @@ impl NoidoApp {
         }
         self.settings_page(&ctx);
         self.info_page(&ctx);
-        // Last, so it is over the pages.
+        // Last, so they are over the pages.
+        let why = {
+            let mut unopened = self.unopened.lock().unwrap_or_else(|e| e.into_inner());
+            unopened.take()
+        };
+        if let Some(why) = why {
+            self.notice = Some(Notice::new(why));
+        }
+        if self.notice.as_mut().is_some_and(|n| n.show(&ctx)) {
+            self.notice = None;
+        }
         if self.question.as_mut().is_some_and(|q| q.show(&ctx)) {
             self.question = None;
         }
@@ -8914,6 +8946,72 @@ pub(crate) mod tests {
         h.frames(1, vec![]);
         assert!(h.app.question.is_none(), "Enter didn't reach Cancel");
         assert_eq!(times(&gone), 0);
+    }
+
+    /// Says that a picked document couldn't be opened, as the picker's
+    /// thread does.
+    fn unopened(h: &mut Harness, why: &str) {
+        let slot = h.app.unopened.clone();
+        let told = why.to_owned();
+        h.app.open = Arc::new(move |_| *slot.lock().unwrap() = Some(told.clone()));
+        h.app.pick = Box::new(|_, _, on_picked| on_picked(Path::new("/books/x.pdf")));
+        h.press(egui::Key::O, Modifiers::COMMAND);
+        h.frames(3, vec![]);
+    }
+
+    #[test]
+    fn a_document_noido_cannot_be_started_for_is_said_over_the_window() {
+        type Answer = fn(&mut Harness);
+        let answers: [(&str, Answer); 3] = [
+            ("Close", |h| h.click_text("Close")),
+            ("Esc", |h| h.press(egui::Key::Escape, Modifiers::NONE)),
+            // The focus is on Close.
+            ("Enter", |h| h.press(egui::Key::Enter, Modifiers::NONE)),
+        ];
+        let why = "/books/x.pdf: cannot start noido: no such file";
+        for (name, answer) in answers {
+            let mut h = Harness::new();
+            unopened(&mut h, why);
+            for text in [crate::failure::HEADING, why] {
+                assert!(h.text_rect(text).is_some(), "{text}: {:?}", h.texts());
+            }
+            // The document takes no keys behind it.
+            let before = h.app.view.state();
+            h.press(egui::Key::PageDown, Modifiers::NONE);
+            h.press(egui::Key::F9, Modifiers::NONE);
+            h.frames(2, vec![]);
+            assert_eq!(h.app.view.state(), before);
+            assert!(!h.app.sidebar.open);
+            answer(&mut h);
+            h.frames(2, vec![]);
+            assert!(h.text_rect(why).is_none(), "{name}: still shown");
+            assert!(!h.app.page_open(), "{name}: keys still held back");
+            assert!(!h.commands.contains(&egui::ViewportCommand::Close));
+        }
+    }
+
+    /// The picker answers on a thread of its own, long after the frame that
+    /// asked.
+    #[test]
+    fn a_picked_document_wakes_the_window() {
+        let mut h = Harness::new();
+        let picked: Arc<Mutex<Option<open::OnPicked>>> = Arc::default();
+        let into = picked.clone();
+        h.app.open = Arc::new(|_| {});
+        h.app.pick = Box::new(move |_, _, on_picked| {
+            *into.lock().unwrap() = Some(on_picked);
+        });
+        h.press(egui::Key::O, Modifiers::COMMAND);
+        for _ in 0..100 {
+            if !h.ctx.has_requested_repaint() {
+                break;
+            }
+            h.frames(1, vec![]);
+        }
+        assert!(!h.ctx.has_requested_repaint(), "it never rests");
+        let on_picked = picked.lock().unwrap().take().unwrap();
+        on_picked(Path::new("/books/x.pdf"));
+        assert!(h.ctx.has_requested_repaint(), "not woken");
     }
 
     #[test]
