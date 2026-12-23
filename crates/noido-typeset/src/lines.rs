@@ -293,8 +293,7 @@ impl Shaper {
         }
 
         let scripts = |wanted: Style| {
-            para.text
-                .styles
+            para.text.styles[..shape.styled]
                 .iter()
                 .filter(move |s| s.style == wanted)
                 .map(|s| shape.pos(s.drawn.start)..shape.pos(s.drawn.end))
@@ -302,9 +301,8 @@ impl Shaper {
         let notes = shape
             .reps
             .iter()
-            .zip(&shape.kinds)
-            .filter(|(_, k)| **k == RepKind::Note)
-            .map(|(r, _)| r.shape.clone());
+            .filter(|r| r.raised)
+            .map(|r| r.shape.clone());
         let ctx = Ctx {
             para,
             shape: &shape,
@@ -354,9 +352,11 @@ impl Shaper {
         if italic {
             b.push_default(StyleProperty::FontStyle(FontStyle::Italic));
         }
-        let room = MAX_STYLED.saturating_sub(para.text.styles.len());
+        let styles = &para.text.styles[..shape.styled];
+        let taken = styles.iter().filter(|s| changes_font(s)).count();
+        let room = max_styled().saturating_sub(taken);
         let mut asked = asked(shape, family).take(room).peekable();
-        for styled in &para.text.styles {
+        for styled in styles {
             let range = shape.pos(styled.drawn.start)..shape.pos(styled.drawn.end);
             if range.is_empty() {
                 continue;
@@ -389,16 +389,15 @@ impl Shaper {
             b.push(StyleProperty::FontFamily(FontFamily::from(a.family)), a.at);
         }
         let mut layout = b.build(text);
+        debug_assert!(
+            layout.styles().len() <= 2 * max_styled() + 2,
+            "{} styles of at most {} ranges",
+            layout.styles().len(),
+            max_styled()
+        );
         layout.break_all_lines(None);
         layout
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RepKind {
-    Image,
-    Task,
-    Note,
 }
 
 /// A stand-in for drawn text: the shaped string holds `shape` where the
@@ -406,6 +405,8 @@ enum RepKind {
 struct Replacement {
     drawn: Range<usize>,
     shape: Range<usize>,
+    /// A footnote's number, set small and raised.
+    raised: bool,
 }
 
 #[cfg(test)]
@@ -415,6 +416,8 @@ thread_local! {
     /// How many times anything else was tested against a span or a line of
     /// the paragraph, or a glyph against a style.
     static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// What stands in for [`MAX_STYLED`].
+    static STYLE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_STYLED) };
 }
 
 /// How many of `spans`, from the first, `is_before` holds for. It holds
@@ -466,7 +469,9 @@ struct Shape {
     text: String,
     prefix: usize,
     reps: Vec<Replacement>,
-    kinds: Vec<RepKind>,
+    /// How many of the paragraph's styles are set, from the first: see
+    /// [`set_styles`].
+    styled: usize,
     /// The images drawn in the line, each shaped as one object character.
     inline: Vec<Inline>,
     /// The inline code spans, as ranges of `text`.
@@ -487,52 +492,53 @@ struct Inline {
 impl Shape {
     fn new(para: &Para, notes: &Notes) -> Self {
         let drawn = &para.text.string;
-        let mut stand_ins: Vec<(Range<usize>, String, RepKind)> = Vec::new();
+        let styled = set_styles(&para.text.styles);
+        let mut stand_ins: Vec<(Range<usize>, String, bool)> = Vec::new();
         let mut inline_images: Vec<(usize, ImageId, (f32, f32), String)> = Vec::new();
         let images: HashMap<&Range<usize>, _> = para
             .images
             .iter()
             .map(|(at, image, natural)| (at, (image, natural)))
             .collect();
-        for styled in &para.text.styles {
-            let (text, kind) = match &styled.style {
+        for (n, style) in para.text.styles.iter().enumerate() {
+            let (text, raised) = match &style.style {
                 Style::Image { src, alt, .. } => {
-                    match images.get(&styled.drawn) {
+                    match images.get(&style.drawn) {
                         // Drawn: an object character, kept out of the stand-ins.
                         Some(&(image, natural)) => {
                             inline_images.push((
-                                styled.drawn.start,
+                                style.drawn.start,
                                 *image,
                                 *natural,
                                 stand_in(src, alt),
                             ));
                             continue;
                         }
-                        None => (stand_in(src, alt), RepKind::Image),
+                        None => (stand_in(src, alt), false),
                     }
                 }
                 Style::TaskBox { checked } => (
                     (if *checked { "\u{2611}" } else { "\u{2610}" }).to_string(),
-                    RepKind::Task,
+                    false,
                 ),
                 Style::FootnoteRef { label } => (
                     notes
                         .0
                         .get(label)
                         .map_or_else(|| label.clone(), usize::to_string),
-                    RepKind::Note,
+                    n < styled,
                 ),
                 _ => continue,
             };
-            stand_ins.push((styled.drawn.clone(), text, kind));
+            stand_ins.push((style.drawn.clone(), text, raised));
         }
         stand_ins.sort_by_key(|s| s.0.start);
 
         let mut text = para.prefix.clone().unwrap_or_default();
         let prefix = text.len();
-        let (mut reps, mut kinds) = (Vec::new(), Vec::new());
+        let mut reps = Vec::new();
         let mut at = 0;
-        for (range, stand_in, kind) in stand_ins {
+        for (range, stand_in, raised) in stand_ins {
             if range.start < at {
                 continue; // overlapping: the first wins
             }
@@ -542,8 +548,8 @@ impl Shape {
             reps.push(Replacement {
                 drawn: range.clone(),
                 shape: start..text.len(),
+                raised,
             });
-            kinds.push(kind);
             at = range.end;
         }
         text.push_str(&drawn[at..]);
@@ -551,13 +557,12 @@ impl Shape {
             text,
             prefix,
             reps,
-            kinds,
+            styled,
             inline: Vec::new(),
             code: Spans::default(),
         };
         shape.code = Spans::covering(
-            para.text
-                .styles
+            para.text.styles[..styled]
                 .iter()
                 .filter(|s| s.style == Style::Code)
                 .map(|s| shape.pos(s.drawn.start)..shape.pos(s.drawn.end)),
@@ -617,10 +622,38 @@ impl Shape {
     }
 }
 
-/// How many ranges of a paragraph may be styled: parley numbers its styles
-/// with 16 bits, and a range can take two numbers, its own and that of
-/// what follows it.
+/// How many ranges of a paragraph may be styled. Parley panics past 65,536
+/// styles, and what it counts is the pieces the ranges cut the text into,
+/// each of which can be a new one: with two ends to a range, `n` of them
+/// make at most `2n + 1`, however they nest or overlap. The paragraph's
+/// own style is one more.
 const MAX_STYLED: usize = u16::MAX as usize / 2 - 1;
+
+/// [`MAX_STYLED`], unless a test has set another limit.
+fn max_styled() -> usize {
+    #[cfg(test)]
+    return STYLE_LIMIT.get();
+    #[cfg(not(test))]
+    MAX_STYLED
+}
+
+/// Whether `styled` is a range to parley, which counts towards
+/// [`MAX_STYLED`]: see `Shaper::shape`.
+fn changes_font(styled: &Styled) -> bool {
+    !styled.drawn.is_empty()
+        && !matches!(
+            styled.style,
+            Style::Strikethrough | Style::Link { .. } | Style::TaskBox { .. }
+        )
+}
+
+/// How many of `styles`, from the first, a paragraph can have set. The
+/// text of the others is set as the paragraph's own; their links and
+/// lines through the text take nothing of parley, and stay.
+fn set_styles(styles: &[Styled]) -> usize {
+    let mut ranges = (styles.iter().enumerate()).filter(|(_, s)| changes_font(s));
+    ranges.nth(max_styled()).map_or(styles.len(), |(n, _)| n)
+}
 
 /// A character that is asked for from one font, whatever the order of the
 /// stack.
@@ -3893,11 +3926,184 @@ mod tests {
         }
     }
 
-    /// The family that `sign`, 70,000 times in a block of code, is shaped
-    /// with the first time. Parley numbers a paragraph's styles with 16
-    /// bits, and panics when they run out.
-    fn first_of_many(sign: &str) -> &'static str {
-        let md = format!("```\n{}\n```", format!("{sign}a").repeat(70_000));
+    /// The one paragraph `md` makes, and its notes.
+    fn only(md: &str) -> (Para, Notes) {
+        let (mut paras, notes) = paragraphs(&parse(md), &mut no_images, &mut Shaper::new());
+        assert!(!paras.is_empty(), "{md:.40}");
+        (paras.remove(0), notes)
+    }
+
+    /// The text of `lines`, without the added hyphens.
+    fn all_text(lines: &[SetLine]) -> String {
+        let glyphs = lines.iter().flat_map(|l| &l.glyphs);
+        glyphs
+            .filter(|g| g.text != "\u{ad}")
+            .map(|g| g.text.as_str())
+            .collect()
+    }
+
+    /// While it lives, this thread's paragraphs can have [`FEW`] styles.
+    /// Shaping one checks that parley gets no more than those take.
+    struct FewStyles;
+
+    const FEW: usize = 20;
+
+    /// So many that some lines are past those with styles, whatever is in
+    /// them.
+    const TOO_MANY: usize = 4 * FEW;
+
+    impl FewStyles {
+        fn allowed() -> Self {
+            STYLE_LIMIT.set(FEW);
+            FewStyles
+        }
+    }
+
+    impl Drop for FewStyles {
+        fn drop(&mut self) {
+            STYLE_LIMIT.set(MAX_STYLED);
+        }
+    }
+
+    /// Sets a paragraph of [`TOO_MANY`] times `md`, whose text is `text`:
+    /// all of it has to be there.
+    fn set_too_many(md: &str, text: &str) -> Vec<SetLine> {
+        let (para, notes) = only(&format!("{}\n\n[^n]: Note.\n", md.repeat(TOO_MANY)));
+        let lines = Shaper::new().set(&para, &notes, hypher::Lang::English);
+        let all = all_text(&lines);
+        assert!(
+            all.trim_end() == text.repeat(TOO_MANY).trim_end(),
+            "{md:?}: {all:.80}"
+        );
+        lines
+    }
+
+    #[test]
+    fn more_bold_than_a_paragraph_can_have_styles_is_still_text() {
+        let _few = FewStyles::allowed();
+        let lines = set_too_many("**a** b ", "a b ");
+        let bold = |line: &SetLine| {
+            let a = line.glyphs.iter().find(|g| g.text == "a").unwrap();
+            let b = line.glyphs.iter().find(|g| g.text == "b").unwrap();
+            a.face != b.face
+        };
+        assert!(bold(&lines[0]), "the first are bold");
+        assert!(!bold(&lines[lines.len() - 2]), "the last are plain");
+    }
+
+    #[test]
+    fn more_code_than_a_paragraph_can_have_styles_is_still_text() {
+        let _few = FewStyles::allowed();
+        set_too_many("`a` b ", "a b ");
+    }
+
+    #[test]
+    fn nested_styles_past_what_a_paragraph_can_have_are_still_text() {
+        let _few = FewStyles::allowed();
+        let lines = set_too_many("[*a **b** `c`*](#x) d ", "a b c d ");
+        let links: usize = lines.iter().map(|l| l.links.len()).sum();
+        // One on two lines is there twice.
+        assert!(links >= TOO_MANY, "{links}");
+        let last = lines[lines.len() - 2].links.last().unwrap();
+        assert!(last.0 == "#x" && last.2 > last.1, "{last:?}");
+    }
+
+    #[test]
+    fn more_links_than_a_paragraph_can_have_styles_leave_it_its_styles() {
+        let _few = FewStyles::allowed();
+        // Links take none.
+        let lines = set_too_many("[a](#x) b ", "a b ");
+        let links: usize = lines.iter().map(|l| l.links.len()).sum();
+        assert_eq!(links, TOO_MANY);
+        let md = format!("{}**a** b", "[a](#x) b ".repeat(TOO_MANY));
+        let line = set_md(&md).pop().unwrap();
+        let [.., a, _, b] = &line.glyphs[..] else {
+            panic!("{line:?}");
+        };
+        assert_ne!(a.face, b.face, "the bold word is plain");
+    }
+
+    #[test]
+    fn more_notes_than_a_paragraph_can_have_styles_are_still_links() {
+        let _few = FewStyles::allowed();
+        let lines = set_too_many("a[^n] b ", "a1 b ");
+        let links: usize = lines.iter().map(|l| l.links.len()).sum();
+        assert_eq!(links, TOO_MANY);
+        let number = |line: &SetLine| line.glyphs.iter().find(|g| g.text == "1").cloned();
+        let first = number(&lines[0]).unwrap();
+        assert!(first.rise > 0.0 && first.size < BODY);
+        // At full size it would run into the line above.
+        let last = number(&lines[lines.len() - 2]).unwrap();
+        assert_eq!((last.rise, last.size), (0.0, BODY));
+    }
+
+    #[test]
+    fn more_images_than_a_paragraph_can_have_styles_are_all_there() {
+        let _few = FewStyles::allowed();
+        let md = "![one](b.png)\n";
+        set_too_many(md, "one ");
+        let (paras, notes) = paragraphs(
+            &parse(&md.repeat(TOO_MANY)),
+            &mut |_, _, _| Some((ImageId::test(0), (6.0, 6.0))),
+            &mut Shaper::new(),
+        );
+        assert_eq!(paras.len(), 1);
+        let lines = Shaper::new().set(&paras[0], &notes, hypher::Lang::English);
+        let glyphs = || lines.iter().flat_map(|l| &l.glyphs);
+        let drawn = glyphs().filter(|g| g.image.is_some() && g.text == "one");
+        assert_eq!(drawn.count(), TOO_MANY);
+    }
+
+    /// Shapes `para` as it is before its lines are set: all of its text
+    /// has to be there.
+    fn shapes(para: &Para, notes: &Notes) {
+        let shape = Shape::new(para, notes);
+        let layout = Shaper::new().shape(&shape, para, Face::of(&para.role));
+        let atoms = atoms_of(&layout, &shape, &para.role);
+        let mut at = 0;
+        for atom in atoms {
+            assert_eq!(atom.range.start, at, "{:?}", para.role);
+            at = atom.range.end;
+        }
+        assert_eq!(at, shape.text.len(), "{:?}", para.role);
+    }
+
+    #[test]
+    fn a_paragraph_of_any_kind_can_have_too_many_styles() {
+        let _few = FewStyles::allowed();
+        let many = "*a* b ".repeat(TOO_MANY);
+        for md in [format!("# {many}"), format!("- {many}")] {
+            let (para, notes) = only(&md);
+            shapes(&para, &notes);
+        }
+        let (mut para, notes) = only(&many);
+        para.role = cell("", false, 9.0).role;
+        // Measured, as well as set.
+        let want = Shaper::new().want(&para, &notes, hypher::Lang::English);
+        assert!(want.max > 5.0 * TOO_MANY as f32, "{}", want.max);
+        shapes(&para, &notes);
+    }
+
+    #[test]
+    fn each_style_may_take_two_of_parleys_numbers() {
+        // At the real limit: parley itself shows that it is low enough.
+        // Bold words within an emphasis: they are one style each, and so
+        // is the text after each. Half as many as parley has numbers.
+        let (mut para, notes) = only(&"**a** b ".repeat(u16::MAX as usize / 2 + 10));
+        let all = 0..para.text.string.len();
+        let whole = Styled {
+            style: Style::Emphasis,
+            drawn: all.clone(),
+            span: all,
+        };
+        para.text.styles.insert(0, whole);
+        shapes(&para, &notes);
+    }
+
+    /// The family that `sign`, `n` times in a block of code, is shaped with
+    /// the first time.
+    fn first_of(n: usize, sign: &str) -> &'static str {
+        let md = format!("```\n{}\n```", format!("{sign}a").repeat(n));
         let (paras, notes) = paragraphs(&parse(&md), &mut no_images, &mut Shaper::new());
         let shape = Shape::new(&paras[0], &notes);
         let layout = Shaper::new().shape(&shape, &paras[0], Face::of(&paras[0].role));
@@ -3908,7 +4114,9 @@ mod tests {
 
     #[test]
     fn more_emoji_than_a_paragraph_can_have_styles_are_still_set() {
-        assert_eq!(first_of_many("\u{1f512}"), "Noto Emoji");
+        // Parley numbers a paragraph's styles with 16 bits, and panics when
+        // they run out.
+        assert_eq!(first_of(70_000, "\u{1f512}"), "Noto Emoji");
     }
 
     /// Of the first line of `md`: the glyphs that show or take room.
@@ -4022,7 +4230,8 @@ mod tests {
 
     #[test]
     fn more_keycaps_than_a_paragraph_can_have_styles_are_still_set() {
-        assert_eq!(first_of_many("1\u{fe0f}\u{20e3}"), "Noto Emoji");
+        let _few = FewStyles::allowed();
+        assert_eq!(first_of(TOO_MANY, "1\u{fe0f}\u{20e3}"), "Noto Emoji");
     }
 
     #[test]
