@@ -111,6 +111,10 @@ contents has the highlights looked for:
   leaves the mark alone when it moves the highlights, so back in the
   contents of the mark they need not be where they were in them.
 
+A large file's hash is of samples of it, and doesn't see every change. So a
+reload takes the mark away (`""`) whatever the new hash is, and the entry is
+saved with that before the answer, even if nothing else changed.
+
 Why a mark, and not a search whenever a quote doesn't match its place: the
 mark also covers a highlight that was orphaned and whose text is back, and
 one without a quote, which mustn't take one from the new text. And it
@@ -125,7 +129,7 @@ on a network share, which is mapped and read as it is used.
   next opening is an ordinary one.
 - A document without annotations is anchored as it is.
 - In text that reflows highlights aren't anchored yet; the mark stays at
-  the contents they were made in.
+  the contents they were made in, or `""` after a reload.
 - An older noido keeps the key as one it doesn't know, with its old value.
   The next newer one then checks the highlights once more.
 
@@ -140,7 +144,8 @@ A quote may only come from the contents that the place is for. So each
 highlight without one knows whether that is those at hand; a rebuild makes
 it an old place, in the lists to undo and redo too. One with an old place
 never gets a quote: not from the search, not with the next highlight that
-is made, and not at a later start. One made in the text at hand gets its
+is made, and not at a later start. Nor does it keep one that is found by its
+quote from a place within its own. One made in the text at hand gets its
 own whatever else is looked for, also when it is undone and redone or
 noido is closed before the answer.
 
@@ -174,7 +179,8 @@ ones it missed:
 - One on a missed page keeps its place: its text may well be there still.
   So does one beside a missed page whose own words are where they were, if
   its neighbours are too. Only those that would be on the missed page
-  aren't asked for.
+  aren't asked for: nor is the rest of a word that the page before it ends
+  within, so the hyphen there doesn't count against the highlight.
 - The rest is orphaned, as its text isn't where it was. That is undone when
   it is found.
 

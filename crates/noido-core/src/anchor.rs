@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 
 use noido_text::{
-    Joined, PageText, Query, Span, context_full, folded_prefix, folded_suffix, same_text,
+    Joined, PageText, Query, Span, context_full, folded_prefix, folded_suffix, is_hyphen, same_text,
 };
 
 use crate::{Annotation, Location, Quote};
@@ -23,6 +23,19 @@ impl Annotation {
             return None;
         }
         Some(start.part.saturating_sub(1)..=(end.part + 1).min(page_count - 1))
+    }
+
+    /// The quote of the text at its place in `window`, which holds the pages
+    /// of `self.window(..)`; `None` when the place isn't in the text.
+    pub fn quote_in(&self, window: &Joined) -> Option<Quote> {
+        let span = self.text_span();
+        window.text_at(span)?;
+        let (exact, prefix, suffix) = window.quote(span);
+        Some(Quote {
+            exact,
+            prefix,
+            suffix,
+        })
     }
 
     fn text_span(&self) -> Span {
@@ -46,24 +59,20 @@ pub enum Check {
 /// Whether `h` still has its text where it was, read through `window`,
 /// which holds the pages of `h.window(..)`. A highlight without a quote
 /// has nothing to compare and is kept, taking a quote from the window when
-/// `fill_missing`.
+/// `fill_missing`, unless its place is an old one.
 pub fn check(h: &Annotation, window: &Joined, fill_missing: bool) -> Check {
     let span = h.text_span();
-    let text = window.text_at(span);
     let mut kept = h.clone();
     match &h.quote {
         None => {
-            if fill_missing && text.is_some() {
-                let (exact, prefix, suffix) = window.quote(span);
-                kept.quote = Some(Quote {
-                    exact,
-                    prefix,
-                    suffix,
-                });
+            if fill_missing && !h.old_place {
+                kept.quote = h.quote_in(window);
             }
         }
         Some(q) => {
-            let same = text.is_some_and(|t| same_text(&t, &q.exact));
+            let same = window
+                .text_at(span)
+                .is_some_and(|t| same_text(&t, &q.exact));
             let full = context_full(&q.prefix, &q.suffix);
             if !(same && window.context(span, &q.prefix, &q.suffix) == full) {
                 return Check::Search;
@@ -74,14 +83,63 @@ pub fn check(h: &Annotation, window: &Joined, fill_missing: bool) -> Check {
     Check::Keep(kept)
 }
 
+/// Whether nothing says that `h` is not where it was, in a `window` whose
+/// page before it, after it or both are `unread`: there is no text on those.
+/// Its own words are there, and its neighbours on each side agree in full,
+/// or as far as the text goes on the side of an unread page. A spot has no
+/// words of its own, and stands by some neighbour.
+pub fn stands(h: &Annotation, window: &Joined, unread: (bool, bool)) -> bool {
+    let (Some(q), span) = (&h.quote, h.text_span()) else {
+        return true;
+    };
+    if !window
+        .text_at(span)
+        .is_some_and(|text| same_text(&text, &q.exact))
+    {
+        return false;
+    }
+    let (prefix, suffix) = (folded_prefix(&q.prefix), folded_suffix(&q.suffix));
+    let (back, forward) = window.agreement_folded(span, &prefix, &suffix);
+    let (_, before, after) = window.quote(span);
+    // The page break to the unread page reads as a space: no neighbour.
+    let before = folded_prefix(before.trim_start()).len();
+    let after = folded_suffix(after.trim_end());
+    let after = after.len() - usize::from(ends_within_word(&after, &suffix));
+    (back == prefix.len() || unread.0 && back >= before)
+        && (forward == suffix.len() || unread.1 && forward >= after)
+        && (h.is_highlight() || back + forward > 0)
+}
+
+/// Whether the text `after` a highlight, which goes on on an unread page,
+/// ends in the hyphen of a word that `suffix` has whole: both folded. The
+/// hyphen is then no neighbour that another one took the place of.
+fn ends_within_word(after: &[char], suffix: &[char]) -> bool {
+    let [.., letter, hyphen] = after else {
+        return false;
+    };
+    letter.is_alphabetic()
+        && is_hyphen(*hyphen)
+        && suffix
+            .get(after.len() - 1)
+            .is_some_and(|c| c.is_alphabetic())
+}
+
+/// Whether `side` has neighbours, and all of them are among the `n` that
+/// agree.
+fn all_agree(side: &[char], n: usize) -> bool {
+    !side.is_empty() && n == side.len()
+}
+
 /// A place the quote was found, and how well its neighbours agree.
 #[derive(Clone, Copy)]
 struct Candidate {
     span: Span,
     context: usize,
     /// One side's neighbours agree in full (or the quote has none), so the
-    /// highlight may move here.
+    /// highlight may move here, if all of the text was read.
     sure: bool,
+    /// Both sides' do, where the quote has them: it may in any case.
+    full: bool,
 }
 
 /// Which part of a match is the place: a highlight takes the whole
@@ -232,10 +290,10 @@ impl Walk {
                 }
                 let (back, forward) = window.agreement_folded(span, &p.prefix, &p.suffix);
                 let context = back + forward;
-                let full = |side: &[char], n: usize| !side.is_empty() && n == side.len();
                 let sure = (p.prefix.is_empty() && p.suffix.is_empty())
-                    || full(&p.prefix, back)
-                    || full(&p.suffix, forward);
+                    || all_agree(&p.prefix, back)
+                    || all_agree(&p.suffix, forward);
+                let full = context == p.prefix.len() + p.suffix.len();
                 if p.best.first().is_some_and(|b| context < b.context) {
                     continue;
                 }
@@ -246,21 +304,38 @@ impl Walk {
                     span,
                     context,
                     sure,
+                    full,
                 });
             }
         }
+    }
+
+    /// The pending highlights that have no sure candidate, once every page is
+    /// walked: they are nowhere in the text, whichever others are looked for.
+    pub fn nowhere(&self) -> impl Iterator<Item = &Annotation> {
+        self.pending
+            .iter()
+            .filter(|p| !p.best.iter().any(|c| c.sure))
+            .map(|p| &p.highlight)
     }
 
     /// Each pending highlight at its best candidate: the highest context,
     /// ties to the nearest its old start, measured in characters through
     /// `char_counts`. It moves there, un-orphaned, only if the candidate is
     /// sure and no other highlight takes the span: one in `items` that
-    /// isn't pending and isn't orphaned, or a pending one whose candidate
-    /// there has more context (then is nearer); a twin, on the same old
-    /// span with the same quote, moves with it. Otherwise it is orphaned
+    /// isn't pending, orphaned or at an old place, or a pending one whose
+    /// candidate there has more context (then is nearer); a twin, on the
+    /// same old span with the same quote, moves with it. Otherwise it is orphaned
     /// where it was, keeping its quote. `items` is the whole list, by the
-    /// indices the walk was given.
-    pub fn finish(self, char_counts: &[usize], items: &[Annotation]) -> Vec<(usize, Annotation)> {
+    /// indices the walk was given. With `unread`, pages that had no text for
+    /// the walk as it could not be read, a better candidate may be on those:
+    /// then one is only sure if the neighbours agree on both sides.
+    pub fn finish(
+        self,
+        char_counts: &[usize],
+        items: &[Annotation],
+        unread: bool,
+    ) -> Vec<(usize, Annotation)> {
         let mut before = Vec::with_capacity(char_counts.len());
         let mut total = 0;
         for &count in char_counts {
@@ -276,7 +351,9 @@ impl Walk {
         let held: Vec<Span> = items
             .iter()
             .enumerate()
-            .filter(|(i, h)| !pending.contains(i) && !h.orphaned && h.is_highlight())
+            .filter(|(i, h)| {
+                !pending.contains(i) && !h.orphaned && !h.old_place && h.is_highlight()
+            })
             .map(|(_, h)| h.text_span())
             .collect();
         // Each pending highlight's best candidate, if it is sure and free,
@@ -303,7 +380,8 @@ impl Walk {
                         let inside = |h: &Span| h.start <= c.span.start && c.span.end <= h.end;
                         // A spot holds no characters: it takes no place
                         // from a highlight.
-                        c.sure && (!p.highlight.is_highlight() || !held.iter().any(inside))
+                        let sure = if unread { c.full } else { c.sure };
+                        sure && (!p.highlight.is_highlight() || !held.iter().any(inside))
                     })
                     .map(|c| (*c, distance(c)))
             })
@@ -396,6 +474,9 @@ pub struct Anchored {
     pub items: Vec<Annotation>,
     /// Whether any highlight's position or orphaned flag changed.
     pub relocated: bool,
+    /// The pages whose text was needed and could not be read, in order. With
+    /// any, the search isn't done: what it didn't find may be on them.
+    pub unread: Vec<usize>,
 }
 
 /// Gives a highlight found by the walk the quote of its new place, so its
@@ -478,7 +559,7 @@ pub fn anchor(
             walk.page(page, &Joined::new(*w.start(), &pages[w]));
         }
         let counts: Vec<usize> = pages.iter().map(|p| p.char_count()).collect();
-        for (i, mut h) in walk.finish(&counts, &items) {
+        for (i, mut h) in walk.finish(&counts, &items, false) {
             if let (false, Some(w)) = (h.orphaned, h.window(n)) {
                 requote(&mut h, &Joined::new(*w.start(), &pages[w]));
             }
@@ -489,7 +570,11 @@ pub fn anchor(
         .iter()
         .zip(highlights)
         .any(|(a, b)| a.span() != b.span() || a.orphaned != b.orphaned);
-    Anchored { items, relocated }
+    Anchored {
+        items,
+        relocated,
+        unread: Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -522,6 +607,7 @@ mod tests {
             note: None,
             quote: None,
             orphaned: false,
+            old_place: false,
         }
     }
 
@@ -991,6 +1077,27 @@ mod tests {
         assert!(out.items[1].orphaned);
     }
 
+    /// Without a quote its place is where it was in other text: nothing says
+    /// that it covers what is there now.
+    #[test]
+    fn an_old_place_holds_nothing() {
+        let old = [text(&["the cat sat"])];
+        let cat = made(&old, (0, 0), (0, 7));
+        let new = [text(&["so the cat sat"])];
+        for old_place in [true, false] {
+            let wide = Annotation {
+                old_place,
+                ..plain((0, 0), (0, 14))
+            };
+            let out = anchor(&[wide.clone(), cat.clone()], &refs(&new), false, true);
+            assert_eq!(out.items[0], wide);
+            assert_eq!(out.items[1].orphaned, !old_place, "{old_place}");
+            if old_place {
+                assert_eq!(span_of(&out.items[1]), ((0, 3), (0, 10)));
+            }
+        }
+    }
+
     #[test]
     fn a_selection_without_edge_spaces_does_not_gain_them() {
         let old = [text(&["there was a quiet argument on tides"])];
@@ -1136,6 +1243,63 @@ mod tests {
             end: (at.part, at.char),
         });
         assert!(after.2.starts_with("the cat"), "{after:?}");
+    }
+
+    /// Of a page that could not be read there is nothing to compare: what is
+    /// on the others decides, up to where it begins.
+    #[test]
+    fn what_stands_beside_a_page_without_text() {
+        let line = "in the garden the cat sat by the door of the old red house";
+        let old = [text(&["we see"]), text(&[line]), text(&["all day"])];
+        let (h, s) = (made(&old, (1, 14), (1, 21)), spot_made(&old, 1, 14));
+        let start = made(&old, (1, 0), (1, 13));
+        let end = spot_made(&old, 1, 58);
+        // The text around it goes on past the page on one side only.
+        let short = [
+            ("in the garden the cat", true),
+            ("on the garden the cat", false),
+        ];
+        let long = [
+            ("sat by the door of the old red house", true),
+            ("ran", false),
+        ];
+        for ((before, left), (after, right)) in short.into_iter().flat_map(|a| long.map(|b| (a, b)))
+        {
+            let line = format!("{before} {after}");
+            // The page before it, or the one after it, or both.
+            for (first, last) in [("", "all day"), ("we see", ""), ("", "")] {
+                let new = [text(&[first]), text(&[&line]), text(&[last])];
+                let window = Joined::new(0, &refs(&new));
+                let unread = (first.is_empty(), last.is_empty());
+                let case = format!("{line}, {unread:?}");
+                let stand = |h: &Annotation| stands(h, &window, unread);
+                assert_eq!(stand(&h), left && right, "{case}");
+                assert_eq!(stand(&s), left && right, "{case}");
+                if unread.0 {
+                    assert_eq!(stand(&start), left && right, "{case}");
+                }
+            }
+        }
+        // All there is of a side is on the page that wasn't read.
+        for (line, stand) in [
+            (line, true),
+            (
+                "in the garden the cat sat by the door of the old red horse",
+                false,
+            ),
+        ] {
+            let new = [text(&["we see"]), text(&[line]), text(&[""])];
+            let window = Joined::new(0, &refs(&new));
+            assert_eq!(stands(&end, &window, (false, true)), stand, "{line}");
+        }
+        // With nothing on either side to go by, a spot doesn't stand.
+        let blank = [text(&[""]), text(&[""]), text(&[""])];
+        let window = Joined::new(0, &refs(&blank));
+        let lone = Annotation {
+            quote: s.quote.clone(),
+            ..spot_at(1, 0)
+        };
+        assert!(!stands(&lone, &window, (true, true)));
     }
 
     #[test]

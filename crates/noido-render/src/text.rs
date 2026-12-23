@@ -1,13 +1,16 @@
 //! The text thread: extracts page text on its own copy of the document,
 //! keeps it, and searches it, so the window never waits for either.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
-use noido_core::{AnchorCheck, Anchored, Annotation, PageTransform, Walk, check, requote};
+use noido_core::{
+    AnchorCheck, Anchored, Annotation, AnnotationTarget, PageTransform, Quote, Walk, check,
+    requote, stands,
+};
 use noido_engine::{Document, PdfBytes, PdfEngine};
 
 use crate::{Transformed, Transforms, open_transformed};
@@ -81,6 +84,9 @@ enum Command {
         highlights: Vec<Annotation>,
         fill_missing: bool,
         relocate: bool,
+        /// The pages that could not be read when these were last looked for
+        /// in the same text; none if they weren't, or all were read.
+        unread: Vec<usize>,
     },
 }
 
@@ -160,13 +166,28 @@ impl TextSearcher {
     /// Finds the highlights' text again in the document, a few pages at a
     /// time, replacing an anchoring under way; answered with one
     /// [`SearchUpdate::Anchored`]. With `fill_missing`, highlights without
-    /// a quote take one from the text where they are. Only with `relocate`
-    /// are those that moved searched for in the whole document.
+    /// a quote take one from the text where they are, unless that is an old
+    /// place. Only with `relocate` are those that moved searched for in the
+    /// whole document.
     pub fn anchor(&self, highlights: Vec<Annotation>, fill_missing: bool, relocate: bool) {
         let _ = self.commands.send(Command::Anchor {
             highlights,
             fill_missing,
             relocate,
+            unread: Vec::new(),
+        });
+    }
+
+    /// [`anchor`](Self::anchor) with both, for highlights that were searched
+    /// for in this very text when the pages `unread` could not be read. Only
+    /// if one of those can be read now is there anything new to find, and
+    /// the whole document walked.
+    pub fn anchor_after_unread(&self, highlights: Vec<Annotation>, unread: Vec<usize>) {
+        let _ = self.commands.send(Command::Anchor {
+            highlights,
+            fill_missing: true,
+            relocate: true,
+            unread,
         });
     }
 
@@ -198,6 +219,12 @@ enum Phase {
         next: usize,
         pending: Vec<(usize, Annotation)>,
     },
+    /// Trying the pages that could not be read in the last walk, `next`
+    /// being the one in hand: while none can, another finds no more.
+    Retry {
+        next: usize,
+        pending: Vec<(usize, Annotation)>,
+    },
     /// Walking every page for the highlights that need searching.
     Walk {
         walk: Walk,
@@ -208,14 +235,27 @@ enum Phase {
     Requote { todo: Vec<usize>, next: usize },
 }
 
+impl Phase {
+    /// A walk of all `n` pages for `pending`.
+    fn walk(pending: Vec<(usize, Annotation)>, n: usize) -> Phase {
+        Phase::Walk {
+            walk: Walk::new(pending),
+            page: 0,
+            counts: vec![0; n],
+        }
+    }
+}
+
 /// An anchoring under way, holding only the pages its step needs.
 struct AnchorJob {
     asked: Vec<Annotation>,
     items: Vec<Annotation>,
     fill_missing: bool,
     relocate: bool,
-    /// A page it read could not be read.
-    failed: bool,
+    /// The pages that could not be read in the last walk.
+    retry: Vec<usize>,
+    /// The pages that it needed and that could not be read.
+    unread: BTreeSet<usize>,
     /// The pages of the window in hand.
     held: BTreeMap<usize, Arc<PageText>>,
     phase: Phase,
@@ -249,6 +289,9 @@ struct Worker<'a> {
     reported: bool,
     job: Option<Job>,
     anchoring: Option<AnchorJob>,
+    /// The places and quotes of highlights that a walk of all the pages, each
+    /// of them read, didn't find: the next one wouldn't either.
+    nowhere: HashSet<(AnnotationTarget, Option<Quote>)>,
 }
 
 impl<'a> Worker<'a> {
@@ -272,6 +315,7 @@ impl<'a> Worker<'a> {
             reported: false,
             job: None,
             anchoring: None,
+            nowhere: HashSet::new(),
         }
     }
 
@@ -360,6 +404,7 @@ impl<'a> Worker<'a> {
                 highlights,
                 fill_missing,
                 relocate,
+                unread,
             } => {
                 self.drop_anchoring();
                 self.anchoring = Some(AnchorJob {
@@ -367,7 +412,8 @@ impl<'a> Worker<'a> {
                     asked: highlights,
                     fill_missing,
                     relocate,
-                    failed: false,
+                    retry: unread,
+                    unread: BTreeSet::new(),
                     held: BTreeMap::new(),
                     phase: Phase::Check {
                         next: 0,
@@ -463,7 +509,9 @@ impl<'a> Worker<'a> {
     /// Reads `page` into the window in hand.
     fn read_into(&mut self, job: &mut AnchorJob, page: usize) {
         let text = self.text(page).clone();
-        job.failed |= self.failed[page];
+        if self.failed[page] {
+            job.unread.insert(page);
+        }
         job.held.insert(page, text);
     }
 
@@ -503,18 +551,23 @@ impl<'a> Worker<'a> {
                 Phase::Check { next, pending } => {
                     let i = *next;
                     if i >= job.asked.len() {
-                        if pending.is_empty() || job.failed || !job.relocate {
+                        if pending.is_empty() || !job.relocate {
                             return self.answer(job);
                         }
                         let pending = std::mem::take(pending);
-                        job.phase = Phase::Walk {
-                            walk: Walk::new(pending),
-                            page: 0,
-                            counts: vec![0; n],
+                        job.phase = if job.retry.is_empty() {
+                            Phase::walk(pending, n)
+                        } else {
+                            Phase::Retry { next: 0, pending }
                         };
                         continue;
                     }
                     let h = job.asked[i].clone();
+                    if job.relocate && self.is_nowhere(&h) {
+                        job.items[i].orphaned = true;
+                        *next += 1;
+                        continue;
+                    }
                     let Some(window) = h.window(n) else {
                         if h.quote.is_some() {
                             pending.push((i, h));
@@ -527,6 +580,27 @@ impl<'a> Worker<'a> {
                         break;
                     }
                     let joined = Self::joined(&job.held, &window);
+                    let (start, end) = h.span();
+                    let unread = |pages: RangeInclusive<usize>| {
+                        job.unread.iter().any(|page| pages.contains(page))
+                    };
+                    let beside = (
+                        unread(*window.start()..=start.part),
+                        unread(end.part..=*window.end()),
+                    );
+                    if h.quote.is_some()
+                        && !h.orphaned
+                        && (unread(start.part..=end.part)
+                            || beside != (false, false) && stands(&h, &joined, beside))
+                    {
+                        // Its text may be there still: it isn't looked for
+                        // elsewhere, where the same words may be.
+                        if let Phase::Check { next, .. } = &mut job.phase {
+                            *next += 1;
+                        }
+                        self.release_before(&mut job, usize::MAX);
+                        continue;
+                    }
                     let checked = check(&h, &joined, job.fill_missing);
                     if let Phase::Check { next, pending } = &mut job.phase {
                         *next += 1;
@@ -539,12 +613,26 @@ impl<'a> Worker<'a> {
                     }
                     self.release_before(&mut job, usize::MAX);
                 }
-                Phase::Walk { walk, page, .. } => {
-                    if job.failed {
-                        // Nothing found is trusted: they keep their places.
-                        self.release_before(&mut job, usize::MAX);
+                Phase::Retry { next, pending } => {
+                    let (at, pending) = (*next, std::mem::take(pending));
+                    let Some(&page) = job.retry.get(at) else {
                         return self.answer(job);
+                    };
+                    if page < n {
+                        self.read_into(&mut job, page);
+                        self.release_before(&mut job, usize::MAX);
                     }
+                    job.phase = if job.unread.contains(&page) {
+                        let next = at + 1;
+                        Phase::Retry { next, pending }
+                    } else {
+                        Phase::walk(pending, n)
+                    };
+                    break;
+                }
+                // A page that can't be read has nothing on it for the walk,
+                // and is told with the answer.
+                Phase::Walk { walk, page, .. } => {
                     let k = *page;
                     if k >= n {
                         let Phase::Walk { walk, counts, .. } = std::mem::replace(
@@ -558,8 +646,18 @@ impl<'a> Worker<'a> {
                         };
                         self.release_before(&mut job, usize::MAX);
                         let mut todo = Vec::new();
-                        for (i, h) in walk.finish(&counts, &job.items) {
-                            if !h.orphaned && h.window(n).is_some() {
+                        let missed = !job.unread.is_empty();
+                        if !missed {
+                            let key = |h: &Annotation| (h.target, h.quote.clone());
+                            self.nowhere.extend(walk.nowhere().map(key));
+                        }
+                        for (i, h) in walk.finish(&counts, &job.items, missed) {
+                            // Beside a page that could not be read it keeps
+                            // the neighbours it had, to be found by.
+                            let read = |mut window: RangeInclusive<usize>| {
+                                window.all(|page| !job.unread.contains(&page))
+                            };
+                            if !h.orphaned && h.window(n).is_some_and(read) {
                                 todo.push(i);
                             }
                             job.items[i] = h;
@@ -608,6 +706,11 @@ impl<'a> Worker<'a> {
         true
     }
 
+    /// Whether an earlier walk found that `h` is not in the text.
+    fn is_nowhere(&self, h: &Annotation) -> bool {
+        !self.nowhere.is_empty() && self.nowhere.contains(&(h.target, h.quote.clone()))
+    }
+
     /// Sends the anchoring's one answer.
     fn answer(&mut self, mut job: AnchorJob) -> bool {
         self.release_before(&mut job, usize::MAX);
@@ -621,6 +724,7 @@ impl<'a> Worker<'a> {
             answer: Anchored {
                 items: job.items,
                 relocated,
+                unread: job.unread.into_iter().collect(),
             },
         })
     }

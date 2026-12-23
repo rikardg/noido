@@ -2,6 +2,7 @@
 //! redo history of changes to them.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::ops::{Range, RangeInclusive};
 
 use noido_text::PageText;
@@ -49,10 +50,14 @@ pub struct Annotation {
     /// Whether it could not be found again: kept, but not drawn and not
     /// hit.
     pub orphaned: bool,
+    /// Without a quote, whether its place is from contents that the document
+    /// no longer has: it takes no quote from the text that is there now.
+    /// Never set with a quote, which finds it in any contents.
+    pub old_place: bool,
 }
 
 /// What an annotation is on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AnnotationTarget {
     /// A run of characters, from `start` (included) to `end` (excluded)
     /// in document order; `start < end`.
@@ -84,7 +89,7 @@ impl Note {
 }
 
 /// The text a highlight covers, with some around it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Quote {
     pub exact: String,
     pub prefix: String,
@@ -107,6 +112,7 @@ impl Annotation {
             note: None,
             quote: None,
             orphaned: false,
+            old_place: false,
         }
     }
 
@@ -135,6 +141,7 @@ impl Annotation {
             note: Some(note),
             quote: None,
             orphaned: false,
+            old_place: false,
         }
     }
 
@@ -239,14 +246,62 @@ impl Annotations {
         self.items.get(index)
     }
 
-    /// Replaces the list with `items` without an undo step; with
-    /// `relocated`, the old history no longer fits and is cleared.
-    pub fn anchored(&mut self, items: Vec<Annotation>, relocated: bool) {
-        self.items = items;
-        if relocated {
+    /// Replaces the list with `items`, the same annotations as they were
+    /// found in the text, without an undo step. With `drop_steps` there is
+    /// nothing to undo or redo after it. Otherwise the lists to come back
+    /// have what was found out here too: they are still a change apart, and
+    /// what is in this one needn't be looked for again.
+    pub fn anchored(&mut self, items: Vec<Annotation>, drop_steps: bool) {
+        let asked = std::mem::replace(&mut self.items, items);
+        if drop_steps {
             self.undo.clear();
             self.redo.clear();
+            return;
         }
+        type Place<'a> = (AnnotationTarget, Option<&'a Quote>, bool);
+        let changed = |(a, b): &(&Annotation, &Annotation)| {
+            (a.target, a.orphaned, &a.quote) != (b.target, b.orphaned, &b.quote)
+        };
+        let found: HashMap<Place, &Annotation> = asked
+            .iter()
+            .zip(&self.items)
+            .filter(changed)
+            .map(|(a, b)| ((a.target, a.quote.as_ref(), a.old_place), b))
+            .collect();
+        for item in self.undo.iter_mut().chain(&mut self.redo).flatten() {
+            let place = (item.target, item.quote.as_ref(), item.old_place);
+            if let Some(now) = found.get(&place).map(|&now| now.clone()) {
+                item.target = now.target;
+                item.quote = now.quote;
+                item.orphaned = now.orphaned;
+            }
+        }
+    }
+
+    /// Gives those without a quote the one that `quote` finds at their place,
+    /// if it does: not an undo step, and in the lists to undo and redo too.
+    /// Those with an [`old_place`](Annotation::old_place) take none.
+    pub fn fill_quotes(&mut self, quote: impl Fn(&Annotation) -> Option<Quote>) {
+        for item in self.all_mut() {
+            if item.quote.is_none() && !item.old_place {
+                item.quote = quote(item);
+            }
+        }
+    }
+
+    /// The document has other contents now: those without a quote have an
+    /// [`old_place`](Annotation::old_place), in the lists to undo and redo
+    /// too.
+    pub fn contents_changed(&mut self) {
+        for item in self.all_mut() {
+            item.old_place = item.quote.is_none();
+        }
+    }
+
+    /// The annotations in every list there is.
+    fn all_mut(&mut self) -> impl Iterator<Item = &mut Annotation> {
+        let steps = self.undo.iter_mut().chain(&mut self.redo);
+        self.items.iter_mut().chain(steps.flatten())
     }
 
     /// Adds `highlight` as one change, keeping its index; `None`, and no
@@ -353,6 +408,7 @@ impl Annotations {
         let item = &mut self.items[index];
         item.set_span(start, end);
         item.quote = None;
+        item.old_place = false;
         true
     }
 
@@ -388,6 +444,11 @@ impl Annotations {
         keep_cards(&now, &mut self.items);
         self.undo.push(now);
         true
+    }
+
+    /// Whether there is a change to undo or redo.
+    pub fn has_steps(&self) -> bool {
+        !(self.undo.is_empty() && self.redo.is_empty())
     }
 
     /// The index of the highlight covering the point `p` on its page: of
@@ -727,6 +788,42 @@ mod tests {
         );
     }
 
+    /// A list that comes back later, maybe in other contents, has the quotes
+    /// that were at hand when it was put aside.
+    #[test]
+    fn quotes_are_filled_in_the_lists_to_undo_and_redo_too() {
+        let mut list = Annotations::default();
+        for start in [0, 10, 20] {
+            list.add(highlight((0, start), (0, start + 5), HighlightColour::Pink));
+        }
+        list.undo();
+        list.fill_quotes(|h| Some(quote(&h.span().0.char.to_string())));
+        let quotes = |list: &Annotations| -> Vec<Option<Quote>> {
+            list.items().iter().map(|h| h.quote.clone()).collect()
+        };
+        let [a, b, c] = ["0", "10", "20"].map(|exact| Some(quote(exact)));
+        assert!(list.redo());
+        assert_eq!(quotes(&list), [a.clone(), b.clone(), c]);
+        assert!(list.undo());
+        assert_eq!(quotes(&list), [a.clone(), b]);
+        assert!(list.undo());
+        assert_eq!(quotes(&list), [a]);
+    }
+
+    /// The new range was chosen in the text there is now.
+    #[test]
+    fn a_resized_highlight_from_older_contents_gets_a_quote() {
+        let old = highlight((0, 0), (0, 5), HighlightColour::Pink);
+        let mut list = Annotations::from_items(vec![old]);
+        list.contents_changed();
+        let fill = |list: &mut Annotations| list.fill_quotes(|_| Some(quote("the cat")));
+        fill(&mut list);
+        assert_eq!(list.items()[0].quote, None, "in its old place");
+        assert!(list.set_range(0, at(0, 0), at(0, 7), &fixed()));
+        fill(&mut list);
+        assert_eq!(list.items()[0].quote, Some(quote("the cat")));
+    }
+
     #[test]
     fn set_range_drops_the_quote() {
         let mut h = highlight((0, 2), (0, 5), HighlightColour::Yellow);
@@ -750,6 +847,55 @@ mod tests {
         assert!(result.relocated);
         highlights.anchored(result.items, result.relocated);
         assert!(!highlights.undo());
+    }
+
+    /// Those that the lists around it share with it are where it has them.
+    #[test]
+    fn what_was_found_goes_for_the_steps_that_are_kept() {
+        let quoted = |start, exact: &str, colour| Annotation {
+            quote: Some(quote(exact)),
+            ..highlight((0, start), (0, start + 3), colour)
+        };
+        let (cat, dog) = (
+            quoted(0, "cat", HighlightColour::Yellow),
+            quoted(5, "dog", HighlightColour::Green),
+        );
+        // In another colour in the list before, and without its quote.
+        let bare = highlight((0, 9), (0, 12), HighlightColour::Pink);
+        let mut highlights = Annotations::default();
+        highlights.add(cat.clone());
+        highlights.add(bare.clone());
+        highlights.set_colour(0, HighlightColour::Blue);
+        highlights.add(dog.clone());
+        assert!(highlights.undo());
+
+        let mut moved = highlights.items().to_vec();
+        moved[0].set_span(at(1, 0).into(), at(1, 3).into());
+        moved[0].orphaned = true;
+        moved[1].quote = Some(quote("cow"));
+        highlights.anchored(moved.clone(), false);
+        assert!(highlights.redo());
+        assert_eq!(highlights.items(), [&moved[..], &[dog]].concat());
+        assert!(highlights.undo() && highlights.undo());
+        let yellow = Annotation {
+            colour: cat.colour,
+            ..moved[0].clone()
+        };
+        assert_eq!(highlights.items(), [yellow, moved[1].clone()]);
+
+        // Not for one at the same place in other contents.
+        let mut highlights = Annotations::default();
+        highlights.add(bare.clone());
+        highlights.contents_changed();
+        highlights.remove(0);
+        highlights.add(bare.clone());
+        let filled = Annotation {
+            quote: Some(quote("cow")),
+            ..bare
+        };
+        highlights.anchored(vec![filled], false);
+        assert!(highlights.undo() && highlights.undo());
+        assert_eq!(highlights.items()[0].quote, None);
     }
 
     #[test]

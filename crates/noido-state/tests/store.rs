@@ -1672,6 +1672,11 @@ x = 300.0
 y = 120.0
 width = 360.0
 page = 2";
+    let expected = expected.replacen(
+        "\nzoom",
+        &format!("\nanchored_in = \"{}\"\nzoom", key.hex()),
+        1,
+    );
     assert_eq!(saved_text(&store, &key), expected);
     assert_eq!(loaded(&store, &key), Some(pdf_state()));
 }
@@ -2571,10 +2576,17 @@ fn plant(dir: &TempDir, key: &DocKey, state: &DocState) -> Vec<u8> {
     fs::read(file_of(dir, key)).unwrap()
 }
 
-/// A state with annotations to lose.
+/// A state with annotations to lose, to be found again by a quote.
 fn annotated(page: usize) -> DocState {
     DocState {
-        annotations: vec![spot(page, 4, "kept")],
+        annotations: vec![Annotation {
+            quote: Some(Quote {
+                exact: String::new(),
+                prefix: "before".into(),
+                suffix: "after".into(),
+            }),
+            ..spot(page, 4, "kept")
+        }],
         ..state(page)
     }
 }
@@ -3428,6 +3440,425 @@ fn a_load_that_was_given_up_leaves_the_file_to_be_moved() {
     store.save(&first, &state(3)).unwrap();
     store.flush();
     assert!(copies(&dir).is_empty());
+}
+
+/// What `key`'s file says its annotations' places are for.
+fn anchored_in(dir: &TempDir, key: &DocKey) -> Option<String> {
+    let text = fs::read_to_string(file_of(dir, key)).unwrap();
+    let entry = toml::from_str::<toml::Table>(&text).unwrap();
+    Some(entry.get("anchored_in")?.as_str()?.to_owned())
+}
+
+#[test]
+fn a_move_whose_save_never_came_is_still_an_edit_at_the_next_start() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", key_path());
+    let rebuilt = DocKey::new(b"pdf a, rebuilt", key_path());
+    let (store, mut first) = given(&dir, &key);
+    assert!(!first.edited());
+    store.rekey(&mut first, rebuilt.clone());
+    assert!(first.edited(), "not looked for in the new text yet");
+    store.flush();
+
+    let (mut next, loaded) = Store::at(dir.path()).load(rebuilt.clone());
+    assert_eq!(loaded, Some(annotated(3)));
+    assert!(next.edited(), "taken for anchored");
+
+    // Nor is a save before the text was looked at the end of it.
+    store.save(&next, &annotated(4)).unwrap();
+    store.flush();
+    assert_eq!(anchored_in(&dir, &rebuilt), Some(key.hex()));
+    assert!(slot(&store, &rebuilt).edited());
+
+    next.set_anchored();
+    assert!(!next.edited());
+    store.save(&next, &annotated(4)).unwrap();
+    store.flush();
+    assert_eq!(anchored_in(&dir, &rebuilt), Some(rebuilt.hex()));
+    assert!(!slot(&store, &rebuilt).edited());
+}
+
+/// An older noido, which leaves the mark as it is, may have moved the
+/// highlights in between: nothing but a search says that they are back.
+#[test]
+fn a_document_that_changes_back_is_looked_through_again() {
+    let a = DocKey::new(b"pdf a", key_path());
+    let b = DocKey::new(b"pdf b", key_path());
+    // Changed back while noido is closed, or while it is open.
+    for open in [false, true] {
+        let dir = TempDir::new().unwrap();
+        plant(&dir, &a, &annotated(3));
+        fs::rename(file_of(&dir, &a), file_of(&dir, &b)).unwrap();
+        let store = Store::at(dir.path());
+        let first = if open {
+            let mut slot = slot(&store, &b);
+            store.rekey(&mut slot, a.clone());
+            slot
+        } else {
+            slot(&store, &a)
+        };
+        assert!(first.edited(), "b's places taken for a's, open: {open}");
+        // Also where no save comes after the move.
+        store.flush();
+        let mut next = slot(&Store::at(dir.path()), &a);
+        assert!(next.edited(), "after the move, open: {open}");
+        // Nor is one before the search an end of it.
+        store.save(&first, &annotated(3)).unwrap();
+        assert!(slot(&store, &a).edited(), "after a save, open: {open}");
+        next.set_anchored();
+        store.save(&next, &annotated(3)).unwrap();
+        assert!(!slot(&store, &a).edited(), "searched, open: {open}");
+    }
+}
+
+/// The rows of the list `name` in `key`'s file.
+fn rows_of(dir: &TempDir, key: &DocKey, name: &str) -> Vec<toml::Value> {
+    let text = fs::read_to_string(file_of(dir, key)).unwrap();
+    let entry = toml::from_str::<toml::Table>(&text).unwrap();
+    entry[name].as_array().cloned().unwrap_or_default()
+}
+
+/// This build doesn't look for a row that it doesn't know. One that does is
+/// told which contents its place is for, and looks for it there.
+#[test]
+fn a_row_that_was_not_looked_for_says_what_its_place_is_for() {
+    let foreign = [
+        ("highlights", NEW_COLOUR),
+        (
+            "notes",
+            "\n[[notes]]\nkind = \"spot\"\npart = 2\nchar = 4\ncolour = \"mauve\"\nquote = \"\"\nnote = \"n\"\n",
+        ),
+        (
+            "notes",
+            "\n[[notes]]\nkind = \"margin\"\npart = 1\nchar = 2\nquote = \"\"\nnote = \"m\"\n",
+        ),
+    ];
+    for (list, row) in foreign {
+        let dir = TempDir::new().unwrap();
+        let [a, b, c] = [b"a", b"b", b"c"].map(|bytes| DocKey::new(bytes, key_path()));
+        let (store, _) = damaged(&dir, &a, |text| {
+            let text = text
+                .replace(
+                    "colour = \"yellow\"",
+                    "colour = \"yellow\"\nquote = \"a word\"",
+                )
+                .replace("note = \"kept\"", "note = \"kept\"\nquote = \"\"");
+            format!("{text}{row}").into_bytes()
+        });
+        let is_foreign = |row: &toml::Value| {
+            row.get("colour").and_then(toml::Value::as_str) == Some("mauve")
+                || row.get("kind").and_then(toml::Value::as_str) == Some("margin")
+        };
+        let saved = |key: &DocKey| -> (toml::Value, Vec<toml::Value>) {
+            let (foreign, known): (Vec<_>, Vec<_>) =
+                rows_of(&dir, key, list).into_iter().partition(is_foreign);
+            assert_eq!(foreign.len(), 1);
+            (foreign[0].clone(), known)
+        };
+        let as_it_was = saved(&a).0;
+        // Looked for in the contents of `b`, and again in those of `c`.
+        for key in [&b, &c] {
+            let (mut slot, state) = store.load(key.clone());
+            store.save(&slot, state.as_ref().unwrap()).unwrap();
+            store.flush();
+            slot.set_anchored();
+            store.save(&slot, &state.unwrap()).unwrap();
+            store.flush();
+            assert_eq!(anchored_in(&dir, key), Some(key.hex()));
+            let (foreign, known) = saved(key);
+            let mut expected = as_it_was.clone();
+            let table = expected.as_table_mut().unwrap();
+            table.insert("anchored_in".into(), a.hex().into());
+            assert_eq!(foreign, expected);
+            assert!(known.iter().all(|row| row.get("anchored_in").is_none()));
+        }
+        assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
+
+        // To a noido that knows it, the document isn't done with.
+        let text = fs::read_to_string(file_of(&dir, &c)).unwrap();
+        let text = text.replace("mauve", "green").replace("margin", "spot");
+        fs::write(file_of(&dir, &c), text).unwrap();
+        drop(store);
+        let store = Store::at(dir.path());
+        let (mut slot, state) = store.load(c.clone());
+        let state = state.unwrap();
+        assert_eq!(state.annotations.len(), 3, "{row}");
+        assert!(slot.edited(), "over the wrong text: {row}");
+        store.save(&slot, &state).unwrap();
+        assert!(store.load(c.clone()).0.edited(), "{row}");
+        slot.set_anchored();
+        store.save(&slot, &state).unwrap();
+        store.flush();
+        assert!(!store.load(c.clone()).0.edited(), "{row}");
+        assert!(
+            rows_of(&dir, &c, list)
+                .iter()
+                .all(|row| row.get("anchored_in").is_none())
+        );
+    }
+}
+
+/// Without a quote a row can't be looked for, so what its place is for is
+/// said of it alone, and doesn't have the document searched.
+#[test]
+fn a_row_without_a_quote_says_which_contents_its_place_is_in() {
+    let dir = TempDir::new().unwrap();
+    let [a, b] = [b"a", b"b"].map(|bytes| DocKey::new(bytes, key_path()));
+    let old = [
+        highlight((1, 3), (1, 9), HighlightColour::Yellow),
+        spot(2, 4, "old"),
+    ];
+    let new = [
+        highlight((3, 3), (3, 9), HighlightColour::Yellow),
+        spot(4, 4, "new"),
+    ];
+    let with = |annotations: Vec<Annotation>| DocState {
+        annotations,
+        ..state(3)
+    };
+    let marks = |list: &str| -> Vec<Option<String>> {
+        let mark = |row: &toml::Value| Some(row.get("anchored_in")?.as_str()?.to_owned());
+        rows_of(&dir, &b, list).iter().map(mark).collect()
+    };
+    let old_places = |state: &Option<DocState>| -> Vec<bool> {
+        let rows = &state.as_ref().unwrap().annotations;
+        rows.iter().map(|row| row.old_place).collect()
+    };
+    plant(&dir, &a, &with(old.to_vec()));
+    let text = fs::read_to_string(file_of(&dir, &a)).unwrap();
+    assert_eq!(text.matches("anchored_in").count(), 1, "{text}");
+
+    let store = Store::at(dir.path());
+    let (_, unchanged) = store.load(a.clone());
+    assert_eq!(old_places(&unchanged), [false, false]);
+    let (mut slot, rebuilt) = store.load(b.clone());
+    assert_eq!(old_places(&rebuilt), [true, true]);
+
+    // Two are made before the text is searched.
+    let mut all = rebuilt.unwrap().annotations;
+    all.extend(new);
+    store.save(&slot, &with(all.clone())).unwrap();
+    store.flush();
+    for list in ["highlights", "notes"] {
+        assert_eq!(marks(list), [None, Some(b.hex())], "{list}");
+    }
+    let (next, loaded) = store.load(b.clone());
+    assert!(next.edited());
+    assert_eq!(old_places(&loaded), [true, false, true, false]);
+
+    // And after: the older ones still have their old places.
+    slot.set_anchored();
+    store.save(&slot, &with(all)).unwrap();
+    store.flush();
+    for list in ["highlights", "notes"] {
+        assert_eq!(marks(list), [Some(String::new()), None], "{list}");
+    }
+    let (next, loaded) = store.load(b.clone());
+    assert!(!next.edited(), "nothing to look for");
+    assert_eq!(old_places(&loaded), [true, false, true, false]);
+}
+
+/// Pages that could not be read when the text was searched: it isn't done,
+/// and the next start knows which to try. Only for those very contents.
+#[test]
+fn a_search_that_missed_pages_is_not_done() {
+    let dir = TempDir::new().unwrap();
+    let [a, b] = [b"a", b"b"].map(|bytes| DocKey::new(bytes, key_path()));
+    let (store, mut first) = given(&dir, &a);
+    store.rekey(&mut first, b.clone());
+    assert!(first.set_searched(vec![2, 7]), "nothing new");
+    assert!(!first.set_searched(vec![2, 7]), "something new");
+    assert!(first.edited());
+    store.save(&first, &annotated(3)).unwrap();
+    let next = slot(&store, &b);
+    assert!(next.edited());
+    assert_eq!(next.unread_pages(), [2, 7]);
+    // A row that wasn't looked for with the rest needs all of the text.
+    let text = fs::read_to_string(file_of(&dir, &b)).unwrap();
+    let row = "[[notes]]\nkind = \"spot\"\npart = 1\nchar = 2\nnote = \"m\"\nquote = \"\"\nanchored_in = \"x\"\n";
+    let other = TempDir::new().unwrap();
+    fs::create_dir_all(docs(&other)).unwrap();
+    fs::write(file_of(&other, &b), format!("{text}\n{row}")).unwrap();
+    let mixed = slot(&Store::at(other.path()), &b);
+    assert!(mixed.edited() && mixed.unread_pages().is_empty());
+    // Nor does it hold in other contents, or back in these.
+    let mut moved = slot(&store, &a);
+    assert!(moved.edited() && moved.unread_pages().is_empty());
+    store.rekey(&mut moved, b.clone());
+    assert!(moved.edited() && moved.unread_pages().is_empty());
+    drop(moved);
+    let mut last = slot(&store, &b);
+    assert!(last.edited() && last.unread_pages().is_empty());
+    assert!(last.set_searched(Vec::new()));
+    assert!(!last.edited());
+    store.save(&last, &annotated(3)).unwrap();
+    store.flush();
+    let text = fs::read_to_string(file_of(&dir, &b)).unwrap();
+    assert!(!text.contains("unread_pages"), "{text}");
+}
+
+/// A list that can't be read says that some pages were missed, not which.
+#[test]
+fn a_list_of_missed_pages_that_cannot_be_read_is_no_list() {
+    for list in ["3", "[1, \"two\"]", "[-1]"] {
+        let dir = TempDir::new().unwrap();
+        let key = DocKey::new(b"pdf a", key_path());
+        plant(&dir, &key, &annotated(3));
+        prepend(&dir, &key, &format!("unread_pages = {list}"));
+        let (slot, state) = Store::at(dir.path()).load(key);
+        assert_eq!(state, Some(annotated(3)), "{list}");
+        assert!(slot.edited() && slot.unread_pages().is_empty(), "{list}");
+    }
+}
+
+/// `file`, an entry, without its mark, as a noido from before it wrote it.
+fn unmark(file: &Path) {
+    let text = fs::read_to_string(file).unwrap();
+    let old: String = text
+        .lines()
+        .filter(|line| !line.starts_with("anchored_in = "))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write(file, old).unwrap();
+}
+
+/// Before the mark, or with one that is no hash, the file's name counts.
+#[test]
+fn an_entry_without_a_mark_goes_by_its_name() {
+    for mark in ["", "anchored_in = 3"] {
+        let dir = TempDir::new().unwrap();
+        let key = DocKey::new(b"pdf a", key_path());
+        plant(&dir, &key, &annotated(3));
+        unmark(&file_of(&dir, &key));
+        prepend(&dir, &key, mark);
+        let store = Store::at(dir.path());
+        assert!(!slot(&store, &key).edited(), "{mark}");
+        let rebuilt = DocKey::new(b"pdf a, rebuilt", key_path());
+        let (moved, loaded) = store.load(rebuilt.clone());
+        assert_eq!(loaded, Some(annotated(3)), "{mark}");
+        assert!(moved.edited(), "{mark}");
+        // The name is the new one from here on, so a save has to say.
+        store.flush();
+        store.save(&moved, &annotated(3)).unwrap();
+        store.flush();
+        assert_eq!(anchored_in(&dir, &rebuilt), Some(key.hex()), "{mark}");
+        assert!(copies(&dir).is_empty(), "{mark}");
+    }
+}
+
+/// The move itself says what the places are for: noido may end, or the disk
+/// be full, before the save after it. Whatever else is in the file stays.
+#[test]
+fn an_entry_without_a_mark_gets_one_as_it_moves() {
+    let rebuilt = DocKey::new(b"pdf a, rebuilt", key_path());
+    for (mark, line) in [
+        ("", "# by hand\nfuture = 7 # odd"),
+        ("anchored_in = 3 # no hash", "future = 7"),
+    ] {
+        for open in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let key = DocKey::new(b"pdf a", key_path());
+            plant(&dir, &key, &annotated(3));
+            unmark(&file_of(&dir, &key));
+            let bare = prepend(&dir, &key, line);
+            if !mark.is_empty() {
+                prepend(&dir, &key, mark);
+            }
+            let store = Store::at(dir.path());
+            if open {
+                let mut slot = slot(&store, &key);
+                store.rekey(&mut slot, rebuilt.clone());
+            } else {
+                assert!(slot(&store, &rebuilt).edited());
+            }
+            drop(store);
+            assert_eq!(names(&docs(&dir)), [format!("{}.toml", rebuilt.hex())]);
+            let text = fs::read_to_string(file_of(&dir, &rebuilt)).unwrap();
+            let expected = format!(
+                "anchored_in = \"{}\"\n{}",
+                key.hex(),
+                String::from_utf8(bare).unwrap()
+            );
+            assert_eq!(text, expected, "open: {open}");
+            let (next, loaded) = Store::at(dir.path()).load(rebuilt.clone());
+            assert!(next.edited(), "taken for anchored, open: {open}");
+            assert_eq!(loaded, Some(annotated(3)));
+        }
+    }
+}
+
+/// Where the mark can't be put in as a line of its own, the entry is written
+/// anew with it: all that is in it stays, in another form.
+#[test]
+fn an_entry_that_takes_no_line_is_marked_too() {
+    let [a, b] = [b"a", b"b"].map(|bytes| DocKey::new(bytes, key_path()));
+    let mark = |key: &DocKey| format!("anchored_in = \"{}\"\n", key.hex());
+    let line = "above\nanchored_in = \"y\"\nbelow";
+    let edits: [(&str, &dyn Fn(String) -> String); 6] = [
+        ("a line of a note", &|text| text.replace(&mark(&a), "")),
+        (
+            "the mark of the new contents, and a line of a note",
+            &|text| text.replace(&mark(&a), &mark(&b)),
+        ),
+        ("a quoted key", &|text| {
+            text.replace(&mark(&a), &format!("\"anchored_in\" = \"{}\"\n", b.hex()))
+        }),
+        ("an array", &|text| {
+            text.replace(&mark(&a), "anchored_in = [\n1,\n]\n")
+        }),
+        ("a byte order mark", &|text| {
+            format!("\u{feff}{}", text.replace(&mark(&a), ""))
+        }),
+        ("a row with a mark", &|text| {
+            text.replace(&mark(&a), "") + "anchored_in = \"x\"\n"
+        }),
+    ];
+    for (what, edit) in edits {
+        for note in ["n", line] {
+            let dir = TempDir::new().unwrap();
+            let mut state = annotated(3);
+            state.annotations[0].note = Some(Note::new(note));
+            plant(&dir, &a, &state);
+            let text = edit(fs::read_to_string(file_of(&dir, &a)).unwrap());
+            let text = format!("{text}\n[[drawings]]\nat = 1979-05-27T07:32:00Z\n");
+            fs::write(file_of(&dir, &a), &text).unwrap();
+            let mut expected = toml::from_str::<toml::Table>(&text).unwrap();
+            let is_b = expected.get("anchored_in").and_then(toml::Value::as_str) == Some(&b.hex());
+            let marked = if is_b { String::new() } else { a.hex() };
+            expected.insert("anchored_in".into(), marked.into());
+
+            // Moved, and noido ends before a save.
+            let store = Store::at(dir.path());
+            assert!(slot(&store, &b).edited(), "{what}: {note}");
+            drop(store);
+            assert_eq!(names(&docs(&dir)), [format!("{}.toml", b.hex())]);
+            let moved = fs::read_to_string(file_of(&dir, &b)).unwrap();
+            let moved = toml::from_str::<toml::Table>(&moved).unwrap();
+            assert_eq!(moved, expected, "{what}: {note}");
+            let (next, loaded) = Store::at(dir.path()).load(b.clone());
+            assert!(next.edited(), "taken for anchored, {what}: {note}");
+            assert_eq!(loaded.unwrap().annotations, state.annotations);
+        }
+    }
+}
+
+/// The document that marked the entry as it moved still knows all of it.
+#[test]
+fn an_entry_marked_as_it_moves_stays_the_documents_own() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", key_path());
+    plant(&dir, &key, &annotated(3));
+    unmark(&file_of(&dir, &key));
+    let store = Store::at(dir.path());
+    let mut slot = slot(&store, &key);
+    for contents in [b"two", b"tre"] {
+        store.rekey(&mut slot, DocKey::new(contents, key_path()));
+        store.flush();
+        assert!(!store.take_failure(&slot), "not moved");
+    }
+    store.save(&slot, &state(3)).unwrap();
+    store.flush();
+    assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
 }
 
 /// Two files with the same contents, one of them built anew and then back:

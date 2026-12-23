@@ -177,11 +177,11 @@ pub(crate) fn glide_of(ctx: &egui::Context, id: Option<egui::Id>) -> (bool, bool
 struct Anchoring {
     /// The list last sent; an answer to any other is out of date.
     sent: Option<Vec<Annotation>>,
-    /// Whether the request under way lets highlights without a quote take
-    /// one.
-    fill: bool,
-    /// Whether it lets moved highlights be searched for in the document.
+    /// Whether the request under way lets moved highlights be searched for in
+    /// the document.
     relocate: bool,
+    /// Whether it is also for a step of Undo or Redo.
+    step: bool,
 }
 
 pub struct NoidoApp {
@@ -291,6 +291,9 @@ pub struct NoidoApp {
     search_state: Search,
     /// The text thread's work on finding the highlights again.
     anchoring: Anchoring,
+    /// Whether Undo or Redo may bring back highlights with their places in
+    /// contents that the document no longer has.
+    old_steps: bool,
     /// Where the title bar's parts were drawn last frame.
     bar: titlebar::Rects,
     /// Esc is down, by noido's count; see `fresh_escape`.
@@ -551,6 +554,7 @@ impl NoidoApp {
             sidebar_opened_by_search: false,
             search_state: Search::new(),
             anchoring: Anchoring::default(),
+            old_steps: false,
             bar: titlebar::Rects::default(),
             escape_down: false,
             escape_fullscreen: None,
@@ -910,65 +914,139 @@ impl NoidoApp {
     }
 
     /// Anchors the highlights a document opened with, once both the saved
-    /// state and the text thread are in place. A document whose file was
-    /// edited since the state was saved takes no new quotes: its quotes
-    /// come from text that is no longer there.
+    /// state and the text thread are in place. Only in a file that was edited
+    /// since they were last looked for may they have moved.
     fn anchor_opened(&mut self) {
         if let Some(persistence) = &self.persistence {
-            // A file edited since the state was saved takes no new quotes,
-            // and its highlights may have moved.
+            // Any other is not to have all of its text read.
             let edited = persistence.slot.edited();
-            self.anchor(!edited, edited);
+            // One that is deleted before the answer comes back unmoved.
+            self.old_steps = edited;
+            // Only if one of these can be read now is there more to find.
+            let unread = persistence.slot.unread_pages().to_vec();
+            self.anchor_with(edited, unread);
         }
     }
 
-    /// Asks the text thread to find the highlights again. A request still
-    /// under way is replaced, and wants what either asked for: a quote
-    /// filled in is the same now as later, and a walk is only skipped if
-    /// nobody needed it.
-    fn anchor(&mut self, fill_missing: bool, relocate: bool) {
+    /// Asks for anchoring after a step of Undo or Redo. A list from before
+    /// the document changed has not been looked for in the text it has now:
+    /// it is.
+    fn anchor_stepped(&mut self) {
+        // Highlights aren't looked for in text that reflows: see `anchor`.
+        if self.old_steps
+            && !self.locations.reflows()
+            && let Some(persistence) = &mut self.persistence
+        {
+            persistence.slot.set_unanchored();
+        }
+        self.anchor(self.old_steps);
+        self.anchoring.step = true;
+    }
+
+    /// Asks the text thread to find the highlights again, those that moved
+    /// only with `relocate`. A request still under way is replaced, and a
+    /// walk only skipped if neither needs it.
+    fn anchor(&mut self, relocate: bool) {
+        self.anchor_with(relocate, Vec::new());
+    }
+
+    /// [`anchor`](Self::anchor), where the pages `unread` could not be read
+    /// when all of the highlights were last looked for in this very text.
+    fn anchor_with(&mut self, relocate: bool, unread: Vec<usize>) {
         // The text thread reads parts as pages: highlights in text that
         // reflows are left as they are until it reads them as parts
         // (with the first reflowable engine).
-        if self.annotations.items().is_empty() || self.locations.reflows() {
+        if self.locations.reflows() {
             return;
         }
+        if self.annotations.items().is_empty() {
+            // Nothing to find: those made from here on are in this text.
+            if let Some(persistence) = &mut self.persistence {
+                persistence.slot.set_anchored();
+            }
+            return;
+        }
+        self.quote_at_hand();
         let pending = self.anchoring.sent.is_some();
-        let fill = fill_missing || (pending && self.anchoring.fill);
         let relocate = relocate || (pending && self.anchoring.relocate);
+        let step = pending && self.anchoring.step;
         let items = self.annotations.items().to_vec();
-        if self.search_state.anchor(items.clone(), fill, relocate) {
+        let sent = if unread.is_empty() {
+            self.search_state.anchor(items.clone(), relocate)
+        } else {
+            self.search_state.anchor_after_unread(items.clone(), unread)
+        };
+        if sent {
             self.anchoring = Anchoring {
                 sent: Some(items),
-                fill,
                 relocate,
+                step,
             };
         }
+    }
+
+    /// Gives the highlights without a quote one from the pages' text, where
+    /// the window has it: they are found by it should the document change
+    /// before the text thread gets to them.
+    fn quote_at_hand(&mut self) {
+        // The pages of text that reflows aren't its parts: see `anchor_with`.
+        if self.locations.reflows() {
+            return;
+        }
+        let page_count = self.view.layout().page_count();
+        let texts = &self.texts;
+        self.annotations.fill_quotes(|highlight| {
+            let pages = highlight.window(page_count)?;
+            let first = *pages.start();
+            let known = |page| match texts.get(page) {
+                PageTextState::Known(text) => Some(text),
+                PageTextState::Unknown => None,
+            };
+            let pages: Option<Vec<_>> = pages.map(known).collect();
+            highlight.quote_in(&noido_text::Joined::new(first, &pages?))
+        });
     }
 
     /// Asks for anchoring after a highlight was resized, and takes in the
     /// answers.
     fn update_anchoring(&mut self) {
         if self.select.take_resized() {
-            self.anchor(true, false);
+            self.anchor(false);
         }
         for (asked, answer) in self.search_state.take_anchored() {
             if self.anchoring.sent.as_ref() != Some(&asked) {
                 // A newer answer is coming.
                 continue;
             }
+            let Anchoring { relocate, step, .. } = std::mem::take(&mut self.anchoring);
             if asked == self.annotations.items() {
-                self.annotations.anchored(answer.items, answer.relocated);
+                // The other lists stay after a step: the next one has its
+                // list looked for as this one was.
+                self.annotations
+                    .anchored(answer.items, answer.relocated && !step);
                 if answer.relocated {
                     // The selection and the edited highlight are at the old place.
                     self.select.clear();
                 }
-                self.anchoring = Anchoring::default();
+                if relocate {
+                    // A list from after this is one of these, or was made
+                    // in the text there is. That goes for pages that could
+                    // not be read too: this text thread doesn't try them
+                    // again, and the entry says which they are.
+                    self.old_steps = self.annotations.has_steps();
+                }
+                if let Some(persistence) = &mut self.persistence
+                    && relocate
+                    && persistence.slot.set_searched(answer.unread)
+                {
+                    // Saved also if none moved, or each opening would look
+                    // for them again.
+                    persistence.saved = None;
+                }
             } else {
                 // Changed in a way that sent nothing, a colour or a removal.
-                let (fill, relocate) = (self.anchoring.fill, self.anchoring.relocate);
-                self.anchoring.sent = None;
-                self.anchor(fill, relocate);
+                self.anchor(relocate);
+                self.anchoring.step = step;
             }
         }
     }
@@ -1549,6 +1627,8 @@ impl NoidoApp {
     fn reload(&mut self, reload: Reload, ctx: &egui::Context) {
         // Text being written goes in before the text it hangs on moves.
         self.cards.commit(&mut self.annotations);
+        // While the text they were made in is at hand.
+        self.quote_at_hand();
         let page_count = reload.info.engine_sizes.len();
         let old_count = self.view.layout().page_count();
         let current = self.view.state();
@@ -1644,9 +1724,20 @@ impl NoidoApp {
             .replace(reload.sidebar, &old_sizes, self.view.layout().page_sizes());
         self.search_state.set_searcher(reload.searcher);
         self.anchoring = Anchoring::default();
-        self.anchor(false, true);
+        self.old_steps = true;
+        // Also under the same key: a sampled one doesn't see every change.
+        self.annotations.contents_changed();
+        // Before the highlights are looked for: they are for the new key.
+        if let Some(persistence) = &mut self.persistence {
+            persistence.store.rekey(&mut persistence.slot, reload.key);
+            // Also under the same key, where no move says so in the file: it
+            // is saved though nothing else is new.
+            persistence.slot.set_unanchored();
+            persistence.saved = None;
+        }
         self.links.set_linker(reload.linker, page_count);
         self.texts.reset(page_count);
+        self.anchor(true);
         self.select.clear();
         let from = self.view.centre_page().unwrap_or(0);
         if self.search_state.rerun(from) {
@@ -1663,9 +1754,6 @@ impl NoidoApp {
         self.clicked_target = None;
         self.hovered_link = None;
         self.drop_flashes();
-        if let Some(persistence) = &mut self.persistence {
-            persistence.store.rekey(&mut persistence.slot, reload.key);
-        }
         if let Some(source) = &mut self.source {
             source.bytes = reload.bytes;
             // An open info page reads the new version.
@@ -2235,7 +2323,7 @@ impl NoidoApp {
                 if self.annotations.undo() {
                     self.select.clear();
                     self.cards.reset();
-                    self.anchor(true, false);
+                    self.anchor_stepped();
                 }
             }
             Action::Redo => {
@@ -2243,7 +2331,7 @@ impl NoidoApp {
                 if self.annotations.redo() {
                     self.select.clear();
                     self.cards.reset();
-                    self.anchor(true, false);
+                    self.anchor_stepped();
                 }
             }
             Action::Copy => self.copy_selection(ctx),
@@ -2801,6 +2889,16 @@ impl NoidoApp {
                 self.texts.want(page, |page| search.request_text(page));
             }
         }
+        // A highlight made of the selection has its quote at once if the
+        // pages beside its ends are at hand.
+        let carets = self.select.selection.and_then(|s| s.carets());
+        let beside = carets.map_or([None; 2], |(start, end)| {
+            [start.page.checked_sub(1), Some(end.page + 1)]
+        });
+        for page in beside.into_iter().flatten() {
+            let search = &self.search_state;
+            self.texts.want(page, |page| search.request_text(page));
+        }
         // An end of the selection waiting for its page's text: a drag let go
         // past the pages' edge can leave it on a page out of view.
         if let Some(selection) = self.select.selection {
@@ -2814,7 +2912,8 @@ impl NoidoApp {
         // The pages the reader can reach keep their text; what was wanted
         // longest ago goes when the budget is over, and the text thread
         // forgets it too. What is needed whole stays: a copy's pages, a
-        // highlight being edited, a selection's ends.
+        // highlight being edited, a selection's ends and the pages beside
+        // them, which each frame would ask for again.
         let selection = self.select.selection;
         let copying = self.select.copy_pending.and_then(|s| s.pages());
         let editing = self
@@ -2829,7 +2928,8 @@ impl NoidoApp {
                     Spot::Waiting(p) => p.page == page,
                 })
             });
-            ends || copying.as_ref().is_some_and(|pages| pages.contains(&page))
+            ends || beside.contains(&Some(page))
+                || copying.as_ref().is_some_and(|pages| pages.contains(&page))
                 || editing.as_ref().is_some_and(|pages| pages.contains(&page))
         };
         for page in self.texts.evict(visible.clone(), needed) {
@@ -3383,7 +3483,7 @@ impl NoidoApp {
         }
         let highlight = Annotation::from_carets(start, end, colour, &self.locations)?;
         let index = self.annotations.add(highlight)?;
-        self.anchor(true, false);
+        self.anchor(false);
         Some(index)
     }
 
@@ -3571,7 +3671,7 @@ impl NoidoApp {
             self.select.removed(index);
         }
         if std::mem::take(&mut self.cards.added) {
-            self.anchor(true, false);
+            self.anchor(false);
         }
     }
 
@@ -5848,7 +5948,7 @@ pub(crate) mod tests {
             Caret { page: 0, char: 5 },
             HighlightColour::Yellow,
         ));
-        h.app.anchor(true, true);
+        h.app.anchor(true);
         assert_eq!(h.app.anchoring.sent, None);
     }
 
@@ -6219,12 +6319,12 @@ pub(crate) mod tests {
         app.settings
     }
 
-    /// The path its links point at, the folder watched, and whether its state
-    /// was found by its path, saved before the file was edited.
+    /// The path its links point at, the folder watched, and whether a saved
+    /// state was found for it.
     pub fn known_by(app: &NoidoApp) -> (Option<&Path>, Option<&Path>, bool) {
-        let edited = app.persistence.as_ref().is_some_and(|p| p.slot.edited());
+        let found = app.persistence.as_ref().is_some_and(|p| p.saved.is_some());
         let watched = app.watcher.as_ref().map(|w| w.dir.as_path());
-        (app.link_path.as_deref(), watched, edited)
+        (app.link_path.as_deref(), watched, found)
     }
 
     /// The recent files `app`'s menu offers, for tests outside this
@@ -17831,6 +17931,8 @@ pub(crate) mod tests {
     #[derive(Clone)]
     struct TextEngine {
         pages: Arc<Vec<Vec<String>>>,
+        /// Pages whose text can't be read.
+        unreadable: Vec<usize>,
         calls: Arc<std::sync::atomic::AtomicUsize>,
         gate: Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
         /// The pages whose `text` waits for the gate; none means every page.
@@ -17865,6 +17967,7 @@ pub(crate) mod tests {
                         .map(|lines| lines.iter().map(|&l| l.to_owned()).collect())
                         .collect(),
                 ),
+                unreadable: Vec::new(),
                 calls: Arc::default(),
                 gate: None,
                 gate_pages: Vec::new(),
@@ -17877,6 +17980,11 @@ pub(crate) mod tests {
                 outline: Arc::default(),
                 sizes: Arc::default(),
             }
+        }
+
+        fn unreadable(mut self, pages: &[usize]) -> TextEngine {
+            self.unreadable = pages.to_vec();
+            self
         }
 
         fn with_sizes(mut self, sizes: Vec<Size>) -> TextEngine {
@@ -17999,6 +18107,9 @@ pub(crate) mod tests {
                 while !*open {
                     open = gate.1.wait(open).unwrap();
                 }
+            }
+            if self.unreadable.contains(&page) {
+                return Err(EngineError::Render("the share went away".into()));
             }
             let mut glyphs = Vec::new();
             for (line, text) in self.pages[page].iter().enumerate() {
@@ -18211,6 +18322,36 @@ pub(crate) mod tests {
             calls,
             "the text thread is still being read after the copy finished"
         );
+    }
+
+    /// The pages beside a selection are asked for in every frame: let go for
+    /// the budget, they would be read again each time.
+    #[test]
+    fn the_pages_beside_a_selection_are_read_once_whatever_the_budget() {
+        let mut pages: Vec<&[&str]> = vec![&["a dog"]; 10];
+        pages[4] = &["the cat sat"];
+        let engine = TextEngine::new(&pages);
+        let mut h = searching_with_text(&engine, 1);
+        go_to(&mut h, 4);
+        let known = |h: &Harness, page| matches!(h.app.texts.get(page), PageTextState::Known(_));
+        h.until(|h| pages_shown(h).all(|page| known(h, page)));
+        let shown: Vec<usize> = pages_shown(&h).collect();
+        let (first, last) = (shown[0], shown[shown.len() - 1]);
+        let at = |page, char| noido_core::Spot::At(Caret { page, char });
+        let before = engine.calls();
+        h.app.select.selection = Some(noido_core::Selection {
+            anchor: at(first, 0),
+            focus: at(last, 3),
+        });
+        // Both are read, and each frame takes in what was.
+        h.until(|_| engine.calls() >= before + 2);
+        let read = engine.calls();
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            h.frames(1, vec![]);
+        }
+        assert_eq!(engine.calls(), read, "read again in an idle window");
+        assert!(known(&h, first - 1) && known(&h, last + 1), "let go");
     }
 
     #[test]
@@ -22580,7 +22721,7 @@ pub(crate) mod tests {
             Caret { page: 1, char: 5 },
             HighlightColour::Yellow,
         ));
-        h.app.anchor(true, false);
+        h.app.anchor(false);
         assert_eq!(h.app.annotations.items().len(), 2);
         moved.open_gate();
         h.until(|h| {
@@ -22616,7 +22757,7 @@ pub(crate) mod tests {
             Caret { page: 2, char: 3 },
             HighlightColour::Yellow,
         ));
-        h.app.anchor(true, false);
+        h.app.anchor(false);
         h.until(|h| h.app.annotations.items()[0].quote.is_some());
         let shorter = TextEngine::new(&[&["the cat sat", "on the mat"]]);
         h.reload(Arc::new(shorter), recompiled_key());
@@ -22655,7 +22796,8 @@ pub(crate) mod tests {
     }
 
     /// A gated `selecting()`: the text thread reads page 0 again behind a
-    /// closed gate, so anchoring waits until it opens.
+    /// closed gate, so anchoring waits until it opens. So does the text of
+    /// page 1, without which the window can give no quote on page 0.
     fn selecting_gated() -> (Harness, TextEngine) {
         let engine =
             TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"], &["one more"]]).gated();
@@ -22968,6 +23110,737 @@ pub(crate) mod tests {
         h.until(|h| h.app.anchoring.sent.is_none());
         assert!(h.app.anchoring.sent.is_none(), "never answered");
         assert_eq!(quotes(&h), vec![None]);
+    }
+
+    /// A harness for the document `engine` has now, which was rebuilt while
+    /// it was open with `highlight` in it: the entry was moved to its new
+    /// key, and noido ended before the save after that.
+    fn opened_after_a_lost_save(
+        engine: &TextEngine,
+        highlight: Annotation,
+    ) -> (Harness, tempfile::TempDir) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let old = DocKey::new(b"the old version", std::path::Path::new("/test.pdf"));
+        let mut slot = store.load(old).0;
+        let state = DocState {
+            annotations: vec![highlight],
+            ..blank_state()
+        };
+        store.save(&slot, &state).unwrap();
+        store.rekey(&mut slot, test_key());
+        (text_opened_from(engine, &store), dir)
+    }
+
+    /// A harness for the test document as `store` has it, with `engine`'s
+    /// text.
+    fn text_opened_from(engine: &TextEngine, store: &Store) -> Harness {
+        let (slot, restored) = store.load(test_key());
+        assert!(restored.is_some(), "not found");
+        let (searcher, store) = (engine.clone(), store.clone());
+        Harness::build_with(Arc::new(engine.clone()), move |app| {
+            app.with_searcher(TextSearcher::start(
+                Arc::new(searcher),
+                PdfBytes::default(),
+                noido_render::Transforms::default(),
+                Box::new(|| {}),
+            ))
+            .with_persistence(store, slot, restored)
+        })
+    }
+
+    fn quoted_cat() -> Annotation {
+        Annotation {
+            quote: Some(noido_core::Quote {
+                exact: "the cat".into(),
+                prefix: String::new(),
+                suffix: " sat".into(),
+            }),
+            ..the_cat()
+        }
+    }
+
+    #[test]
+    fn a_highlight_is_looked_for_again_after_a_save_that_was_lost() {
+        let gone = TextEngine::new(&[&["a dog sat", "on the mat"], &["a dog"], &["one more"]]);
+        let (mut h, _dir) = opened_after_a_lost_save(&gone, quoted_cat());
+        h.until(|h| h.app.annotations.items()[0].orphaned);
+        assert!(h.app.annotations.items()[0].orphaned, "over other text");
+
+        let moved = TextEngine::new(&[&["a dog"], &["so the cat sat"], &["one more"]]);
+        let (mut h, _dir) = opened_after_a_lost_save(&moved, quoted_cat());
+        h.until(|h| h.app.annotations.items()[0].span().0.part == 1);
+        let item = &h.app.annotations.items()[0];
+        assert_eq!((item.span().0.part, item.span().0.char), (1, 3));
+        assert!(!item.orphaned);
+    }
+
+    #[test]
+    fn a_highlight_without_a_quote_takes_none_after_a_save_that_was_lost() {
+        let engine = TextEngine::new(&[&["a dog sat", "on the mat"], &["a dog"], &["one more"]]);
+        let (mut h, _dir) = opened_after_a_lost_save(&engine, the_cat());
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert_eq!(quotes(&h), vec![None]);
+    }
+
+    /// Looking through the whole text is for the opening after a change, not
+    /// for each one after that: not even for a highlight that isn't found.
+    #[test]
+    fn the_whole_text_is_searched_once_after_a_change() {
+        let pages: Vec<[&str; 1]> = vec![["a dog sat"]; 40];
+        let pages: Vec<&[&str]> = pages.iter().map(|page| &page[..]).collect();
+        let engine = TextEngine::new(&pages);
+        let (mut h, dir) = opened_after_a_lost_save(&engine, quoted_cat());
+        h.until(|h| h.app.annotations.items()[0].orphaned);
+        assert!(engine.calls() >= 40, "{} page reads", engine.calls());
+        h.app.save_now();
+        drop(h);
+
+        let again = TextEngine::new(&pages).gated();
+        let mut h = text_opened_from(&again, &Store::at(dir.path()));
+        assert!(h.app.anchoring.sent.is_some(), "anchoring was asked for");
+        again.open_gate();
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert!(h.app.annotations.items()[0].orphaned);
+        assert!(again.calls() < 10, "{} page reads", again.calls());
+    }
+
+    /// A sampled key doesn't see every change, but a reload is one: the entry
+    /// says so before the answer, with nothing else to save.
+    #[test]
+    fn a_highlight_is_looked_for_again_after_a_reload_under_the_same_key() {
+        let before = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"], &["one more"]]);
+        let (mut h, dir) = opened_with(before, quoted_cat(), false);
+        h.until(|h| h.app.anchoring.sent.is_none());
+        h.frames(3, vec![]);
+        assert!(!edited_on_disk(&mut h, &dir));
+        let pages: &[&[&str]] = &[&["a dog"], &["so the cat sat"], &["one more"]];
+        let gated = TextEngine::new(pages).gated();
+        h.reload(Arc::new(gated.clone()), test_key());
+        assert!(edited_on_disk(&mut h, &dir), "taken for anchored");
+        gated.open_gate();
+        drop(h);
+
+        let mut h = text_opened_from(&TextEngine::new(pages), &Store::at(dir.path()));
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert_eq!(places(&h), [((1, 3), false)]);
+        assert!(!edited_on_disk(&mut h, &dir));
+    }
+
+    /// Nothing moved, so nothing but the mark is new.
+    #[test]
+    fn anchoring_that_changes_nothing_is_saved_too() {
+        let engine =
+            TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"], &["one more"]]).gated();
+        let (mut h, dir) = opened_after_a_lost_save(&engine, quoted_cat());
+        // All else that opening changes is saved before the answer.
+        h.frames(3, vec![]);
+        assert!(edited_on_disk(&mut h, &dir));
+        let before = h.app.doc_state();
+        engine.open_gate();
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert_eq!(h.app.doc_state(), before);
+        assert!(!edited_on_disk(&mut h, &dir));
+    }
+
+    /// Not all pages could be read: what was found is where it was found, and
+    /// the document isn't done with. At the next start there is only what is
+    /// to be done still.
+    #[test]
+    fn a_highlight_found_beside_unread_pages_moves() {
+        let moved =
+            TextEngine::new(&[&["a dog"], &["so the cat sat"], &["one more"], &["the end"]])
+                .unreadable(&[3]);
+        let (mut h, dir) = opened_after_a_lost_save(&moved, quoted_cat());
+        h.until(|h| h.app.anchoring.sent.is_none());
+        let item = &h.app.annotations.items()[0];
+        assert_eq!((item.span().0.part, item.span().0.char), (1, 3));
+        assert!(!item.orphaned);
+        assert!(edited_on_disk(&mut h, &dir), "taken for anchored");
+        drop(h);
+        let mut h = text_opened_from(&moved, &Store::at(dir.path()));
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert!(!edited_on_disk(&mut h, &dir));
+        assert_eq!(h.app.annotations.items()[0].span().0.part, 1);
+    }
+
+    /// What wasn't found may be on the page that can't be read. That one is
+    /// tried at each start, and the rest is read again only once it can be.
+    #[test]
+    fn a_highlight_that_may_be_on_an_unread_page_is_found_once_it_reads() {
+        let mut pages: Vec<&[&str]> = vec![&["a dog sat"]; 40];
+        pages[30] = &["so the cat sat"];
+        let engine = TextEngine::new(&pages);
+        let broken = engine.clone().unreadable(&[30]);
+        let (mut h, dir) = opened_after_a_lost_save(&broken, quoted_cat());
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert!(h.app.annotations.items()[0].orphaned, "over other text");
+        assert!(edited_on_disk(&mut h, &dir), "taken for anchored");
+        drop(h);
+        for _ in 0..2 {
+            let again = TextEngine::new(&pages).unreadable(&[30]).gated();
+            let mut h = text_opened_from(&again, &Store::at(dir.path()));
+            assert!(h.app.anchoring.sent.is_some());
+            again.open_gate();
+            h.until(|h| h.app.anchoring.sent.is_none());
+            assert!(again.calls() < 10, "{} page reads", again.calls());
+            assert!(h.app.annotations.items()[0].orphaned);
+            assert!(edited_on_disk(&mut h, &dir));
+        }
+        let mut h = text_opened_from(&TextEngine::new(&pages), &Store::at(dir.path()));
+        h.until(|h| h.app.anchoring.sent.is_none());
+        let item = &h.app.annotations.items()[0];
+        assert_eq!((item.span().0.part, item.span().0.char), (30, 3));
+        assert!(!item.orphaned);
+        assert!(!edited_on_disk(&mut h, &dir));
+    }
+
+    const UNDO: (egui::Key, Modifiers) = (egui::Key::Z, Modifiers::COMMAND);
+    const REDO: (egui::Key, Modifiers) = (egui::Key::Y, Modifiers::COMMAND);
+
+    fn edited(h: &Harness) -> bool {
+        h.app.persistence.as_ref().expect("a store").slot.edited()
+    }
+
+    /// Whether the entry on disk says that its highlights were not looked
+    /// for since the last change.
+    fn edited_on_disk(h: &mut Harness, dir: &tempfile::TempDir) -> bool {
+        h.app.save_now();
+        h.app.persistence.as_ref().expect("a store").store.flush();
+        let key = h.app.persistence.as_ref().unwrap().slot.key().clone();
+        Store::at(dir.path()).load(key).0.edited()
+    }
+
+    /// Deletes the only highlight, on "the cat", and has the document
+    /// rebuilt as `engine`: nothing is left to look for in it.
+    fn rebuilt_after_a_deletion(
+        engine: &TextEngine,
+        highlight: Annotation,
+    ) -> (Harness, tempfile::TempDir) {
+        let before = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"], &["one more"]]);
+        let (mut h, dir) = opened_with(before, highlight, false);
+        h.until(|h| h.app.anchoring.sent.is_none());
+        h.app.annotations.remove(0);
+        h.frames(2, vec![]);
+        h.reload(Arc::new(engine.clone()), recompiled_key());
+        h.frames(2, vec![]);
+        assert!(!edited(&h), "nothing to look for");
+        (h, dir)
+    }
+
+    #[test]
+    fn a_highlight_undone_after_a_reload_is_looked_for() {
+        let gone = TextEngine::new(&[&["a dog sat", "on the mat"], &["a dog"], &["one more"]]);
+        let (mut h, dir) = rebuilt_after_a_deletion(&gone, quoted_cat());
+        h.press(UNDO.0, UNDO.1);
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert!(h.app.annotations.items()[0].orphaned, "over other text");
+        assert!(!edited_on_disk(&mut h, &dir));
+
+        let moved = TextEngine::new(&[&["a dog"], &["so the cat sat"], &["one more"]]);
+        let (mut h, _dir) = rebuilt_after_a_deletion(&moved, quoted_cat());
+        h.press(UNDO.0, UNDO.1);
+        h.until(|h| h.app.anchoring.sent.is_none());
+        let item = &h.app.annotations.items()[0];
+        assert_eq!((item.span().0.part, item.span().0.char), (1, 3));
+        assert!(!item.orphaned);
+    }
+
+    /// A save before the answer doesn't say that it was looked for.
+    #[test]
+    fn a_highlight_undone_after_a_reload_is_not_anchored_before_the_answer() {
+        let engine = TextEngine::new(&[&["a dog sat"], &["a dog"], &["one more"]]).gated();
+        let (mut h, dir) = rebuilt_after_a_deletion(&engine, quoted_cat());
+        h.press(UNDO.0, UNDO.1);
+        assert_eq!(h.app.annotations.items().len(), 1);
+        assert!(edited_on_disk(&mut h, &dir), "taken for anchored");
+        engine.open_gate();
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert!(!edited_on_disk(&mut h, &dir));
+    }
+
+    #[test]
+    fn a_highlight_undone_after_a_reload_takes_no_new_quote() {
+        // Deleted before the text thread gave it one in the old text.
+        let before = TextEngine::new(&[&["the cat sat"], &["a dog"], &["one more"]]).gated();
+        let (mut h, _dir) = opened_with(before.clone(), the_cat(), false);
+        h.app.annotations.remove(0);
+        let engine = TextEngine::new(&[&["a dog sat"], &["a dog"], &["one more"]]);
+        h.reload(Arc::new(engine), recompiled_key());
+        before.open_gate();
+        h.press(UNDO.0, UNDO.1);
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert_eq!(quotes(&h), vec![None]);
+    }
+
+    /// Redo brings back a list from before the change as undo does.
+    #[test]
+    fn a_highlight_redone_after_a_reload_is_looked_for() {
+        let before = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"], &["one more"]]);
+        let (mut h, _dir) = opened_with(before, quoted_cat(), false);
+        h.until(|h| h.app.anchoring.sent.is_none());
+        h.app.annotations.remove(0);
+        h.app.annotations.add(quoted_cat());
+        h.press(UNDO.0, UNDO.1);
+        let gone = TextEngine::new(&[&["a dog sat", "on the mat"], &["a dog"], &["one more"]]);
+        assert!(h.app.annotations.items().is_empty());
+        h.reload(Arc::new(gone), recompiled_key());
+        h.press(REDO.0, REDO.1);
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert_eq!(h.app.annotations.items().len(), 1);
+        assert!(h.app.annotations.items()[0].orphaned, "over other text");
+    }
+
+    #[test]
+    fn a_highlight_deleted_during_the_search_is_looked_for_once_undone() {
+        let gone =
+            TextEngine::new(&[&["a dog sat", "on the mat"], &["a dog"], &["one more"]]).gated();
+        let (mut h, dir) = opened_after_a_lost_save(&gone, quoted_cat());
+        h.frames(1, vec![]);
+        assert!(h.app.anchoring.sent.is_some());
+        h.app.annotations.remove(0);
+        gone.open_gate();
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert!(!edited(&h), "nothing to look for");
+        h.press(UNDO.0, UNDO.1);
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert!(h.app.annotations.items()[0].orphaned, "over other text");
+        assert!(!edited_on_disk(&mut h, &dir));
+    }
+
+    /// With nothing left from before the change to undo, a list that comes
+    /// back is of this text: its highlights take their quotes from it, and
+    /// not all of it is read.
+    #[test]
+    fn undo_reads_no_more_once_the_old_lists_are_gone() {
+        let pages: Vec<[&str; 1]> = vec![["the cat sat"]; 40];
+        let pages: Vec<&[&str]> = pages.iter().map(|page| &page[..]).collect();
+        let engine = TextEngine::new(&pages);
+        let (mut h, _dir) = opened_after_a_lost_save(&engine, quoted_cat());
+        h.until(|h| h.app.anchoring.sent.is_none());
+        h.app.annotations.add(Annotation::new(
+            Caret { page: 1, char: 0 },
+            Caret { page: 1, char: 7 },
+            HighlightColour::Green,
+        ));
+        h.app.annotations.remove(0);
+        let read = engine.calls();
+        h.press(UNDO.0, UNDO.1);
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert_eq!(quotes(&h), vec![Some("the cat".to_owned()); 2]);
+        assert!(engine.calls() - read < 10);
+        assert!(!edited(&h));
+    }
+
+    /// A highlight on `chars` of `page`, with the quote `exact` between
+    /// `prefix` and `suffix`.
+    fn quoted_on(
+        page: usize,
+        chars: std::ops::Range<usize>,
+        (prefix, exact, suffix): (&str, &str, &str),
+    ) -> Annotation {
+        Annotation {
+            quote: Some(noido_core::Quote {
+                exact: exact.into(),
+                prefix: prefix.into(),
+                suffix: suffix.into(),
+            }),
+            ..Annotation::new(
+                Caret {
+                    page,
+                    char: chars.start,
+                },
+                Caret {
+                    page,
+                    char: chars.end,
+                },
+                HighlightColour::Yellow,
+            )
+        }
+    }
+
+    /// The highlight on "dog" in "a dog ran", on `page`.
+    fn quoted_dog(page: usize) -> Annotation {
+        quoted_on(page, 2..5, ("a ", "dog", " ran"))
+    }
+
+    /// A line with neighbours enough for a quote of "the cat" to go by.
+    const CAT_LINE: &str = "the cat sat on the mat until the day was done";
+
+    /// Where each highlight is, and whether it is orphaned.
+    fn places(h: &Harness) -> Vec<((usize, usize), bool)> {
+        let place = |a: &Annotation| ((a.span().0.part, a.span().0.char), a.orphaned);
+        h.app.annotations.items().iter().map(place).collect()
+    }
+
+    /// Has the document rebuilt with other words where "the cat" was, and
+    /// waits until its highlights are looked for.
+    fn rebuilt_with_the_cat_on_page_two(h: &mut Harness) {
+        let pages: &[&[&str]] = &[&["other words"], &[CAT_LINE], &["a dog ran"]];
+        let key = DocKey::new(b"the third", std::path::Path::new("/test.pdf"));
+        h.reload(Arc::new(TextEngine::new(pages)), key);
+        h.until(|h| h.app.anchoring.sent.is_none());
+    }
+
+    #[test]
+    fn a_highlight_undone_and_redone_during_the_search_gets_its_quote() {
+        let before = TextEngine::new(&[&[CAT_LINE], &["a dog ran"]]);
+        let (mut h, _dir) = opened_with(before, quoted_dog(1), false);
+        h.until(|h| h.app.anchoring.sent.is_none());
+        let rebuilt = TextEngine::new(&[&[CAT_LINE, "on"], &["a dog ran"]]).gated();
+        h.reload(Arc::new(rebuilt.clone()), recompiled_key());
+        h.app.annotations.add(the_cat());
+        h.app.anchor(false);
+        h.press(UNDO.0, UNDO.1);
+        h.press(REDO.0, REDO.1);
+        rebuilt.open_gate();
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert_eq!(quotes(&h)[1].as_deref(), Some("the cat"));
+        rebuilt_with_the_cat_on_page_two(&mut h);
+        assert_eq!(places(&h), [((2, 2), false), ((1, 0), false)]);
+    }
+
+    /// The highlights it opened with are from the contents before, and the
+    /// one made since is not.
+    #[test]
+    fn a_highlight_made_during_the_search_gets_its_quote_at_the_next_start() {
+        let pages: &[&[&str]] = &[&[CAT_LINE, "on"], &["a dog ran"]];
+        let gated = TextEngine::new(pages).gated();
+        let (mut h, dir) = opened_after_a_lost_save(&gated, quoted_dog(1));
+        h.app.annotations.add(the_cat());
+        h.app.save_now();
+        gated.open_gate();
+        drop(h);
+        let mut h = text_opened_from(&TextEngine::new(pages), &Store::at(dir.path()));
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert_eq!(quotes(&h)[1].as_deref(), Some("the cat"));
+        assert!(!edited_on_disk(&mut h, &dir));
+        rebuilt_with_the_cat_on_page_two(&mut h);
+        assert_eq!(places(&h), [((2, 2), false), ((1, 0), false)]);
+    }
+
+    /// With a page that stays broken, the document counts as edited at each
+    /// start: what is made in it is in its text all the same.
+    #[test]
+    fn a_highlight_made_beside_unread_pages_gets_its_quote_at_the_next_start() {
+        let pages: &[&[&str]] = &[&[CAT_LINE], &["a dog ran"], &["end"], &["broken"]];
+        let engine = TextEngine::new(pages).unreadable(&[3]);
+        // Its text went, so all of the pages are tried.
+        let gone = quoted_on(1, 0..4, ("", "gone", ""));
+        let (mut h, dir) = opened_after_a_lost_save(&engine, gone);
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert!(edited(&h), "with a page that was missed");
+        h.app.annotations.add(the_cat());
+        h.app.save_now();
+        drop(h);
+        let mut h = text_opened_from(&engine, &Store::at(dir.path()));
+        assert!(edited(&h));
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert_eq!(quotes(&h)[1].as_deref(), Some("the cat"));
+    }
+
+    /// One without a quote whose place is from the contents before takes none
+    /// from the text there is: not with the next highlight that is made, nor
+    /// at a later start.
+    #[test]
+    fn a_place_from_older_contents_never_gets_a_quote() {
+        let engine = TextEngine::new(&[&["a dog sat"], &["the cat ran"]]);
+        let (mut h, dir) = opened_after_a_lost_save(&engine, the_cat());
+        h.until(|h| h.app.anchoring.sent.is_none());
+        h.app.annotations.add(Annotation::new(
+            Caret { page: 1, char: 0 },
+            Caret { page: 1, char: 7 },
+            HighlightColour::Yellow,
+        ));
+        h.app.anchor(false);
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert_eq!(quotes(&h), [None, Some("the cat".to_owned())]);
+        assert!(!edited_on_disk(&mut h, &dir));
+        drop(h);
+        let mut h = text_opened_from(&engine, &Store::at(dir.path()));
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert_eq!(quotes(&h), [None, Some("the cat".to_owned())]);
+    }
+
+    /// The window has the text it was made over: the quote waits for no
+    /// thread, which may be searching when the document is built anew.
+    #[test]
+    fn a_highlight_has_its_quote_as_soon_as_it_is_made() {
+        let engine = TextEngine::new(&[&[CAT_LINE], &["a dog"], &["one more"]]).gated();
+        engine.open_gate();
+        let mut h = searching(&engine);
+        let known = |h: &Harness, page| matches!(h.app.texts.get(page), PageTextState::Known(_));
+        h.until(|h| known(h, 0));
+        assert!(!known(&h, 1), "out of view");
+        select_the_cat(&mut h);
+        h.until(|h| known(h, 1));
+        h.app.search_state.forget(0);
+        engine.close_gate();
+        highlight_the_cat(&mut h);
+        assert_eq!(quotes(&h), [Some("the cat".to_owned())]);
+        let quote = h.app.annotations.items()[0].quote.clone().unwrap();
+        // Resized, too: at the latest when the document changes.
+        let end = h.app.select.handles[1].expect("the end's handle shows");
+        let step = screen_pos(&h, 0, 126.0, 95.0).x - screen_pos(&h, 0, 114.0, 95.0).x;
+        h.drag(end, vec2(step, 0.0));
+        rebuilt_with_the_cat_on_page_two(&mut h);
+        assert_eq!(quotes(&h), [Some("the cat s".to_owned())]);
+        assert_eq!(places(&h), [((1, 0), false)]);
+        // The thread would have given it the same.
+        engine.open_gate();
+        let mut h = searching(&engine);
+        h.app.texts.reset(3);
+        h.app.annotations.add(the_cat());
+        h.app.anchor(false);
+        assert_eq!(quotes(&h), [None], "the text is not at hand");
+        h.until(|h| h.app.annotations.items()[0].quote.is_some());
+        assert_eq!(h.app.annotations.items()[0].quote, Some(quote));
+    }
+
+    /// A document whose highlights on "the cat", with a note, and on "dog"
+    /// were deleted, in that order, and which was then rebuilt as `engine`.
+    fn rebuilt_after_two_deletions(engine: &TextEngine) -> (Harness, tempfile::TempDir) {
+        let before = TextEngine::new(&[&[CAT_LINE], &["a dog ran"], &["end"]]);
+        let cat = Annotation {
+            note: Some(noido_core::Note::new("on the cat")),
+            ..quoted_on(0, 0..7, ("", "the cat", " sat on the mat"))
+        };
+        let (mut h, dir) = opened_with(before, cat, false);
+        h.app.annotations.add(quoted_dog(1));
+        h.until(|h| h.app.anchoring.sent.is_none());
+        h.app.annotations.remove(0);
+        h.app.annotations.remove(0);
+        h.reload(Arc::new(engine.clone()), recompiled_key());
+        (h, dir)
+    }
+
+    /// Those deletions' document with a page in front.
+    fn with_a_preface() -> TextEngine {
+        TextEngine::new(&[&["preface"], &[CAT_LINE], &["a dog ran"], &["end"]])
+    }
+
+    /// Presses each of `keys`, and waits for the highlights after the last.
+    fn step(h: &mut Harness, keys: &[(egui::Key, Modifiers)]) {
+        for &(key, modifiers) in keys {
+            h.press(key, modifiers);
+        }
+        h.until(|h| h.app.anchoring.sent.is_none());
+    }
+
+    #[test]
+    fn each_step_back_after_a_reload_brings_its_highlight_back() {
+        let (cat, dog) = (((1, 0), false), ((2, 2), false));
+        let (mut h, dir) = rebuilt_after_two_deletions(&with_a_preface());
+        step(&mut h, &[UNDO]);
+        assert_eq!(places(&h), [dog]);
+        step(&mut h, &[UNDO]);
+        assert_eq!(places(&h), [cat, dog]);
+        assert!(
+            h.app.annotations.items()[0].note.is_some(),
+            "without its note"
+        );
+        // The steps forward are still there, and then those back again.
+        step(&mut h, &[REDO]);
+        assert_eq!(places(&h), [dog]);
+        step(&mut h, &[REDO]);
+        assert_eq!(places(&h), []);
+        step(&mut h, &[UNDO, UNDO]);
+        assert_eq!(places(&h), [cat, dog]);
+        assert!(!edited_on_disk(&mut h, &dir));
+    }
+
+    #[test]
+    fn each_step_back_after_a_reload_brings_an_orphan_back_too() {
+        let gone = TextEngine::new(&[&["preface"], &[CAT_LINE], &["end"]]);
+        let (mut h, _dir) = rebuilt_after_two_deletions(&gone);
+        step(&mut h, &[UNDO]);
+        assert_eq!(places(&h), [((1, 2), true)]);
+        step(&mut h, &[UNDO]);
+        assert_eq!(places(&h), [((1, 0), false), ((1, 2), true)]);
+    }
+
+    /// Whatever comes while the answer to the first step is on its way.
+    #[test]
+    fn steps_before_the_answer_to_the_last_one_lose_nothing() {
+        let (cat, dog) = (((1, 0), false), ((2, 2), false));
+        let engine = with_a_preface().gated();
+        let (mut h, _dir) = rebuilt_after_two_deletions(&engine);
+        h.press(UNDO.0, UNDO.1);
+        h.press(UNDO.0, UNDO.1);
+        h.press(REDO.0, REDO.1);
+        engine.open_gate();
+        step(&mut h, &[]);
+        assert_eq!(places(&h), [dog]);
+        step(&mut h, &[UNDO]);
+        assert_eq!(places(&h), [cat, dog]);
+
+        // A change of colour, which asks for nothing.
+        let engine = with_a_preface().gated();
+        let (mut h, _dir) = rebuilt_after_two_deletions(&engine);
+        h.press(UNDO.0, UNDO.1);
+        h.app.annotations.set_colour(0, HighlightColour::Pink);
+        engine.open_gate();
+        step(&mut h, &[]);
+        assert_eq!(places(&h), [dog]);
+        step(&mut h, &[UNDO, UNDO]);
+        assert_eq!(places(&h), [cat, dog]);
+    }
+
+    /// The new one asks for its quote, and the answer to that is the step's
+    /// too: the highlights that moved don't take the other steps away.
+    #[test]
+    fn a_highlight_made_before_the_answer_to_a_step_leaves_the_steps() {
+        let (cat, dog) = (((1, 0), false), ((2, 2), false));
+        let engine = with_a_preface().gated();
+        let (mut h, _dir) = rebuilt_after_two_deletions(&engine);
+        h.press(UNDO.0, UNDO.1);
+        h.app.annotations.add(Annotation::new(
+            Caret { page: 0, char: 0 },
+            Caret { page: 0, char: 7 },
+            HighlightColour::Green,
+        ));
+        h.app.anchor(false);
+        engine.open_gate();
+        step(&mut h, &[]);
+        assert_eq!(places(&h), [dog, ((0, 0), false)]);
+        step(&mut h, &[UNDO]);
+        assert_eq!(places(&h), [dog]);
+        step(&mut h, &[UNDO]);
+        assert_eq!(places(&h), [cat, dog]);
+    }
+
+    /// The lists around a new highlight have the others where they are now.
+    #[test]
+    fn a_highlight_made_after_a_step_back_can_be_undone_and_redone() {
+        let (cat, dog) = (((1, 0), false), ((2, 2), false));
+        let (mut h, dir) = rebuilt_after_two_deletions(&with_a_preface());
+        step(&mut h, &[UNDO]);
+        h.app.annotations.add(Annotation::new(
+            Caret { page: 0, char: 0 },
+            Caret { page: 0, char: 7 },
+            HighlightColour::Green,
+        ));
+        h.app.anchor(false);
+        step(&mut h, &[UNDO]);
+        assert_eq!(places(&h), [dog]);
+        step(&mut h, &[UNDO]);
+        assert_eq!(places(&h), [cat, dog]);
+        step(&mut h, &[REDO, REDO]);
+        assert_eq!(places(&h), [dog, ((0, 0), false)]);
+        assert_eq!(quotes(&h)[1].as_deref(), Some("preface"));
+        assert!(!edited_on_disk(&mut h, &dir));
+    }
+
+    /// Undo leaves the cards as the reader left them, each on its own note:
+    /// also from a list whose highlights moved to one from before that.
+    #[test]
+    fn a_step_back_after_a_reload_keeps_each_card_with_its_note() {
+        let before = TextEngine::new(&[&[CAT_LINE], &["a dog ran"], &["end"]]);
+        let noted = |highlight, text| Annotation {
+            note: Some(noido_core::Note::new(text)),
+            ..highlight
+        };
+        let cat = noted(
+            quoted_on(0, 0..7, ("", "the cat", " sat on the mat")),
+            "cat",
+        );
+        let (mut h, _dir) = opened_with(before, cat, false);
+        h.app.annotations.add(noted(quoted_dog(1), "dog"));
+        let end = quoted_on(2, 0..3, ("ran ", "end", ""));
+        h.app.annotations.add(noted(end, "end"));
+        h.until(|h| h.app.anchoring.sent.is_none());
+        h.app.annotations.remove(2);
+        h.app.annotations.remove(1);
+        // The answer for the cat would take the steps away if it came first.
+        let engine = with_a_preface().gated();
+        h.reload(Arc::new(engine.clone()), recompiled_key());
+        h.press(UNDO.0, UNDO.1);
+        engine.open_gate();
+        step(&mut h, &[]);
+        h.app.annotations.set_card(0, Some([300.0, 200.0]), None);
+        step(&mut h, &[UNDO]);
+        let sizes: Vec<_> = h
+            .app
+            .annotations
+            .items()
+            .iter()
+            .map(|a| a.note.as_ref().unwrap().size)
+            .collect();
+        assert_eq!(sizes, [Some([300.0, 200.0]), None, None]);
+    }
+
+    /// What isn't in the text is looked for once, not again for each step
+    /// that has it in its list.
+    #[test]
+    fn steps_after_a_reload_search_no_more_for_an_orphan() {
+        let pages: Vec<[&str; 1]> = vec![["a dog ran"]; 60];
+        let pages: Vec<&[&str]> = pages.iter().map(|page| &page[..]).collect();
+        let (mut h, _dir) = opened_with(TextEngine::new(&pages), quoted_dog(0), false);
+        h.app.annotations.add(quoted_on(3, 0..5, ("", "xyzzy", "")));
+        for colour in [HighlightColour::Green, HighlightColour::Blue] {
+            h.app.annotations.set_colour(0, colour);
+        }
+        h.app.annotations.add(quoted_on(7, 0..4, ("", "else", "")));
+        h.app.annotations.remove(2);
+        let after = TextEngine::new(&pages);
+        h.reload(Arc::new(after.clone()), recompiled_key());
+        // Each step, whether it brings something new, and the orphans.
+        let steps = [
+            (UNDO, true, 2),
+            (UNDO, false, 1),
+            (UNDO, false, 1),
+            (REDO, false, 1),
+            (REDO, false, 2),
+        ];
+        for (n, (key, new, orphans)) in steps.into_iter().enumerate() {
+            let read = after.calls();
+            step(&mut h, &[key]);
+            let read = after.calls() - read;
+            assert_eq!(read >= 60, new, "step {n}: {read} page reads");
+            assert!(new || read < 10, "step {n}: {read} page reads");
+            let gone = places(&h).iter().filter(|(_, orphaned)| *orphaned).count();
+            assert_eq!(gone, orphans, "step {n}");
+        }
+    }
+
+    /// What is made and undone after the search has nothing to do with the
+    /// pages that it missed: they are for the next start to try.
+    #[test]
+    fn undo_beside_unread_pages_reads_no_more_and_keeps_what_was_missed() {
+        let mut pages: Vec<&[&str]> = vec![&["a dog ran"]; 40];
+        pages[30] = &["so the cat sat"];
+        let engine = TextEngine::new(&pages).unreadable(&[30]);
+        let (mut h, dir) = opened_after_a_lost_save(&engine, quoted_cat());
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert_eq!(places(&h), [((0, 0), true)]);
+        h.app.annotations.add(quoted_dog(1));
+        h.app.annotations.remove(1);
+        h.app.annotations.remove(0);
+        for (key, count) in [(UNDO, 1), (UNDO, 2), (REDO, 1)] {
+            let read = engine.calls();
+            step(&mut h, &[key]);
+            assert_eq!(h.app.annotations.items().len(), count);
+            let read = engine.calls() - read;
+            assert!(read < 10, "{read} page reads");
+            let slot = &h.app.persistence.as_ref().unwrap().slot;
+            assert_eq!(slot.unread_pages(), [30]);
+        }
+        h.app.save_now();
+        drop(h);
+        let mut h = text_opened_from(&TextEngine::new(&pages), &Store::at(dir.path()));
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert_eq!(places(&h), [((30, 3), false)]);
+        assert!(!edited_on_disk(&mut h, &dir));
+    }
+
+    #[test]
+    fn a_reload_without_annotations_has_nothing_to_look_for() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let mut h =
+            Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
+        h.reload(Arc::new(BlankEngine), recompiled_key());
+        assert!(!h.app.persistence.as_ref().unwrap().slot.edited());
     }
 
     #[test]
@@ -28561,6 +29434,31 @@ pub(crate) mod tests {
         // Written as the new version comes in, not whenever focus goes.
         assert!(note_text(&h, index).unwrap().contains("typed"));
         assert_eq!(h.app.cards.draft, None);
+    }
+
+    /// It is written while the text it was made in is at hand, and follows
+    /// that by its quote.
+    #[test]
+    fn a_new_note_being_written_follows_its_text_through_a_reload() {
+        let (mut h, _) = selecting();
+        // The text beside the page is read for a selection.
+        select_the_cat(&mut h);
+        h.until(|h| matches!(h.app.texts.get(1), PageTextState::Known(_)));
+        h.press(egui::Key::N, Modifiers::NONE);
+        let at = screen_pos(&h, 0, 112.0, 95.0);
+        h.click(at);
+        h.frames(1, vec![]);
+        h.typed("here");
+        h.frames(1, vec![]);
+        assert!(h.app.annotations.items().is_empty(), "written already");
+        let moved =
+            TextEngine::new(&[&["so the cat sat", "on the mat"], &["a dog"], &["one more"]]);
+        h.reload(Arc::new(moved), recompiled_key());
+        let note = &h.app.annotations.items()[0];
+        assert_eq!(note.note.as_ref().unwrap().text, "here");
+        assert!(note.quote.is_some(), "no quote");
+        h.until(|h| h.app.anchoring.sent.is_none());
+        assert_eq!(places(&h), [((0, 10), false)]);
     }
 
     #[test]

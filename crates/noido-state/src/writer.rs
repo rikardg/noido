@@ -77,7 +77,9 @@ pub(crate) enum Job {
     /// moved, nor one that another document, or another process, put there
     /// since: that stays for the other to find. A file at `to` is kept first
     /// if need be; the one moved loses nothing, and needs no copy until it
-    /// is replaced in its turn.
+    /// is replaced in its turn. An entry that doesn't say which contents its
+    /// places are for is made to, or it stays where it is: see
+    /// [`crate::marked_to_move`].
     Rename {
         from: PathBuf,
         to: PathBuf,
@@ -119,8 +121,9 @@ impl Job {
         }
     }
 
-    /// Does the job; `owners` gives [`Shared::owners`].
-    fn run(&self, owners: impl Fn(&Path) -> Owners) -> io::Result<Done> {
+    /// Does the job, with what `shared` knows of the owners of its files.
+    fn run(&self, shared: &Shared) -> io::Result<Done> {
+        let owners = |file: &Path| shared.owners(file, self.document());
         match self {
             Job::Write {
                 target,
@@ -153,6 +156,27 @@ impl Job {
                 // Without its copy a file stays where it is: the next save
                 // under the new name goes by the same rule.
                 keep_at_risk(to, &owners(to), *document, &moving_in)?;
+                if let Some(marked) = crate::marked_to_move(from, to, &moving_in) {
+                    // Under the old name first, where the mark is right too:
+                    // neither a crash after any step nor a full disk leaves
+                    // the file under the new name without it.
+                    let temp = from.with_extension(format!("tmp-{}", std::process::id()));
+                    let mut replaced = false;
+                    write_atomically(from, &temp, &marked, || {
+                        // What another process has put there since is not
+                        // this document's to move or to replace.
+                        replaced = !fs::read(from).is_ok_and(|now| now == moving_in);
+                        if replaced {
+                            return Err(io::ErrorKind::AlreadyExists.into());
+                        }
+                        Ok(())
+                    })
+                    .or_else(|e| if replaced { Ok(()) } else { Err(e) })?;
+                    if replaced {
+                        return Ok(Done::NotMoved);
+                    }
+                    shared.remarked(from, &moving_in, marked.as_bytes());
+                }
                 fs::rename(from, to)?;
                 Ok(Done::Moved)
             }
@@ -259,6 +283,17 @@ impl Shared {
         Owners { all, last }
     }
 
+    /// `file` holds `new` in place of `old`, which says the same: whoever
+    /// knew all of the one knows all of the other.
+    fn remarked(&self, file: &Path, old: &[u8], new: &[u8]) {
+        let (old, new) = (blake3::hash(old), blake3::hash(new));
+        if let Some(owners) = self.lock().owners.get_mut(file) {
+            for owner in owners.iter_mut().filter(|owner| owner.content == old) {
+                owner.content = new;
+            }
+        }
+    }
+
     /// Records how `job` went, and wakes the document that is to hear of it:
     /// not under the lock, which it may want.
     fn finish(&self, job: &Job, result: io::Result<Done>) {
@@ -303,7 +338,7 @@ impl Writer {
     pub(crate) fn push(&self, job: Job) {
         if !self.start() {
             // Without a thread, the job is done here: nothing is lost.
-            let result = job.run(|file| self.shared.owners(file, job.document()));
+            let result = job.run(&self.shared);
             self.shared.finish(&job, result);
             return;
         }
@@ -508,10 +543,8 @@ fn work(shared: &Shared) {
         };
         // A job that panics fails like one that errs: the thread carries
         // on, or every flush after it, the quit's too, would wait forever.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            job.run(|file| shared.owners(file, job.document()))
-        }))
-        .unwrap_or_else(|_| Err(io::Error::other("the write panicked")));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run(shared)))
+            .unwrap_or_else(|_| Err(io::Error::other("the write panicked")));
         shared.finish(&job, result);
     }
 }
@@ -777,14 +810,14 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::fs;
     use std::io;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
     use tempfile::TempDir;
 
-    use super::{DocId, Job, Owners, Work, Writer, reason};
+    use super::{DocId, Done, Job, Shared, Work, Writer, reason};
 
     thread_local! {
         /// What a job run on this thread is to do each time it has kept a
@@ -1001,6 +1034,90 @@ mod tests {
         }
     }
 
+    /// A file for an unmarked entry, and one to move it to, in `dir`.
+    fn hashed(dir: &Path) -> (PathBuf, PathBuf) {
+        let name = |c: &str| dir.join(format!("{}.toml", c.repeat(64)));
+        fs::write(name("a"), HEALTHY).unwrap();
+        (name("a"), name("b"))
+    }
+
+    /// As on a full disk: under its old name it still says what it is for.
+    #[test]
+    fn an_entry_that_cannot_be_marked_stays_where_it_is() {
+        let dir = TempDir::new().unwrap();
+        let (from, to) = hashed(dir.path());
+        let temp = from.with_extension(format!("tmp-{}", std::process::id()));
+        fs::create_dir(&temp).unwrap();
+        let writer = Writer::default();
+        let rename = Job::Rename {
+            from: from.clone(),
+            to: to.clone(),
+            document: DOCUMENT,
+        };
+        writer.push(rename.clone());
+        writer.flush();
+        assert!(writer.take_failure(DOCUMENT));
+        assert_eq!(fs::read_to_string(&from).unwrap(), HEALTHY);
+        assert!(!to.exists(), "moved without a mark");
+        fs::remove_dir(&temp).unwrap();
+        writer.push(rename);
+        writer.flush();
+        assert!(!from.exists());
+        assert!(fs::read_to_string(&to).unwrap().ends_with(HEALTHY));
+    }
+
+    /// Marked under its old name, it is as it was to those who know it.
+    #[test]
+    fn an_entry_that_was_marked_and_not_moved_stays_its_owners() {
+        const OTHER: DocId = DOCUMENT + 1;
+        let dir = TempDir::new().unwrap();
+        let (from, to) = hashed(dir.path());
+        let writer = Writer::default();
+        let open = [Arc::new(OTHER), Arc::new(DOCUMENT)];
+        for id in &open {
+            writer.opened(id);
+            writer.own(&from, **id, blake3::hash(HEALTHY.as_bytes()));
+        }
+        writer.push(Job::Rename {
+            from: from.clone(),
+            to: dir.path().join("none").join(to.file_name().unwrap()),
+            document: DOCUMENT,
+        });
+        writer.flush();
+        assert!(writer.take_failure(DOCUMENT));
+        let marked = fs::read_to_string(&from).unwrap();
+        assert!(marked.contains(&"a".repeat(64)), "{marked}");
+        // The other drops the pin.
+        writer.push(Job::Write {
+            target: from.clone(),
+            temp: dir.path().join("temp"),
+            text: HEALTHY.replace("[3]", "[]"),
+            document: Some((OTHER, Arc::default())),
+        });
+        writer.flush();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "copied");
+    }
+
+    /// Another process saves to the file while the one in the way is kept.
+    #[test]
+    fn an_entry_saved_to_as_it_is_marked_is_left_alone() {
+        let dir = TempDir::new().unwrap();
+        let (from, to) = hashed(dir.path());
+        fs::write(&to, pinned(4)).unwrap();
+        let file = from.clone();
+        AFTER_KEEP.set(Some(Box::new(move || fs::write(&file, pinned(6)).unwrap())));
+        let job = Job::Rename {
+            from: from.clone(),
+            to: to.clone(),
+            document: DOCUMENT,
+        };
+        let done = job.run(&Shared::default());
+        AFTER_KEEP.set(None);
+        assert!(matches!(done, Ok(Done::NotMoved)));
+        assert_eq!(fs::read_to_string(&from).unwrap(), pinned(6));
+        assert_eq!(fs::read_to_string(&to).unwrap(), pinned(4));
+    }
+
     fn pinned(pin: usize) -> String {
         HEALTHY.replace("[3]", &format!("[{pin}]"))
     }
@@ -1051,7 +1168,7 @@ mod tests {
                     fs::rename(&temp, &file).unwrap();
                 }
             })));
-            let done = job.run(|_| Owners::default());
+            let done = job.run(&Shared::default());
             AFTER_KEEP.set(None);
             assert!(done.is_ok(), "{case}");
             assert_eq!(fs::read_to_string(&target).unwrap(), pinned(1), "{case}");
@@ -1082,7 +1199,7 @@ mod tests {
                     fs::write(&file, pinned(pin.get())).unwrap();
                 }
             })));
-            let done = job.run(|_| Owners::default());
+            let done = job.run(&Shared::default());
             AFTER_KEEP.set(None);
             assert!(done.is_ok(), "moves: {moves}");
             assert_eq!(fs::read_to_string(&target).unwrap(), pinned(1));
