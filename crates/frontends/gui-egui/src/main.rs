@@ -664,7 +664,8 @@ fn run(opening: Opening) -> Result<(), LaunchError> {
 
     configure(&ctx);
     let theme_live = theme::Live::start(&ctx);
-    interrupt::close_on_interrupt(ctx.clone());
+    let ending = Arc::default();
+    interrupt::close_on_interrupt(ctx.clone(), Arc::clone(&ending));
     let name = shell::name_of(&path);
     let real = windows::Windows::<()>::canonical(&path);
     let frame = shared.store.as_ref().and_then(|s| s.frame_for(&real));
@@ -708,7 +709,8 @@ fn run(opening: Opening) -> Result<(), LaunchError> {
     };
     let finish = Box::new(move |app: app::NoidoApp| app.with_theme(theme_live));
     let spawn = shell::on_a_thread();
-    let single = single::Single::open(&ctx, path, target, pane, open_doc, spawn, finish);
+    let single =
+        single::Single::open(&ctx, path, target, pane, open_doc, spawn, finish).with_ending(ending);
     let failed = single.failed();
     eframe::run_native_ext(
         "noido",

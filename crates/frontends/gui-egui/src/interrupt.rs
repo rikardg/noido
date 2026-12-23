@@ -2,7 +2,8 @@
 //! quit the app), so view state and windows are saved. A second Ctrl-C
 //! quits at once.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use eframe::egui::{self, ViewportCommand};
 
@@ -11,10 +12,16 @@ use crate::shell::{Request, Requests};
 /// Exit status after a second interrupt, as for a process killed by SIGINT.
 const INTERRUPTED: i32 = 130;
 
-/// Installs the handler that closes the window. Failing to install it is
-/// reported, not fatal.
-pub fn close_on_interrupt(ctx: egui::Context) {
-    install(move || ctx.send_viewport_cmd(ViewportCommand::Close));
+/// Installs the handler that closes the window, and sets `ending`: the
+/// window asks nothing then. A SIGTERM comes here as well, and a session
+/// that ends doesn't wait. Failing to install it is reported, not fatal.
+pub fn close_on_interrupt(ctx: egui::Context, ending: Arc<AtomicBool>) {
+    install(move || close(&ctx, &ending));
+}
+
+fn close(ctx: &egui::Context, ending: &AtomicBool) {
+    ending.store(true, Ordering::SeqCst);
+    ctx.send_viewport_cmd(ViewportCommand::Close);
 }
 
 /// Installs the handler that has the shell quit, without a question: a
@@ -41,7 +48,7 @@ fn on_interrupt(interrupts: &AtomicUsize, first: &impl Fn()) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, mpsc};
+    use std::sync::mpsc;
 
     use eframe::egui::{RawInput, ViewportId};
 
@@ -50,9 +57,9 @@ mod tests {
     #[test]
     fn first_interrupt_closes_the_window() {
         let ctx = egui::Context::default();
-        on_interrupt(&AtomicUsize::new(0), &|| {
-            ctx.send_viewport_cmd(ViewportCommand::Close)
-        });
+        let ending = AtomicBool::new(false);
+        on_interrupt(&AtomicUsize::new(0), &|| close(&ctx, &ending));
+        assert!(ending.load(Ordering::SeqCst), "would ask first");
         let output = ctx.run_ui(RawInput::default(), |_| {});
         let commands = &output.viewport_output[&ViewportId::ROOT].commands;
         assert!(commands.contains(&ViewportCommand::Close), "{commands:?}");

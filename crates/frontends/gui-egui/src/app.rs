@@ -1264,14 +1264,14 @@ impl NoidoApp {
             }
         }
         // Saves what the first save didn't, and nothing if it landed.
-        self.save_again()
+        self.save_again(RETRY_WAIT)
     }
 
-    /// Tries once more to save the document's state: why it isn't on disk
-    /// even so. Waits no longer than [`RETRY_WAIT`].
-    pub fn save_again(&mut self) -> Option<Unsaved> {
+    /// Tries once more to save the document's state, waiting no longer than
+    /// `limit`: why it isn't on disk even so.
+    pub fn save_again(&mut self, limit: Duration) -> Option<Unsaved> {
         self.save_now();
-        self.unsaved_after(RETRY_WAIT)
+        self.unsaved_after(limit)
     }
 
     /// Why the state isn't on disk once the save under way has landed or
@@ -1301,6 +1301,12 @@ impl NoidoApp {
     /// Asks `question` over the window, in place of one asked before.
     pub fn ask(&mut self, question: Question) {
         self.question = Some(question);
+    }
+
+    /// Whether the question is open.
+    #[cfg(test)]
+    pub(crate) fn is_asking(&self) -> bool {
+        self.question.is_some()
     }
 
     /// Takes back the question, as if answered by Cancel.
