@@ -1,7 +1,7 @@
 # Third-party software in noido
 
 This file carries the notices of two parts of noido. It decodes JPEG
-comic pages with libjpeg-turbo, built from the copy the `mozjpeg-sys`
+images with libjpeg-turbo, built from the copy the `mozjpeg-sys`
 crate carries (mozjpeg, a libjpeg-turbo fork), whose licences ask a binary
 distribution to say so. It sets text with the fonts listed after that,
 whose licences go with every copy of them.

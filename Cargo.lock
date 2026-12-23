@@ -2942,6 +2942,7 @@ dependencies = [
  "fast_image_resize",
  "image",
  "libc",
+ "moxcms",
  "mozjpeg",
  "tempfile",
 ]

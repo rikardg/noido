@@ -24,6 +24,15 @@ fn fixture_entry(archive: &str, name: &str) -> Vec<u8> {
     bytes
 }
 
+/// The page of `comic-huge.cbz`: a PNG claiming 8000x8000.
+fn fixture_entry_of_huge() -> Vec<u8> {
+    let archive_bytes = fixture_bytes("comic-huge.cbz");
+    let mut zip = zip::ZipArchive::new(Cursor::new(&archive_bytes[..])).unwrap();
+    let mut bytes = Vec::new();
+    zip.by_index(0).unwrap().read_to_end(&mut bytes).unwrap();
+    bytes
+}
+
 #[test]
 fn lists_only_images_in_natural_order() {
     // page 10 is the 20x30 one; lexical order would put it second.
@@ -197,6 +206,76 @@ fn a_page_over_the_pixel_cap_is_refused_before_decoding() {
             height: 8000
         })
     ));
+}
+
+/// A comic of one JPEG page whose header claims `width` x `height`: the
+/// decoder makes up the pixels missing.
+fn comic_of_a_jpeg(width: u16, height: u16) -> Box<dyn Document> {
+    let page = image::GrayImage::from_pixel(8, 8, image::Luma([90]));
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode_image(&page)
+        .unwrap();
+    // The baseline frame header: FFC0, length, precision, height, width.
+    let sof = jpeg
+        .windows(2)
+        .position(|bytes| bytes == [0xff, 0xc0])
+        .unwrap();
+    jpeg[sof + 5..sof + 7].copy_from_slice(&height.to_be_bytes());
+    jpeg[sof + 7..sof + 9].copy_from_slice(&width.to_be_bytes());
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .start_file("1.jpg", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(&jpeg).unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    ComicEngine.open(PdfBytes::from(bytes)).unwrap()
+}
+
+/// A cover spread in print resolution: 36 megapixels.
+#[test]
+fn a_jpeg_page_over_the_pixel_cap_renders_under_it() {
+    let doc = comic_of_a_jpeg(9000, 4000);
+    let page = doc.render_page(0, 900, 400).unwrap();
+    assert_eq!((page.width(), page.height()), (900, 400));
+    // Zoomed in, it is as large as it was decoded: seven eighths.
+    let page = doc.render_page(0, 9000, 4000).unwrap();
+    assert_eq!((page.width(), page.height()), (7875, 3500));
+    let tile = doc.render_tile(
+        0,
+        0.1,
+        PixelRect {
+            x: 800,
+            y: 300,
+            width: 200,
+            height: 200,
+        },
+    );
+    let tile = tile.unwrap();
+    assert_eq!((tile.width(), tile.height()), (100, 100));
+}
+
+/// Known from its header, so its up to 256 MB aren't read.
+#[test]
+fn a_png_page_over_the_pixel_cap_is_refused_unread() {
+    let mut png = fixture_entry_of_huge();
+    // Longer than what opening reads of it.
+    png.extend_from_slice(&[7; 100_000]);
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    writer.start_file("1.png", stored).unwrap();
+    writer.write_all(&png).unwrap();
+    let mut bytes = writer.finish().unwrap().into_inner();
+    // Read to its end, the entry fails its checksum.
+    bytes[90_000] ^= 1;
+    let doc = ComicEngine.open(PdfBytes::from(bytes)).unwrap();
+    let result = doc.render_page(0, 1, 1);
+    assert!(
+        matches!(result, Err(EngineError::TooLarge { width: 8000, .. })),
+        "{:?}",
+        result.err()
+    );
 }
 
 #[test]
