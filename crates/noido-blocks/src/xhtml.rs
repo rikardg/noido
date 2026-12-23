@@ -245,9 +245,30 @@ fn read(doc: &Document) -> Xhtml {
 /// whitespace, no-break spaces and line breaks included; an image's
 /// object character is not whitespace. The ids in them keep their
 /// places, which are in the text, not the blocks.
+/// The `<caption>` of a table left out is a caption like any other, not
+/// the next table's own.
 /// Blocks nest no deeper than the reader descends.
 fn drop_empty(blocks: &mut Vec<Block>) {
-    blocks.retain_mut(|block| match &mut block.kind {
+    let mut kept: Vec<Block> = Vec::with_capacity(blocks.len());
+    for mut block in std::mem::take(blocks) {
+        if draws(&mut block.kind) {
+            kept.push(block);
+        } else if matches!(block.kind, BlockKind::Table { .. }) {
+            for before in kept.iter_mut().rev() {
+                let BlockKind::TableCaption(text) = &mut before.kind else {
+                    break;
+                };
+                before.kind = BlockKind::Caption(std::mem::take(text));
+            }
+        }
+    }
+    *blocks = kept;
+}
+
+/// Whether a block draws anything, once what is in it and does not is
+/// left out.
+fn draws(kind: &mut BlockKind) -> bool {
+    match kind {
         BlockKind::Quote(inner) => {
             drop_empty(inner);
             !inner.is_empty()
@@ -264,7 +285,7 @@ fn drop_empty(blocks: &mut Vec<Block>) {
             .chain(rows.iter().flatten())
             .any(|c| !c.text.string.trim().is_empty()),
         _ => true,
-    });
+    }
 }
 
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
@@ -582,7 +603,7 @@ impl Reader {
                 // A caption out of place, after the rows: drawn after the
                 // table, its text counted there.
                 for caption in late {
-                    self.caption_block(caption, out);
+                    self.caption_block(caption, BlockKind::Caption, out);
                 }
             } else if name == "ul" || name == "ol" {
                 self.flush(run, out);
@@ -736,7 +757,7 @@ impl Reader {
     fn leading_captions(&mut self, table: Node, out: &mut Vec<Block>) -> usize {
         for (i, child) in table.children().enumerate() {
             if child.is_element() && child.tag_name().name() == "caption" {
-                self.caption_block(child, out);
+                self.caption_block(child, BlockKind::TableCaption, out);
             } else if child.is_element() {
                 return i;
             } else {
@@ -746,13 +767,13 @@ impl Reader {
         table.children().count()
     }
 
-    /// A `caption` as a caption into `out`, its id noted.
-    fn caption_block(&mut self, caption: Node, out: &mut Vec<Block>) {
+    /// A `caption` as a block of `kind` into `out`, its id noted.
+    fn caption_block(&mut self, caption: Node, kind: fn(Text) -> BlockKind, out: &mut Vec<Block>) {
         self.note_id(caption);
         let start = self.pos;
         if let Some(text) = self.leaf(caption, Run::default()) {
             out.push(Block {
-                kind: BlockKind::Caption(text),
+                kind: kind(text),
                 span: start..self.pos,
             });
         }
@@ -1086,6 +1107,7 @@ mod tests {
             BlockKind::Heading { text, .. }
             | BlockKind::Paragraph(text)
             | BlockKind::Caption(text)
+            | BlockKind::TableCaption(text)
             | BlockKind::Code { text, .. } => text,
             other => panic!("no text in {other:?}"),
         }
@@ -1732,7 +1754,7 @@ mod tests {
         );
         let b = &x.tree.blocks;
         assert!(
-            matches!(b[0].kind, BlockKind::Caption(_)),
+            matches!(b[0].kind, BlockKind::TableCaption(_)),
             "{:?}",
             b[0].kind
         );
@@ -1828,6 +1850,33 @@ mod tests {
         assert!(matches!(b[0].kind, BlockKind::Caption(_)));
         assert_eq!(b[0].span, 0..1);
         assert_eq!(b.len(), 1);
+    }
+
+    #[test]
+    fn the_captions_of_a_dropped_table_are_not_the_next_tables() {
+        let x = read(
+            "<table><caption>a</caption><caption>b</caption><tr><td> </td></tr></table>\
+             <table><caption>c</caption><tr><td>1</td></tr></table>\
+             <ul><li><table><caption>d</caption></table>\
+             <table><tr><td>2</td></tr></table></li></ul>",
+        );
+        let captions = |blocks: &[Block]| -> Vec<(String, bool)> {
+            blocks
+                .iter()
+                .filter_map(|b| match &b.kind {
+                    BlockKind::Caption(t) => Some((t.string.clone(), false)),
+                    BlockKind::TableCaption(t) => Some((t.string.clone(), true)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let b = &x.tree.blocks;
+        let of = |text: &str, own: bool| (text.to_string(), own);
+        assert_eq!(captions(b), [of("a", false), of("b", false), of("c", true)]);
+        let BlockKind::List { items, .. } = &b[4].kind else {
+            panic!("{:?}", b[4].kind)
+        };
+        assert_eq!(captions(&items[0].blocks), [of("d", false)]);
     }
 
     /// The kinds of `blocks`, by name, nested ones in brackets.

@@ -26,6 +26,12 @@ What holds from now on:
   that keep it), what fits of the table goes there. A first row that
   would not fit there with the caption and the header is split between
   its lines, as one that doesn't fit under a repeated header is.
+  A known limit: a header so tall that it leaves under three lines beside
+  the caption can leave the caption on a page without the table's rows.
+- **Headings right over a table, with or without a caption:** the first
+  row is split to fit under them too. Where they leave no room for the
+  header (or the top rule) and a few lines of it, none of the table is
+  put there: it goes to the next page.
 - **Under a table:** the caption is on the page of the last row. When
   there is no room for it, the table's last two rows go on with it (one,
   if only one can). The rest of the table stays: a page is not left empty
@@ -45,7 +51,8 @@ What holds from now on:
   it is set in. One too long at its table's width gets all the width the
   table had. Still too long, or longer than a page, it is a paragraph
   that breaks over pages, but its last two lines stay with a table after
-  it, and a table's last rows with its first two lines.
+  it, and a table's last rows with its first two lines. (Not a sideways
+  table's: a long caption is upright, on the pages before or after.)
 
 There is no rule that a page must not be nearly empty; a figure is shrunk
 to fit, which a table can't be. The rules above only ever move the

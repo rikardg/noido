@@ -320,12 +320,12 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
         let (mut paras, notes, drawn) = prepared[number]
             .take()
             .expect("every part but a cover is prepared");
-        let tables: Vec<Option<OnPage>> = paras
+        let mut tables: Vec<Option<OnPage>> = paras
             .iter()
             .map(|para| {
                 matches!(para.role, Role::Table(_)).then(|| {
                     let place = placement(fits.next().unwrap_or_default(), tables_size);
-                    laid_out(&mut shaper, para, &notes, lang, place)
+                    laid_out(&mut shaper, para, &notes, lang, place, (0.0, 0.0))
                 })
             })
             .collect();
@@ -347,25 +347,52 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
                 lines
             })
             .collect();
-        let ties = ties(&paras, &set);
         // A table's caption: as wide as the table (half the width it was
-        // set in at least), centred on it.
-        for (c, tie) in ties.iter().enumerate() {
-            let Some(t) = tie.owner.and_then(|o| tables[o].as_ref()) else {
+        // set in at least), centred on it; all of that width, if it is too
+        // long so.
+        let ties = ties(&paras, |owner, run, used| {
+            let Some(t) = &tables[owner] else {
+                let lines = set[run].iter().map(Vec::len).sum();
+                return (used + lines <= LINES / 2).then_some(lines);
+            };
+            let most = (t.frame() / 2.0 / LEADING) as usize;
+            let (left, avail) = t.room;
+            let own = t.table.width.max(avail / 2.0).min(avail);
+            for width in [own, avail] {
+                // Not `clamp`: rounded, the most can be a hair under the
+                // least, and `clamp` panics on that.
+                let x = (t.table.x + (t.table.width - width) / 2.0)
+                    .min(left + avail - width)
+                    .max(left);
+                let fitted: Vec<Vec<SetLine>> = paras[run.clone()]
+                    .iter()
+                    .map(|para| shaper.set_within(para, &notes, lang, x, width))
+                    .collect();
+                let lines = fitted.iter().map(Vec::len).sum();
+                if used + lines <= most {
+                    set.splice(run, fitted);
+                    return Some(lines);
+                }
+            }
+            None
+        });
+        // The first and last rows leave room for the captions and the
+        // headings, if any.
+        for (i, para) in paras.iter().enumerate() {
+            let Some(table) = &tables[i] else {
                 continue;
             };
-            let (left, avail) = t.room;
-            let width = t.table.width.max(avail / 2.0).min(avail);
-            // Not `clamp`: rounded, the most can be a hair under the least,
-            // and `clamp` panics on that.
-            let x = (t.table.x + (t.table.width - width) / 2.0)
-                .min(left + avail - width)
-                .max(left);
-            set[c] = shaper.set_within(&paras[c], &notes, lang, x, width);
+            let place = table.place;
+            let captions = captions_room(&paras, &set, &ties, i, table);
+            if captions != (0.0, 0.0) {
+                let table = laid_out(&mut shaper, para, &notes, lang, place, captions);
+                set[i] = table.table.lines.clone();
+                tables[i] = Some(table);
+            }
         }
         for (i, tie) in ties.iter().enumerate() {
             let Some(lines) = tie.captioned else { continue };
-            let headings = headings_before(&paras, &set, &ties, i);
+            let headings = headings_before(&paras, &set, &ties, i, f32::INFINITY);
             if let Role::Figure { width, height, .. } = &mut paras[i].role {
                 // Room for the figure, its space, its caption and the
                 // headings that keep them.
@@ -517,26 +544,46 @@ pub(crate) fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> S
 #[derive(Clone)]
 struct OnPage {
     table: SetTable,
+    place: Placement,
     turned: bool,
     /// The left and width of the room it was set in: its x is from the
     /// measure's left (upright) or the turned frame's.
     room: (f32, f32),
 }
 
+impl OnPage {
+    fn frame(&self) -> f32 {
+        frame(self.turned)
+    }
+}
+
+/// The height of the pages a table is on: the text block's, or, turned,
+/// the measure.
+fn frame(turned: bool) -> f32 {
+    if turned {
+        MEASURE
+    } else {
+        LINES as f32 * LEADING
+    }
+}
+
+/// `captions`: the room those over and under it take.
 fn laid_out(
     shaper: &mut Shaper,
     para: &Para,
     notes: &Notes,
     lang: Lang,
     place: Placement,
+    captions: (f32, f32),
 ) -> OnPage {
     let turned = !matches!(place, Placement::Upright(_));
-    let (left, avail, frame) = if turned {
-        (0.0, TURNED_WIDTH, MEASURE)
+    let (left, avail) = if turned {
+        (0.0, TURNED_WIDTH)
     } else {
-        (para.inset, MEASURE - para.inset, LINES as f32 * LEADING)
+        (para.inset, MEASURE - para.inset)
     };
-    let mut table = set_table(shaper, para, notes, lang, place, avail, frame);
+    let height = frame(turned);
+    let mut table = set_table(shaper, para, notes, lang, place, avail, height, captions);
     if left > 0.0 {
         for line in &mut table.lines {
             shift(line, left);
@@ -545,6 +592,7 @@ fn laid_out(
     }
     OnPage {
         table,
+        place,
         turned,
         room: (left, avail),
     }
@@ -559,6 +607,13 @@ struct Rule {
     y: f32,
     thick: f32,
     turned: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many units `expand` looked at past the one it was placing, to
+    /// bound the work in tests.
+    static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The lines of the units `paginate` placed: a table's unit becomes its
@@ -597,7 +652,12 @@ fn expand(units: &[Placed], tables: &[Option<OnPage>], rules: &mut Vec<Rule>) ->
             && at.line + 1 != table.head_units
             && units[n + 1..]
                 .iter()
-                .find(|p| p.flow == at.flow && !p.repeat)
+                .inspect(|_| {
+                    #[cfg(test)]
+                    LOOKED_AT.set(LOOKED_AT.get() + 1);
+                })
+                .take_while(|p| p.flow == at.flow)
+                .find(|p| !p.repeat)
                 .is_some_and(|p| p.page > at.page);
         if broken {
             let s = spacing(table.size);
@@ -709,7 +769,7 @@ struct Tie {
     /// Keeps the next paragraph on its page: a figure its caption, a
     /// caption its figure or the rest of the caption.
     keep: bool,
-    /// A figure's caption lines, before and after it.
+    /// A figure's or table's caption lines, before and after it.
     captioned: Option<usize>,
     /// A caption's figure or table.
     owner: Option<usize>,
@@ -718,86 +778,167 @@ struct Tie {
     opens: bool,
 }
 
-/// Ties each figure to its caption: a run of captions directly after it,
-/// or directly before it when not after another figure and the figure
-/// does not start a page, of at most half the text block. Any other caption is set and broken as a paragraph.
-fn ties(paras: &[Para], set: &[Vec<SetLine>]) -> Vec<Tie> {
-    let n = paras.len();
-    let mut ties = vec![Tie::default(); n];
-    let is = |i: usize, f: fn(&Role) -> bool| i < n && f(&paras[i].role);
-    let figure = |r: &Role| matches!(r, Role::Figure { .. } | Role::Table(_));
-    let caption = |r: &Role| matches!(r, Role::Caption);
+/// Ties each figure and table to its captions, by [`runs_of_captions`].
+/// `fits` says how many lines a run takes with its owner, given the lines
+/// the owner has already; `None` when it is too long to be its caption.
+/// Such a run, and one with no owner, is set and broken as a paragraph,
+/// though its end next to a table is kept with it.
+fn ties(
+    paras: &[Para],
+    mut fits: impl FnMut(usize, Range<usize>, usize) -> Option<usize>,
+) -> Vec<Tie> {
+    let mut ties = vec![Tie::default(); paras.len()];
     let mut i = 0;
-    while i < n {
-        if !is(i, caption) {
+    while i < paras.len() {
+        if !is_caption(&paras[i].role) {
             i += 1;
             continue;
         }
         let start = i;
-        while is(i, caption) {
+        while i < paras.len() && is_caption(&paras[i].role) {
             i += 1;
         }
-        let after = start > 0 && is(start - 1, figure);
-        let owner = if after {
-            start - 1
-        } else if is(i, figure) && !paras[i].new_page {
-            // A figure that starts a page leaves what is before it behind.
-            i
-        } else {
-            continue;
-        };
-        // At most half the text block, both sides of the figure together.
-        let lines: usize = set[start..i].iter().map(Vec::len).sum();
-        if ties[owner].captioned.unwrap_or(0) + lines > LINES / 2 {
-            continue;
+        let captioned = start > 0 && ties[start - 1].captioned.is_some();
+        for (run, owner) in runs_of_captions(paras, start..i, captioned) {
+            let used = ties[owner].captioned.unwrap_or(0);
+            let after = owner < run.start;
+            let Some(lines) = fits(owner, run.clone(), used) else {
+                if matches!(paras[owner].role, Role::Table(_)) {
+                    ties[if after { owner } else { run.end - 1 }].keep = true;
+                }
+                continue;
+            };
+            for tie in &mut ties[run.clone()] {
+                tie.whole = true;
+                tie.keep = true;
+                tie.owner = Some(owner);
+            }
+            if after {
+                ties[owner].keep = true;
+                ties[run.end - 1].keep = false;
+            } else {
+                ties[run.start].opens = true;
+            }
+            ties[owner].captioned = Some(used + lines);
         }
-        for tie in &mut ties[start..i] {
-            tie.whole = true;
-            tie.keep = true;
-            tie.owner = Some(owner);
-        }
-        if after {
-            ties[owner].keep = true;
-            ties[i - 1].keep = false;
-        } else {
-            ties[start].opens = true;
-        }
-        *ties[owner].captioned.get_or_insert(0) += lines;
     }
     ties
 }
 
-/// The height of the headings that keep figure `i` and its caption with
-/// them: their lines and the space after each, and before each but the
-/// first (dropped at the page's top); with the space over the captions
-/// under them.
-fn headings_before(paras: &[Para], set: &[Vec<SetLine>], ties: &[Tie], i: usize) -> f32 {
+/// A heading, or the image of one that holds nothing else.
+fn is_heading(role: &Role) -> bool {
+    matches!(
+        role,
+        Role::Heading(_)
+            | Role::Figure {
+                heading: Some(_),
+                ..
+            }
+    )
+}
+
+fn is_caption(role: &Role) -> bool {
+    matches!(role, Role::Caption { .. })
+}
+
+/// Which figure or table the captions in `run` belong to, as one run or
+/// two: a table's own `<caption>` to that table; others to what they
+/// directly follow, or, when that is no figure or table, to what they
+/// directly precede, if it does not start a page. Between two tables they
+/// belong to the second when the first is `captioned` over it.
+fn runs_of_captions(
+    paras: &[Para],
+    run: Range<usize>,
+    captioned: bool,
+) -> Vec<(Range<usize>, usize)> {
+    let owns = |i: usize| matches!(paras[i].role, Role::Figure { .. } | Role::Table(_));
+    let table = |i: usize| matches!(paras[i].role, Role::Table(_));
+    let before = run.start.checked_sub(1).filter(|&i| owns(i));
+    // A figure that starts a page leaves what is before it behind.
+    let next = Some(run.end).filter(|&i| i < paras.len() && owns(i) && !paras[i].new_page);
+    let own = run
+        .clone()
+        .find(|&i| paras[i].role == Role::Caption { next: true })
+        .filter(|_| next.is_some())
+        .unwrap_or(run.end);
+    match (before, next) {
+        (Some(b), Some(n)) if captioned && table(b) && table(n) => vec![(run, n)],
+        (Some(b), next) => [(run.start..own, Some(b)), (own..run.end, next)]
+            .into_iter()
+            .filter(|(run, _)| !run.is_empty())
+            .filter_map(|(run, owner)| Some((run, owner?)))
+            .collect(),
+        (None, Some(n)) => vec![(run, n)],
+        (None, None) => Vec::new(),
+    }
+}
+
+/// The room the captions over and under table `i` take on the pages of its
+/// first and last rows, with the space between them and it, and the
+/// headings that keep the table or its captions, those that leave it
+/// room to open; 0 where there is none. Of a caption too long to
+/// be the table's, that is the two lines that stay with it.
+fn captions_room(
+    paras: &[Para],
+    set: &[Vec<SetLine>],
+    ties: &[Tie],
+    i: usize,
+    table: &OnPage,
+) -> (f32, f32) {
+    let turned = table.turned;
+    let own = |c: &usize| ties[*c].owner == Some(i);
+    let height = |c: usize| set[c].len() as f32 * LEADING;
+    let ends = |c: usize| set[c].len().min(2) as f32 * LEADING;
+    // Upright text is never on the page of a sideways table.
+    let long = |c: usize| !turned && is_caption(&paras[c].role) && ties[c].owner.is_none();
+    let mut over: f32 = (0..i).rev().take_while(own).map(height).sum();
+    let long_over = i > 0 && long(i - 1) && ties[i - 1].keep;
+    if over == 0.0 && long_over {
+        over = ends(i - 1);
+    }
+    let mut under: f32 = (i + 1..paras.len()).take_while(own).map(height).sum();
+    if under == 0.0 && ties[i].keep && i + 1 < paras.len() && long(i + 1) {
+        under = ends(i + 1);
+    }
+    let (before, after) = (LEADING / 2.0, 1.5 * LEADING);
+    let gap = |h: f32, space: f32| if h > 0.0 { h + space } else { 0.0 };
+    if !turned && !long_over {
+        let opening = table.table.opening(gap(under, after));
+        let most = table.frame() - over - before - opening;
+        over += headings_before(paras, set, ties, i, most);
+    }
+    (gap(over, before), gap(under, after))
+}
+
+/// The height of the headings that keep figure or table `i` and its
+/// caption with them: their lines and the space after each, and before
+/// each but the first (dropped at the page's top); with the space over
+/// the captions under them. Those furthest from `i` that would make it more
+/// than `most` stay on a page before it, as do those before a heading that
+/// starts a page.
+fn headings_before(paras: &[Para], set: &[Vec<SetLine>], ties: &[Tie], i: usize, most: f32) -> f32 {
     let mut j = i;
-    while j > 0 && matches!(paras[j - 1].role, Role::Caption) && ties[j - 1].keep {
+    while j > 0 && is_caption(&paras[j - 1].role) && ties[j - 1].keep {
         j -= 1;
     }
-    let first = (0..j)
-        .rev()
-        .take_while(|&k| matches!(paras[k].role, Role::Heading(_)))
-        .last()
-        .unwrap_or(j);
-    if first == j {
-        return 0.0;
-    }
     // Under headings, the space over the captions is not dropped.
-    let opening = if j < i {
+    let mut below = if j < i {
         flow(&paras[j], &set[j], ties[j], None).before
     } else {
         0.0
     };
-    (first..j)
-        .map(|k| {
-            let f = flow(&paras[k], &set[k], ties[k], None);
-            let before = if k == first { 0.0 } else { f.before };
-            before + f.lines.iter().sum::<f32>() + f.after
-        })
-        .sum::<f32>()
-        + opening
+    let mut height = 0.0;
+    while j > 0 && is_heading(&paras[j - 1].role) && !paras[j].new_page {
+        j -= 1;
+        let f = flow(&paras[j], &set[j], ties[j], None);
+        let from_here = f.lines.iter().sum::<f32>() + f.after + below;
+        if from_here > most {
+            break;
+        }
+        height = from_here;
+        below = f.before + from_here;
+    }
+    height
 }
 
 /// How a paragraph's lines flow: body and code lines are one leading
@@ -823,7 +964,7 @@ fn flow(para: &Para, lines: &[SetLine], tie: Tie, table: Option<&OnPage>) -> Flo
                 ..Flow::plain(units, true, tie.keep, para.new_page)
             }
         }
-        Role::Body { .. } | Role::Code | Role::Caption => Flow {
+        Role::Body { .. } | Role::Code | Role::Caption { .. } => Flow {
             lines: vec![LEADING; lines.len()],
             before: if tie.opens { LEADING / 2.0 } else { 0.0 },
             after: 0.0,
@@ -1102,6 +1243,619 @@ mod tests {
                 !rows.contains(&1),
                 "{fill} paragraphs: rows by page {rows:?}"
             );
+        }
+    }
+
+    fn set_html(body: &str) -> SetBook {
+        set_with(body, &mut Images::none())
+    }
+
+    fn set_with(body: &str, images: &mut Images) -> SetBook {
+        let html = format!(
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>t</title></head>\
+             <body>{body}</body></html>"
+        );
+        let x = noido_blocks::xhtml::parse(html.as_bytes()).unwrap();
+        set_parts(&[Content::Blocks(&x.tree, None)], Lang::English, images)
+    }
+
+    /// The images of `set`: the page, top and height of each.
+    fn images_in(set: &SetBook) -> Vec<(usize, f32, f32)> {
+        let part = &set.parts[0];
+        let figures = part.placed.iter().filter_map(|at| {
+            let Role::Figure { height, .. } = part.paras[at.flow].role else {
+                return None;
+            };
+            Some((at.page, at.y, height))
+        });
+        figures.collect()
+    }
+
+    /// The pages a word is on, a repeated header's included.
+    fn pages_with(set: &SetBook, word: &str) -> Vec<usize> {
+        (0..set.pages.len())
+            .filter(|&p| {
+                let text: String = set.pages[p].iter().map(|g| g.text.as_str()).collect();
+                text.contains(word)
+            })
+            .collect()
+    }
+
+    /// No glyph is below the text block, on either side of the paper.
+    fn assert_on_the_page(set: &SetBook, case: &str) {
+        for (p, page) in set.pages.iter().enumerate() {
+            for g in page {
+                assert!(
+                    g.origin.y <= TOP + LINES as f32 * LEADING + 0.01
+                        && g.origin.x <= LEFT + MEASURE + 5.0,
+                    "{case}, page {p}: {:?} at {:?}",
+                    g.text,
+                    g.origin
+                );
+            }
+        }
+    }
+
+    fn filler(n: usize) -> String {
+        "<p>Filler.</p>".repeat(n)
+    }
+
+    /// `n` rows, the first saying "First" and the last "Last", with
+    /// `words` words more in one cell; `head` over them.
+    fn rows_of(n: usize, words: usize, head: bool) -> String {
+        let mut out = String::new();
+        if head {
+            out.push_str("<tr><th>Head</th><th>Other</th></tr>");
+        }
+        for i in 0..n {
+            let first = if i == 0 { "First" } else { "" };
+            let last = if i + 1 == n { "Last" } else { "" };
+            // Its mark opens and closes the row: a split row has "Last" at
+            // its end.
+            out.push_str(&format!(
+                "<tr><td>{first} row</td><td>{}{last} end</td></tr>",
+                "word ".repeat(words)
+            ));
+        }
+        out
+    }
+
+    /// Rows, and words in each: short, long, with rows of a third, a half
+    /// and nearly all of a page, and one row longer than a page.
+    const SHAPES: [(usize, usize); 9] = [
+        (1, 0),
+        (3, 0),
+        (29, 0),
+        (60, 0),
+        (4, 60),
+        (3, 80),
+        (3, 110),
+        (2, 152),
+        (1, 300),
+    ];
+
+    #[test]
+    fn a_caption_over_a_table_is_with_its_first_row() {
+        for (n, words) in SHAPES {
+            for head in [true, false] {
+                let rows = rows_of(n, words, head);
+                for fill in 0..32 {
+                    let case = format!("{n} rows of {words}, head {head}, after {fill}");
+                    let set = set_html(&format!(
+                        "{}<table><caption>Caption</caption>{rows}</table>",
+                        filler(fill)
+                    ));
+                    let caption = pages_with(&set, "Caption");
+                    assert_eq!(caption, pages_with(&set, "First"), "{case}");
+                    assert_on_the_page(&set, &case);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_caption_under_a_table_is_with_its_last_row() {
+        for (n, words) in SHAPES {
+            for head in [true, false] {
+                let rows = rows_of(n, words, head);
+                for fill in 0..32 {
+                    let case = format!("{n} rows of {words}, head {head}, after {fill}");
+                    let set = set_html(&format!(
+                        "{}<table>{rows}</table><p class=\"caption\">Caption</p>",
+                        filler(fill)
+                    ));
+                    let caption = pages_with(&set, "Caption");
+                    assert_eq!(caption, pages_with(&set, "Last"), "{case}");
+                    assert_on_the_page(&set, &case);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_caption_under_a_table_leaves_no_page_for_it_nearly_empty() {
+        // The table goes on from the page it starts on, whether or not its
+        // caption fits under it.
+        for (fill, n) in (6..10).flat_map(|fill| (5..29).map(move |n| (fill, n))) {
+            let set = set_html(&format!(
+                "{}<table>{}</table><p class=\"caption\">Caption</p>",
+                filler(fill),
+                rows_of(n, 0, true)
+            ));
+            assert_eq!(pages_with(&set, "First"), [0], "{n} rows after {fill}");
+        }
+    }
+
+    #[test]
+    fn a_sideways_table_keeps_its_captions() {
+        let cells = |mark: &str, words: usize| {
+            let mut row = format!("<td>{mark}{}</td>", "word ".repeat(words));
+            row.push_str(&"<td>incomprehensibilities</td>".repeat(4));
+            format!("<tr>{row}</tr>")
+        };
+        let short = (2..32).map(|n| (n, 0));
+        let tall = (2..5).flat_map(|n| (4..60).step_by(4).map(move |words| (n, words)));
+        for (n, words) in short.chain(tall) {
+            let mut rows = cells("First ", words);
+            for _ in 2..n {
+                rows.push_str(&cells("", words));
+            }
+            // The mark in its last cell: a split row ends with that.
+            rows.push_str(&cells("", words).replacen("</td></tr>", " Last</td></tr>", 1));
+            let set = set_html(&format!(
+                "<p>Text.</p><table><caption>Over</caption>{rows}</table>\
+                 <p class=\"caption\">Under</p><p>After.</p>"
+            ));
+            assert!(set.parts[0].turned.contains(&true), "sideways");
+            let case = format!("{n} rows of {words}");
+            assert_eq!(
+                pages_with(&set, "Over"),
+                pages_with(&set, "First"),
+                "{case}"
+            );
+            assert_eq!(
+                pages_with(&set, "Under"),
+                pages_with(&set, "Last"),
+                "{case}"
+            );
+            assert_on_the_page(&set, &case);
+        }
+    }
+
+    #[test]
+    fn a_heading_a_caption_and_its_table_start_together() {
+        for fill in 0..32 {
+            let set = set_html(&format!(
+                "{}<h2>Section</h2><table><caption>Caption</caption>{}</table>",
+                filler(fill),
+                rows_of(4, 60, true)
+            ));
+            let caption = pages_with(&set, "Caption");
+            assert_eq!(pages_with(&set, "Section"), caption, "after {fill}");
+            assert_eq!(pages_with(&set, "First"), caption, "after {fill}");
+        }
+    }
+
+    #[test]
+    fn what_is_over_a_short_table_moves_on_with_it_for_a_caption_under_it() {
+        // Too short to be parted, the table goes on whole when there is
+        // no room for the caption under it: so must what keeps it.
+        let mut parted = Vec::new();
+        for (n, head) in (1..=4).flat_map(|n| [(n, true), (n, false)]) {
+            for (heading, caption) in [(true, false), (false, true), (true, true)] {
+                for fill in 0..32 {
+                    let set = set_html(&format!(
+                        "{}{}<table>{}{}</table><p class=\"caption\">Under</p>",
+                        filler(fill),
+                        if heading { "<h2>Section</h2>" } else { "" },
+                        if caption {
+                            "<caption>Over</caption>"
+                        } else {
+                            ""
+                        },
+                        rows_of(n, 0, head)
+                    ));
+                    let case = format!(
+                        "{n} rows, head {head}, heading {heading}, caption {caption}, after {fill}"
+                    );
+                    assert_on_the_page(&set, &case);
+                    let first = pages_with(&set, "First");
+                    if (heading && pages_with(&set, "Section") != first)
+                        || (caption && pages_with(&set, "Over") != first)
+                        || pages_with(&set, "Under") != pages_with(&set, "Last")
+                    {
+                        parted.push(case);
+                    }
+                }
+            }
+        }
+        assert!(parted.is_empty(), "{parted:#?}");
+    }
+
+    #[test]
+    fn a_captioned_figure_leaves_room_for_an_image_in_the_heading_over_it() {
+        for heading in [20, 100, 200] {
+            let set = set_with(
+                &format!(
+                    "<h1><img src=\"{heading}.png\"/></h1><figure><img src=\"300.png\"/>\
+                     <figcaption>Caption {}</figcaption></figure>",
+                    "word ".repeat(30)
+                ),
+                &mut Images::of_heights(&[heading, 300]),
+            );
+            let pages: Vec<usize> = images_in(&set).iter().map(|i| i.0).collect();
+            assert_eq!(pages, [0, 0], "a heading of {heading}");
+            assert_eq!(pages_with(&set, "Caption"), [0], "a heading of {heading}");
+            assert_on_the_page(&set, &format!("a heading of {heading}"));
+        }
+    }
+
+    #[test]
+    fn a_tall_first_row_leaves_room_for_the_headings_over_its_caption() {
+        let mut parted = Vec::new();
+        for headings in ["<h2>Section</h2>", "<h2>Section</h2><h3>Part</h3>"] {
+            for head in [true, false] {
+                for words in (130..200).step_by(5) {
+                    for fill in [0, 3, 15] {
+                        let set = set_html(&format!(
+                            "{}{headings}<table><caption>Caption</caption>{}</table>",
+                            filler(fill),
+                            rows_of(3, words, head)
+                        ));
+                        let case = format!("{headings}, head {head}, {words} words, after {fill}");
+                        assert_on_the_page(&set, &case);
+                        let first = pages_with(&set, "First");
+                        if pages_with(&set, "Section") != first
+                            || pages_with(&set, "Caption") != first
+                        {
+                            parted.push(case);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(parted.is_empty(), "{parted:#?}");
+    }
+
+    #[test]
+    fn a_table_under_a_heading_has_its_first_row_there() {
+        // Without a caption: neither the top rule nor the header alone.
+        let mut parted = Vec::new();
+        for headings in ["<h2>Section</h2>", "<h2>Part</h2><h3>Section</h3>"] {
+            for (head, words) in [true, false]
+                .into_iter()
+                .flat_map(|h| (100..200).step_by(5).map(move |w| (h, w)))
+            {
+                for fill in [0, 3, 15] {
+                    let set = set_html(&format!(
+                        "{}{headings}<table>{}</table>",
+                        filler(fill),
+                        rows_of(3, words, head)
+                    ));
+                    let case = format!("{headings}, head {head}, {words} words, after {fill}");
+                    assert_on_the_page(&set, &case);
+                    if pages_with(&set, "Section") != pages_with(&set, "First") {
+                        parted.push(case);
+                    }
+                }
+            }
+        }
+        assert!(parted.is_empty(), "{parted:#?}");
+    }
+
+    #[test]
+    fn a_heading_makes_room_only_for_what_opens_the_table() {
+        // Under 200 pt of image: a row over two pages needs a few lines
+        // there, not the caption after its end; a short one only itself.
+        for (heading, rows, over, under) in [
+            (200, rows_of(1, 170, true), 0, 90),
+            (200, rows_of(1, 900, false), 0, 90),
+            (200, rows_of(3, 110, true), 0, 90),
+            (200, rows_of(3, 0, true), 90, 90),
+            (340, rows_of(2, 0, false), 0, 0),
+        ] {
+            let caption = |n: usize| match n {
+                0 => String::new(),
+                n => format!("Caption {}", "word ".repeat(n)),
+            };
+            let set = set_with(
+                &format!(
+                    "<h1><img src=\"{heading}.png\"/></h1>\
+                     <table><caption>{}</caption>{rows}</table>\
+                     <p class=\"caption\">Under {}</p>",
+                    caption(over),
+                    caption(under)
+                ),
+                &mut Images::of_heights(&[heading]),
+            );
+            let case = format!("{heading} pt, {over} words over, {under} under");
+            assert_eq!(pages_with(&set, "First"), [0], "{case}");
+            assert_eq!(
+                pages_with(&set, "Under"),
+                pages_with(&set, "Last"),
+                "{case}"
+            );
+            assert_on_the_page(&set, &case);
+        }
+    }
+
+    #[test]
+    fn a_table_with_no_room_under_a_heading_leaves_nothing_there() {
+        // The image leaves less than a split row's three lines, but room
+        // for the top rule, or the header.
+        for head in [true, false] {
+            for heading in [375, 385, 400] {
+                let set = set_with(
+                    &format!(
+                        "<h1><img src=\"{heading}.png\"/></h1><table>{}</table>",
+                        rows_of(3, 60, head)
+                    ),
+                    &mut Images::of_heights(&[heading]),
+                );
+                let case = format!("under {heading}, head {head}");
+                assert_eq!(pages_with(&set, "First"), [1], "{case}");
+                assert_eq!(set.ink[0].rule_count(), 0, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tall_row_leaves_room_for_the_lines_of_a_too_long_caption() {
+        let long = "word ".repeat(400);
+        let mut parted = Vec::new();
+        for head in [true, false] {
+            for words in (150..200).step_by(5) {
+                for fill in [0, 3, 15] {
+                    let case = format!("head {head}, {words} words, after {fill}");
+                    let rows = rows_of(3, words, head);
+                    let set = set_html(&format!(
+                        "{}<table><caption>Caption {long}tail</caption>{rows}</table>",
+                        filler(fill)
+                    ));
+                    assert_on_the_page(&set, &case);
+                    if pages_with(&set, "tail") != pages_with(&set, "First") {
+                        parted.push(format!("over: {case}"));
+                    }
+                    let set = set_html(&format!(
+                        "{}<table>{rows}</table><p class=\"caption\">Caption {long}</p>",
+                        filler(fill)
+                    ));
+                    assert_on_the_page(&set, &case);
+                    if pages_with(&set, "Caption") != pages_with(&set, "Last") {
+                        parted.push(format!("under: {case}"));
+                    }
+                }
+            }
+        }
+        assert!(parted.is_empty(), "{parted:#?}");
+    }
+
+    #[test]
+    fn a_too_long_captions_last_two_lines_are_with_the_first_row() {
+        let mut parted = Vec::new();
+        for head in [true, false] {
+            for words in (100..200).step_by(15) {
+                for long in [250, 400] {
+                    let set = set_html(&format!(
+                        "<table><caption>Caption {}</caption>{}</table>",
+                        "word ".repeat(long),
+                        rows_of(3, words, head)
+                    ));
+                    let case = format!("head {head}, {words} words under {long}");
+                    assert_on_the_page(&set, &case);
+                    let caption = set.parts[0].placed.iter().filter(|at| at.flow == 0);
+                    let pages: Vec<usize> = caption.map(|at| at.page).collect();
+                    let first = pages_with(&set, "First")[0];
+                    if pages[pages.len() - 2..] != [first; 2] {
+                        parted.push(case);
+                    }
+                }
+            }
+        }
+        assert!(parted.is_empty(), "{parted:#?}");
+    }
+
+    #[test]
+    fn a_table_gives_one_of_two_tall_rows_to_the_caption_under_it() {
+        // Where the last two rows have no room with the caption, one goes.
+        let mut sparse = Vec::new();
+        for words in (60..130).step_by(5) {
+            for under in [1, 30, 60] {
+                let tall = "word ".repeat(words);
+                let set = set_html(&format!(
+                    "<table><tr><th>Head</th><th>Other</th></tr>\
+                     <tr><td>First</td><td>row</td></tr>\
+                     <tr><td>Second</td><td>{tall}</td></tr>\
+                     <tr><td>Third</td><td>{tall}Last</td></tr></table>\
+                     <p class=\"caption\">Under {}</p>",
+                    "word ".repeat(under)
+                ));
+                let case = format!("{words} words, {under} under");
+                assert_on_the_page(&set, &case);
+                assert_eq!(
+                    pages_with(&set, "Under"),
+                    pages_with(&set, "Last"),
+                    "{case}"
+                );
+                if set.pages.len() > 2 {
+                    sparse.push(case);
+                }
+            }
+        }
+        assert!(sparse.is_empty(), "{sparse:#?}");
+    }
+
+    #[test]
+    fn a_table_of_one_tall_row_keeps_the_captions_on_both_sides() {
+        let mut parted = Vec::new();
+        for (over, under) in [(0, 0), (60, 60), (10, 100), (100, 10)] {
+            for head in [true, false] {
+                for words in (60..340).step_by(8) {
+                    let set = set_html(&format!(
+                        "<p>Text.</p><table><caption>Over {}</caption>{}</table>\
+                         <p class=\"caption\">Under {}</p>",
+                        "word ".repeat(over),
+                        rows_of(1, words, head),
+                        "word ".repeat(under)
+                    ));
+                    let case = format!("{over} over, {under} under, head {head}, {words} words");
+                    assert_on_the_page(&set, &case);
+                    if pages_with(&set, "Over") != pages_with(&set, "First")
+                        || pages_with(&set, "Under") != pages_with(&set, "Last")
+                    {
+                        parted.push(case);
+                    }
+                }
+            }
+        }
+        assert!(parted.is_empty(), "{parted:#?}");
+    }
+
+    #[test]
+    fn the_end_of_a_table_is_not_looked_for_past_it() {
+        let tables = 200;
+        LOOKED_AT.set(0);
+        let set = set_html(&"<table><tr><td>a</td></tr></table><p>b</p>".repeat(tables));
+        assert!(set.pages.len() > 1);
+        // Each has two units, its top rule and its row, then the text.
+        let looked = LOOKED_AT.get();
+        assert!(looked <= 3 * tables, "{looked} looked at");
+    }
+
+    /// Which table each caption goes with: the paragraph that owns it.
+    fn owners(body: &str) -> Vec<Option<usize>> {
+        let set = set_html(body);
+        // By where they are: a caption is set to its table's width, so by
+        // the page it moves to with it.
+        ["One", "Two"]
+            .iter()
+            .map(|word| {
+                let page = pages_with(&set, word)[0];
+                ["Aaa", "Bbb"]
+                    .iter()
+                    .position(|t| pages_with(&set, t).contains(&page))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_caption_between_two_tables_is_with_its_own() {
+        // The first table fills its page but for one line, so that a
+        // caption is on the page of the table it belongs to.
+        let table = |word: &str, n: usize| {
+            format!(
+                "<tr><td>{word}</td></tr>{}",
+                "<tr><td>x</td></tr>".repeat(n)
+            )
+        };
+        let (a, b) = (table("Aaa", 19), table("Bbb", 5));
+        // Each table's own <caption>, and the second's alone.
+        assert_eq!(
+            owners(&format!(
+                "<table><caption>One</caption>{a}</table><table><caption>Two</caption>{b}</table>"
+            )),
+            [Some(0), Some(1)]
+        );
+        assert_eq!(
+            owners(&format!(
+                "<p>One</p><table>{a}</table><table><caption>Two</caption>{b}</table>"
+            )),
+            [Some(0), Some(1)]
+        );
+        // Caption paragraphs above each.
+        assert_eq!(
+            owners(&format!(
+                "<p class=\"caption\">One</p><table>{a}</table>\
+                 <p class=\"caption\">Two</p><table>{b}</table>"
+            )),
+            [Some(0), Some(1)]
+        );
+    }
+
+    #[test]
+    fn caption_paragraphs_under_each_table_stay_under_them() {
+        let b = rows_of(5, 0, false);
+        let set = set_html(&format!(
+            "{}<table>{b}</table><p class=\"caption\">One</p>\
+             <table>{b}</table><p class=\"caption\">Two</p>",
+            filler(20)
+        ));
+        // The second table doesn't fit on the first page; the caption of
+        // the first does, and stays.
+        assert_eq!(pages_with(&set, "One"), [0]);
+        assert_eq!(pages_with(&set, "Two"), [1]);
+    }
+
+    #[test]
+    fn a_long_caption_over_a_narrow_table_stays_on_the_page() {
+        // Up to 15 lines at the full measure: twice that at half of it.
+        for words in (20..400).step_by(10) {
+            let set = set_html(&format!(
+                "<p>Text.</p><table><caption>Caption {}tail</caption>{}</table>",
+                "word ".repeat(words),
+                rows_of(4, 0, true)
+            ));
+            let case = format!("{words} words");
+            assert_on_the_page(&set, &case);
+            // Its end, at least, is with the table.
+            assert_eq!(
+                pages_with(&set, "tail"),
+                pages_with(&set, "First"),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_caption_in_a_list_is_set_whatever_its_length() {
+        // Too long at its narrow table's width, it gets all the room
+        // beside the marker; over half a page there too, none does.
+        let mut failed = Vec::new();
+        for list in list_kinds() {
+            for depth in [1, 3] {
+                for words in [100, 400] {
+                    let html = in_lists(
+                        &list,
+                        depth,
+                        &format!(
+                            "<table><caption>{}</caption>{}</table>",
+                            "word ".repeat(words),
+                            rows_of(3, 0, true)
+                        ),
+                    );
+                    if std::panic::catch_unwind(|| pages_of(&html)).is_err() {
+                        failed.push(format!("{list} x{depth}, {words} words"));
+                    }
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    #[test]
+    fn a_caption_longer_than_a_page_breaks_and_ends_with_its_table() {
+        for words in (500..700).step_by(5) {
+            let long = "word ".repeat(words);
+            let rows = rows_of(4, 0, true);
+            let set = set_html(&format!(
+                "<table><caption>Caption {long}tail</caption>{rows}</table>"
+            ));
+            assert_eq!(
+                pages_with(&set, "tail"),
+                pages_with(&set, "First"),
+                "{words}"
+            );
+            assert_on_the_page(&set, "over");
+            let set = set_html(&format!(
+                "{}<table>{rows}</table><p class=\"caption\">Caption {long}</p>",
+                filler(words % 31)
+            ));
+            assert_eq!(
+                pages_with(&set, "Caption"),
+                pages_with(&set, "Last"),
+                "{words}"
+            );
+            assert_on_the_page(&set, "under");
         }
     }
 

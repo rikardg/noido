@@ -319,7 +319,9 @@ impl Shaper {
                 Role::Code => ctx.set_code(atoms, &mut lines),
                 Role::Heading(_) => ctx.set_text(atoms, false, true, &mut lines),
                 Role::Body { indent } => ctx.set_text(atoms, indent && n == 0, false, &mut lines),
-                Role::Caption | Role::Table(_) => ctx.set_text(atoms, false, false, &mut lines),
+                Role::Caption { .. } | Role::Table(_) => {
+                    ctx.set_text(atoms, false, false, &mut lines)
+                }
                 Role::Cell { .. } => ctx.set_cell(atoms, &mut lines),
                 Role::Folio => ctx.set_text(atoms, false, false, &mut lines),
                 Role::Figure { .. } => {} // set above
@@ -1022,7 +1024,7 @@ impl Face {
             italic,
         };
         match *role {
-            Role::Body { .. } | Role::Caption | Role::Figure { .. } | Role::Table(_) => {
+            Role::Body { .. } | Role::Caption { .. } | Role::Figure { .. } | Role::Table(_) => {
                 face(Family::Body, BODY, false, false)
             }
             Role::Heading(level) => {
