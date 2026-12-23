@@ -17,10 +17,11 @@ pub fn close_on_interrupt(ctx: egui::Context) {
     install(move || ctx.send_viewport_cmd(ViewportCommand::Close));
 }
 
-/// Installs the handler that asks the shell to quit.
+/// Installs the handler that has the shell quit, without a question: a
+/// SIGTERM comes here as well, and a session that ends doesn't wait.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn quit_on_interrupt(requests: Requests) {
-    install(move || requests.send(Request::Quit));
+    install(move || requests.send(Request::QuitNow));
 }
 
 fn install(first: impl Fn() + Send + 'static) {
@@ -71,7 +72,7 @@ mod tests {
     fn first_interrupt_asks_the_shell_to_quit() {
         let (tx, rx) = mpsc::channel();
         let requests = Requests::new(tx, Arc::new(|| {}));
-        on_interrupt(&AtomicUsize::new(0), &|| requests.send(Request::Quit));
-        assert!(matches!(rx.try_recv(), Ok(Request::Quit)));
+        on_interrupt(&AtomicUsize::new(0), &|| requests.send(Request::QuitNow));
+        assert!(matches!(rx.try_recv(), Ok(Request::QuitNow)));
     }
 }

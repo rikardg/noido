@@ -30,7 +30,7 @@ mod title_bar;
 pub use about::{About, Icon};
 
 #[cfg(target_os = "macos")]
-pub use activate::activate_pid;
+pub use activate::{activate_pid, unhide};
 
 #[cfg(target_os = "macos")]
 pub use defaults::keeps_windows;
