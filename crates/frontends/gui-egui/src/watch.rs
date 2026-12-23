@@ -18,7 +18,7 @@ use crate::load::{doc_key, load_document};
 
 /// How long the file must stay unchanged before it is read: LaTeX tools
 /// write the file in several steps.
-const QUIET: Duration = Duration::from_millis(300);
+pub const QUIET: Duration = Duration::from_millis(300);
 
 /// How often the shown bytes and the file's stamp are looked at, and a file
 /// that broke tried again: file events don't come for what another computer
@@ -484,7 +484,7 @@ fn run(
 }
 
 /// Whether `event` may have changed the file named `name`.
-fn concerns(event: &Event, name: &OsStr) -> bool {
+pub fn concerns(event: &Event, name: &OsStr) -> bool {
     // On Linux and macOS, the events lost when the watcher's queue
     // overflowed (notify on Windows reports no rescan): any of them may
     // have been a write, and the event names no file.

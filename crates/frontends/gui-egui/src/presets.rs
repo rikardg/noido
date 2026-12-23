@@ -1,11 +1,15 @@
 //! The typeset presets as every window of the process has them.
 
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::thread;
+use std::time::Instant;
 
 use noido_core::Presets;
 use noido_settings::{Change, PresetsFile};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::watch::Waker;
+use crate::watch::{Debounce, QUIET, Waker, concerns};
 
 /// The presets, and the file they are kept in. What the reader changes holds
 /// for this run even when it can't be saved, and is saved with the next
@@ -18,6 +22,8 @@ pub struct PresetsFeed {
     /// that only asks for the presets never waits for a disk.
     using_file: Mutex<()>,
     wakers: Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>,
+    /// Tells the thread that watches the file; it ends with this.
+    watcher: Mutex<Option<RecommendedWatcher>>,
 }
 
 #[derive(Default)]
@@ -42,9 +48,66 @@ impl PresetsFeed {
             now: Mutex::default(),
             using_file: Mutex::default(),
             wakers: Mutex::default(),
+            watcher: Mutex::default(),
         };
         feed.refresh();
         Arc::new(feed)
+    }
+
+    /// Takes up what another noido saves, from now on. Where the file can't
+    /// be watched, it is still read before each change.
+    pub fn watch(self: &Arc<Self>) {
+        let Some(file) = &self.file else { return };
+        // Where the file is, and where it is written if it is a link.
+        let real = std::fs::canonicalize(file.path());
+        let mut paths = vec![file.path().to_owned()];
+        paths.extend(real.ok());
+        let (events_tx, events) = mpsc::channel();
+        let Ok(mut watcher) = notify::recommended_watcher(events_tx) else {
+            return;
+        };
+        for dir in paths.iter().filter_map(|path| path.parent()) {
+            // Made for a first noido, so that what a second saves is seen.
+            let watched = std::fs::create_dir_all(dir)
+                .map_err(notify::Error::io)
+                .and_then(|()| watcher.watch(dir, RecursiveMode::NonRecursive));
+            if let Err(e) = watched {
+                eprintln!("noido: cannot watch {}: {e}", dir.display());
+            }
+        }
+        let names: Vec<_> = paths
+            .iter()
+            .filter_map(|path| path.file_name().map(ToOwned::to_owned))
+            .collect();
+        let feed = Arc::downgrade(self);
+        let spawned = thread::Builder::new()
+            .name("noido-presets".into())
+            .spawn(move || {
+                let mut debounce = Debounce::new(QUIET);
+                // What was saved between the first read and the watch.
+                debounce.event(Instant::now());
+                loop {
+                    let event = match debounce.wait(Instant::now()) {
+                        Some(quiet) => events.recv_timeout(quiet),
+                        None => events.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    };
+                    match event {
+                        Ok(Ok(event)) if names.iter().any(|name| concerns(&event, name)) => {
+                            debounce.event(Instant::now());
+                        }
+                        // The feed is gone, and its watcher with it.
+                        Err(RecvTimeoutError::Disconnected) => return,
+                        _ => {}
+                    }
+                    if debounce.fire(Instant::now()) {
+                        let Some(feed) = feed.upgrade() else { return };
+                        feed.refresh();
+                    }
+                }
+            });
+        if spawned.is_ok() {
+            *lock(&self.watcher) = Some(watcher);
+        }
     }
 
     /// The presets, and a number that goes up when they change.
@@ -285,5 +348,86 @@ mod tests {
         feed.refresh();
         assert_eq!(size(&feed), Some(13.0));
         assert!(feed.trouble().is_some());
+    }
+
+    /// Waits, for as long as it may take, until the feed is past `version`.
+    fn wait_past(feed: &PresetsFeed, version: u64) {
+        let start = std::time::Instant::now();
+        while feed.latest().0 <= version {
+            assert!(start.elapsed().as_secs() < 30, "never taken up");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_change_by_another_process_reaches_this_one() {
+        let dir = tempfile::tempdir().unwrap();
+        // The first noido to run makes the folder.
+        let file = PresetsFile::at(&dir.path().join("noido"));
+        let feed = PresetsFeed::load(Some(file.clone()));
+        let (woken, wakes) = std::sync::mpsc::channel();
+        let waker: Waker = Arc::new(move || {
+            let _ = woken.send(());
+        });
+        feed.wake(&waker);
+        feed.watch();
+        let version = feed.latest().0;
+        file.save(&Change::Add(mine(13.0))).unwrap();
+        wait_past(&feed, version);
+        assert_eq!(size(&feed), Some(13.0));
+        let second = std::time::Duration::from_secs(30);
+        wakes.recv_timeout(second).unwrap();
+        // It ends with the feed.
+        let gone = Arc::downgrade(&feed);
+        drop(feed);
+        let start = std::time::Instant::now();
+        while gone.upgrade().is_some() {
+            assert!(start.elapsed().as_secs() < 30, "held by its watch");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn its_own_save_is_not_news() {
+        let dir = tempfile::tempdir().unwrap();
+        let (feed, file) = feed(&dir);
+        feed.watch();
+        feed.change(Change::Add(mine(13.0))).unwrap();
+        let version = feed.latest().0;
+        // Another's, which is read after its own.
+        file.save(&Change::Default(TextKind::Epub, mine(0.0).id))
+            .unwrap();
+        wait_past(&feed, version);
+        assert_eq!(feed.latest().0, version + 1);
+    }
+
+    #[test]
+    fn a_file_damaged_meanwhile_keeps_the_presets_at_hand() {
+        let dir = tempfile::tempdir().unwrap();
+        let (feed, file) = feed(&dir);
+        feed.change(Change::Add(mine(13.0))).unwrap();
+        feed.watch();
+        let version = feed.latest().0;
+        std::fs::write(file.path(), "not = [toml").unwrap();
+        wait_past(&feed, version);
+        assert_eq!(size(&feed), Some(13.0));
+        assert!(feed.trouble().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_linked_from_elsewhere_is_watched_there() {
+        let (dir, kept) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let real = PresetsFile::at(kept.path());
+        real.save(&Change::Add(mine(13.0))).unwrap();
+        let link = PresetsFile::at(dir.path());
+        std::os::unix::fs::symlink(real.path(), link.path()).unwrap();
+        let feed = PresetsFeed::load(Some(link));
+        feed.watch();
+        let version = feed.latest().0;
+        let (old, new) = (mine(13.0), mine(14.0));
+        real.save(&Change::Edit { old, new }).unwrap();
+        wait_past(&feed, version);
+        assert_eq!(size(&feed), Some(14.0));
     }
 }

@@ -112,11 +112,13 @@ impl Shared {
                     Settings::default()
                 })
             });
+        let presets = PresetsFeed::load(PresetsFile::open_default());
+        presets.watch();
         Self {
             settings_file,
             settings,
             store,
-            presets: PresetsFeed::load(PresetsFile::open_default()),
+            presets,
         }
     }
 
