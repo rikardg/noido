@@ -18640,9 +18640,20 @@ pub(crate) mod tests {
         engine
     }
 
+    /// A harness on [`linked_everywhere`] that knows every page's links: a
+    /// wait for them later would let a glide run on.
+    fn linking_everywhere() -> Harness {
+        let mut h = linking(&linked_everywhere());
+        for page in 0..10 {
+            h.app.links.want(page);
+        }
+        h.until(|h| (0..10).all(|page| h.app.links.at(page, 100.0, 96.0).is_some()));
+        h
+    }
+
     #[test]
     fn a_click_that_stops_a_glide_with_the_select_tool_follows_no_link() {
-        let mut h = linking(&linked_everywhere());
+        let mut h = linking_everywhere();
         h.press(egui::Key::S, Modifiers::NONE);
         h.frames(2, vec![]);
         // With the tool on, Shift pans.
@@ -18682,7 +18693,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_click_after_a_fling_across_pages_that_fit_follows_a_link() {
-        let mut h = linking(&linked_everywhere());
+        let mut h = linking_everywhere();
         h.frames(2, vec![]);
         let at = h.app.last_scroll.unwrap().inner.center();
         fling_by(&mut h, at, vec2(-40.0, 0.0));
@@ -18697,7 +18708,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_click_on_a_glide_slower_than_the_cut_off_follows_a_link() {
-        let mut h = linking(&linked_everywhere());
+        let mut h = linking_everywhere();
         h.frames(2, vec![]);
         fling(&mut h);
         glide_until_slow(&mut h, |h| h.app.last_scroll.unwrap().id);
@@ -18714,7 +18725,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_right_click_stops_a_glide() {
-        let mut h = linking(&linked_everywhere());
+        let mut h = linking_everywhere();
         h.frames(2, vec![]);
         fling(&mut h);
         let at = h.app.last_scroll.unwrap().inner.center();
@@ -18727,7 +18738,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_click_that_stops_a_glide_follows_no_link() {
-        let mut h = linking(&linked_everywhere());
+        let mut h = linking_everywhere();
         h.frames(2, vec![]);
         fling(&mut h);
         let at = h.app.last_scroll.unwrap().inner.center();
