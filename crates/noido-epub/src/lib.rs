@@ -11,7 +11,7 @@ use std::fmt;
 use std::io::{Cursor, Read};
 
 use noido_blocks::xhtml::{self, Xhtml};
-use noido_image::{MAX_ENTRY_BYTES, MAX_PIXELS};
+use noido_image::MAX_ENTRY_BYTES;
 use percent_encoding::percent_decode_str;
 use roxmltree::{Document, Node, ParsingOptions};
 use zip::ZipArchive;
@@ -321,13 +321,12 @@ fn open_entry<'a, 'b>(
 
 /// An image's size, read from its header alone. `None` when the entry
 /// is missing, declared over [`MAX_ENTRY_BYTES`], has no readable
-/// header, a side of 0, or more than [`MAX_PIXELS`] pixels.
+/// header, or a size that isn't decoded (see [`noido_image::can_decode`]).
 pub fn image_size(bytes: &[u8], path: &str) -> Option<(u32, u32)> {
     let mut zip = ZipArchive::new(Cursor::new(bytes)).ok()?;
     let mut entry = open_entry(&mut zip, path)?;
-    let (_, size) = noido_image::read_header(&mut entry);
-    let (w, h) = size?;
-    (w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_PIXELS).then_some((w, h))
+    let (data, size) = noido_image::read_header(&mut entry);
+    size.filter(|&size| noido_image::can_decode(&data, size))
 }
 
 /// An image's whole entry, read no further than [`MAX_ENTRY_BYTES`].

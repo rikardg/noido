@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use noido_engine::{
     Destination, Format, Link, LinkTarget, Location, OutlineEntry, PdfBytes, PixelRect,
 };
+use noido_image::test_util::jpeg_claiming;
 use noido_text::{PageText, on_page};
 use noido_typeset::{Book, typeset_epub};
 
@@ -112,6 +113,43 @@ fn a_cover_without_an_image_is_a_title_page() {
     ));
     let book = typeset_epub(&epub, PdfBytes::from(bytes));
     assert_eq!(page_text(&book, 0), "title\nauthor");
+}
+
+/// 48 megapixels, decoded at a part of its size.
+#[test]
+fn a_very_large_jpeg_is_drawn() {
+    use std::io::{Cursor, Write};
+    let container = r#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="p.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+    let opf = r#"<package xmlns="http://www.idpf.org/2007/opf"><metadata/><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#;
+    let page = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Text.</p><p><img src="a.jpg" alt="A map"/></p></body></html>"#;
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, data) in [
+        ("META-INF/container.xml", container.as_bytes()),
+        ("p.opf", opf.as_bytes()),
+        ("c.xhtml", page.as_bytes()),
+        ("a.jpg", &jpeg_claiming(8000, 6000, None)),
+    ] {
+        w.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(data).unwrap();
+    }
+    let bytes = w.finish().unwrap().into_inner();
+    let epub = noido_epub::open(&bytes, 8 << 20).unwrap();
+    let book = typeset_epub(&epub, PdfBytes::from(bytes));
+    let (page, map) = (0..book.page_count())
+        .flat_map(|page| book.glyphs(page).into_iter().map(move |g| (page, g)))
+        .find(|(_, g)| g.text == "A map")
+        .expect("the image is left out");
+    let (x, y, w, h) = rect(&map);
+    assert!((w / h - 8.0 / 6.0).abs() < 0.001, "{w} x {h}");
+    let middle = PixelRect {
+        x: (x + w / 2.0) as u32,
+        y: (y + h / 2.0) as u32,
+        width: 1,
+        height: 1,
+    };
+    let pixel = book.render_tile(page, 1.0, middle).unwrap();
+    assert_ne!(pixel.pixels(), [255; 4], "a frame");
 }
 
 #[test]
