@@ -931,6 +931,13 @@ impl NoidoApp {
         self.jump(go);
     }
 
+    /// Jumps to `page`, clicked in the sidebar or gone to by a button.
+    fn jump_to_page(&mut self, page: usize) {
+        self.jump_to(|view| view.go_to_page(page));
+        self.choose_page(page);
+        self.search_state.reader_moved();
+    }
+
     /// Forgets the screen edge and the link flash, showing or to come:
     /// after a jump or a reload they would mark a place left behind.
     fn drop_flashes(&mut self) {
@@ -4550,13 +4557,12 @@ impl NoidoApp {
         }
     }
 
-    /// Follows `link`: jumps to an internal target and flashes it, or
-    /// opens a web or mail address.
+    /// Follows `link`, as [`NoidoApp::follow_target`] does.
     fn follow(&mut self, ctx: &egui::Context, link: noido_engine::Link) {
         self.follow_target(ctx, link.target);
     }
 
-    /// Goes to `target` and flashes it if it is in the document, or opens
+    /// Goes to `target` if it is in the document, flashing a place, or opens
     /// it if it is a web or mail address: for a link and an outline entry.
     fn follow_target(&mut self, ctx: &egui::Context, target: noido_engine::LinkTarget) {
         match target {
@@ -4570,6 +4576,12 @@ impl NoidoApp {
             noido_engine::LinkTarget::Web(uri) => {
                 if let Some(uri) = crate::links::opened(&uri) {
                     ctx.open_url(egui::OpenUrl::new_tab(uri));
+                }
+            }
+            noido_engine::LinkTarget::Step(step) => {
+                let from = self.current_page();
+                if let Some(page) = from.and_then(|from| self.view.page_after_step(step, from)) {
+                    self.jump_to_page(page);
                 }
             }
         }
@@ -5376,9 +5388,7 @@ impl NoidoApp {
                 ctx.request_repaint();
             }
             if let Some(page) = output.clicked {
-                self.jump_to(|view| view.go_to_page(page));
-                self.choose_page(page);
-                self.search_state.reader_moved();
+                self.jump_to_page(page);
             }
             if let Some(entry) = output.outline_entry
                 && let Some(target) = self
@@ -21175,6 +21185,87 @@ pub(crate) mod tests {
         );
     }
 
+    fn button(y: f32, step: noido_engine::PageStep) -> noido_engine::Link {
+        noido_engine::Link {
+            areas: vec![area(72.0, y, 100.0, 12.0)],
+            target: noido_engine::LinkTarget::Step(step),
+        }
+    }
+
+    /// Six pages with a button for each step on every one: at 100 the next
+    /// page, at 200 the one before, at 300 the first, at 400 the last.
+    fn button_engine() -> TextEngine {
+        use noido_engine::PageStep::{First, Last, Next, Previous};
+        let buttons = [
+            (100.0, Next),
+            (200.0, Previous),
+            (300.0, First),
+            (400.0, Last),
+        ];
+        let mut engine = TextEngine::new(&[&["text"] as &[&str]; 6]);
+        for page in 0..6 {
+            let links = buttons.map(|(y, step)| button(y, step));
+            engine = engine.with_links(page, links.into());
+        }
+        engine
+    }
+
+    #[test]
+    fn a_page_button_goes_to_its_page_in_every_view_mode_and_back_returns() {
+        for (dual, continuous) in [(false, true), (false, false), (true, true), (true, false)] {
+            let mut h = linking(&button_engine());
+            h.app.view.apply(Action::FitPage);
+            h.app
+                .view
+                .set_view_mode(noido_core::ViewMode { dual, continuous });
+            h.frames(2, vec![]);
+            // Pages 0 and 1 are a spread, as are 2 and 3.
+            let (one, two) = if dual { (2, 4) } else { (1, 2) };
+            let mut at = 0;
+            for (y, to) in [
+                (106.0, one),
+                (106.0, two),
+                (206.0, one),
+                (406.0, 5),
+                (306.0, 0),
+            ] {
+                let case = format!("dual {dual}, continuous {continuous}: {at} to {to}");
+                let before = h.app.view.offset();
+                let spread = h.app.view.current_spread();
+                click_link(&mut h, at, 100.0, y);
+                assert_eq!(h.app.current_page(), Some(to), "{case}");
+                assert!(h.app.view.layout().page_rect(to).is_some(), "{case}");
+                h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+                h.frames(2, vec![]);
+                assert_eq!(h.app.view.current_spread(), spread, "{case}, back");
+                let offset = h.app.view.offset();
+                assert!((offset.1 - before.1).abs() < 1.0, "{case}, back");
+                h.press(egui::Key::ArrowRight, Modifiers::ALT);
+                h.frames(2, vec![]);
+                at = to;
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_button_that_leads_no_further_leaves_no_back_entry() {
+        let mut h = linking(&button_engine());
+        h.app.view.apply(Action::FitPage);
+        h.frames(2, vec![]);
+        click_link(&mut h, 0, 100.0, 206.0);
+        click_link(&mut h, 0, 100.0, 306.0);
+        assert!(h.app.view.offset().1.abs() < 1.0);
+        assert!(h.app.history.back_entries().is_empty());
+        click_link(&mut h, 0, 100.0, 406.0);
+        assert!(!h.app.history.back_entries().is_empty());
+        let place = h.app.view.offset();
+        click_link(&mut h, 5, 100.0, 106.0);
+        assert!((h.app.view.offset().1 - place.1).abs() < 1.0);
+        h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+        assert!(h.app.view.offset().1.abs() < 1.0);
+        assert!(h.app.history.back_entries().is_empty());
+    }
+
     #[test]
     fn click_sets_target_as_current_page() {
         let mut h = linking(&link_engine());
@@ -26543,6 +26634,18 @@ pub(crate) mod tests {
         assert_eq!(h.app.chosen, None);
         assert_eq!(h.app.clicked_entry, None);
         assert!(h.app.history.back_entries().is_empty());
+    }
+
+    #[test]
+    fn an_outline_entry_can_be_a_page_button() {
+        let last = noido_engine::LinkTarget::Step(noido_engine::PageStep::Last);
+        let engine = TextEngine::new(&[&["x"] as &[&str]; 10])
+            .with_outline(vec![entry("The end", Some(last))]);
+        let mut h = outline_ready(&engine);
+        hover_row(&mut h, "The end");
+        assert_eq!(h.cursor, egui::CursorIcon::PointingHand);
+        click_row(&mut h, "The end");
+        assert_eq!(h.app.current_page(), Some(9));
     }
 
     #[test]
