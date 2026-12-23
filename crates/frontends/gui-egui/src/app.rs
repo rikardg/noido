@@ -32,7 +32,7 @@ use crate::settings;
 use crate::shrink::{self, Shrink};
 use crate::sidebar::{self, SidebarView};
 use crate::texts::Texts;
-use crate::titlebar;
+use crate::titlebar::{self, TypesetAs};
 use crate::watch::{Reload, Version, Watcher};
 
 /// Spreads (pages in single mode) rendered at full resolution around the
@@ -762,8 +762,16 @@ impl NoidoApp {
         self.layout_key.is_some()
     }
 
+    /// What `Typeset as` offers for the document, if it is typeset.
+    fn typeset_as(&self) -> Option<TypesetAs> {
+        let typesetting = self.typesetting.as_ref().filter(|_| self.is_typeset())?;
+        Some(TypesetAs {
+            presets: typesetting.presets(),
+            current: typesetting.preset.clone(),
+        })
+    }
+
     /// Typesets the document by the preset `id` from now on.
-    #[cfg_attr(not(test), allow(dead_code))] // until `Typeset as`
     pub fn choose_preset(&mut self, id: PresetId) {
         if let Some(typesetting) = &mut self.typesetting {
             typesetting.preset = id;
@@ -2450,6 +2458,7 @@ impl NoidoApp {
             }
             None => String::new(),
         };
+        let typeset_as = self.typeset_as();
         let bar = titlebar::Bar {
             name: &self.name,
             status,
@@ -2465,6 +2474,7 @@ impl NoidoApp {
             counter: self.search_state.counter(),
             counter_means: self.search_state.counter_means(),
             recent: &self.recent,
+            typeset_as: typeset_as.as_ref(),
         };
         let focus = std::mem::take(&mut self.search_focus_requested);
         let output = titlebar::panel(ui, |ui| titlebar::show(ui, &bar, &mut self.search, focus));
@@ -2494,6 +2504,9 @@ impl NoidoApp {
         if let Some(path) = output.recent {
             self.note_recent(&path);
             (self.open)(&path, None);
+        }
+        if let Some(preset) = output.preset {
+            self.choose_preset(preset);
         }
         let ctx = ui.ctx().clone();
         for action in output.actions {
@@ -2629,6 +2642,8 @@ impl NoidoApp {
                 });
                 (self.pick)(parent, directory, on_picked);
             }
+            // The page for it is still to come.
+            Action::EditPresets => {}
             Action::OpenSettings => {
                 // With the page already open (Cmd+, from the macOS menu),
                 // it closes as Esc closes it: a change still being typed
@@ -2847,7 +2862,9 @@ impl NoidoApp {
         }
         let mut turn = None;
         let mut view_mode = None;
+        let mut preset = None;
         if let Some(page) = self.menu_page {
+            let typeset_as = self.typeset_as();
             let state = crate::rotation_menu::State {
                 rotation: self.transforms.get(page).rotation,
                 mode: self.view.view_mode(),
@@ -2861,6 +2878,7 @@ impl NoidoApp {
                         .and_then(|p| self.note_location(layout, p))
                         .is_some(),
                 ),
+                typeset_as: typeset_as.as_ref(),
             };
             match crate::rotation_menu::on(&response, state, &self.keymap) {
                 None => self.menu_page = None,
@@ -2877,6 +2895,7 @@ impl NoidoApp {
                 Some(Some(crate::rotation_menu::Choice::CopyLink { markdown })) => {
                     self.copy_page_link(ui.ctx(), page, markdown);
                 }
+                Some(Some(crate::rotation_menu::Choice::Preset(id))) => preset = Some(id),
                 Some(Some(crate::rotation_menu::Choice::AddNoteHere)) => {
                     if let Some(at) = self.menu_point.and_then(|p| self.note_location(layout, p)) {
                         // Inline: `layout` holds the view.
@@ -3439,6 +3458,10 @@ impl NoidoApp {
         }
         if let Some((page, rotation)) = turn {
             self.set_rotation(page, rotation);
+        }
+        if let Some(preset) = preset {
+            self.choose_preset(preset);
+            ui.ctx().request_repaint();
         }
     }
 
@@ -24758,6 +24781,139 @@ pub(crate) mod tests {
             assert_eq!(h.app.pin_preview.as_ref().map(|p| p.page), Some(last));
             assert_eq!(h.app.transforms.get(last).rotation, turned);
         }
+    }
+
+    /// Opens "Typeset as" in the menu that is open.
+    fn open_typeset_as(h: &mut Harness) {
+        let entry = h.text_rect("Typeset as").expect("no Typeset as");
+        h.click(entry.center());
+        h.frames(3, vec![]);
+    }
+
+    /// Opens the right-click menu of the page in the middle of the window.
+    fn open_typeset_page_menu(h: &mut Harness) {
+        h.right_click(pos2(450.0, 500.0));
+        h.frames(3, vec![]);
+    }
+
+    #[test]
+    fn the_page_menu_offers_the_presets_of_a_markdown_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let feed = feed();
+        let _ = feed.change(noido_settings::Change::Add(my_preset(12.0)));
+        let bytes = numbered_markdown(100);
+        let (mut h, _) = typeset_harness(&bytes, &feed, PresetId::a4(), dir.path());
+        for menu in [open_typeset_page_menu, open_menu] {
+            menu(&mut h);
+            open_typeset_as(&mut h);
+            let tops = ["Pocketbook", "A4", "Mine"].map(|name| {
+                let rect = h.text_rect(name).unwrap_or_else(|| panic!("no {name}"));
+                assert_eq!(checked(&h, name), name == "A4", "{name}");
+                rect.top()
+            });
+            assert!(tops.is_sorted(), "{tops:?}");
+            assert!(!h.is_on(egui::Role::RadioButton, "Pocketbook"));
+            assert!(h.is_on(egui::Role::RadioButton, "A4"));
+            h.node(egui::Role::RadioGroup, "Typeset as");
+            h.press(egui::Key::Escape, Modifiers::NONE);
+            h.press(egui::Key::Escape, Modifiers::NONE);
+            h.frames(3, vec![]);
+            assert!(h.text_rect("Typeset as").is_none());
+        }
+    }
+
+    #[test]
+    fn choosing_one_typesets_the_document() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bytes = numbered_markdown(100);
+        let (mut h, _) = typeset_harness(&bytes, &feed(), PresetId::a4(), dir.path());
+        open_typeset_page_menu(&mut h);
+        open_typeset_as(&mut h);
+        h.click_text("Pocketbook");
+        h.until(is_pocketbook);
+        assert!(h.text_rect("Typeset as").is_none(), "the menu stayed open");
+        open_menu(&mut h);
+        open_typeset_as(&mut h);
+        h.click_text("A4");
+        h.until(is_a4);
+    }
+
+    #[test]
+    fn a_pdf_has_no_typeset_as() {
+        let mut h = Harness::new();
+        open_page_menu(&mut h);
+        assert!(h.text_rect("Select text").is_some());
+        assert!(h.text_rect("Typeset as").is_none());
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        // Tall enough for all of the menu.
+        h.size.y = 1600.0;
+        h.frames(2, vec![]);
+        open_menu(&mut h);
+        assert!(h.text_rect("Edit presets…").is_some(), "{:?}", h.texts());
+        assert!(h.text_rect("Typeset as").is_none());
+    }
+
+    #[test]
+    fn a_lost_preset_checks_none() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bytes = numbered_markdown(100);
+        let gone = PresetId("gone".into());
+        let (mut h, _) = typeset_harness(&bytes, &feed(), gone, dir.path());
+        open_typeset_page_menu(&mut h);
+        open_typeset_as(&mut h);
+        assert!(!checked(&h, "Pocketbook") && !checked(&h, "A4"));
+    }
+
+    #[test]
+    fn a_long_list_scrolls() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let feed = feed();
+        for n in 0..60 {
+            let preset = noido_core::Preset {
+                id: PresetId(format!("{n}")),
+                name: format!("Number {n}"),
+                ..my_preset(12.0)
+            };
+            let _ = feed.change(noido_settings::Change::Add(preset));
+        }
+        let bytes = numbered_markdown(100);
+        let (mut h, _) = typeset_harness(&bytes, &feed, PresetId::pocketbook(), dir.path());
+        h.size = vec2(700.0, 640.0);
+        h.frames(3, vec![]);
+        h.right_click(pos2(350.0, 250.0));
+        h.frames(3, vec![]);
+        open_typeset_as(&mut h);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), h.size);
+        let edit = h
+            .text_rect("Edit presets…")
+            .unwrap_or_else(|| panic!("{:?}", h.texts()));
+        assert!(screen.contains_rect(edit), "{edit:?}");
+        let first = h.text_rect("Pocketbook").unwrap();
+        h.frames(1, vec![Event::PointerMoved(first.center())]);
+        for _ in 0..40 {
+            h.frames(
+                1,
+                vec![Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -200.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        h.frames(20, vec![]);
+        let last = h.text_rect("Number 59").expect("not reached");
+        assert!(
+            screen.contains_rect(last) && last.bottom() <= edit.top(),
+            "{last:?}"
+        );
+        h.click(last.center());
+        h.until(is_a4);
+        assert_eq!(
+            h.app.doc_state().unwrap().preset,
+            Some(PresetId("59".into()))
+        );
     }
 
     #[test]

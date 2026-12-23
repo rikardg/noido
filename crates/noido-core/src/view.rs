@@ -884,6 +884,7 @@ impl View {
             | Action::OpenDocument
             | Action::ShowDocumentInfo
             | Action::OpenSettings
+            | Action::EditPresets
             | Action::ClearRecent
             | Action::Undo
             | Action::Redo

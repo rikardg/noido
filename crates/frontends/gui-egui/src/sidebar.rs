@@ -1015,6 +1015,7 @@ impl SidebarView {
                 notes: input.notes,
                 select_tool: None,
                 note_here: None,
+                typeset_as: None,
             };
             match crate::rotation_menu::on(&thumb, state, input.keymap) {
                 Some(Some(crate::rotation_menu::Choice::Rotation(rotation))) => {

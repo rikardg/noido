@@ -206,6 +206,7 @@ pub fn menu() -> Vec<Vec<MenuEntry>> {
         vec![
             entry(Action::ShowDocumentInfo, "Document info…"),
             entry(Action::OpenSettings, "Settings…"),
+            entry(Action::EditPresets, "Edit presets…"),
         ],
         vec![
             entry(Action::CloseWindow, "Close window"),
@@ -272,7 +273,7 @@ mod tests {
                 vec!["Back", "Forward"],
                 vec!["Copy link to page", "Copy Markdown link to page"],
                 vec!["Next match", "Previous match"],
-                vec!["Document info…", "Settings…"],
+                vec!["Document info…", "Settings…", "Edit presets…"],
                 vec!["Close window", "Quit"],
             ]
         );
@@ -451,8 +452,8 @@ mod tests {
     fn every_menu_action_has_a_key() {
         let keymap = Keymap::native();
         for entry in menu().iter().flatten() {
-            // Menu only, by design: no key is bound to it.
-            if entry.action == Action::ToggleScaleToFit {
+            // Menu only, by design: no key is bound to them.
+            if matches!(entry.action, Action::ToggleScaleToFit | Action::EditPresets) {
                 continue;
             }
             assert!(keymap.key_for(entry.action).is_some(), "{}", entry.label);

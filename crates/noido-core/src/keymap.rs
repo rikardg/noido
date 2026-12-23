@@ -90,6 +90,8 @@ pub enum Action {
     OpenDocument,
     ShowDocumentInfo,
     OpenSettings,
+    /// Open the page that makes and changes typeset presets.
+    EditPresets,
     /// Shows the first page.
     FirstPage,
     /// Shows the last page.

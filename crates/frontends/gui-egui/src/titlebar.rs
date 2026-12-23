@@ -2,6 +2,7 @@
 //! with page and zoom, and the menu.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::text_edit::TextEditState;
@@ -10,9 +11,11 @@ use eframe::egui::{
     TextStyle, TextWrapMode, ViewportCommand, WidgetText, pos2, vec2,
 };
 use noido_core::{
-    Action, Check, Keymap, PageNumbers, Platform, SidebarState, SidebarTab, menu, shortcut_label,
+    Action, Check, Keymap, PageNumbers, Platform, PresetId, Presets, SidebarState, SidebarTab,
+    menu, shortcut_label,
 };
 
+use crate::rotation_menu::{name_group, one_of_several};
 use crate::{frame, theme};
 
 /// Height of the bar, in UI points. On macOS, the bar AppKit makes for a
@@ -70,6 +73,22 @@ pub struct Bar<'a> {
     pub counter_means: Option<String>,
     /// The recently opened files, newest first.
     pub recent: &'a [PathBuf],
+    /// The presets for a document that is typeset.
+    pub typeset_as: Option<&'a TypesetAs>,
+}
+
+/// What `Typeset as` offers.
+pub struct TypesetAs {
+    pub presets: Arc<Presets>,
+    /// The preset the document names, which may be gone.
+    pub current: PresetId,
+}
+
+/// What was chosen from `Typeset as`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Typeset {
+    As(PresetId),
+    Edit,
 }
 
 /// Where the bar's parts were drawn last frame.
@@ -109,6 +128,8 @@ pub struct Output {
     pub focused: bool,
     /// A recently opened file was chosen.
     pub recent: Option<PathBuf>,
+    /// A typeset preset was chosen for the document.
+    pub preset: Option<PresetId>,
     pub rects: Rects,
 }
 
@@ -207,6 +228,7 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
         left: false,
         focused: false,
         recent: None,
+        preset: None,
         rects: Rects::default(),
     };
     let full = ui.max_rect();
@@ -332,6 +354,7 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
                                 bar,
                                 fullscreen,
                                 &mut output.actions,
+                                &mut output.preset,
                                 &mut output.recent,
                             );
                         });
@@ -443,6 +466,7 @@ fn menu_entries(
     bar: &Bar,
     fullscreen: bool,
     actions: &mut Vec<Action>,
+    preset: &mut Option<PresetId>,
     recent: &mut Option<PathBuf>,
 ) {
     let platform = if cfg!(target_os = "macos") {
@@ -477,6 +501,18 @@ fn menu_entries(
             name_entry(&response, entry.label, &shortcut, on);
             if response.clicked() {
                 actions.push(entry.action);
+            }
+        }
+        // Under how the pages are laid out, as in the page menu.
+        if section
+            .iter()
+            .any(|entry| entry.check == Some(Check::Continuous))
+            && let Some(offered) = bar.typeset_as
+        {
+            match typeset_submenu(ui, offered) {
+                Some(Typeset::As(id)) => *preset = Some(id),
+                Some(Typeset::Edit) => actions.push(Action::EditPresets),
+                None => {}
             }
         }
         // Right under Open…, as the File menu has them, and in the same
@@ -529,6 +565,49 @@ fn recent_submenu(
         });
         name_entry(&files.response, "Open Recent", "", None);
     });
+}
+
+/// "Typeset as" and the presets behind it, the document's checked, with
+/// "Edit presets…" under them.
+pub(crate) fn typeset_submenu(ui: &mut egui::Ui, offered: &TypesetAs) -> Option<Typeset> {
+    let room = label_room(ui, &mark(ui, false));
+    let width_of = width_of(ui);
+    let screen = ui.ctx().content_rect().height();
+    let submenu = ui.menu_button((mark(ui, false), "Typeset as"), |ui| {
+        let mut chosen = None;
+        // Room for "Edit presets…" under the list, however long that is.
+        let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+        egui::ScrollArea::vertical()
+            .max_height((screen - 4.0 * row).max(2.0 * row))
+            .show(ui, |ui| {
+                name_group(ui, "Typeset as");
+                for preset in offered.presets.all() {
+                    let name = noido_core::elide_to_width(&preset.name, room, &width_of);
+                    let current = preset.id == offered.current;
+                    let mut response = ui.add(entry(ui, current, &name, ""));
+                    if name != preset.name {
+                        response = response.on_hover_text(&preset.name);
+                    }
+                    name_entry(&response, &preset.name, "", Some(current));
+                    one_of_several(&response);
+                    if response.clicked() {
+                        chosen = Some(Typeset::As(preset.id.clone()));
+                        ui.close();
+                    }
+                }
+            });
+        ui.separator();
+        let label = "Edit presets…";
+        let edit = ui.add(entry(ui, false, label, ""));
+        name_entry(&edit, label, "", None);
+        if edit.clicked() {
+            chosen = Some(Typeset::Edit);
+            ui.close();
+        }
+        chosen
+    });
+    name_entry(&submenu.response, "Typeset as", "", None);
+    submenu.inner.flatten()
 }
 
 /// How wide a label in the submenu may be, so that the submenu, which
