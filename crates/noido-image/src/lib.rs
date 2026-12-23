@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::io::{Cursor, Read};
+use std::sync::{Arc, LazyLock};
 
 use image::ImageDecoder;
 
@@ -18,6 +19,14 @@ compile_error!("noido-image needs panic = \"unwind\": libjpeg-turbo reports erro
 /// An image with more pixels than this is refused, so a zip bomb or a stray
 /// poster scan cannot take a render thread down.
 pub const MAX_PIXELS: u64 = 32 * 1024 * 1024;
+/// A JPEG up to this size is decoded at a part of it that [`MAX_PIXELS`]
+/// allows: comics have cover spreads in print resolution. Bounded too, as
+/// a progressive one is held whole, unpacked in part, while it is decoded.
+pub const MAX_JPEG_PIXELS: u64 = 3 * MAX_PIXELS;
+/// A JPEG of more scans is not for libjpeg-turbo, which has no limit of its
+/// own: each goes over the whole image, so a small file could take minutes.
+/// `image` refuses it. Real ones have about ten.
+const MAX_SCANS: usize = 100;
 /// An archive entry larger than this is refused: an image is decoded whole.
 pub const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 /// How much of an entry is read looking for an image header. A real header is
@@ -29,7 +38,8 @@ pub const MAX_HEADER_BYTES: u64 = 8 * 1024 * 1024;
 pub enum DecodeError {
     /// The decoder refused the data.
     Image(String),
-    /// The image has this many pixels, over [`MAX_PIXELS`].
+    /// The image has this many pixels, over [`MAX_PIXELS`] or, for a JPEG,
+    /// [`MAX_JPEG_PIXELS`].
     TooManyPixels(u64),
 }
 
@@ -143,9 +153,15 @@ fn decoder(data: &[u8]) -> Option<impl ImageDecoder + '_> {
 }
 
 /// Decodes `data` to premultiplied RGBA8, turned and flipped as its EXIF
-/// orientation says. An image over [`MAX_PIXELS`] is refused, by its header,
-/// before any pixel is decoded.
+/// orientation says, at its own size: a JPEG over [`MAX_PIXELS`] comes out
+/// smaller, and any other image over it is refused.
 pub fn decode(data: &[u8]) -> Result<image::RgbaImage, DecodeError> {
+    decode_at_least(data, u32::MAX, u32::MAX)
+}
+
+/// [`decode`], for all that libjpeg-turbo doesn't. An image over
+/// [`MAX_PIXELS`] is refused, by its header, before any pixel is decoded.
+fn decode_whole(data: &[u8]) -> Result<image::RgbaImage, DecodeError> {
     if let Some((width, height)) = dimensions(data) {
         let pixels = u64::from(width) * u64::from(height);
         if pixels > MAX_PIXELS {
@@ -169,17 +185,17 @@ pub fn decode(data: &[u8]) -> Result<image::RgbaImage, DecodeError> {
 /// Decodes `data` to premultiplied RGBA8, at least `width` x `height` but
 /// no larger than it has to be where the format allows: a JPEG is decoded
 /// by libjpeg-turbo at the smallest eighth of its size that covers the
-/// request, which skips most of the work of a thumbnail. Anything else, a
-/// CMYK JPEG, or a JPEG libjpeg-turbo refuses is decoded whole, as by
-/// [`decode`]. The size asked for, and the image returned, are as shown,
-/// after the EXIF orientation.
+/// request, which skips most of the work of a thumbnail, or the largest
+/// that [`MAX_PIXELS`] allows. Anything else, or a JPEG libjpeg-turbo
+/// refuses, is decoded whole. The size asked for, and the image returned,
+/// are as shown, after the EXIF orientation.
 pub fn decode_at_least(
     data: &[u8],
     width: u32,
     height: u32,
 ) -> Result<image::RgbaImage, DecodeError> {
-    if !data.starts_with(&[0xff, 0xd8, 0xff]) {
-        return decode(data);
+    if !is_jpeg(data) {
+        return decode_whole(data);
     }
     let orientation = orientation(data);
     // libjpeg-turbo scales the image as stored.
@@ -191,8 +207,17 @@ pub fn decode_at_least(
     match jpeg_at_least(data, width, height) {
         Some(Ok(image)) => Ok(oriented(image, orientation)),
         Some(Err(error)) => Err(error),
-        None => decode(data),
+        None => decode_whole(data).map_err(|error| match error {
+            // libjpeg-turbo would have made it smaller.
+            DecodeError::TooManyPixels(_) => DecodeError::Image("a damaged JPEG".into()),
+            error => error,
+        }),
     }
+}
+
+/// Whether `data`, or the start of it, is a JPEG's.
+pub fn is_jpeg(data: &[u8]) -> bool {
+    data.starts_with(&[0xff, 0xd8, 0xff])
 }
 
 /// `data`, a JPEG, decoded by libjpeg-turbo as [`decode_at_least`] says
@@ -203,42 +228,77 @@ fn jpeg_at_least(
     width: u32,
     height: u32,
 ) -> Option<Result<image::RgbaImage, DecodeError>> {
+    // The marker of a scan, which compressed pixels can't contain.
+    if data.windows(2).filter(|b| *b == [0xff, 0xda]).count() > MAX_SCANS {
+        return None;
+    }
     // libjpeg-turbo reports an error by unwinding out of the call, without
     // the panic hook, so a refused JPEG prints nothing; it falls back.
     std::panic::catch_unwind(|| {
         let mut jpeg = mozjpeg::Decompress::new_mem(data).ok()?;
-        let convertible = matches!(
-            jpeg.color_space(),
-            mozjpeg::ColorSpace::JCS_YCbCr
-                | mozjpeg::ColorSpace::JCS_RGB
-                | mozjpeg::ColorSpace::JCS_GRAYSCALE
-        );
-        if !convertible {
-            return None;
-        }
+        use mozjpeg::ColorSpace::*;
+        let cmyk = match jpeg.color_space() {
+            JCS_YCbCr | JCS_RGB | JCS_GRAYSCALE => false,
+            JCS_CMYK | JCS_YCCK => true,
+            _ => return None,
+        };
         let (full_width, full_height) = (jpeg.width() as u64, jpeg.height() as u64);
         let pixels = full_width * full_height;
-        if pixels > MAX_PIXELS {
+        if pixels > MAX_JPEG_PIXELS {
             return Some(Err(DecodeError::TooManyPixels(pixels)));
         }
         // libjpeg-turbo makes n/8 of each side, rounded up.
         let eighth = |side: u64, n: u64| (side * n).div_ceil(8);
-        let n = (1..8)
+        let allowed = |n: &u64| eighth(full_width, *n) * eighth(full_height, *n) <= MAX_PIXELS;
+        let largest = (1..=8).rev().find(allowed)?;
+        let n = (1..largest)
             .find(|&n| {
                 eighth(full_width, n) >= u64::from(width)
                     && eighth(full_height, n) >= u64::from(height)
             })
-            .unwrap_or(8);
+            .unwrap_or(largest);
         jpeg.scale(n as u8);
-        let mut started = jpeg.rgba().ok()?;
+        let mut started = if cmyk {
+            jpeg.to_colorspace(JCS_CMYK).ok()?
+        } else {
+            jpeg.rgba().ok()?
+        };
         let (width, height) = (started.width() as u32, started.height() as u32);
-        let rgba: Vec<u8> = started.read_scanlines().ok()?;
+        let pixels: Vec<u8> = started.read_scanlines().ok()?;
         started.finish().ok()?;
+        let rgba = if cmyk { inks_to_rgba(pixels)? } else { pixels };
         // Every pixel's alpha is 255: already premultiplied.
         image::RgbaImage::from_raw(width, height, rgba).map(Ok)
     })
     .ok()
     .flatten()
+}
+
+/// A CMYK JPEG's pixels as RGBA, in the colours typical inks have on paper:
+/// by the profile hayro uses for a PDF's, so a comic looks the same as both.
+/// A profile of the image's own isn't read. The JPEG has its inks the other
+/// way round, 0 where one is solid, as Adobe's programs write them.
+fn inks_to_rgba(mut inks: Vec<u8>) -> Option<Vec<u8>> {
+    use moxcms::{ColorProfile, Layout, Transform8BitExecutor, TransformOptions};
+    static TO_SRGB: LazyLock<Option<Arc<Transform8BitExecutor>>> = LazyLock::new(|| {
+        let profile = include_bytes!("../assets/CGATS001Compat-v2-micro.icc");
+        ColorProfile::new_from_slice(profile)
+            .ok()?
+            // Four channels, whatever they are.
+            .create_transform_8bit(
+                Layout::Rgba,
+                &ColorProfile::new_srgb(),
+                Layout::Rgba,
+                TransformOptions::default(),
+            )
+            .ok()
+    });
+    for ink in &mut inks {
+        *ink = 255 - *ink;
+    }
+    let mut rgba = vec![0; inks.len()];
+    TO_SRGB.as_ref()?.transform(&inks, &mut rgba).ok()?;
+    Some(rgba)
 }
 
 /// `image` scaled to `width` x `height` with Catmull-Rom. Its alpha must
@@ -517,12 +577,23 @@ mod tests {
         out
     }
 
-    /// A `width` x `height` CMYK JPEG of one colour.
-    fn cmyk_jpeg(width: u32, height: u32) -> Vec<u8> {
+    /// A `width` x `height` CMYK JPEG of one colour, `ink` being 255 where
+    /// it is solid. Stored the other way round, as Adobe's programs do.
+    fn cmyk_jpeg(width: u32, height: u32, ink: [u8; 4]) -> Vec<u8> {
+        jpeg_of_inks(width, height, ink, mozjpeg::ColorSpace::JCS_CMYK)
+    }
+
+    fn jpeg_of_inks(
+        width: u32,
+        height: u32,
+        ink: [u8; 4],
+        stored_as: mozjpeg::ColorSpace,
+    ) -> Vec<u8> {
         let mut compress = mozjpeg::Compress::new(mozjpeg::ColorSpace::JCS_CMYK);
+        compress.set_color_space(stored_as);
         compress.set_size(width as usize, height as usize);
         let mut started = compress.start_compress(Vec::new()).unwrap();
-        let pixels = [0u8, 155, 205, 55].repeat((width * height) as usize);
+        let pixels = ink.map(|ink| 255 - ink).repeat((width * height) as usize);
         started.write_scanlines(&pixels).unwrap();
         started.finish().unwrap()
     }
@@ -586,38 +657,117 @@ mod tests {
     #[test]
     fn a_png_decodes_whole_and_premultiplied() {
         let image = decode_at_least(&png_1x1([200, 100, 50, 128]), 1, 1).unwrap();
-        assert_eq!(image, decode(&png_1x1([200, 100, 50, 128])).unwrap());
+        assert_eq!(image, decode_whole(&png_1x1([200, 100, 50, 128])).unwrap());
     }
 
     #[test]
-    fn a_cmyk_jpeg_decodes_whole() {
-        let data = cmyk_jpeg(64, 48);
-        let image = decode_at_least(&data, 8, 6).unwrap();
-        assert_eq!(image, decode(&data).unwrap());
+    fn a_cmyk_jpeg_decodes_small() {
+        let image = decode_at_least(&cmyk_jpeg(64, 48, [0, 100, 155, 55]), 8, 6).unwrap();
+        assert_eq!(image.dimensions(), (8, 6));
+    }
+
+    /// Ink is duller than a screen's own colours: a page of cyan ink is no
+    /// (0, 255, 255).
+    #[test]
+    fn a_cmyk_jpeg_has_the_colours_of_its_inks() {
+        for (ink, rgb) in [
+            ([0, 0, 0, 0], [255, 255, 255]),
+            ([255, 0, 0, 0], [0, 173, 239]),
+            ([0, 255, 0, 0], [236, 0, 140]),
+            ([0, 0, 255, 0], [255, 242, 0]),
+            ([0, 0, 0, 255], [35, 31, 32]),
+        ] {
+            for stored_as in [mozjpeg::ColorSpace::JCS_CMYK, mozjpeg::ColorSpace::JCS_YCCK] {
+                let data = jpeg_of_inks(16, 16, ink, stored_as);
+                for image in [
+                    decode(&data).unwrap(),
+                    decode_at_least(&data, 2, 2).unwrap(),
+                ] {
+                    let pixel = image.get_pixel(0, 0).0;
+                    for (got, want) in pixel.into_iter().zip(rgb) {
+                        assert!(
+                            got.abs_diff(want) <= 12,
+                            "ink {ink:?} is {pixel:?}, not {rgb:?}"
+                        );
+                    }
+                    assert_eq!(pixel[3], 255);
+                }
+            }
+        }
     }
 
     #[test]
-    fn a_jpeg_cut_off_in_its_header_fails_as_decode_does() {
+    fn a_jpeg_cut_off_in_its_header_fails_as_decode_whole_does() {
         let data = jpeg(64, 48, ORANGE);
         let cut = &data[..40];
         let result = decode_at_least(cut, 8, 6);
         assert!(result.is_err());
-        assert_eq!(result, decode(cut));
+        assert_eq!(result, decode_whole(cut));
     }
 
-    #[test]
-    fn a_jpeg_over_the_pixel_cap_is_refused() {
+    /// An 8x8 JPEG whose header claims `width` x `height`: the decoder makes
+    /// up the pixels missing.
+    fn jpeg_claiming(width: u16, height: u16) -> Vec<u8> {
         let mut data = jpeg(8, 8, ORANGE);
         // The baseline frame header: FFC0, length, precision, height, width.
         let sof = data
             .windows(2)
             .position(|bytes| bytes == [0xff, 0xc0])
             .expect("a baseline frame");
-        data[sof + 5..sof + 7].copy_from_slice(&8000u16.to_be_bytes());
-        data[sof + 7..sof + 9].copy_from_slice(&8000u16.to_be_bytes());
-        let result = decode_at_least(&data, 8, 8);
+        data[sof + 5..sof + 7].copy_from_slice(&height.to_be_bytes());
+        data[sof + 7..sof + 9].copy_from_slice(&width.to_be_bytes());
+        data
+    }
+
+    #[test]
+    fn a_jpeg_over_the_pixel_cap_decodes_under_it() {
+        let data = jpeg_claiming(8000, 8000);
+        let small = decode_at_least(&data, 900, 900).unwrap();
+        assert_eq!(small.dimensions(), (1000, 1000));
+        // Six eighths would be 36 megapixels.
+        let largest = decode_at_least(&data, 8000, 8000).unwrap();
+        assert_eq!(largest.dimensions(), (5000, 5000));
+        assert_eq!(decode(&data).unwrap().dimensions(), (5000, 5000));
+    }
+
+    /// A few bytes a scan, and each goes over the whole image.
+    #[test]
+    fn a_jpeg_of_very_many_scans_is_refused() {
+        let mut compress = mozjpeg::Compress::new(mozjpeg::ColorSpace::JCS_GRAYSCALE);
+        compress.set_size(16, 16);
+        compress.set_progressive_mode();
+        let mut started = compress.start_compress(Vec::new()).unwrap();
+        started.write_scanlines(&[90; 256]).unwrap();
+        let data = started.finish().unwrap();
+        assert!(decode(&data).is_ok());
+
+        let scan = data.windows(2).rposition(|b| b == [0xff, 0xda]).unwrap();
+        let end = data.len() - 2;
+        let mut many = data[..end].to_vec();
+        for _ in 0..MAX_SCANS {
+            many.extend_from_slice(&data[scan..end]);
+        }
+        many.extend_from_slice(&data[end..]);
+        assert!(jpeg_at_least(&many, 1, 1).is_none());
+        assert!(decode(&many).is_err());
+    }
+
+    /// Its size is not what is wrong with it.
+    #[test]
+    fn a_damaged_jpeg_over_the_pixel_cap_is_not_called_too_large() {
+        let mut data = jpeg_claiming(8000, 8000);
+        // The scan names a table that isn't there.
+        let scan = data.windows(2).position(|b| b == [0xff, 0xda]).unwrap();
+        data[scan + 6] = 0x33;
+        let result = decode(&data);
+        assert!(matches!(result, Err(DecodeError::Image(_))), "{result:?}");
+    }
+
+    #[test]
+    fn a_jpeg_far_over_the_pixel_cap_is_refused() {
+        let result = decode_at_least(&jpeg_claiming(12_000, 12_000), 8, 8);
         assert!(
-            matches!(result, Err(DecodeError::TooManyPixels(64_000_000))),
+            matches!(result, Err(DecodeError::TooManyPixels(144_000_000))),
             "{result:?}"
         );
     }

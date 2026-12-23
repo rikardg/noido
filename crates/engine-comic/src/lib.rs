@@ -147,16 +147,26 @@ impl ComicDocument {
                 entry.size() / (1024 * 1024)
             )));
         }
-        let mut data = Vec::with_capacity(entry.size() as usize);
+        let too_large = EngineError::TooLarge {
+            width: page.size.width as u32,
+            height: page.size.height as u32,
+        };
+        let failed = |e| EngineError::Render(format!("page {}: {e}", page.number + 1));
+        let mut data = Vec::new();
         entry
+            .by_ref()
+            .take(3)
             .read_to_end(&mut data)
-            .map_err(|e| EngineError::Render(format!("page {}: {e}", page.number + 1)))?;
+            .map_err(failed)?;
+        // Only a JPEG can be decoded smaller; the rest needn't be read.
+        let pixels = page.size.width as u64 * page.size.height as u64;
+        if pixels > MAX_PIXELS && !noido_image::is_jpeg(&data) {
+            return Err(too_large);
+        }
+        data.reserve_exact(entry.size() as usize);
+        entry.read_to_end(&mut data).map_err(failed)?;
         let image = noido_image::decode_at_least(&data, width, height).map_err(|e| match e {
-            noido_image::DecodeError::TooManyPixels(pixels) => EngineError::Render(format!(
-                "page {} is {} megapixels, too large",
-                page.number + 1,
-                pixels / 1_000_000
-            )),
+            noido_image::DecodeError::TooManyPixels(_) => too_large,
             noido_image::DecodeError::Image(e) => {
                 EngineError::Render(format!("page {}: {e}", page.number + 1))
             }
@@ -171,17 +181,6 @@ impl ComicDocument {
 thread_local! {
     /// The size the last page this thread decoded came out at.
     static DECODED: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
-}
-
-/// Refuses a page whose declared image is over the pixel cap before any
-/// pixels are allocated.
-fn check_size(page: &Page) -> Result<(), EngineError> {
-    let width = page.size.width.max(0.0).round() as u32;
-    let height = page.size.height.max(0.0).round() as u32;
-    if u64::from(width) * u64::from(height) > MAX_PIXELS {
-        return Err(EngineError::TooLarge { width, height });
-    }
-    Ok(())
 }
 
 impl Document for ComicDocument {
@@ -200,12 +199,11 @@ impl Document for ComicDocument {
         rect: PixelRect,
     ) -> Result<Rgba8Image, EngineError> {
         let page = self.page(page)?;
-        check_size(page)?;
-        // A tile is asked for at zoom: the whole image.
+        // A tile is asked for at zoom: all the image has.
         let image = self.decode(page, u32::MAX, u32::MAX)?;
         let scale = scale.max(0.0);
-        let width = ((image.width() as f32 * scale).round() as u32).max(1);
-        let height = ((image.height() as f32 * scale).round() as u32).max(1);
+        let width = ((page.size.width * scale).round() as u32).max(1);
+        let height = ((page.size.height * scale).round() as u32).max(1);
         if u64::from(width) * u64::from(height) > MAX_PIXELS {
             return Err(EngineError::TooLarge { width, height });
         }
@@ -229,7 +227,6 @@ impl Document for ComicDocument {
 
     fn render_page(&self, page: usize, width: u32, height: u32) -> Result<Rgba8Image, EngineError> {
         let page = self.page(page)?;
-        check_size(page)?;
         // The size comes from the image's header, read at open, so the image
         // is decoded no larger than it will be returned.
         let source_width = page.size.width.max(1.0);
@@ -242,6 +239,8 @@ impl Document for ComicDocument {
         let width = ((source_width * scale).round() as u32).max(1);
         let height = ((source_height * scale).round() as u32).max(1);
         let image = self.decode(page, width, height)?;
+        // Smaller than asked for, if the image is over the pixel cap.
+        let (width, height) = (width.min(image.width()), height.min(image.height()));
         let image = noido_image::resized(image, width, height);
         Rgba8Image::from_premultiplied(width, height, image.into_raw())
             .ok_or_else(|| EngineError::Render("page size".into()))

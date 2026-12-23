@@ -59,6 +59,7 @@ fast_image_resize = "6.1"
 # unwind, so the workspace must not set panic = "abort". On x86 its SIMD
 # needs nasm; without it the build only warns and decodes more slowly.
 mozjpeg = "0.10"
+moxcms = "0.8.1"
 eframe = "0.37"
 # The paint crate eframe's egui is built on: the render threads hand the
 # window its textures in the form it uploads. With bytemuck, a page's bytes
