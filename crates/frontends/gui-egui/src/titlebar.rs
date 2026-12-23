@@ -75,6 +75,8 @@ pub struct Bar<'a> {
     pub recent: &'a [PathBuf],
     /// The presets for a document that is typeset.
     pub typeset_as: Option<&'a TypesetAs>,
+    /// The controls don't answer; the window's own buttons do.
+    pub inert: bool,
 }
 
 /// What `Typeset as` offers.
@@ -252,7 +254,10 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
         }
         let toggle =
             theme::hover_text(
-            icon_button(ui, "Sidebar", Some(bar.sidebar.open), paint_sidebar_icon),
+            ui.add_enabled_ui(!bar.inert, |ui| {
+                icon_button(ui, "Sidebar", Some(bar.sidebar.open), paint_sidebar_icon)
+            })
+            .inner,
             "Sidebar (F9)",
         );
         output.rects.sidebar = toggle.rect;
@@ -268,6 +273,9 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
             SEARCH_HIDDEN_WIDTH
         };
         let field = theme::scope(ui, theme::Role::Input, |ui| {
+            if bar.inert {
+                ui.disable();
+            }
             // The native input height is taller than the compact title bar allows.
             ui.spacing_mut().interact_size.y = SEARCH_HEIGHT;
             ui.add(
@@ -316,7 +324,10 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
                 output.rects.close = window_buttons(ui, maximized);
                 ui.add_space(ui.spacing().item_spacing.x * 2.0);
             }
-            let menu_button = theme::hover_text(icon_button(ui, "Menu", None, paint_menu_icon), "Menu");
+            let menu_button = ui
+                .add_enabled_ui(!bar.inert, |ui| icon_button(ui, "Menu", None, paint_menu_icon))
+                .inner;
+            let menu_button = theme::hover_text(menu_button, "Menu");
             output.rects.menu = menu_button.rect;
             let menu_theme = theme::Theme::current(ui.ctx());
             let mode = ui.ctx().theme();

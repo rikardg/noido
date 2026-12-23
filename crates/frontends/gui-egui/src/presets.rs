@@ -64,7 +64,6 @@ impl PresetsFeed {
         lock(&self.wakers).push(Arc::downgrade(waker));
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // until the Typesetting page
     /// Makes the change for this run, and in the file. The error says why it
     /// isn't there.
     pub fn change(&self, change: Change) -> Result<(), String> {
@@ -92,7 +91,6 @@ impl PresetsFeed {
         saved
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // until the Typesetting page
     /// The presets with the `unsaved` changes made in them as well.
     fn keep(&self, unsaved: Vec<Change>) {
         let trouble = self.trouble();
@@ -124,7 +122,6 @@ impl PresetsFeed {
         });
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // until the Typesetting page
     /// Writes the presets of this run over a file that can't be used.
     pub fn replace_file(&self) -> Result<(), String> {
         let _using_file = lock(&self.using_file);

@@ -87,6 +87,8 @@ const ARROW_BAND: u8 = 48;
 const ARROW_BAND_HOVER: u8 = 72;
 /// What the sidebar needs from the app each frame.
 pub struct Input<'a> {
+    /// Nothing in the sidebar answers.
+    pub inert: bool,
     pub layout: &'a Layout,
     /// The low-res thumbnails, by page.
     pub lowres: Option<&'a HashMap<usize, PageImage>>,
@@ -464,12 +466,15 @@ impl SidebarView {
             ui.style(),
         );
         let response = egui::Panel::left("sidebar")
-            .resizable(true)
+            .resizable(!input.inert)
             .frame(frame)
             .default_size(state.clamped(window).width)
             .size_range(SIDEBAR_MIN_WIDTH..=max)
             .show(ui, |ui| {
                 theme::scope(ui, theme::Role::Sidebar, |ui| {
+                    if input.inert {
+                        ui.disable();
+                    }
                     // The strip first: the areas below take what is left.
                     if let Some(tab) = self.strip(ui, state.tab) {
                         state.choose(tab);

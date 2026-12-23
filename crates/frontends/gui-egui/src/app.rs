@@ -33,6 +33,7 @@ use crate::shrink::{self, Shrink};
 use crate::sidebar::{self, SidebarView};
 use crate::texts::Texts;
 use crate::titlebar::{self, TypesetAs};
+use crate::typesetting;
 use crate::watch::{Reload, Version, Watcher};
 
 /// Spreads (pages in single mode) rendered at full resolution around the
@@ -409,6 +410,7 @@ pub struct NoidoApp {
     settings_file: Option<SettingsFile>,
     /// The settings page, while it is open.
     settings_page: Option<settings::Page>,
+    typesetting_page: Option<typesetting::Page>,
     /// The document's file, for the info page; `None` in tests without one.
     source: Option<info::Source>,
     /// The document info page, while it is open.
@@ -655,6 +657,7 @@ impl NoidoApp {
             settings: Settings::default(),
             settings_file: None,
             settings_page: None,
+            typesetting_page: None,
             source: None,
             info_page: None,
             queued: Vec::new(),
@@ -1520,6 +1523,9 @@ impl NoidoApp {
         if self.settings_page.as_ref().is_some_and(|page| page.unsaved) {
             self.save_settings(false);
         }
+        if let Some(why) = self.save_typed_preset() {
+            eprintln!("noido: {why}");
+        }
         if let Some(persistence) = &mut self.persistence
             && persistence.store.take_failure(&persistence.slot)
         {
@@ -2205,7 +2211,8 @@ impl NoidoApp {
         }
     }
 
-    /// Whether the settings or document info page is open, or a dialog: it
+    /// Whether the settings, document info or Typesetting page is open, or a
+    /// dialog: it
     /// covers the document, so the document's highlights must not change
     /// behind it.
     /// Presses (all but Quit and Close window) and the selection's bar wait
@@ -2213,7 +2220,10 @@ impl NoidoApp {
     /// view actions still reach the document, from the menu and the title
     /// bar.
     fn page_open(&self) -> bool {
-        self.settings_page.is_some() || self.info_page.is_some() || self.dialog_open()
+        self.settings_page.is_some()
+            || self.info_page.is_some()
+            || self.typesetting_page.is_some()
+            || self.dialog_open()
     }
 
     /// Whether the window asks or says something that has to be answered
@@ -2273,29 +2283,12 @@ impl NoidoApp {
             if let Some(action) = ending {
                 self.apply(ctx, parent, action);
             }
+            if self.typesetting_page.is_some() && !self.dialog_open() {
+                self.flip_behind_page(ctx);
+            }
             return;
         }
         let (wheel, pointer, repeated) = ctx.input(|i| {
-            let wheel: Vec<WheelStep> = i
-                .events
-                .iter()
-                .filter_map(|event| match event {
-                    egui::Event::MouseWheel {
-                        unit,
-                        delta,
-                        phase,
-                        source,
-                        modifiers,
-                    } => Some(WheelStep {
-                        unit: *unit,
-                        down: -delta.y,
-                        phase: *phase,
-                        source: *source,
-                        modifiers: *modifiers,
-                    }),
-                    _ => None,
-                })
-                .collect();
             let repeated = i.events.iter().any(|event| {
                 matches!(
                     event,
@@ -2307,7 +2300,7 @@ impl NoidoApp {
                     }
                 )
             });
-            (wheel, i.pointer.hover_pos(), repeated)
+            (wheel_steps(i), i.pointer.hover_pos(), repeated)
         });
         self.page_key_repeated |= repeated;
 
@@ -2428,13 +2421,7 @@ impl NoidoApp {
             }
         }
         if over_pages {
-            let spread = self.view.current_spread();
-            for step in wheel {
-                self.wheel_flip(step);
-            }
-            if self.view.current_spread() != spread {
-                self.reader_moved();
-            }
+            self.wheel_flips(wheel);
         }
         let zoom = zoom_delta(ctx);
         if zoom != 1.0 {
@@ -2447,6 +2434,31 @@ impl NoidoApp {
             self.view.zoom_by(zoom, anchor);
         }
         self.stood = over_pages.then(|| pages_place(&self.view));
+    }
+
+    fn wheel_flips(&mut self, steps: Vec<WheelStep>) {
+        let spread = self.view.current_spread();
+        for step in steps {
+            self.wheel_flip(step);
+        }
+        if self.view.current_spread() != spread {
+            self.reader_moved();
+        }
+    }
+
+    /// Flips the pages behind the Typesetting page, which leaves no other
+    /// input to them.
+    fn flip_behind_page(&mut self, ctx: &egui::Context) {
+        let (steps, pointer) = ctx.input(|i| (wheel_steps(i), i.pointer.hover_pos()));
+        let over_pages = pointer.is_some_and(|at| {
+            self.last_scroll.is_some_and(|last| last.inner.contains(at))
+                && ctx
+                    .layer_id_at(at)
+                    .is_none_or(|layer| layer.order < egui::Order::Foreground)
+        });
+        if over_pages {
+            self.wheel_flips(steps);
+        }
     }
 
     /// Draws the title bar and acts on what the reader did in it.
@@ -2475,6 +2487,7 @@ impl NoidoApp {
             counter_means: self.search_state.counter_means(),
             recent: &self.recent,
             typeset_as: typeset_as.as_ref(),
+            inert: self.typesetting_page.is_some(),
         };
         let focus = std::mem::take(&mut self.search_focus_requested);
         let output = titlebar::panel(ui, |ui| titlebar::show(ui, &bar, &mut self.search, focus));
@@ -2497,7 +2510,7 @@ impl NoidoApp {
         }
         // Opening the settings page takes the cursor out of the field; that
         // is not moving on.
-        if output.left && self.settings_page.is_none() {
+        if output.left && !self.page_open() {
             // The reader moved on; the sidebar is theirs now.
             self.sidebar_opened_by_search = false;
         }
@@ -2519,6 +2532,21 @@ impl NoidoApp {
     fn apply(&mut self, ctx: &egui::Context, parent: Option<&eframe::Frame>, action: Action) {
         // From the native menu too, whose keys come past the question.
         if self.dialog_open() && !matches!(action, Action::Quit | Action::CloseWindow) {
+            return;
+        }
+        // The native menu's shortcuts, again.
+        if self.typesetting_page.is_some()
+            && !matches!(
+                action,
+                Action::Quit
+                    | Action::CloseWindow
+                    | Action::ToggleFullScreen
+                    | Action::OpenDocument
+                    | Action::ClearRecent
+                    | Action::OpenSettings
+                    | Action::EditPresets
+            )
+        {
             return;
         }
         match action {
@@ -2642,8 +2670,28 @@ impl NoidoApp {
                 });
                 (self.pick)(parent, directory, on_picked);
             }
-            // The page for it is still to come.
-            Action::EditPresets => {}
+            Action::EditPresets => {
+                // Opened again (from the macOS menu), it closes.
+                if self.close_typesetting_page() || self.dialog_open() {
+                    return;
+                }
+                let Some(typesetting) = &self.typesetting else {
+                    return;
+                };
+                let presets = typesetting.presets();
+                let preset = self
+                    .is_typeset()
+                    .then(|| presets.resolve(typesetting.kind, Some(&typesetting.preset)))
+                    .map_or_else(PresetId::pocketbook, |preset| preset.id.clone());
+                if self.settings_page.is_some() {
+                    self.apply(ctx, parent, Action::OpenSettings);
+                }
+                self.info_page = None;
+                self.placing_note = false;
+                // So Esc closes the page, not the search behind it.
+                ctx.memory_mut(|m| m.stop_text_input());
+                self.typesetting_page = Some(typesetting::Page::open(preset));
+            }
             Action::OpenSettings => {
                 // With the page already open (Cmd+, from the macOS menu),
                 // it closes as Esc closes it: a change still being typed
@@ -2657,6 +2705,7 @@ impl NoidoApp {
                     self.sidebar_opened_by_search = false;
                     return;
                 }
+                self.close_typesetting_page();
                 // Another noido may have saved changes since: start from
                 // them, so saving here doesn't undo them. A file from a
                 // newer noido is not ours to drop: its fields are unknown,
@@ -2810,6 +2859,12 @@ impl NoidoApp {
             .filter_map(|index| self.search_state.hits.get(index).map(|hit| hit.page))
             .collect();
         self.hovered_link = None;
+        if self.typesetting_page.is_some() {
+            // Behind the Typesetting page the document only scrolls. It is
+            // what a preset is judged by, so it isn't dimmed.
+            ui.visuals_mut().disabled_alpha = 1.0;
+            ui.disable();
+        }
         let layout = self.view.layout();
         // Clicks follow links; drags still pan, as they don't click. Not
         // focusable (`Sense::click()` is): a focused page area would take
@@ -4922,18 +4977,24 @@ impl NoidoApp {
         let min = (PAGELET_MIN.x - 2.0 * PAGELET_PADDING)
             .max((PAGELET_MIN.y - 2.0 * PAGELET_PADDING) * aspect);
         let bounds = self.pagelet_area(ctx);
+        let inert = self.typesetting_page.is_some();
         let window = egui::Window::new("Preview")
             // The title is only heard: the id stays the one it had as
             // "pagelet", which egui hashes as an `Option`.
             .id(egui::Id::unique(Some("pagelet")))
             .title_bar(false)
             .resizable(false)
-            .movable(true)
+            .movable(!inert)
+            .interactable(!inert)
             .current_pos(rect.min)
             .default_size(rect.size())
             .constrain_to(bounds)
             .frame(frame)
             .show(ctx, |ui| {
+                if inert {
+                    ui.visuals_mut().disabled_alpha = 1.0;
+                    ui.disable();
+                }
                 // The content is the page's size; the area takes that plus
                 // its own margins.
                 let page_rect = Rect::from_min_size(ui.max_rect().min, page_size);
@@ -5534,6 +5595,7 @@ impl NoidoApp {
                 scale_to_fit: self.transforms.scale_to_fit(),
                 notes: self.settings.show_notes,
                 keymap: &self.keymap,
+                inert: self.typesetting_page.is_some(),
             };
             let output = self.sidebar_view.show(ui, &mut self.sidebar, &mut input);
             if let Some((page, rotation)) = output.rotate {
@@ -5662,7 +5724,9 @@ impl NoidoApp {
                     .into_iter()
                     .any(|b| i.pointer.button_down(b) || i.pointer.button_released(b))
             });
-            let panning = !other_button && self.select.drag.is_none_or(|d| d.kind == DragKind::Pan);
+            let panning = !other_button
+                && self.typesetting_page.is_none()
+                && self.select.drag.is_none_or(|d| d.kind == DragKind::Pan);
             let source = ScrollSource {
                 drag: if panning {
                     DragScroll::Always
@@ -5720,7 +5784,8 @@ impl NoidoApp {
             }
             // A hand where a drag pans (not over the scroll bars), unless a
             // resize edge or the sidebar's handle set a cursor already.
-            let grab_free = ui.ctx().output(|o| o.cursor_icon) == egui::CursorIcon::Default;
+            let grab_free = self.typesetting_page.is_none()
+                && ui.ctx().output(|o| o.cursor_icon) == egui::CursorIcon::Default;
             // Only the grab hand while a menu is open: a click on the pages
             // closes it and a drag pans, over a link, text or a handle too.
             let cursor_free = grab_free && !egui::Popup::is_any_open(ui.ctx());
@@ -5800,6 +5865,7 @@ impl NoidoApp {
         }
         self.settings_page(&ctx);
         self.info_page(&ctx);
+        self.typesetting_page(&ctx);
         // Last, so they are over the pages.
         let why = {
             let mut unopened = self.unopened.lock().unwrap_or_else(|e| e.into_inner());
@@ -5908,6 +5974,61 @@ impl NoidoApp {
         }
     }
 
+    /// Shows the Typesetting page while it is open, and makes the changes
+    /// asked for there.
+    fn typesetting_page(&mut self, ctx: &egui::Context) {
+        let typeset = self.is_typeset();
+        let (Some(page), Some(typesetting)) = (&mut self.typesetting_page, &mut self.typesetting)
+        else {
+            return;
+        };
+        let presets = typesetting.presets();
+        let trouble = typesetting.feed().trouble();
+        let document = typeset.then_some(&typesetting.preset);
+        let output = typesetting::show(page, ctx, &presets, document, trouble.as_deref());
+        let saving = !output.changes.is_empty();
+        for change in output.changes {
+            // While the file can't be used the page says that already.
+            let error = typesetting.feed().change(change).err();
+            page.error = error.filter(|_| trouble.is_none()).map(unsaved_presets);
+            ctx.request_repaint();
+        }
+        if output.replace_file {
+            let error = typesetting.feed().replace_file().err();
+            page.error = error.map(unsaved_presets);
+        }
+        if let Some(preset) = output.use_for_document {
+            typesetting.preset = preset;
+            ctx.request_repaint();
+        }
+        if output.close {
+            let page = self.typesetting_page.take();
+            // What it couldn't save just now, it can't say any more.
+            if let Some(why) = page.and_then(|page| page.error).filter(|_| saving) {
+                self.notice = Some(Notice::new(why));
+            }
+        }
+    }
+
+    /// Closes the Typesetting page, saving what is still being typed there;
+    /// whether it was open.
+    fn close_typesetting_page(&mut self) -> bool {
+        if let Some(why) = self.save_typed_preset() {
+            self.notice = Some(Notice::new(why));
+        }
+        self.typesetting_page.take().is_some()
+    }
+
+    /// Saves what is still being typed on the Typesetting page. Gives why it
+    /// couldn't be, unless the page says already that nothing is saved.
+    fn save_typed_preset(&mut self) -> Option<String> {
+        let (page, typesetting) = (self.typesetting_page.as_ref()?, self.typesetting.as_ref()?);
+        let change = page.pending(&typesetting.presets())?;
+        let said = typesetting.feed().trouble().is_some();
+        let error = typesetting.feed().change(change).err()?;
+        (!said).then(|| unsaved_presets(error))
+    }
+
     /// Saves the settings from the open page, and tells the other windows;
     /// `replace` saves over another version's file.
     fn save_settings(&mut self, replace: bool) {
@@ -5927,6 +6048,10 @@ impl NoidoApp {
         }
         page.error = saved.err().map(|e| format!("Couldn't save settings: {e}"));
     }
+}
+
+fn unsaved_presets(why: impl std::fmt::Display) -> String {
+    format!("Couldn't save presets: {why}")
 }
 
 /// A place to go back to once a longer version has its page again.
@@ -5993,6 +6118,27 @@ fn same_place(a: &ViewState, b: &ViewState) -> bool {
         && a.dual == b.dual
         && a.odd_left == b.odd_left
         && a.gapless == b.gapless
+}
+
+/// The wheel's and the trackpad's steps this frame.
+fn wheel_steps(input: &egui::InputState) -> Vec<WheelStep> {
+    let steps = input.events.iter().filter_map(|event| match event {
+        egui::Event::MouseWheel {
+            unit,
+            delta,
+            phase,
+            source,
+            modifiers,
+        } => Some(WheelStep {
+            unit: *unit,
+            down: -delta.y,
+            phase: *phase,
+            source: *source,
+            modifiers: *modifiers,
+        }),
+        _ => None,
+    });
+    steps.collect()
 }
 
 /// The parts of a mouse wheel event that decide whether it flips a page.
@@ -24916,6 +25062,759 @@ pub(crate) mod tests {
         );
     }
 
+    /// A markdown harness with the Typesetting page open, its presets in
+    /// `presets.toml` in `dir`.
+    fn typesetting_page(
+        dir: &std::path::Path,
+        preset: PresetId,
+        mine: Option<noido_core::Preset>,
+    ) -> (Harness, Engines, Arc<crate::presets::PresetsFeed>) {
+        let file = noido_settings::PresetsFile::at(dir);
+        let feed = crate::presets::PresetsFeed::load(Some(file));
+        if let Some(mine) = mine {
+            feed.change(noido_settings::Change::Add(mine)).unwrap();
+        }
+        let bytes = numbered_markdown(300);
+        let (mut h, engines) = typeset_harness(&bytes, &feed, preset, dir);
+        h.app.queued.push(Action::EditPresets);
+        h.frames(4, vec![]);
+        assert!(h.app.typesetting_page.is_some());
+        (h, engines, feed)
+    }
+
+    fn mine() -> PresetId {
+        PresetId("mine".into())
+    }
+
+    /// The control with `role` called `name`, on the screen.
+    fn control(h: &mut Harness, role: egui::Role, name: &str) -> Rect {
+        let bounds = h.node(role, name).bounds().expect("no bounds");
+        Rect::from_min_max(
+            pos2(bounds.x0 as f32, bounds.y0 as f32),
+            pos2(bounds.x1 as f32, bounds.y1 as f32),
+        )
+    }
+
+    fn click_control(h: &mut Harness, role: egui::Role, name: &str) {
+        let at = control(h, role, name).center();
+        h.click(at);
+        h.frames(3, vec![]);
+    }
+
+    fn click_button(h: &mut Harness, name: &str) {
+        click_control(h, egui::Role::Button, name);
+    }
+
+    /// Clicks the text `text` that was painted last: over the page.
+    fn click_last(h: &mut Harness, text: &str) {
+        fn find(shape: &egui::Shape, text: &str) -> Option<Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().rev().find_map(|s| find(s, text)),
+                _ => None,
+            }
+        }
+        let at = h.shapes.iter().rev().find_map(|c| find(&c.shape, text));
+        let at = at.unwrap_or_else(|| panic!("no {text}: {:?}", h.texts()));
+        h.click(at.center());
+    }
+
+    /// Chooses `entry` in the list that `name` opens.
+    fn choose_in(h: &mut Harness, name: &str, entry: &str) {
+        click_control(h, egui::Role::ComboBox, name);
+        click_last(h, entry);
+        h.frames(3, vec![]);
+    }
+
+    fn is_disabled(h: &mut Harness, role: egui::Role, name: &str) -> bool {
+        h.node(role, name).is_disabled()
+    }
+
+    fn number_in(h: &mut Harness, name: &str) -> f64 {
+        h.node(egui::Role::SpinButton, name)
+            .numeric_value()
+            .unwrap()
+    }
+
+    fn preset_names(feed: &crate::presets::PresetsFeed) -> Vec<String> {
+        feed.latest().1.all().map(|p| p.name.clone()).collect()
+    }
+
+    fn saved_presets(dir: &std::path::Path) -> Arc<noido_core::Presets> {
+        let file = noido_settings::PresetsFile::at(dir);
+        crate::presets::PresetsFeed::load(Some(file)).latest().1
+    }
+
+    #[test]
+    fn it_opens_on_the_documents_preset() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, ..) = typesetting_page(dir.path(), PresetId::a4(), None);
+        assert_eq!(number_in(&mut h, "Paper width"), 210.0);
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        assert!(h.app.typesetting_page.is_none());
+        let (mut h, ..) = typesetting_page(dir.path(), PresetId::pocketbook(), None);
+        assert!((number_in(&mut h, "Paper width") - 129.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn the_page_is_drawn_with_letters_there_are() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (h, ..) = typesetting_page(dir.path(), mine(), Some(my_preset(12.5)));
+        let texts = h.texts();
+        let font = egui::TextStyle::Body.resolve(&h.ctx.global_style());
+        for text in &texts {
+            let drawn = h.ctx.fonts_mut(|fonts| fonts.has_glyphs(&font, text));
+            assert!(drawn, "{text:?}");
+        }
+        // Whole numbers without decimals.
+        for value in ["30", "12.5"] {
+            assert!(texts.iter().any(|text| text == value), "{texts:?}");
+        }
+    }
+
+    #[test]
+    fn the_name_is_in_the_middle_of_its_field() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, ..) = typesetting_page(dir.path(), PresetId::a4(), Some(my_preset(12.0)));
+        click_button(&mut h, "Mine");
+        let field = control(&mut h, egui::Role::TextInput, "Name");
+        let label = h.text_rect("Name").unwrap();
+        let mut name = None;
+        for shape in &h.shapes {
+            if let egui::Shape::Text(t) = &shape.shape
+                && t.galley.text() == "Mine"
+                && field.contains(t.pos)
+            {
+                name = Some(Rect::from_min_size(t.pos, t.galley.size()));
+            }
+        }
+        let name = name.expect("no name in the field");
+        assert!(
+            (name.center().y - label.center().y).abs() < 1.5,
+            "{name:?} {label:?}"
+        );
+    }
+
+    #[test]
+    fn a_built_in_preset_cannot_be_changed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, ..) = typesetting_page(dir.path(), PresetId::a4(), Some(my_preset(12.0)));
+        assert!(h.text_rect("Copy this preset to change it.").is_some());
+        assert!(is_disabled(&mut h, egui::Role::TextInput, "Name"));
+        for name in [
+            "Paper width",
+            "Paper height",
+            "Top margin",
+            "Bottom margin",
+            "Left margin",
+            "Right margin",
+            "Text size",
+            "Line spacing",
+        ] {
+            assert!(is_disabled(&mut h, egui::Role::SpinButton, name), "{name}");
+        }
+        for name in ["Paper", "Text", "Headings"] {
+            assert!(is_disabled(&mut h, egui::Role::ComboBox, name), "{name}");
+        }
+        assert!(is_disabled(&mut h, egui::Role::Button, "Delete"));
+        assert!(!is_disabled(&mut h, egui::Role::Button, "Copy"));
+        click_button(&mut h, "Mine");
+        assert!(h.text_rect("Copy this preset to change it.").is_none());
+        assert!(!is_disabled(&mut h, egui::Role::SpinButton, "Text size"));
+        assert!(!is_disabled(&mut h, egui::Role::Button, "Delete"));
+    }
+
+    #[test]
+    fn copy_makes_one_and_selects_its_name() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, _, feed) = typesetting_page(dir.path(), PresetId::pocketbook(), None);
+        click_button(&mut h, "Copy");
+        assert_eq!(preset_names(&feed), ["Pocketbook", "A4", "Pocketbook 2"]);
+        h.typed("Small");
+        h.press(egui::Key::Enter, Modifiers::NONE);
+        h.frames(2, vec![]);
+        let saved = saved_presets(dir.path());
+        let small = saved.all().last().unwrap();
+        assert_eq!(small.name, "Small");
+        assert_eq!(small.typography, noido_core::Typography::pocketbook());
+    }
+
+    #[test]
+    fn new_starts_from_a4() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, ..) = typesetting_page(dir.path(), PresetId::pocketbook(), None);
+        click_button(&mut h, "New");
+        let saved = saved_presets(dir.path());
+        assert_eq!(saved.all().count(), 3);
+        let new = saved.all().last().unwrap();
+        assert_eq!(new.typography, noido_core::Typography::a4());
+    }
+
+    #[test]
+    fn an_empty_name_goes_back_to_the_last_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, _, feed) = typesetting_page(dir.path(), mine(), Some(my_preset(12.0)));
+        click_control(&mut h, egui::Role::TextInput, "Name");
+        h.press(egui::Key::A, Modifiers::COMMAND);
+        h.press(egui::Key::Backspace, Modifiers::NONE);
+        h.press(egui::Key::Enter, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert_eq!(preset_names(&feed), ["Pocketbook", "A4", "Mine"]);
+        assert_eq!(h.node(egui::Role::TextInput, "Name").value(), Some("Mine"));
+    }
+
+    #[test]
+    fn a_dragged_size_is_saved_when_let_go() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, engines, feed) = typesetting_page(dir.path(), mine(), Some(my_preset(12.0)));
+        let (before, version) = (engines.count(), feed.latest().0);
+        let at = control(&mut h, egui::Role::SpinButton, "Text size").center();
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frames(1, vec![Event::PointerMoved(at)]);
+        h.frames(1, vec![button(at, true)]);
+        for step in 1..=10 {
+            h.frames(
+                1,
+                vec![Event::PointerMoved(at + vec2(4.0 * step as f32, 0.0))],
+            );
+        }
+        let shown = number_in(&mut h, "Text size");
+        assert!(shown > 12.0, "{shown}");
+        assert_eq!((engines.count(), feed.latest().0), (before, version));
+        h.frames(1, vec![button(at + vec2(40.0, 0.0), false)]);
+        h.frames(3, vec![]);
+        assert_eq!(
+            (engines.count(), feed.latest().0),
+            (before + 1, version + 1)
+        );
+        let saved = saved_presets(dir.path()).get(&mine()).unwrap().clone();
+        assert_eq!(saved.typography.size, shown);
+        // The lines go along.
+        assert!((saved.typography.leading - 15.0 * shown / 12.0).abs() < 1e-9);
+    }
+
+    fn type_top_margin(h: &mut Harness, text: &str) {
+        click_control(h, egui::Role::SpinButton, "Top margin");
+        for digit in text.chars() {
+            h.typed(&digit.to_string());
+        }
+    }
+
+    #[test]
+    fn a_typed_margin_is_saved_when_left() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, engines, feed) = typesetting_page(dir.path(), mine(), Some(my_preset(12.0)));
+        let (before, version) = (engines.count(), feed.latest().0);
+        type_top_margin(&mut h, "25");
+        assert_eq!((engines.count(), feed.latest().0), (before, version));
+        h.press(egui::Key::Tab, Modifiers::NONE);
+        h.frames(3, vec![]);
+        assert_eq!(
+            (engines.count(), feed.latest().0),
+            (before + 1, version + 1)
+        );
+        let saved = saved_presets(dir.path());
+        assert_eq!(saved.get(&mine()).unwrap().typography.top, 25.0);
+    }
+
+    #[test]
+    fn closing_saves_a_half_typed_margin() {
+        for close in [egui::Key::Escape, egui::Key::Q, egui::Key::Comma] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (mut h, ..) = typesetting_page(dir.path(), mine(), Some(my_preset(12.0)));
+            type_top_margin(&mut h, "25");
+            match close {
+                egui::Key::Escape => h.press(close, Modifiers::NONE),
+                egui::Key::Q => h.app.save_now(),
+                // As the macOS menu does.
+                _ => h.app.queued.push(Action::OpenSettings),
+            }
+            h.frames(2, vec![]);
+            let saved = saved_presets(dir.path());
+            assert_eq!(
+                saved.get(&mine()).unwrap().typography.top,
+                25.0,
+                "{close:?}"
+            );
+            assert_eq!(h.app.typesetting_page.is_some(), close == egui::Key::Q);
+        }
+    }
+
+    #[test]
+    fn passing_through_the_fields_rounds_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let copy = noido_core::Preset {
+            typography: noido_core::Typography::pocketbook(),
+            ..my_preset(12.0)
+        };
+        let (mut h, engines, feed) = typesetting_page(dir.path(), mine(), Some(copy));
+        let (before, version) = (engines.count(), feed.latest().0);
+        click_control(&mut h, egui::Role::SpinButton, "Paper width");
+        for _ in 0..12 {
+            h.press(egui::Key::Tab, Modifiers::NONE);
+            h.frames(1, vec![]);
+        }
+        assert_eq!((engines.count(), feed.latest().0), (before, version));
+    }
+
+    #[test]
+    fn choosing_a_smaller_paper_shrinks_the_margins_shown() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut wide = my_preset(12.0);
+        (wide.typography.left, wide.typography.right) = (80.0, 80.0);
+        let (mut h, ..) = typesetting_page(dir.path(), mine(), Some(wide));
+        choose_in(&mut h, "Paper", "B-format");
+        assert_eq!(number_in(&mut h, "Paper width"), 129.0);
+        assert_eq!(number_in(&mut h, "Left margin"), 44.5);
+    }
+
+    #[test]
+    fn a_chosen_font_is_saved() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, ..) = typesetting_page(dir.path(), mine(), Some(my_preset(12.0)));
+        choose_in(&mut h, "Text", "New Computer Modern");
+        choose_in(&mut h, "Headings", "Alegreya Sans");
+        let saved = saved_presets(dir.path()).get(&mine()).unwrap().clone();
+        assert_eq!(saved.typography.text, "New Computer Modern");
+        assert_eq!(saved.typography.headings, "Alegreya Sans");
+    }
+
+    #[test]
+    fn delete_asks_first() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, _, feed) = typesetting_page(dir.path(), mine(), Some(my_preset(12.0)));
+        let question = "Delete “Mine”? Documents that use it go back to the default.";
+        for keep in ["Cancel", "Escape"] {
+            click_button(&mut h, "Delete");
+            assert!(h.text_rect(question).is_some(), "{:?}", h.texts());
+            match keep {
+                "Cancel" => click_button(&mut h, "Cancel"),
+                _ => h.press(egui::Key::Escape, Modifiers::NONE),
+            }
+            h.frames(3, vec![]);
+            assert!(h.text_rect(question).is_none(), "{keep}");
+            assert!(h.app.typesetting_page.is_some(), "{keep}");
+            assert_eq!(preset_names(&feed).len(), 3, "{keep}");
+        }
+        click_button(&mut h, "Delete");
+        // The question's button.
+        click_last(&mut h, "Delete");
+        h.frames(3, vec![]);
+        assert_eq!(preset_names(&feed), ["Pocketbook", "A4"]);
+        assert!(h.app.typesetting_page.is_some());
+        h.until(is_a4);
+    }
+
+    #[test]
+    fn use_for_this_document_typesets_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, ..) = typesetting_page(dir.path(), PresetId::a4(), None);
+        assert!(is_disabled(
+            &mut h,
+            egui::Role::Button,
+            "Use for this document"
+        ));
+        click_button(&mut h, "Pocketbook");
+        click_button(&mut h, "Use for this document");
+        h.until(is_pocketbook);
+    }
+
+    fn pdf_typesetting() -> Typesetting {
+        Typesetting::new(
+            feed(),
+            noido_core::TextKind::Epub,
+            PresetId::a4(),
+            Engines::default().maker(),
+            Arc::new(|| {}),
+        )
+    }
+
+    /// A PDF's harness with the Typesetting page open.
+    fn page_over_a_pdf() -> Harness {
+        let mut h = Harness::build(|app| app.with_typesetting(pdf_typesetting()));
+        h.app.queued.push(Action::EditPresets);
+        h.frames(4, vec![]);
+        h
+    }
+
+    #[test]
+    fn over_a_pdf_it_opens_on_pocketbook() {
+        let mut h = page_over_a_pdf();
+        assert!((number_in(&mut h, "Paper width") - 129.0).abs() < 0.1);
+        assert!(h.text_rect("Use for this document").is_none());
+    }
+
+    #[test]
+    fn the_defaults_are_chosen_here() {
+        use noido_core::TextKind::{Epub, Markdown};
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, ..) = typesetting_page(dir.path(), mine(), Some(my_preset(12.0)));
+        choose_in(&mut h, "New EPUBs", "Mine");
+        choose_in(&mut h, "New markdown", "Pocketbook");
+        let saved = saved_presets(dir.path());
+        assert_eq!(saved.default_for(Epub), &mine());
+        assert_eq!(saved.default_for(Markdown), &PresetId::pocketbook());
+    }
+
+    #[test]
+    fn the_document_scrolls_behind_the_page_and_nothing_else_answers() {
+        let mut h = linking_everywhere();
+        h.app.typesetting = Some(pdf_typesetting());
+        h.press(egui::Key::F9, Modifiers::NONE);
+        h.frames(20, vec![]);
+        let link = screen_pos(&h, 0, 120.0, 95.0);
+        h.click(link);
+        h.frames(3, vec![]);
+        assert_eq!(h.opened.len(), 1, "no link there to begin with");
+        h.app.queued.push(Action::EditPresets);
+        h.frames(4, vec![]);
+        // Out of the way of what is tried.
+        let page = h
+            .ctx
+            .memory(|m| m.area_rect(crate::typesetting::id()).unwrap());
+        assert!(!page.contains(link), "{page:?} {link:?}");
+
+        let state = h.app.view.state();
+        let open = h.app.sidebar.open;
+        h.click(link);
+        h.drag(link + vec2(80.0, 0.0), vec2(90.0, 0.0));
+        h.modifiers = Modifiers::SHIFT;
+        h.drag(link + vec2(80.0, 0.0), vec2(90.0, 0.0));
+        h.modifiers = Modifiers::NONE;
+        h.right_click(link);
+        h.frames(3, vec![]);
+        assert!(!egui::Popup::is_any_open(&h.ctx), "a menu opened");
+        h.press(egui::Key::W, Modifiers::NONE);
+        h.press(egui::Key::Z, Modifiers::COMMAND);
+        let card = thumb_rect(&h, 1).center();
+        h.click(card);
+        let (menu, search) = (h.app.bar.menu.center(), h.app.bar.search.center());
+        h.click(menu);
+        h.frames(3, vec![]);
+        assert!(!egui::Popup::is_any_open(&h.ctx), "the menu opened");
+        h.click(search);
+        h.frames(2, vec![]);
+        assert!(!h.ctx.text_edit_focused(), "the search field took the keys");
+        for action in [Action::FitWidth, Action::LastPage, Action::ToggleSidebar] {
+            // As the macOS menu sends them.
+            h.app.queued.push(action);
+        }
+        h.frames(3, vec![]);
+        assert_eq!(h.app.view.state(), state);
+        assert_eq!(h.app.sidebar.open, open);
+        assert_eq!(h.opened.len(), 1);
+        assert!(h.app.select.selection.is_none());
+
+        let before = h.app.view.offset().1;
+        wheel_at(&mut h, link);
+        assert!(h.app.view.offset().1 > before, "the wheel did nothing");
+        // Over the page itself it doesn't reach the document.
+        h.frames(60, vec![]);
+        let before = h.app.view.offset().1;
+        wheel_at(&mut h, page.center_top() + vec2(0.0, 12.0));
+        assert_eq!(h.app.view.offset().1, before);
+    }
+
+    #[test]
+    fn the_wheel_flips_pages_behind_the_page() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bytes = numbered_markdown(300);
+        let (mut h, _) = typeset_harness(&bytes, &feed(), PresetId::a4(), dir.path());
+        h.press(egui::Key::C, Modifiers::NONE);
+        h.press(egui::Key::F, Modifiers::NONE);
+        h.frames(3, vec![]);
+        h.app.queued.push(Action::EditPresets);
+        h.frames(4, vec![]);
+        let spread = h.app.view.current_spread().unwrap();
+        let corner = h.app.last_scroll.unwrap().inner.left_bottom() + vec2(30.0, -30.0);
+        wheel_at(&mut h, corner);
+        assert_eq!(h.app.view.current_spread(), Some(spread + 1));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_used_says_why() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("presets.toml");
+        std::fs::write(&path, "not [ toml").unwrap();
+        let (mut h, _, feed) = typesetting_page(dir.path(), PresetId::a4(), None);
+        let said = h.texts().join("\n");
+        assert!(said.contains("presets.toml"), "{said}");
+        click_button(&mut h, "New");
+        assert_eq!(feed.latest().1.all().count(), 3, "it holds for this run");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not [ toml");
+        click_button(&mut h, "Replace it");
+        assert_eq!(saved_presets(dir.path()).all().count(), 3);
+        assert!(h.text_rect("Replace it").is_none());
+    }
+
+    fn page_rect_of(h: &Harness) -> Rect {
+        h.ctx
+            .memory(|m| m.area_rect(crate::typesetting::id()).unwrap())
+    }
+
+    #[test]
+    fn the_pagelet_is_still_behind_the_page() {
+        let mut h = pagelet_linking(&[0], 0);
+        h.app.typesetting = Some(pdf_typesetting());
+        h.app.queued.push(Action::EditPresets);
+        h.frames(5, vec![]);
+        let dialog = page_rect_of(&h);
+        let before = h.app.pin_preview.as_ref().unwrap().rect;
+        let state = h.app.view.state();
+        let free = |at: egui::Pos2| !dialog.expand(3.0).contains(at);
+        let mut tried = 0;
+        for fx in [0.03, 0.2, 0.5, 0.8, 0.97] {
+            for fy in [0.03, 0.2, 0.5, 0.8, 0.97] {
+                let at = before.min + before.size() * vec2(fx, fy);
+                if free(at) {
+                    tried += 1;
+                    h.click(at);
+                    h.drag(at, vec2(15.0, 20.0));
+                    h.right_click(at);
+                    h.frames(2, vec![]);
+                    assert!(!egui::Popup::is_any_open(&h.ctx));
+                }
+            }
+        }
+        // A drag doesn't pan.
+        let edge = h.app.last_scroll.unwrap().inner.right_bottom() - vec2(40.0, 40.0);
+        assert!(free(edge));
+        h.drag(edge, vec2(0.0, -300.0));
+        h.frames(10, vec![]);
+        assert!(tried > 3);
+        assert_eq!(h.app.pin_preview.as_ref().unwrap().rect, before);
+        assert_eq!(h.app.view.state(), state);
+        assert!(h.opened.is_empty());
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(3, vec![]);
+        h.drag(edge, vec2(0.0, -300.0));
+        h.frames(10, vec![]);
+        assert_ne!(h.app.view.state(), state, "the pan doesn't come back");
+    }
+
+    #[test]
+    fn a_notes_icon_is_still_behind_the_page() {
+        let (mut h, _) = selecting();
+        h.app.typesetting = Some(pdf_typesetting());
+        let index = add_spot(&mut h, 0, 2, "short");
+        h.frames(3, vec![]);
+        let icon = h
+            .app
+            .note_icons
+            .iter()
+            .find(|(i, _)| *i == index)
+            .unwrap()
+            .1
+            .center();
+        h.click(icon);
+        h.frames(3, vec![]);
+        assert!(!h.app.cards.open.is_empty(), "opens to begin with");
+        h.click(icon);
+        h.frames(3, vec![]);
+        h.app.queued.push(Action::EditPresets);
+        h.frames(4, vec![]);
+        assert!(!page_rect_of(&h).contains(icon));
+        let open = h.app.cards.open.clone();
+        h.click(icon);
+        h.drag(icon, vec2(30.0, 30.0));
+        h.frames(5, vec![]);
+        assert_eq!(h.app.cards.open, open);
+        assert!(h.app.annotations.items().len() == 1);
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(5, vec![]);
+        h.click(icon);
+        h.frames(3, vec![]);
+        assert_ne!(h.app.cards.open, open);
+    }
+
+    #[test]
+    fn the_document_is_not_dimmed_behind_the_page() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bytes = numbered_markdown(300);
+        let (mut h, _) = typeset_harness(&bytes, &feed(), PresetId::pocketbook(), dir.path());
+        h.until(|h| !h.app.textures.is_empty());
+        h.frames(60, vec![]);
+        let meshes = |h: &Harness| -> Vec<Color32> {
+            fn walk(s: &egui::Shape, out: &mut Vec<Color32>) {
+                match s {
+                    egui::Shape::Mesh(m) => out.extend(m.vertices.first().map(|v| v.color)),
+                    egui::Shape::Rect(r) if r.brush.is_some() => out.push(r.fill),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            let mut out = vec![];
+            h.shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+            out
+        };
+        let before = meshes(&h);
+        h.app.queued.push(Action::EditPresets);
+        h.frames(30, vec![]);
+        let after = meshes(&h);
+        assert!(!before.is_empty());
+        assert_eq!(before[..], after[..before.len()]);
+    }
+
+    #[test]
+    fn the_sidebar_keeps_its_width_behind_the_page() {
+        let mut h = sidebar_on(Arc::new(BlankEngine));
+        h.app.typesetting = Some(pdf_typesetting());
+        let edge = |h: &Harness| pos2(h.app.last_scroll.unwrap().inner.min.x, h.size.y - 30.0);
+        for open in [false, true] {
+            if open {
+                h.app.queued.push(Action::EditPresets);
+                h.frames(4, vec![]);
+            }
+            let before = h.app.sidebar.width;
+            for x in [-3.0, -1.0, 0.0, 1.0] {
+                let at = edge(&h) + vec2(x, 0.0);
+                h.drag(at, vec2(30.0, 0.0));
+                h.frames(2, vec![]);
+            }
+            if open {
+                assert!(!page_rect_of(&h).expand(10.0).contains(edge(&h)));
+            }
+            assert_eq!(h.app.sidebar.width == before, open);
+        }
+    }
+
+    #[test]
+    fn opening_the_page_ends_a_search_being_typed_and_a_note_being_placed() {
+        let mut h = Harness::build(|app| app.with_typesetting(pdf_typesetting()));
+        h.app.placing_note = true;
+        let search = h.app.bar.search.center();
+        h.click(search);
+        h.typed("cat");
+        h.app.placing_note = true;
+        h.app.queued.push(Action::EditPresets);
+        h.frames(3, vec![]);
+        assert!(!h.app.placing_note);
+        assert!(!h.ctx.text_edit_focused());
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        assert!(h.app.typesetting_page.is_none());
+        assert_eq!(h.app.search, "cat");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_replaced_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("presets.toml"), "not [ toml").unwrap();
+        let feed =
+            crate::presets::PresetsFeed::load(Some(noido_settings::PresetsFile::at(dir.path())));
+        let bytes = numbered_markdown(100);
+        let (mut h, _) = typeset_harness(&bytes, &feed, PresetId::a4(), state.path());
+        h.app.queued.push(Action::EditPresets);
+        h.frames(4, vec![]);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        click_button(&mut h, "Replace it");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = h.app.typesetting_page.as_ref().unwrap().error.clone();
+        assert!(error.is_some(), "no error at all");
+        let said = h.texts().join("\n");
+        assert!(
+            said.contains("Couldn't save presets"),
+            "error is {error:?}, shown: {said}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_typed_value_that_cannot_be_saved_as_the_page_closes_is_said() {
+        use std::os::unix::fs::PermissionsExt;
+        for by_escape in [true, false] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (mut h, _, _) = typesetting_page(dir.path(), PresetId::a4(), None);
+            click_button(&mut h, "New");
+            h.press(egui::Key::Enter, Modifiers::NONE);
+            click_control(&mut h, egui::Role::TextInput, "Name");
+            h.press(egui::Key::A, Modifiers::COMMAND);
+            h.typed("Novel");
+            let mode = std::fs::Permissions::from_mode;
+            std::fs::set_permissions(dir.path(), mode(0o555)).unwrap();
+            if by_escape {
+                h.app.close_typesetting_page();
+                h.frames(3, vec![]);
+            } else {
+                h.click_text("Close");
+                h.frames(3, vec![]);
+            }
+            std::fs::set_permissions(dir.path(), mode(0o755)).unwrap();
+            assert!(h.app.typesetting_page.is_none());
+            let said = h.texts().join("\n");
+            assert!(
+                said.contains("Couldn't save presets"),
+                "{by_escape}: {said}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_save_is_said_and_the_change_holds() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, _, feed) = typesetting_page(dir.path(), PresetId::a4(), None);
+        let mode = std::fs::Permissions::from_mode;
+        std::fs::set_permissions(dir.path(), mode(0o555)).unwrap();
+        click_button(&mut h, "New");
+        let said = h.texts().join("\n");
+        assert!(said.contains("Couldn't save presets"), "{said}");
+        assert_eq!(feed.latest().1.all().count(), 3);
+        // Pressing on changes nothing about that.
+        click_button(&mut h, "Copy");
+        assert_eq!(feed.latest().1.all().count(), 4);
+        // Closing doesn't say it once more.
+        h.press(egui::Key::Enter, Modifiers::NONE);
+        h.click_text("Close");
+        h.frames(3, vec![]);
+        std::fs::set_permissions(dir.path(), mode(0o755)).unwrap();
+        assert!(h.app.typesetting_page.is_none());
+        assert!(h.app.notice.is_none());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_said_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = tempfile::TempDir::new().unwrap();
+        // A file where the folder should be.
+        let blocked = dir.path().join("config");
+        std::fs::write(&blocked, "").unwrap();
+        let file = noido_settings::PresetsFile::at(&blocked);
+        let feed = crate::presets::PresetsFeed::load(Some(file));
+        let bytes = numbered_markdown(100);
+        let (mut h, _) = typeset_harness(&bytes, &feed, PresetId::a4(), state.path());
+        h.app.queued.push(Action::EditPresets);
+        h.frames(4, vec![]);
+        click_button(&mut h, "New");
+        let said = h.texts().join("\n");
+        assert!(said.contains("Can't use"), "{said}");
+        assert!(!said.contains("Couldn't save"), "{said}");
+        assert_eq!(feed.latest().1.all().count(), 3);
+    }
+
+    #[test]
+    fn the_page_fits_a_small_window() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, ..) = typesetting_page(dir.path(), mine(), Some(my_preset(12.0)));
+        h.size = vec2(600.0, 300.0);
+        h.frames(20, vec![]);
+        let page = h
+            .ctx
+            .memory(|m| m.area_rect(crate::typesetting::id()).unwrap());
+        let window = Rect::from_min_size(pos2(0.0, 0.0), h.size);
+        assert!(window.contains_rect(page), "{page:?}");
+    }
+
     #[test]
     fn a_markdown_fixture_opens_and_searches() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -33151,6 +34050,10 @@ pub(crate) mod tests {
         let mut h = info_with_settings(dir.path(), Arc::default());
         show_info(&mut h);
         states.push(("document info", h));
+        let dir = tempfile::TempDir::new().unwrap();
+        let (h, ..) = typesetting_page(dir.path(), mine(), Some(my_preset(12.0)));
+        assert!(h.text_rect("Typesetting").is_some(), "no page");
+        states.push(("the Typesetting page", h));
         let (mut h, _) = selecting();
         select_the_cat(&mut h);
         h.frames(1, vec![]);
