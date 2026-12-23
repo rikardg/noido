@@ -27,6 +27,7 @@ mod target;
 mod thumbnails;
 mod tracker;
 mod transforms;
+mod typography;
 mod view;
 mod window;
 
@@ -55,5 +56,6 @@ pub use target::*;
 pub use thumbnails::*;
 pub use tracker::*;
 pub use transforms::*;
+pub use typography::*;
 pub use view::*;
 pub use window::*;
