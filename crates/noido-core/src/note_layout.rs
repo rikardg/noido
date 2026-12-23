@@ -2,7 +2,8 @@
 //! the wallpaper there has room, on the page otherwise, and never over one
 //! another. Pure: the window measures, this decides.
 
-/// The least room beside a page, after the gaps, for its cards to go there.
+/// The least room beside a page, after the gaps, for its cards to go there,
+/// where a card's header needs no more.
 pub const MARGIN_MIN: f32 = 160.0;
 /// The space between a card and the page, its icon, or another card.
 pub const GAP: f32 = 8.0;
@@ -62,10 +63,19 @@ pub struct LaidCard {
     pub fixed: Option<Area>,
 }
 
-/// Every card's place, in the order of `cards`. `view_x` is the view's
-/// horizontal extent, which bounds the margins; `doc_x` the document's,
-/// which bounds cards on a page. `height` gives a card's height at a
-/// width: the window measures text, this doesn't.
+/// What bounds the margins beside the pages.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Margins {
+    /// The view's left and right edges.
+    pub view_x: (f32, f32),
+    /// The least room, after the gaps, for cards to go there.
+    pub least: f32,
+}
+
+/// Every card's place, in the order of `cards`. `margins` bounds the cards
+/// beside a page; `doc_x`, the document's horizontal extent, those on one.
+/// `height` gives a card's height at a width: the window measures text, this
+/// doesn't.
 ///
 /// Fixed cards are kept and the rest go around them. A page with room
 /// beside it stacks its cards there, each at its icon's height if it can
@@ -76,7 +86,7 @@ pub struct LaidCard {
 pub fn lay_out(
     pages: &[LaidPage],
     cards: &[LaidCard],
-    view_x: (f32, f32),
+    margins: &Margins,
     doc_x: (f32, f32),
     height: impl Fn(usize, f32) -> f32,
 ) -> Vec<(usize, Area)> {
@@ -100,7 +110,7 @@ pub fn lay_out(
                 .count();
         let group = &order[start..end];
         let page = pages.iter().find(|p| p.page == page_no);
-        match page.and_then(|p| margin_room(p, view_x).map(|room| (p, room))) {
+        match page.and_then(|p| margin_room(p, margins).map(|room| (p, room))) {
             Some((page, room)) => margin(page, room, group, &height, &mut placed),
             None => {
                 for card in group {
@@ -117,18 +127,26 @@ pub fn lay_out(
 }
 
 /// Whether `page` has room beside it, on its side, for a margin of cards.
-pub fn has_margin(page: &LaidPage, view_x: (f32, f32)) -> bool {
-    margin_room(page, view_x).is_some()
+pub fn has_margin(page: &LaidPage, margins: &Margins) -> bool {
+    margin_room(page, margins).is_some()
 }
 
 /// The room beside `page` on its side, after the gaps, if enough: no card
 /// there is wider.
-pub fn margin_room(page: &LaidPage, view_x: (f32, f32)) -> Option<f32> {
+pub fn margin_room(page: &LaidPage, margins: &Margins) -> Option<f32> {
     let room = match page.side {
-        Side::Right => view_x.1 - page.rect.right(),
-        Side::Left => page.rect.x - view_x.0,
+        Side::Right => margins.view_x.1 - page.rect.right(),
+        Side::Left => page.rect.x - margins.view_x.0,
     } - 2.0 * GAP;
-    (room >= MARGIN_MIN).then_some(room)
+    (room >= margins.least).then_some(room)
+}
+
+/// The left edge of a card `width` wide in the margin beside `page`.
+pub fn margin_x(page: &LaidPage, width: f32) -> f32 {
+    match page.side {
+        Side::Right => page.rect.right() + GAP,
+        Side::Left => page.rect.x - GAP - width,
+    }
 }
 
 /// The lowest bottom among `placed` that `area` overlaps.
@@ -160,10 +178,7 @@ fn margin(
     let mut last_bottom = f32::NEG_INFINITY;
     for card in group {
         let width = card.width.min(room);
-        let x = match page.side {
-            Side::Right => page.rect.right() + GAP,
-            Side::Left => page.rect.x - GAP - width,
-        };
+        let x = margin_x(page, width);
         let y = card.icon.y.max(last_bottom + GAP);
         let area = Area {
             x,
@@ -249,9 +264,15 @@ mod tests {
         height: 800.0,
     };
     /// Room on the right: 1100 − 700 − 2 gaps.
-    const WIDE: (f32, f32) = (0.0, 1100.0);
+    const WIDE: &Margins = &Margins {
+        view_x: (0.0, 1100.0),
+        least: MARGIN_MIN,
+    };
     /// Room on the right: 150 − 2 gaps, under the threshold.
-    const NARROW: (f32, f32) = (0.0, 850.0);
+    const NARROW: &Margins = &Margins {
+        view_x: (0.0, 850.0),
+        least: MARGIN_MIN,
+    };
     const DOC: (f32, f32) = (0.0, 1000.0);
 
     fn page(page: usize, y: f32, side: Side) -> LaidPage {
@@ -369,7 +390,10 @@ mod tests {
         let out = lay_out(
             &[page(0, 0.0, Side::Left)],
             &cards,
-            (-400.0, 1100.0),
+            &Margins {
+                view_x: (-400.0, 1100.0),
+                ..*WIDE
+            },
             DOC,
             tall,
         );
@@ -383,16 +407,29 @@ mod tests {
         let at = place(&out, 0);
         assert_eq!((at.x, at.y), (200.0, 116.0 + GAP));
         // Exactly the threshold is room enough.
-        let view = (0.0, PAGE.right() + MARGIN_MIN + 2.0 * GAP);
+        let view = &Margins {
+            view_x: (0.0, PAGE.right() + MARGIN_MIN + 2.0 * GAP),
+            ..*WIDE
+        };
         let out = lay_out(&[page(0, 0.0, Side::Right)], &cards, view, DOC, tall);
         assert_eq!(place(&out, 0).x, PAGE.right() + GAP);
         assert_eq!(place(&out, 0).width, MARGIN_MIN);
+        // And none where a card's header needs a little more.
+        let more = &Margins {
+            least: MARGIN_MIN + 1.0,
+            ..*view
+        };
+        let out = lay_out(&[page(0, 0.0, Side::Right)], &cards, more, DOC, tall);
+        assert_eq!(place(&out, 0).x, 200.0);
     }
 
     #[test]
     fn a_margin_card_is_narrowed_to_the_room() {
         let cards = [card(0, 0, 200.0, 100.0)];
-        let view = (0.0, PAGE.right() + 200.0 + 2.0 * GAP);
+        let view = &Margins {
+            view_x: (0.0, PAGE.right() + 200.0 + 2.0 * GAP),
+            ..*WIDE
+        };
         let height = |_: usize, width: f32| if width < 280.0 { 150.0 } else { 100.0 };
         let out = lay_out(&[page(0, 0.0, Side::Right)], &cards, view, DOC, height);
         assert_eq!(place(&out, 0).width, 200.0);
