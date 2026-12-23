@@ -92,10 +92,11 @@ fn header_size(file: impl Read + Seek) -> io::Result<Option<(u32, u32)>> {
 /// up to a limit, and whether its orientation was read.
 fn sought_size(file: &mut (impl Read + Seek)) -> Option<((u32, u32), bool)> {
     file.rewind().ok()?;
-    shown_size_in(BufReader::new(Bounded {
+    let bounded = Bounded {
         file,
         left: MAX_HEADER_BYTES,
-    }))
+    };
+    shown_size_in(BufReader::new(bounded), MAX_HEADER_BYTES)
 }
 
 /// Fails once so many bytes were read, however the reader seeks.

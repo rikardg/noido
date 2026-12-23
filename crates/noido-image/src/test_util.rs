@@ -41,6 +41,24 @@ pub fn jpeg_claiming(width: u16, height: u16, orientation: Option<u16>) -> Vec<u
     data
 }
 
+/// A `width` x `height` CMYK JPEG of one colour, `ink` being 255 where
+/// it is solid. Stored the other way round, as Adobe's programs do.
+#[cfg(test)]
+pub(crate) fn jpeg_of_inks(
+    width: u32,
+    height: u32,
+    ink: [u8; 4],
+    stored_as: mozjpeg::ColorSpace,
+) -> Vec<u8> {
+    let mut compress = mozjpeg::Compress::new(mozjpeg::ColorSpace::JCS_CMYK);
+    compress.set_color_space(stored_as);
+    compress.set_size(width as usize, height as usize);
+    let mut started = compress.start_compress(Vec::new()).unwrap();
+    let pixels = ink.map(|ink| 255 - ink).repeat((width * height) as usize);
+    started.write_scanlines(&pixels).unwrap();
+    started.finish().unwrap()
+}
+
 /// `jpeg` with an APP2 segment for each of `parts`, before all others.
 #[cfg(test)]
 pub(crate) fn with_app2(jpeg: &[u8], parts: &[Vec<u8>]) -> Vec<u8> {
@@ -92,4 +110,21 @@ pub fn tiff(width: u32, height: u32) -> Vec<u8> {
         .write_to(&mut out, image::ImageFormat::Tiff)
         .unwrap();
     out.into_inner()
+}
+
+/// The checksum of a PNG chunk: of its name and `data` together.
+#[cfg(test)]
+pub(crate) fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
 }
