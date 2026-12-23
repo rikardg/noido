@@ -29,6 +29,7 @@ use crate::notes;
 use crate::open;
 use crate::relayout::Typesetting;
 use crate::search::{self, Search};
+use crate::search_field;
 use crate::select;
 use crate::settings;
 use crate::shrink::{self, Shrink};
@@ -2714,8 +2715,25 @@ impl NoidoApp {
         let focus = std::mem::take(&mut self.search_focus_requested);
         let output = titlebar::panel(ui, |ui| titlebar::show(ui, &bar, &mut self.search, focus));
         self.bar = output.rects;
+        self.search_field_used(ui.ctx(), output.search);
+        if let Some(path) = output.recent {
+            self.note_recent(&path);
+            (self.open)(&path, None);
+        }
+        if let Some(preset) = output.preset {
+            self.choose_preset(preset);
+        }
+        let ctx = ui.ctx().clone();
+        for action in output.actions {
+            self.apply(&ctx, parent, action);
+        }
+    }
+
+    /// Acts on what the reader did in the search field, wherever it is
+    /// drawn.
+    fn search_field_used(&mut self, ctx: &egui::Context, output: search_field::Output) {
         if let Some(forward) = output.step {
-            self.step_hit(forward, ui.ctx().input(|i| i.time));
+            self.step_hit(forward, ctx.input(|i| i.time));
         }
         if output.cancelled {
             if self.search.is_empty() {
@@ -2735,17 +2753,6 @@ impl NoidoApp {
         if output.left && !self.page_open() {
             // The reader moved on; the sidebar is theirs now.
             self.sidebar_opened_by_search = false;
-        }
-        if let Some(path) = output.recent {
-            self.note_recent(&path);
-            (self.open)(&path, None);
-        }
-        if let Some(preset) = output.preset {
-            self.choose_preset(preset);
-        }
-        let ctx = ui.ctx().clone();
-        for action in output.actions {
-            self.apply(&ctx, parent, action);
         }
     }
 

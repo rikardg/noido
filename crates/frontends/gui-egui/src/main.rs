@@ -25,6 +25,7 @@ mod presets;
 mod relayout;
 mod rotation_menu;
 mod search;
+mod search_field;
 mod select;
 mod settings;
 mod shell;

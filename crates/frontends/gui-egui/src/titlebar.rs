@@ -4,11 +4,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use eframe::egui::text::{CCursor, CCursorRange};
-use eframe::egui::text_edit::TextEditState;
 use eframe::egui::{
-    self, Align, Align2, Color32, Layout, Painter, Rect, Response, RichText, Sense, Stroke,
-    TextStyle, TextWrapMode, ViewportCommand, WidgetText, pos2, vec2,
+    self, Align, Color32, Layout, Painter, Rect, Response, RichText, Sense, Stroke, TextStyle,
+    TextWrapMode, ViewportCommand, WidgetText, pos2, vec2,
 };
 use noido_core::{
     Action, Check, Keymap, PageNumbers, Platform, PresetId, Presets, SidebarState, SidebarTab,
@@ -16,7 +14,7 @@ use noido_core::{
 };
 
 use crate::rotation_menu::{name_group, one_of_several};
-use crate::{frame, theme};
+use crate::{frame, search_field, theme};
 
 /// Height of the bar, in UI points. On macOS, the bar AppKit makes for a
 /// window with a unified toolbar (see `noido_macos::unify_title_bars`),
@@ -26,8 +24,6 @@ pub const TITLE_BAR_HEIGHT: f32 = if cfg!(target_os = "macos") {
 } else {
     40.0
 };
-/// The search field's height: egui's 20 pt and 2 pt more above and below.
-const SEARCH_HEIGHT: f32 = 24.0;
 /// The narrowest the search field gets.
 const SEARCH_MIN_WIDTH: f32 = 160.0;
 /// The search field's width while the sidebar is hidden.
@@ -119,15 +115,8 @@ impl Default for Rects {
 pub struct Output {
     /// From the sidebar toggle and the menu.
     pub actions: Vec<Action>,
-    /// Enter (true) or Shift+Enter (false) was pressed in the search field:
-    /// go to the next or the previous hit.
-    pub step: Option<bool>,
-    /// Esc was pressed in the search field.
-    pub cancelled: bool,
-    /// The search field lost focus some other way, e.g. a click elsewhere.
-    pub left: bool,
-    /// The search field has focus.
-    pub focused: bool,
+    /// In the search field.
+    pub search: search_field::Output,
     /// A recently opened file was chosen.
     pub recent: Option<PathBuf>,
     /// A typeset preset was chosen for the document.
@@ -225,10 +214,7 @@ fn background(ui: &mut egui::Ui) -> (bool, bool) {
 pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> Output {
     let mut output = Output {
         actions: vec![],
-        step: None,
-        cancelled: false,
-        left: false,
-        focused: false,
+        search: search_field::Output::default(),
         recent: None,
         preset: None,
         rects: Rects::default(),
@@ -252,8 +238,7 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
                 TRAFFIC_LIGHTS_INSET
             });
         }
-        let toggle =
-            theme::hover_text(
+        let toggle = theme::hover_text(
             ui.add_enabled_ui(!bar.inert, |ui| {
                 icon_button(ui, "Sidebar", Some(bar.sidebar.open), paint_sidebar_icon)
             })
@@ -272,49 +257,12 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
         } else {
             SEARCH_HIDDEN_WIDTH
         };
-        let field = theme::scope(ui, theme::Role::Input, |ui| {
-            if bar.inert {
-                ui.disable();
-            }
-            // The native input height is taller than the compact title bar allows.
-            ui.spacing_mut().interact_size.y = SEARCH_HEIGHT;
-            ui.add(
-                egui::TextEdit::singleline(search)
-                    .hint_text("Search")
-                    .desired_width(width.max(SEARCH_MIN_WIDTH))
-                    .min_size(vec2(0.0, SEARCH_HEIGHT))
-                    .align(Align2::LEFT_CENTER),
-            )
-            .accessible_name("Search")
-        });
-        let (enter, escape, shift) = ui.input(|i| {
-            (
-                i.key_pressed(egui::Key::Enter),
-                i.key_pressed(egui::Key::Escape),
-                // From the key event itself: Shift as it was when Enter went down.
-                i.events.iter().any(|e| {
-                    matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if modifiers.shift)
-                }),
-            )
-        });
-        if field.lost_focus() && enter {
-            output.step = Some(!shift);
-            // Stays in the field: Enter will step through hits.
-            field.request_focus();
-        }
-        output.cancelled = field.lost_focus() && escape;
-        // Not when focus is being given back, as after Esc clears the field.
-        output.left = field.lost_focus() && !enter && !escape && !focus;
-        output.focused = field.has_focus();
-        if focus {
-            field.request_focus();
-            // Selected, so typing replaces the last query.
-            let mut state = TextEditState::load(ui.ctx(), field.id).unwrap_or_default();
-            let all = CCursorRange::two(CCursor::new(0), CCursor::new(search.chars().count()));
-            state.cursor.set_char_range(Some(all));
-            state.store(ui.ctx(), field.id);
-        }
-        output.rects.search = field.rect;
+        output.search = ui
+            .add_enabled_ui(!bar.inert, |ui| {
+                search_field::show(ui, search, width.max(SEARCH_MIN_WIDTH), focus)
+            })
+            .inner;
+        output.rects.search = output.search.rect;
         counter(ui, bar);
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -325,7 +273,9 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
                 ui.add_space(ui.spacing().item_spacing.x * 2.0);
             }
             let menu_button = ui
-                .add_enabled_ui(!bar.inert, |ui| icon_button(ui, "Menu", None, paint_menu_icon))
+                .add_enabled_ui(!bar.inert, |ui| {
+                    icon_button(ui, "Menu", None, paint_menu_icon)
+                })
                 .inner;
             let menu_button = theme::hover_text(menu_button, "Menu");
             output.rects.menu = menu_button.rect;
