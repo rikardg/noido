@@ -19,6 +19,6 @@ mod patience;
 mod runs;
 mod tables;
 
-pub use book::{Book, typeset, typeset_epub, typeset_in};
+pub use book::{Book, typeset, typeset_epub, typeset_in, typeset_with};
 pub use engine::TypesetEngine;
 pub use local::contacts_a_host;

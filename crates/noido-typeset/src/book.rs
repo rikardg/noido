@@ -7,6 +7,7 @@ use std::path::Path;
 use hypher::Lang;
 use noido_blocks::markdown::parse;
 use noido_blocks::{Text, Tree};
+use noido_core::Typography;
 use noido_engine::{Glyph, Location, LocationMap, PdfBytes, Point, Quad, Run, Size};
 use noido_epub::{Epub, PartKind};
 use noido_text::{PageText, on_page};
@@ -104,6 +105,12 @@ pub fn typeset(source: &str) -> Book {
     typeset_markdown(source, Images::none())
 }
 
+/// A markdown file typeset by `typography`, its images shown as their alt
+/// text.
+pub fn typeset_with(source: &str, typography: &Typography) -> Book {
+    typeset_styled(source, Images::none(), &typography.into())
+}
+
 /// A markdown file in `folder` typeset, with the images it names there or
 /// from there.
 pub fn typeset_in(source: &str, folder: &Path) -> Book {
@@ -114,7 +121,7 @@ pub(crate) fn typeset_markdown(source: &str, images: Images) -> Book {
     typeset_styled(source, images, &Style::pocketbook())
 }
 
-fn typeset_styled(source: &str, mut images: Images, style: &Style) -> Book {
+pub(crate) fn typeset_styled(source: &str, mut images: Images, style: &Style) -> Book {
     let tree = parse(source);
     let front = front_matter(&tree, source);
     let lang = language(front.lang.as_deref());
@@ -149,7 +156,7 @@ pub fn typeset_epub(epub: &Epub, bytes: PdfBytes) -> Book {
     typeset_epub_styled(epub, bytes, &Style::pocketbook())
 }
 
-fn typeset_epub_styled(epub: &Epub, bytes: PdfBytes, style: &Style) -> Book {
+pub(crate) fn typeset_epub_styled(epub: &Epub, bytes: PdfBytes, style: &Style) -> Book {
     let mut images = Images::of_epub(bytes);
     let notice = || {
         Content::Drawn(vec![drawn(
@@ -646,7 +653,10 @@ fn laid_out(
     turned_inset: f32,
     captions: (f32, f32),
 ) -> OnPage {
-    let turned = !matches!(place, Placement::Upright(_));
+    let turned = !matches!(
+        place,
+        Placement::Upright(_) | Placement::Squeezed { turned: false, .. }
+    );
     let style = *shaper.style();
     let (left, avail) = if turned {
         (turned_inset, style.column() - turned_inset)
@@ -1308,6 +1318,160 @@ mod tests {
             image: None,
         };
         assert_eq!(unsourced(&glyph), vec![None, None]);
+    }
+
+    /// The smallest page there can be, for text of `size`.
+    fn smallest(size: f64) -> Typography {
+        let mm = |points: f64| points / noido_core::POINTS_PER_MM;
+        let leading = 1.25 * size;
+        let column = mm(6.0 * leading);
+        let height = f64::max(70.0, column + 10.0);
+        let t = Typography {
+            width: 70.0,
+            left: 15.0,
+            right: 15.0,
+            height,
+            top: (height - column) / 2.0,
+            bottom: (height - column) / 2.0,
+            size,
+            leading,
+            ..Typography::a4()
+        };
+        assert_eq!(t.clone().fitted(), t);
+        assert_eq!(Style::from(&t).lines, 6);
+        t
+    }
+
+    fn sample() -> String {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/sample.md");
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn twice_the_size_on_twice_the_paper_breaks_alike() {
+        // Not Pocketbook itself, which keeps its old way with words too long
+        // for a line.
+        let one = Typography {
+            bottom: Typography::pocketbook().bottom - 0.1,
+            ..Typography::pocketbook()
+        };
+        let two = Typography {
+            width: 2.0 * one.width,
+            height: 2.0 * one.height,
+            top: 2.0 * one.top,
+            bottom: 2.0 * one.bottom,
+            left: 2.0 * one.left,
+            right: 2.0 * one.right,
+            size: 2.0 * one.size,
+            leading: 2.0 * one.leading,
+            ..one.clone()
+        };
+        // Words too long for a line, among others, each at another place.
+        let mut source = sample();
+        for n in 0..40 {
+            let (before, word) = ("so ".repeat(n), "extraordinarily".repeat(6 + n % 5));
+            source += &format!("\n\n{before}{word} and so on, for a line or two more of text");
+        }
+        let set = |t: &Typography| typeset_with(&source, t);
+        let (one, two) = (set(&one), set(&two));
+        assert_eq!(one.page_count(), two.page_count());
+        for page in 0..one.page_count() {
+            let (a, b) = (one.glyphs(page), two.glyphs(page));
+            assert_eq!(a.len(), b.len(), "page {page}");
+            for (a, b) in a.iter().zip(&b) {
+                assert_eq!((&a.text, a.run), (&b.text, b.run), "page {page}");
+                for (one, two) in [
+                    (a.origin.x, b.origin.x),
+                    (a.origin.y, b.origin.y),
+                    (a.size, b.size),
+                ] {
+                    assert!((2.0 * one - two).abs() < 0.05, "page {page}: {a:?}, {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_stays_within_the_margins() {
+        let prose = "# A heading that is long enough to break\n\n\
+            Text that goes on for a while, with \u{201c}quotes\u{201d}, *emphasis* and \
+            extraordinarily incomprehensible words, over several lines[^1].\n\n\
+            ## Another\n\n- one\n  - two, which is nested\n    1. three\n\n\
+            > A quote that is there as well.\n\n[^1]: The note.\n"
+            .repeat(4);
+        let large = Typography {
+            size: 36.0,
+            leading: 45.0,
+            ..Typography::a4()
+        };
+        for t in [
+            Typography::pocketbook(),
+            Typography::a4(),
+            large,
+            smallest(6.0),
+            smallest(36.0),
+        ] {
+            let style = Style::from(&t);
+            let book = typeset_with(&prose, &t);
+            // What hangs, and a rounding.
+            let hang = 0.6 * style.body;
+            let (left, right) = (style.left - hang, style.left + style.measure + hang);
+            let (top, bottom) = (style.top - 0.01, style.top + style.column() + 0.01);
+            assert!(book.page_count() > 1);
+            for page in 0..book.page_count() {
+                for g in book.glyphs(page) {
+                    let (x, y) = (g.origin.x, g.origin.y);
+                    let end = g.quad.corners[1].x;
+                    assert!(x >= left && (end <= right || g.text == " "), "{t:?}: {g:?}");
+                    assert!(y >= top && y <= bottom, "{t:?}: {g:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_smallest_page_takes_anything() {
+        let dir = tempfile::TempDir::new().unwrap();
+        image::GrayImage::new(100, 5000)
+            .save(dir.path().join("tall.png"))
+            .unwrap();
+        let row = |cell: &dyn Fn(usize) -> String| {
+            let cells: Vec<String> = (0..12).map(cell).collect();
+            format!("| {} |\n", cells.join(" | "))
+        };
+        let table = format!(
+            "{}{}{}",
+            row(&|c| format!("head{c}")),
+            row(&|_| "---".into()),
+            row(&|c| format!("some words {c}")).repeat(3)
+        );
+        let source = format!(
+            "# One\n\n# Two\n\n# Three that goes on\n\n{}\n\n![](tall.png)\n\n{table}\n\
+             Table: its caption, over a few words.\n\n    code = that.is(wider + than) + the.page;\n\nEnd.\n",
+            "abcdefgh".repeat(50)
+        );
+        for size in [6.0, 12.0, 36.0] {
+            let t = smallest(size);
+            let style = Style::from(&t);
+            let images = Images::in_folder(dir.path().to_path_buf());
+            let book = typeset_styled(&source, images, &style);
+            let mut shown = String::new();
+            for page in 0..book.page_count() {
+                let glyphs = on_page(book.glyphs(page), style.paper.width, style.paper.height);
+                shown.extend(glyphs.iter().map(|g| g.text.as_str()));
+            }
+            let count = |s: &str, c: char| s.chars().filter(|&x| x == c).count();
+            for c in ('a'..='z').chain('0'..='9') {
+                let skipped = count("tall.png", c);
+                let most = count(&source, c);
+                let caption = count("Table", c);
+                assert!(
+                    count(&shown, c) + skipped + caption >= most,
+                    "{size} pt: {c:?} {} of {most}",
+                    count(&shown, c)
+                );
+            }
+        }
     }
 
     fn glyph_at(text: &str, x: f32) -> Glyph {

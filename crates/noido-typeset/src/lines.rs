@@ -10,7 +10,7 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider};
 use unicode_general_category::{GeneralCategory, get_general_category};
 
-use crate::fonts::{EMOJI, FaceId, Family, fonts, is_emoji};
+use crate::fonts::{EMOJI, FaceId, Faces, Family, fonts, is_emoji};
 use crate::hang;
 use crate::house::{CODE_SCALE, INDENT_EM, Style as House};
 use crate::images::{ImageId, fit};
@@ -69,7 +69,7 @@ const MIN_HYPHENATED: usize = 5;
 /// more than any ordinary break, below a forbidden one.
 const EMERGENCY_PENALTY: i32 = 5000;
 /// The slack, per cluster, the breaker sees in such a word in justified
-/// text.
+/// text, with 11 pt text.
 const EMERGENCY_STRETCH: f32 = 1.0;
 /// The stretch at the end of a ragged line, in ems: TeX's `\raggedright`.
 const RAGGED_EM: f32 = 2.0;
@@ -286,7 +286,7 @@ impl Shaper {
         let size = face.size;
         let shape = Shape::new(para, notes);
         let layout = self.shape(&shape, para, face);
-        let extent = extent(&layout, face.family, &shape);
+        let extent = extent(&layout, face.family, self.style.faces, &shape);
         let metrics = match para.role {
             Role::Cell { size, .. } => Metrics::in_box(
                 extent,
@@ -337,6 +337,8 @@ impl Shaper {
             shape: &shape,
             size,
             width,
+            slack: self.style.scaled(EMERGENCY_STRETCH),
+            short_lines: !self.style.is_pocketbook(),
             raised: Spans::covering(notes.chain(scripts(Style::Superscript))),
             lowered: Spans::covering(scripts(Style::Subscript)),
             soft: match para.role {
@@ -374,11 +376,14 @@ impl Shaper {
             bold,
             italic,
         } = face;
+        let faces = self.style.faces;
         let text = shape.text.as_str();
         let mut b = self
             .layout_cx
             .ranged_builder(&mut self.font_cx, text, 1.0, true);
-        b.push_default(StyleProperty::FontFamily(FontFamily::from(family.stack())));
+        b.push_default(StyleProperty::FontFamily(FontFamily::from(
+            family.stack(faces),
+        )));
         b.push_default(StyleProperty::FontSize(size));
         if bold {
             b.push_default(StyleProperty::FontWeight(FontWeight::BOLD));
@@ -389,7 +394,7 @@ impl Shaper {
         let styles = &para.text.styles[..shape.styled];
         let taken = styles.iter().filter(|s| changes_font(s)).count();
         let room = max_styled().saturating_sub(taken);
-        let mut asked = asked(shape, family).take(room).peekable();
+        let mut asked = asked(shape, family, faces).take(room).peekable();
         for styled in styles {
             let range = shape.pos(styled.drawn.start)..shape.pos(styled.drawn.end);
             if range.is_empty() {
@@ -408,7 +413,7 @@ impl Shaper {
                 Style::Strong => b.push(StyleProperty::FontWeight(FontWeight::BOLD), range),
                 Style::Code => {
                     b.push(
-                        StyleProperty::FontFamily(FontFamily::from(Family::Code.stack())),
+                        StyleProperty::FontFamily(FontFamily::from(Family::Code.stack(faces))),
                         range.clone(),
                     );
                     b.push(StyleProperty::FontSize(size * CODE_SCALE), range);
@@ -703,7 +708,7 @@ struct Asked {
 
 /// The characters in the text, set in `family`, that the order of the
 /// stack would give the wrong font.
-fn asked(shape: &Shape, family: Family) -> impl Iterator<Item = Asked> {
+fn asked(shape: &Shape, family: Family, faces: Faces) -> impl Iterator<Item = Asked> {
     let text = shape.text.as_str();
     text.char_indices().filter_map(move |(start, c)| {
         let at = start..start + c.len_utf8();
@@ -715,7 +720,7 @@ fn asked(shape: &Shape, family: Family) -> impl Iterator<Item = Asked> {
             return None;
         }
         let code = shape.code_at(start);
-        let family = emoji.unwrap_or(code.map_or(family, |_| Family::Code).first());
+        let family = emoji.unwrap_or(code.map_or(family, |_| Family::Code).first(faces));
         let after = code.map_or(at.end, |c| c.end);
         Some(Asked { at, family, after })
     })
@@ -1076,7 +1081,7 @@ impl Face {
 /// their own measure: the tallest of its runs. A run of signs from a font
 /// its stack has only for those counts as the letters it stands among, so
 /// that it moves no baseline. Inline code has a stack of its own.
-fn extent(layout: &parley::Layout<()>, family: Family, shape: &Shape) -> (f32, f32) {
+fn extent(layout: &parley::Layout<()>, family: Family, faces: Faces, shape: &Shape) -> (f32, f32) {
     let (mut ascent, mut descent) = (0.0f32, 0.0f32);
     for run in layout.lines().flat_map(|l| l.runs().collect::<Vec<_>>()) {
         let metrics = run.font_metrics();
@@ -1091,7 +1096,7 @@ fn extent(layout: &parley::Layout<()>, family: Family, shape: &Shape) -> (f32, f
                 };
                 family
                     .only_signs_from(face)
-                    .then(|| fonts().extent(family, run.font_size()))?
+                    .then(|| fonts().extent(family, faces, run.font_size()))?
             })
             .unwrap_or((metrics.ascent, metrics.descent));
         ascent = ascent.max(above);
@@ -1271,6 +1276,10 @@ struct Ctx<'a> {
     /// The paragraph's size, the em of a footnote's rise.
     size: f32,
     width: f32,
+    /// `EMERGENCY_STRETCH` at the text size.
+    slack: f32,
+    /// [`kp::Params::short_lines`].
+    short_lines: bool,
     /// Shaped ranges raised as footnote numbers or superscripts.
     raised: Spans,
     /// Shaped ranges lowered as subscripts.
@@ -1501,7 +1510,7 @@ impl Ctx<'_> {
                     push(
                         Item::Glue {
                             width: 0.0,
-                            stretch: EMERGENCY_STRETCH,
+                            stretch: self.slack,
                             shrink: 0.0,
                             cluster: None,
                         },
@@ -1559,6 +1568,7 @@ impl Ctx<'_> {
             } else {
                 0.0
             },
+            short_lines: self.short_lines,
             ..kp::Params::default()
         };
         let breaks = kp::breaks(&items, self.width, &params);

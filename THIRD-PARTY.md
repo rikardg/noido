@@ -98,6 +98,19 @@ This license is copied below, and is also available with a FAQ at:
 http://scripts.sil.org/OFL
 ```
 
+### Alegreya Sans
+
+Alegreya Sans, from https://github.com/huertatipografica/Alegreya-Sans. SIL
+Open Font License 1.1.
+
+```
+Copyright 2013 The Alegreya Sans Project Authors (https://github.com/huertatipografica/Alegreya-Sans)
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+This license is copied below, and is also available with a FAQ at:
+http://scripts.sil.org/OFL
+```
+
 ### New Computer Modern
 
 New Computer Modern 8.1.1, four of its fonts: NewCM10-Book,

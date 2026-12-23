@@ -12,6 +12,74 @@ use parley::fontique::{Blob, Collection, CollectionOptions};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider};
 
+/// The families offered for text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextFace {
+    Libron,
+    LibertinusSerif,
+    NewComputerModern,
+}
+
+/// The families offered for headings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeadingFace {
+    LibertinusSans,
+    AlegreyaSans,
+    Text(TextFace),
+}
+
+/// What text and headings are set in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Faces {
+    pub text: TextFace,
+    pub headings: HeadingFace,
+}
+
+impl Faces {
+    /// Pocketbook's.
+    pub(crate) const POCKETBOOK: Faces = Faces {
+        text: TextFace::Libron,
+        headings: HeadingFace::LibertinusSans,
+    };
+
+    /// The families of these names; Pocketbook's for a name that isn't
+    /// bundled.
+    pub(crate) fn named(text: &str, headings: &str) -> Faces {
+        let text_face = |name: &str| match name {
+            "Libron" => Some(TextFace::Libron),
+            "Libertinus Serif" => Some(TextFace::LibertinusSerif),
+            "New Computer Modern" => Some(TextFace::NewComputerModern),
+            _ => None,
+        };
+        let heading_face = match headings {
+            "Libertinus Sans" => Some(HeadingFace::LibertinusSans),
+            "Alegreya Sans" => Some(HeadingFace::AlegreyaSans),
+            name => text_face(name).map(HeadingFace::Text),
+        };
+        Faces {
+            text: text_face(text).unwrap_or(Self::POCKETBOOK.text),
+            headings: heading_face.unwrap_or(Self::POCKETBOOK.headings),
+        }
+    }
+}
+
+impl TextFace {
+    /// The stack of text in this font: the other fonts for what it lacks.
+    fn stack(self) -> &'static str {
+        match self {
+            TextFace::Libron => {
+                "Libron, Libertinus Serif, NewComputerModern, Monaspace Neon, Noto Emoji"
+            }
+            TextFace::LibertinusSerif => {
+                "Libertinus Serif, NewComputerModern, Monaspace Neon, Noto Emoji"
+            }
+            TextFace::NewComputerModern => {
+                "NewComputerModern, Libertinus Serif, Monaspace Neon, Noto Emoji"
+            }
+        }
+    }
+}
+
 /// The families the house style sets, each with its fallbacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Family {
@@ -26,28 +94,33 @@ impl Family {
     /// is last, so that what any other font has looks as it does there: it
     /// has digits too, and signs such as ⚠ and ©. What is an emoji first
     /// is asked for from it all the same: see [`Fonts::emoji_first`].
-    pub(crate) fn stack(self) -> &'static str {
+    pub(crate) fn stack(self, faces: Faces) -> &'static str {
         match self {
-            Family::Body => {
-                "Libron, Libertinus Serif, NewComputerModern, Monaspace Neon, Noto Emoji"
-            }
-            Family::Heading => {
-                "Libertinus Sans, Libertinus Serif, NewComputerModern, Monaspace Neon, \
-                 Noto Emoji"
-            }
+            Family::Body => faces.text.stack(),
+            Family::Heading => match faces.headings {
+                HeadingFace::LibertinusSans => {
+                    "Libertinus Sans, Libertinus Serif, NewComputerModern, Monaspace Neon, \
+                     Noto Emoji"
+                }
+                HeadingFace::AlegreyaSans => {
+                    "Alegreya Sans, Libertinus Serif, NewComputerModern, Monaspace Neon, \
+                     Noto Emoji"
+                }
+                HeadingFace::Text(face) => face.stack(),
+            },
             Family::Code => "Monaspace Neon, NewComputerModern, Noto Emoji",
         }
     }
 
     /// The first family of the stack: the one letters are set in.
-    pub(crate) fn first(self) -> &'static str {
-        let stack = self.stack();
+    pub(crate) fn first(self, faces: Faces) -> &'static str {
+        let stack = self.stack(faces);
         stack.split_once(',').map_or(stack, |(first, _)| first)
     }
 
     /// Whether this stack takes only signs from `face`, not text.
     pub(crate) fn only_signs_from(self, face: FaceId) -> bool {
-        is_emoji(face) || (self != Family::Code && family_of(face) == Family::Code.first())
+        is_emoji(face) || (self != Family::Code && family_of(face) == CODE)
     }
 }
 
@@ -57,6 +130,9 @@ pub(crate) struct FaceId(pub u16);
 
 /// The family of the emoji font: one face, one colour.
 pub(crate) const EMOJI: &str = "Noto Emoji";
+
+/// The family code is set in.
+const CODE: &str = "Monaspace Neon";
 
 /// The name of a face's family.
 fn family_of(face: FaceId) -> &'static str {
@@ -106,7 +182,7 @@ impl Fonts {
             faces.push(data);
         }
         // Every glyph of the emoji font that takes room takes the same.
-        let column = advance_em(&faces, Family::Code.first(), '0');
+        let column = advance_em(&faces, CODE, '0');
         let emoji = advance_em(&faces, EMOJI, '\u{2705}');
         let code_emoji = match (column, emoji) {
             (Some(column), Some(emoji)) if emoji > 0.0 => 2.0 * column / emoji,
@@ -142,10 +218,10 @@ impl Fonts {
 
     /// How far the letters of a stack reach above and below the baseline
     /// at `size`, by its first family's own measure (its faces share it).
-    pub(crate) fn extent(&self, family: Family, size: f32) -> Option<(f32, f32)> {
+    pub(crate) fn extent(&self, family: Family, faces: Faces, size: f32) -> Option<(f32, f32)> {
         let first = (0..self.faces.len() as u16)
             .map(FaceId)
-            .find(|&f| family_of(f) == family.first())?;
+            .find(|&f| family_of(f) == family.first(faces))?;
         let metrics = FontRef::new(self.data(first))
             .ok()?
             .metrics(Size::new(size), LocationRef::default());
@@ -237,7 +313,7 @@ mod tests {
             (Family::Heading, "Libertinus Sans"),
             (Family::Code, "Monaspace Neon"),
         ] {
-            let data = shape_a(family.stack()).expect("a run");
+            let data = shape_a(family.stack(Faces::POCKETBOOK)).expect("a run");
             assert_eq!(family_of(&data), Some(first), "{family:?}");
         }
     }
@@ -321,6 +397,83 @@ mod tests {
         // The plain signs, and what only the emoji font has.
         for c in "✓✗☐☑⚠✔✖★©™→♥1#*a ✅➡🔑".chars() {
             assert!(fonts().emoji_first(c).is_none(), "{c}");
+        }
+    }
+
+    /// The family and face of `text` shaped with `stack`.
+    fn shaped(text: &str, stack: &str, bold: bool, italic: bool) -> (&'static str, FaceId) {
+        let mut font_cx = fonts().context();
+        let mut layout_cx: LayoutContext<()> = LayoutContext::new();
+        let mut b = layout_cx.ranged_builder(&mut font_cx, text, 1.0, true);
+        b.push_default(StyleProperty::FontFamily(FontFamily::from(stack)));
+        if bold {
+            b.push_default(StyleProperty::FontWeight(parley::FontWeight::BOLD));
+        }
+        if italic {
+            b.push_default(StyleProperty::FontStyle(parley::FontStyle::Italic));
+        }
+        let mut layout = b.build(text);
+        layout.break_all_lines(None);
+        let line = layout.lines().next().expect("a line");
+        let run = line.runs().next().expect("a run");
+        let glyph = run
+            .clusters()
+            .flat_map(|c| c.glyphs().collect::<Vec<_>>())
+            .next();
+        assert_ne!(glyph.expect("a glyph").id, 0, "{text:?} isn't in {stack}");
+        let face = fonts()
+            .face_of(run.font().data.data())
+            .expect("a bundled face");
+        (super::family_of(face), face)
+    }
+
+    #[test]
+    fn each_font_on_offer_is_the_one_used() {
+        let plain = |name: &str| name.replace(' ', "");
+        for name in noido_core::TEXT_FONTS {
+            let stack = Family::Body.stack(Faces::named(name, ""));
+            let faces: Vec<FaceId> = [(false, false), (true, false), (false, true)]
+                .into_iter()
+                .map(|(bold, italic)| {
+                    let (family, face) = shaped("a", stack, bold, italic);
+                    assert_eq!(plain(family), plain(name));
+                    face
+                })
+                .collect();
+            assert!(
+                faces[0] != faces[1] && faces[0] != faces[2],
+                "{name}: {faces:?}"
+            );
+        }
+        for name in noido_core::HEADING_FONTS {
+            let stack = Family::Heading.stack(Faces::named("", name));
+            let (family, regular) = shaped("a", stack, false, false);
+            assert_eq!(plain(family), plain(name));
+            let (family, bold) = shaped("a", stack, true, false);
+            assert_eq!(plain(family), plain(name));
+            assert_ne!(regular, bold, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_font_that_is_not_bundled_gives_pocketbooks() {
+        assert_eq!(Faces::named("Papyrus", "Comic Sans"), Faces::POCKETBOOK);
+        assert_eq!(Faces::named("", ""), Faces::POCKETBOOK);
+        // One that is only offered for headings.
+        assert_eq!(Faces::named("Alegreya Sans", "").text, TextFace::Libron);
+    }
+
+    #[test]
+    fn every_stack_still_covers_the_fallbacks() {
+        for text in noido_core::TEXT_FONTS {
+            for headings in noido_core::HEADING_FONTS {
+                let faces = Faces::named(text, headings);
+                for family in [Family::Body, Family::Heading, Family::Code] {
+                    for sign in ["\u{3bb}", "\u{2713}", "\u{2705}", "\u{2200}"] {
+                        shaped(sign, family.stack(faces), false, false);
+                    }
+                }
+            }
         }
     }
 

@@ -20,7 +20,8 @@ use crate::lines::{Decoration, SetGlyph, SetLine};
 
 /// The text colour, #1b1b1b.
 const INK: u8 = 0x1b;
-/// A decoration's line is this thick in points, and at least a pixel.
+/// A decoration's line is this thick in points under 11 pt text, and at
+/// least a pixel; so is the frame of an image that can't be drawn.
 const HAIRLINE: f32 = 0.5;
 /// An underline sits this far below the baseline, a strike-through this
 /// far above it, in ems of the line's text.
@@ -43,13 +44,14 @@ struct Ink {
 }
 
 /// An underline or strike-through: from `x0` to `x1`, hung from the
-/// baseline `y`, for text of `em` points.
+/// baseline `y`, for text of `em` points; `thick` points thick.
 struct Bar {
     kind: Decoration,
     x0: f32,
     x1: f32,
     y: f32,
     em: f32,
+    thick: f32,
 }
 
 /// A filled rectangle on the page, in points: a table's rule, or a
@@ -130,6 +132,7 @@ impl PageInk {
                 x1: style.left + x1,
                 y: baseline,
                 em,
+                thick: style.scaled(HAIRLINE),
             });
         }
     }
@@ -191,7 +194,8 @@ impl PageInk {
                 Decoration::Underline => baseline + UNDERLINE * em,
                 Decoration::Strike => baseline - STRIKE * em,
             };
-            self.add_rule_turned(style, x0, x1, y - HAIRLINE / 2.0, HAIRLINE);
+            let thick = style.scaled(HAIRLINE);
+            self.add_rule_turned(style, x0, x1, y - thick / 2.0, thick);
         }
     }
 
@@ -211,7 +215,7 @@ impl PageInk {
                 };
                 // The painted stroke is a hairline thick at least, half
                 // of it either side of its centre.
-                y - HAIRLINE < bottom && y + HAIRLINE > top
+                y - b.thick < bottom && y + b.thick > top
             })
             && !self.rules.iter().any(|r| overlaps(r.y, r.y + r.height))
     }
@@ -341,6 +345,7 @@ impl Book {
                 Decoration::Underline => bar.y + UNDERLINE * bar.em,
                 Decoration::Strike => bar.y - STRIKE * bar.em,
             };
+            let thick = (bar.thick * scale).max(1.0);
             let line = Rect::from_xywh(
                 bar.x0 * scale - dx,
                 y * scale - thick / 2.0 - dy,
@@ -731,6 +736,36 @@ mod tests {
             }
         }
         rows
+    }
+
+    /// How many rows of pixels the underline of a link takes at 4 pixels a
+    /// point, in text of `size`.
+    fn underline_rows(size: f64) -> usize {
+        let t = noido_core::Typography {
+            size,
+            leading: 1.3 * size,
+            ..noido_core::Typography::a4()
+        };
+        let book = crate::book::typeset_with("[mmmm](https://example.com)", &t);
+        let ink = &book.ink[0];
+        let bar = &ink.bars[0];
+        let x = ((bar.x0 + bar.x1) / 2.0 * 4.0) as u32;
+        let y = (bar.y + UNDERLINE * bar.em) * 4.0;
+        let rect = PixelRect {
+            x,
+            y: y as u32 - 8,
+            width: 1,
+            height: 17,
+        };
+        let image = book.render_tile(0, 4.0, rect).unwrap();
+        image.pixels().chunks(4).filter(|px| px[0] < 128).count()
+    }
+
+    #[test]
+    fn an_underline_is_thicker_under_larger_text() {
+        let (small, large) = (underline_rows(11.0), underline_rows(33.0));
+        assert!((1..=3).contains(&small), "{small}");
+        assert!((5..=7).contains(&large), "{large}");
     }
 
     #[test]
@@ -1261,6 +1296,7 @@ mod tests {
             // 0.1 em under this baseline, at 11 pt: 528.2.
             y: 527.1,
             em: 11.0,
+            thick: HAIRLINE,
         });
         assert!(
             !ink.free_between(517.0, 528.0),
