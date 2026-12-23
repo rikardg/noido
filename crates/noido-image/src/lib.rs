@@ -18,8 +18,9 @@ pub use files::{file_data, file_size};
 #[cfg(panic = "abort")]
 compile_error!("noido-image needs panic = \"unwind\": libjpeg-turbo reports errors by unwinding");
 
-/// An image with more pixels than this is refused, so a zip bomb or a stray
-/// poster scan cannot take a render thread down.
+/// An image is decoded to no more pixels than this, so a zip bomb or a stray
+/// poster scan cannot take a render thread down. One that has more is
+/// refused, unless it is a JPEG.
 pub const MAX_PIXELS: u64 = 32 * 1024 * 1024;
 /// A JPEG up to this size is decoded at a part of it that [`MAX_PIXELS`]
 /// allows: comics have cover spreads in print resolution. Bounded too, as
@@ -217,8 +218,22 @@ pub fn decode_at_least(
     }
 }
 
+/// Whether an image of `width` x `height` is decoded, by its size and its
+/// kind, which the first three bytes of its `data` tell: it has pixels, and
+/// no more than [`MAX_JPEG_PIXELS`] for a JPEG, which can be decoded at a
+/// part of its size, or [`MAX_PIXELS`] for any other. Its data may still
+/// be broken.
+pub fn can_decode(data: &[u8], (width, height): (u32, u32)) -> bool {
+    let most = if is_jpeg(data) {
+        MAX_JPEG_PIXELS
+    } else {
+        MAX_PIXELS
+    };
+    (1..=most).contains(&(u64::from(width) * u64::from(height)))
+}
+
 /// Whether `data`, or the start of it, is a JPEG's.
-pub fn is_jpeg(data: &[u8]) -> bool {
+fn is_jpeg(data: &[u8]) -> bool {
     data.starts_with(&[0xff, 0xd8, 0xff])
 }
 

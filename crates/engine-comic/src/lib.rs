@@ -158,9 +158,9 @@ impl ComicDocument {
             .take(3)
             .read_to_end(&mut data)
             .map_err(failed)?;
-        // Only a JPEG can be decoded smaller; the rest needn't be read.
-        let pixels = page.size.width as u64 * page.size.height as u64;
-        if pixels > MAX_PIXELS && !noido_image::is_jpeg(&data) {
+        // One that isn't decoded for its size needn't be read.
+        let size = (page.size.width as u32, page.size.height as u32);
+        if !noido_image::can_decode(&data, size) {
             return Err(too_large);
         }
         data.reserve_exact(entry.size() as usize);

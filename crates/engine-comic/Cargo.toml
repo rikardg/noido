@@ -19,5 +19,6 @@ roxmltree.workspace = true
 workspace = true
 
 [dev-dependencies]
+noido-image = { workspace = true, features = ["test-util"] }
 blake3.workspace = true
 noido-state.workspace = true
