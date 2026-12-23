@@ -113,7 +113,7 @@ fn unresolvable_and_other_actions_are_skipped() {
             LinkTarget::Web(_) => None,
         })
         .collect();
-    // A, B, C, D, G, H, L, M, N.
+    // A, B, C, D, G, H, L, M, N, O, P.
     assert_eq!(
         pages,
         vec![
@@ -125,7 +125,9 @@ fn unresolvable_and_other_actions_are_skipped() {
             Some(1),
             Some(1),
             None,
-            None
+            None,
+            None,
+            Some(1),
         ]
     );
 }
@@ -198,6 +200,28 @@ fn wrapped_web_address_is_two_links() {
     assert_eq!(links[8].target, wrapped);
     assert_rect(links[7].areas[0], rect(72.0, 432.0, 228.0, 20.0));
     assert_rect(links[8].areas[0], rect(72.0, 462.0, 78.0, 20.0));
+}
+
+/// `/Dest` goes first; one that can't be resolved leaves the link to its
+/// `/A`, of the kinds noido follows.
+#[test]
+fn an_unresolvable_dest_falls_back_to_the_action() {
+    let links = fixture_links();
+    assert_eq!(
+        links[9].target,
+        LinkTarget::Web("https://example.org/".into())
+    );
+    assert_rect(links[9].areas[0], rect(72.0, 492.0, 100.0, 20.0));
+    assert_internal(
+        &links[10],
+        Destination {
+            page: 1,
+            x: None,
+            y: None,
+        },
+    );
+    // Q, whose action starts a program, is no link.
+    assert_eq!(links.len(), 11);
 }
 
 #[test]

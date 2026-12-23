@@ -128,9 +128,14 @@ fn page_rect(transform: Affine, min: Point, max: Point, width: f32, height: f32)
     })
 }
 
+/// Where a link or an outline item goes: its `/Dest`, or, without one
+/// that can be resolved, its `/A`.
 pub(crate) fn target(pdf: &Pdf, index: &PageIndex, annot: &Dict<'_>) -> Option<LinkTarget> {
-    if let Some(dest) = annot.get::<Object>(b"Dest") {
-        return destination(pdf, index, dest).map(LinkTarget::Internal);
+    if let Some(dest) = annot
+        .get::<Object>(b"Dest")
+        .and_then(|dest| destination(pdf, index, dest))
+    {
+        return Some(LinkTarget::Internal(dest));
     }
     let action = annot.get::<Dict>(b"A")?;
     let kind = action.get::<Name>(b"S")?;
