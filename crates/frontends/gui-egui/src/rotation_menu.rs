@@ -2,13 +2,13 @@
 //! how the pages are laid out, and a submenu of the four absolute angles
 //! that turn it, clockwise from the page as the PDF shows it.
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui;
 use noido_core::{
     Action, Check, Keymap, MenuEntry, Platform, Rotation, ViewMode, select_tool_entry,
     shortcut_label, view_entries,
 };
 
-use crate::titlebar::name_entry;
+use crate::titlebar::{self, mark, name_entry};
 
 /// What the page menu shows: the page's turn, how the pages are laid
 /// out, and whether the select tool is on.
@@ -159,9 +159,6 @@ fn turn_label(rotation: Rotation) -> String {
 
 /// The menu's entries, in `ui`; gives what was chosen.
 fn page_menu(ui: &mut egui::Ui, state: State, keymap: &Keymap) -> Option<Choice> {
-    let text = ui.visuals().widgets.inactive.fg_stroke.color;
-    // Solid, as the title bar's menu draws it: see `titlebar::MARK`.
-    let check = text.to_opaque();
     let platform = if cfg!(target_os = "macos") {
         Platform::Mac
     } else {
@@ -173,23 +170,12 @@ fn page_menu(ui: &mut egui::Ui, state: State, keymap: &Keymap) -> Option<Choice>
             .map(|press| shortcut_label(press, platform))
             .unwrap_or_default()
     };
-    // Every entry has a mark, so the labels line up whether they can be
-    // checked or not.
-    let mark = |checked: bool| {
-        RichText::new(crate::titlebar::MARK).color(if checked {
-            check
-        } else {
-            Color32::TRANSPARENT
-        })
-    };
     let mut chosen = None;
     // An entry of the title bar's menu, drawn and named as it is there.
     let entry_button = |ui: &mut egui::Ui, entry: &MenuEntry| {
         let checked = state.checked(entry.check);
         let shortcut = shortcut(entry.action);
-        let label = RichText::new(entry.label).color(text);
-        let button = egui::Button::new((mark(checked), label)).shortcut_text(shortcut.as_str());
-        let response = ui.add(button);
+        let response = ui.add(titlebar::entry(ui, checked, entry.label, &shortcut));
         let on = entry.check.map(|_| checked);
         name_entry(&response, entry.label, &shortcut, on);
         response
@@ -208,8 +194,7 @@ fn page_menu(ui: &mut egui::Ui, state: State, keymap: &Keymap) -> Option<Choice>
     }
     if let Some(enabled) = state.note_here {
         let label = "Add note here";
-        let text = RichText::new(label).color(text);
-        let response = ui.add_enabled(enabled, egui::Button::new((mark(false), text)));
+        let response = ui.add_enabled(enabled, titlebar::entry(ui, false, label, ""));
         name_entry(&response, label, "", None);
         if response.clicked() {
             chosen = Some(Choice::AddNoteHere);
@@ -222,9 +207,7 @@ fn page_menu(ui: &mut egui::Ui, state: State, keymap: &Keymap) -> Option<Choice>
         (true, "Copy Markdown link to page", Action::CopyMarkdownLink),
     ] {
         let shortcut = shortcut(action);
-        let button = egui::Button::new((mark(false), RichText::new(label).color(text)))
-            .shortcut_text(shortcut.as_str());
-        let response = ui.add(button);
+        let response = ui.add(titlebar::entry(ui, false, label, &shortcut));
         name_entry(&response, label, &shortcut, None);
         if response.clicked() {
             chosen = Some(Choice::CopyLink { markdown });
@@ -247,7 +230,7 @@ fn page_menu(ui: &mut egui::Ui, state: State, keymap: &Keymap) -> Option<Choice>
     // The angles live in a submenu: turning is rarer than linking, and
     // four rows of degrees would keep the links apart.
     let turn = turn_label(state.rotation);
-    let angles = ui.menu_button((mark(false), RichText::new(&turn).color(text)), |ui| {
+    let angles = ui.menu_button((mark(ui, false), turn.as_str()), |ui| {
         // In a Ui of their own: the submenu's stays a menu.
         ui.scope(|ui| {
             name_group(ui, "Rotate page");
@@ -257,8 +240,8 @@ fn page_menu(ui: &mut egui::Ui, state: State, keymap: &Keymap) -> Option<Choice>
                 // its right.
                 let label = format!("{}°", rotation.degrees());
                 let current = rotation == state.rotation;
-                let text = RichText::new(&label).color(text);
-                let response = ui.add(egui::Button::new(mark(current)).right_text(text));
+                let button = egui::Button::new(mark(ui, current)).right_text(label.as_str());
+                let response = ui.add(button);
                 name_entry(&response, &label, "", Some(current));
                 one_of_several(&response);
                 if response.clicked() {

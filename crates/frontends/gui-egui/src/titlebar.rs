@@ -345,6 +345,52 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
 /// whatever its colour. SF Pro has ✓, drawn in the labels' own face.
 pub(crate) const MARK: &str = "✓";
 
+/// How egui draws the menu entry added next to `ui`: at rest, highlighted
+/// under the pointer, or pressed or reached with the keyboard. It asks the
+/// response egui asks for the entry's fill, so a colour taken from this
+/// changes in the same frame as the fill.
+fn next_look(ui: &egui::Ui) -> egui::style::WidgetVisuals {
+    let widgets = &ui.visuals().widgets;
+    ui.ctx()
+        .read_response(ui.next_auto_id())
+        .map_or(widgets.inactive, |response| *widgets.style(&response))
+}
+
+/// The mark of the menu entry added next to `ui`. One that isn't `checked`
+/// is transparent: it holds the room, so the labels line up.
+pub(crate) fn mark(ui: &egui::Ui, checked: bool) -> RichText {
+    // The label's colour made solid: macOS draws its labels in 85% white
+    // or black, and the thin mark in the same grey all but disappears.
+    RichText::new(MARK).color(if checked {
+        next_look(ui).text_color().to_opaque()
+    } else {
+        Color32::TRANSPARENT
+    })
+}
+
+/// The menu entry added next to `ui`: its mark, its label and its key
+/// `shortcut`, if it has one. The label has no colour of its own, so egui
+/// gives it the one that goes with the entry's fill. The key is muted at
+/// rest, as egui draws it; the muted colour is made for the menu's
+/// background, so on a highlight the key has the label's.
+pub(crate) fn entry(
+    ui: &egui::Ui,
+    checked: bool,
+    label: &str,
+    shortcut: &str,
+) -> egui::Button<'static> {
+    let button = egui::Button::new((mark(ui, checked), RichText::new(label)));
+    if shortcut.is_empty() {
+        return button;
+    }
+    let look = next_look(ui);
+    let mut key = RichText::new(shortcut);
+    if look != ui.visuals().widgets.inactive {
+        key = key.color(look.text_color());
+    }
+    button.shortcut_text(key)
+}
+
 /// Tells a screen reader what the menu entry drawn as `response` is: its
 /// `label`, then its key unless `shortcut` is empty, but not the mark,
 /// which is in every entry's text whether it shows or not; and whether it
@@ -378,10 +424,6 @@ fn menu_entries(
     } else {
         Platform::Other
     };
-    let text = ui.visuals().widgets.inactive.fg_stroke.color;
-    // The labels' colour made solid: macOS draws its labels in 85% white
-    // or black, and the thin mark in the same grey all but disappears.
-    let check = text.to_opaque();
     for (i, section) in menu().iter().enumerate() {
         if i > 0 {
             ui.separator();
@@ -399,16 +441,12 @@ fn menu_entries(
                 Some(Check::Fullscreen) => fullscreen,
                 None => false,
             };
-            let mark =
-                RichText::new(MARK).color(if checked { check } else { Color32::TRANSPARENT });
-            let label = RichText::new(entry.label).color(text);
             let shortcut = bar
                 .keymap
                 .key_for(entry.action)
                 .map(|press| shortcut_label(press, platform))
                 .unwrap_or_default();
-            let response =
-                ui.add(egui::Button::new((mark, label)).shortcut_text(shortcut.as_str()));
+            let response = ui.add(self::entry(ui, checked, entry.label, &shortcut));
             let on = entry.check.map(|_| checked);
             name_entry(&response, entry.label, &shortcut, on);
             if response.clicked() {
@@ -432,21 +470,18 @@ fn recent_submenu(
     actions: &mut Vec<Action>,
     recent: &mut Option<PathBuf>,
 ) {
-    let text = ui.visuals().widgets.inactive.fg_stroke.color;
     // The same invisible mark the other entries have, so the labels line
     // up.
-    let mark = RichText::new(MARK).color(Color32::TRANSPARENT);
+    let mark = mark(ui, false);
     let entries = noido_core::recent(bar.recent);
     let room = label_room(ui, &mark);
     let width_of = width_of(ui);
     ui.add_enabled_ui(!entries.is_empty(), |ui| {
-        let label = RichText::new("Open Recent").color(text);
-        let files = ui.menu_button((mark.clone(), label), |ui| {
+        let files = ui.menu_button((mark, "Open Recent"), |ui| {
             for entry in &entries {
                 let name = noido_core::elide_to_width(&entry.label, room, &width_of);
-                let label = RichText::new(&name).color(text);
                 let button = ui
-                    .add(egui::Button::new((mark.clone(), label)))
+                    .add(self::entry(ui, false, &name, ""))
                     // A name cut by the screen still says where the file is.
                     .on_hover_text(entry.path.display().to_string());
                 name_entry(&button, &entry.label, "", None);
@@ -459,8 +494,7 @@ fn recent_submenu(
                 return;
             }
             ui.separator();
-            let clear = RichText::new("Clear recent").color(text);
-            let clear = ui.add(egui::Button::new((mark.clone(), clear)));
+            let clear = ui.add(self::entry(ui, false, "Clear recent", ""));
             name_entry(&clear, "Clear recent", "", None);
             if clear.clicked() {
                 actions.push(Action::ClearRecent);

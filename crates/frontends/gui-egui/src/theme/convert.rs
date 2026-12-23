@@ -15,8 +15,18 @@ const READABLE: f32 = 3.0;
 /// can be read, else black where that reads better. macOS gives white on
 /// every accent, its yellow too.
 pub(crate) fn selection_text(text: Rgba, background: Rgba) -> Color32 {
-    let (text, background) = (color(text), color(background));
-    let own = contrast(text, background);
+    readable(color(text), color(background))
+}
+
+/// [`selection_text`] on a highlight laid over `under`, which may let it
+/// through: Windows' menu highlight is a few percent of black or white.
+pub(crate) fn selection_text_over(text: Rgba, background: Rgba, under: Rgba) -> Color32 {
+    readable(color(text), color(under).blend(color(background)))
+}
+
+fn readable(text: Color32, background: Color32) -> Color32 {
+    // As it shows: a theme's text may let some of the fill through.
+    let own = contrast(background.blend(text), background);
     if own < READABLE && contrast(Color32::BLACK, background) > own {
         Color32::BLACK
     } else {
@@ -142,8 +152,9 @@ pub(crate) fn shadow(
 
 #[cfg(test)]
 mod tests {
-    use super::{darken, lightness, oklab};
+    use super::{darken, lightness, oklab, selection_text, selection_text_over};
     use eframe::egui::Color32;
+    use native_theme::Rgba;
 
     /// Within one step per channel, for float round trips.
     fn close(a: Color32, b: Color32) -> bool {
@@ -151,6 +162,26 @@ mod tests {
             .iter()
             .zip([b.r(), b.g(), b.b(), b.a()])
             .all(|(a, b)| a.abs_diff(b) <= 1)
+    }
+
+    /// Text that lets its fill through is judged as it shows on it, not as
+    /// on black.
+    #[test]
+    fn translucent_text_is_judged_as_it_shows() {
+        let (white, black) = (Rgba::rgb(255, 255, 255), Rgba::rgb(0, 0, 0));
+        let blue = Rgba::rgb(0x00, 0x5f, 0xb8);
+        let soft_white = Rgba::new(255, 255, 255, 0xa0);
+        let faint_black = Rgba::new(0, 0, 0, 0x40);
+        for (text, fill, expected) in [
+            // 3.5:1 on the fill; grey, 2.4:1, if it lay on black.
+            (soft_white, blue, super::color(soft_white)),
+            // 1.7:1 on the fill; 21:1 if it lay on black.
+            (faint_black, white, Color32::BLACK),
+        ] {
+            assert_eq!(selection_text(text, fill), expected, "{text:?}");
+            // The same where the fill lies on something it hides.
+            assert_eq!(selection_text_over(text, fill, black), expected);
+        }
     }
 
     #[test]

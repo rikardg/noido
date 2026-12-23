@@ -14,6 +14,8 @@ use std::sync::Arc;
 use eframe::egui::{self, Color32};
 use native_theme::ResolvedTheme;
 
+#[cfg(test)]
+pub(crate) use convert::contrast;
 pub use fonts::warm_up as warm_up_fonts;
 pub use live::Live;
 
@@ -175,13 +177,32 @@ impl Theme {
     }
 
     /// This theme under another accent, as macOS gives it: a `light` and a
-    /// `dark` selection background, which the sidebar's follows.
+    /// `dark` selection background, which the sidebar's and the menu's
+    /// follow.
     #[cfg(test)]
-    fn with_accent(mut self, light: native_theme::Rgba, dark: native_theme::Rgba) -> Self {
+    pub(crate) fn with_accent(
+        mut self,
+        light: native_theme::Rgba,
+        dark: native_theme::Rgba,
+    ) -> Self {
         for (theme, accent) in [(&mut self.light, light), (&mut self.dark, dark)] {
             theme.defaults.selection_background = accent;
             theme.sidebar.selection_background = accent;
+            theme.menu.hover_background = accent;
         }
+        self
+    }
+
+    /// This theme under another accent, as Windows gives it: the fill of a
+    /// checked button, and so of anything open. The text on it stays.
+    #[cfg(test)]
+    pub(crate) fn with_checked_fill(
+        mut self,
+        light: native_theme::Rgba,
+        dark: native_theme::Rgba,
+    ) -> Self {
+        self.light.button.checked_background = Some(light);
+        self.dark.button.checked_background = Some(dark);
         self
     }
 
@@ -473,7 +494,7 @@ fn tooltip(response: egui::Response, text: egui::WidgetText, at_pointer: bool) -
 
 #[cfg(test)]
 mod tests {
-    use super::{Role, Theme, convert::contrast, desk, scope};
+    use super::{Role, Theme, contrast, desk, scope};
     use eframe::egui::{self, Color32, ThemePreference};
 
     #[test]
