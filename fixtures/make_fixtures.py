@@ -55,6 +55,13 @@ links.pdf (no text):
   page 1: 612x792 pt, no annotations
   page 2: 595x842 pt with /Rotate 90, no annotations
 
+page-buttons.pdf: four 612x792 pt pages that say "Page 1" to "Page 4", each
+  with four /Named links on their words: Next, Previous, First, Last. Page 0
+  has more, one to a line: GoToR to page 2 of page-labels.pdf, to the place
+  tree.name in links.pdf and to missing.pdf; then ones that are no links: GoToR
+  to sample.md and to a share on another host, Launch of text.pdf and /Named
+  /Print
+
 cropped-links.pdf (no text), both pages 612x792 pt with
   /CropBox [50 50 562 742], so 512x692 pt as shown:
   page 0:
@@ -121,7 +128,7 @@ outline.pdf: 5 pages at 612x792 pt with this outline:
     Unresolved   /Dest (nowhere)
   "\u00c5sa" in UTF-16BE, /Dest [p4 /Fit]
   an empty title, no target
-  "Two\n  lines", /A GoToR, which noido doesn't follow
+  "Two\n  lines", /A GoToR to other.pdf, page 0
   Cycle A        /Dest [p0 /Fit], no /Count, /Next Cycle B
   Cycle B        /Next Cycle A (a /Next cycle), /First Chapter 1 (a /First cycle)
 
@@ -485,6 +492,54 @@ def links() -> bytes:
             b"<< /Type /Annot /Subtype /Link /Rect [72 160 172 180] /Dest [3 0 R /XYZ 72 600 null] >>",
         ]
     )
+
+
+def page_buttons() -> bytes:
+    named = [(b"Next", b"NextPage"), (b"Previous", b"PrevPage")]
+    named += [(b"First", b"FirstPage"), (b"Last", b"LastPage")]
+    remote = b"/S /GoToR /F (%s) /D %s"
+    more = [
+        (b"Page labels, page 3", remote % (b"page-labels.pdf", b"[2 /Fit]")),
+        (b"Links, at a named place", remote % (b"links.pdf", b"(tree.name)")),
+        (b"A missing file", remote % (b"missing.pdf", b"[0 /Fit]")),
+        (b"No link: markdown", remote % (b"sample.md", b"[0 /Fit]")),
+        (b"No link: a share", remote % (b"//host.invalid/share/a.pdf", b"[0 /Fit]")),
+        (b"No link: Launch", b"/S /Launch /F (text.pdf)"),
+        (b"No link: Print", b"/S /Named /N /Print"),
+    ]
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R 10 0 R] /Count 4 >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica"
+        b" /Encoding /WinAnsiEncoding >>",
+    ]
+    for page in range(4):
+        lines = [(72, 700, b"Page %d" % (page + 1), None)]
+        lines += [
+            (72 + 100 * i, 660, text, b"/S /Named /N /" + name)
+            for i, (text, name) in enumerate(named)
+        ]
+        if page == 0:
+            lines += [
+                (72, 620 - 30 * i, text, action)
+                for i, (text, action) in enumerate(more)
+            ]
+        annots = b" ".join(
+            b"<< /Type /Annot /Subtype /Link /Rect [%d %d %d %d] /A << %s >> >>"
+            % (x, y - 4, x + 7 * len(text), y + 12, action)
+            for x, y, text, action in lines
+            if action
+        )
+        content = b"BT /F1 12 Tf %s ET" % b" ".join(
+            b"1 0 0 1 %d %d Tm (%s) Tj" % (x, y, text) for x, y, text, _ in lines
+        )
+        objects += [
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents %d 0 R"
+            b" /Resources << /Font << /F1 3 0 R >> >> /Annots [%s] >>"
+            % (len(objects) + 2, annots),
+            b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream",
+        ]
+    return build_pdf(objects)
 
 
 def cropped_links() -> bytes:
@@ -1335,6 +1390,7 @@ if __name__ == "__main__":
     (here / "render-modes.pdf").write_bytes(render_modes())
     (here / "tj.pdf").write_bytes(tj())
     (here / "links.pdf").write_bytes(links())
+    (here / "page-buttons.pdf").write_bytes(page_buttons())
     (here / "cropped-links.pdf").write_bytes(cropped_links())
     (here / "properties.pdf").write_bytes(properties())
     (here / "black.pdf").write_bytes(black())

@@ -10,8 +10,8 @@ fn open(path: &str) -> Box<dyn Document> {
     HayroEngine.open(bytes).unwrap()
 }
 
-/// The links on page 0 of the fixture: A, B, C, D, G, H, L, M, N, O, P, R
-/// and S, in that order (E, F, I, J, K and Q are not links noido follows).
+/// The links on page 0 of the fixture: A, B, C, D, F, G, H, L, M, N, O, P,
+/// R and S, in that order (E, I, J, K and Q are not links noido follows).
 fn fixture_links() -> Vec<Link> {
     open(&format!("{FIXTURES}/links.pdf")).links(0).unwrap()
 }
@@ -113,13 +113,14 @@ fn unresolvable_and_other_actions_are_skipped() {
             _ => None,
         })
         .collect();
-    // A, B, C, D, G, H, L, M, N, O, P, R, S.
+    // A, B, C, D, F, G, H, L, M, N, O, P, R, S.
     assert_eq!(
         pages,
         vec![
             Some(1),
             Some(1),
             Some(1),
+            None,
             None,
             Some(2),
             Some(1),
@@ -137,7 +138,7 @@ fn unresolvable_and_other_actions_are_skipped() {
 #[test]
 fn target_on_rotated_page() {
     assert_internal(
-        &fixture_links()[4],
+        &fixture_links()[5],
         Destination {
             page: 2,
             x: None,
@@ -148,7 +149,7 @@ fn target_on_rotated_page() {
 
 #[test]
 fn fitr_destination_and_clipped_area() {
-    let link = &fixture_links()[5];
+    let link = &fixture_links()[6];
     assert_eq!(link.areas.len(), 1);
     assert_rect(link.areas[0], rect(500.0, 0.0, 112.0, 32.0));
     assert_internal(
@@ -184,7 +185,7 @@ fn links_page_out_of_range() {
 #[test]
 fn named_xyz_destination() {
     assert_internal(
-        &fixture_links()[6],
+        &fixture_links()[7],
         Destination {
             page: 1,
             x: Some(90.0),
@@ -198,12 +199,12 @@ fn named_xyz_destination() {
 fn wrapped_web_address_is_two_links() {
     let links = fixture_links();
     let wrapped = LinkTarget::Web("https://example.org/a/long/address".into());
-    assert_eq!(links[7].target, wrapped);
     assert_eq!(links[8].target, wrapped);
-    assert_eq!(links[7].areas.len(), 1);
+    assert_eq!(links[9].target, wrapped);
     assert_eq!(links[8].areas.len(), 1);
-    assert_rect(links[7].areas[0], rect(72.0, 432.0, 228.0, 20.0));
-    assert_rect(links[8].areas[0], rect(72.0, 462.0, 78.0, 20.0));
+    assert_eq!(links[9].areas.len(), 1);
+    assert_rect(links[8].areas[0], rect(72.0, 432.0, 228.0, 20.0));
+    assert_rect(links[9].areas[0], rect(72.0, 462.0, 78.0, 20.0));
 }
 
 /// `/Dest` goes first; one that can't be resolved leaves the link to its
@@ -212,12 +213,12 @@ fn wrapped_web_address_is_two_links() {
 fn an_unresolvable_dest_falls_back_to_the_action() {
     let links = fixture_links();
     assert_eq!(
-        links[9].target,
+        links[10].target,
         LinkTarget::Web("https://example.org/".into())
     );
-    assert_rect(links[9].areas[0], rect(72.0, 492.0, 100.0, 20.0));
+    assert_rect(links[10].areas[0], rect(72.0, 492.0, 100.0, 20.0));
     assert_internal(
-        &links[10],
+        &links[11],
         Destination {
             page: 1,
             x: None,
@@ -225,13 +226,13 @@ fn an_unresolvable_dest_falls_back_to_the_action() {
         },
     );
     // Q, whose action starts a program, is no link: R is next.
-    assert_rect(links[11].areas[0], rect(72.0, 582.0, 100.0, 20.0));
+    assert_rect(links[12].areas[0], rect(72.0, 582.0, 100.0, 20.0));
 }
 
 #[test]
 fn a_link_to_its_own_page_keeps_its_place() {
     let links = fixture_links();
-    for link in &links[11..13] {
+    for link in &links[12..14] {
         assert_internal(
             link,
             Destination {
@@ -283,6 +284,41 @@ fn name_tree_with_shared_kids_ends() {
         .recv_timeout(std::time::Duration::from_secs(30))
         .expect("looking a name up in a tree of shared kids didn't end");
     assert_eq!(count.unwrap(), 0);
+}
+
+#[test]
+fn page_buttons_and_links_to_other_files() {
+    use noido_engine::{PageStep, Target};
+    let document = open(&format!("{FIXTURES}/page-buttons.pdf"));
+    let targets = |page| -> Vec<LinkTarget> {
+        let links = document.links(page).unwrap();
+        links.into_iter().map(|link| link.target).collect()
+    };
+    let buttons = [
+        PageStep::Next,
+        PageStep::Previous,
+        PageStep::First,
+        PageStep::Last,
+    ];
+    let buttons = buttons.map(LinkTarget::Step);
+    assert_eq!(targets(3), buttons);
+    let first = targets(0);
+    assert_eq!(first[..4], buttons);
+    let file = |file: &str, place| LinkTarget::File {
+        file: file.into(),
+        place: Some(place),
+    };
+    assert_eq!(
+        first[4..],
+        [
+            file("page-labels.pdf", Target::Page(2)),
+            file("links.pdf", Target::Named("tree.name".into())),
+            file("missing.pdf", Target::Page(0)),
+            // The app follows neither: that is not for an engine to say.
+            file("sample.md", Target::Page(0)),
+            file("//host.invalid/share/a.pdf", Target::Page(0)),
+        ]
+    );
 }
 
 #[test]

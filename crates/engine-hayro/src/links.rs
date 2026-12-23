@@ -9,9 +9,10 @@ use hayro::hayro_syntax::object::{
     Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, String as PdfString,
 };
 use hayro::kurbo::{Affine, Point};
-use noido_engine::{Destination, Link, LinkTarget, Rect};
+use noido_engine::{Destination, Link, LinkTarget, PageStep, Rect, Target};
 
 use crate::entries::Entries;
+use crate::pdf_string::decode_untrimmed;
 
 /// Name trees deeper than this are treated as broken (or cyclic).
 const MAX_TREE_DEPTH: usize = 32;
@@ -29,8 +30,7 @@ pub(crate) fn page_index(pdf: &Pdf) -> PageIndex {
 }
 
 /// The links on page `page`, in annotation order. Links that can't be
-/// read, or that go anywhere but a place in this document or a URI, are
-/// left out.
+/// read, or whose action isn't one of those in [`target`], are left out.
 pub(crate) fn page_links(pdf: &Pdf, index: &PageIndex, page: usize) -> Vec<Link> {
     let Some(this) = pdf.pages().get(page) else {
         return Vec::new();
@@ -154,9 +154,79 @@ pub(crate) fn target(pdf: &Pdf, index: &PageIndex, annot: &Dict<'_>) -> Option<L
                 std::string::String::from_utf8_lossy(uri.as_bytes()).into_owned(),
             ))
         }
+        b"Named" => match &*action.get::<Name>(b"N")? {
+            b"NextPage" => Some(LinkTarget::Step(PageStep::Next)),
+            b"PrevPage" => Some(LinkTarget::Step(PageStep::Previous)),
+            b"FirstPage" => Some(LinkTarget::Step(PageStep::First)),
+            b"LastPage" => Some(LinkTarget::Step(PageStep::Last)),
+            _ => None,
+        },
+        b"GoToR" => Some(LinkTarget::File {
+            file: file_name(action.get::<Object>(b"F")?)?,
+            place: action.get::<Object>(b"D").and_then(place_elsewhere),
+        }),
+        // Launch among them: it could start a program.
         _ => None,
     }
 }
+
+/// The name in a file specification: a string, or a dictionary with one.
+/// As it is given: whether it may be opened is for the app to say. One
+/// longer than [`MAX_FILE_NAME`] is as none.
+fn file_name(spec: Object<'_>) -> Option<String> {
+    let name = |bytes: PdfString| {
+        if bytes.len() > MAX_FILE_NAME {
+            return None;
+        }
+        let marked = bytes.starts_with(&[0xFE, 0xFF]) || bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+        // Many write UTF-8 without saying so.
+        let name = match std::str::from_utf8(&bytes) {
+            Ok(utf8) if !marked => utf8.to_owned(),
+            _ => decode_untrimmed(&bytes),
+        };
+        // Decoded, it can be twice as long.
+        (1..=MAX_FILE_NAME).contains(&name.len()).then_some(name)
+    };
+    match spec {
+        Object::String(bytes) => name(bytes),
+        // Of the web, where it says so.
+        Object::Dict(spec) if spec.get::<Name>(b"FS").is_some_and(|fs| &*fs == b"URL") => None,
+        Object::Dict(spec) => [&b"UF"[..], b"F"]
+            .into_iter()
+            .find_map(|key| name(spec.get::<PdfString>(key)?)),
+        _ => None,
+    }
+}
+
+/// A destination in another document: its page by number, or a name.
+/// `None` for one that can't be told from here.
+fn place_elsewhere(dest: Object<'_>) -> Option<Target> {
+    let named = |name: &[u8]| {
+        let name = std::str::from_utf8(name).ok()?;
+        (1..=MAX_PLACE_NAME)
+            .contains(&name.len())
+            .then(|| Target::Named(name.to_owned()))
+    };
+    match dest {
+        Object::Array(array) => match array.raw_iter().next()? {
+            MaybeRef::NotRef(Object::Number(n)) => {
+                usize::try_from(n.as_i64()).ok().map(Target::Page)
+            }
+            _ => None,
+        },
+        Object::String(name) => named(name.as_bytes()),
+        Object::Name(name) => named(&name),
+        _ => None,
+    }
+}
+
+/// The longest name of another file, in bytes: no system opens a longer path,
+/// and every link has a copy of its own.
+const MAX_FILE_NAME: usize = 4096;
+
+/// The longest name of a place that is taken to another file, in bytes: as
+/// long as a PDF name may be, and short enough for noido to hand over.
+const MAX_PLACE_NAME: usize = 127;
 
 /// Where the destination named `name` goes, looked up as a link's named
 /// destination is.
@@ -353,6 +423,140 @@ mod tests {
     /// A link to `y` from the page's foot.
     fn link_to(y: u32) -> String {
         format!("<< /Subtype /Link /Rect [0 0 9 9] /Dest [3 0 R /FitH {y}] >>")
+    }
+
+    /// Where a link with the action `action` goes, in a PDF that has the
+    /// object 4 besides.
+    fn follows(action: &str, four: &str) -> Option<LinkTarget> {
+        let annot = format!("<< /Subtype /Link /Rect [0 0 9 9] /A << {action} >> >>");
+        let pdf = one_page(&format!("/Annots [{annot}]"), &[four]);
+        let mut links = page_links(&pdf, &page_index(&pdf), 0);
+        assert!(links.len() <= 1);
+        links.pop().map(|link| link.target)
+    }
+
+    #[test]
+    fn a_named_action_is_a_page_button_or_nothing() {
+        for (name, step) in [
+            ("/NextPage", Some(PageStep::Next)),
+            ("/PrevPage", Some(PageStep::Previous)),
+            ("/FirstPage", Some(PageStep::First)),
+            ("/LastPage", Some(PageStep::Last)),
+            ("4 0 R", Some(PageStep::Next)),
+            ("/Print", None),
+            ("/nextpage", None),
+            ("(NextPage)", None),
+            ("", None),
+        ] {
+            let to = follows(&format!("/S /Named /N {name}"), "/NextPage");
+            assert_eq!(to, step.map(LinkTarget::Step), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_link_to_another_file_has_its_name_as_the_pdf_gives_it() {
+        for (spec, name) in [
+            ("(other.pdf)", Some("other.pdf")),
+            ("(../a/b.pdf)", Some("../a/b.pdf")),
+            ("4 0 R", Some("four.pdf")),
+            // UTF-8, UTF-16 and Latin-1.
+            ("<C3A52E706466>", Some("å.pdf")),
+            ("<FEFF00E5002E007000640066>", Some("å.pdf")),
+            ("<E52E706466>", Some("å.pdf")),
+            ("<< /F (a.pdf) >>", Some("a.pdf")),
+            (
+                "<< /F (a.pdf) /UF <FEFF00E5002E007000640066> >>",
+                Some("å.pdf"),
+            ),
+            ("<< /F 4 0 R /UF /x >>", Some("four.pdf")),
+            // An address on the web, not a file.
+            ("<< /FS /URL /F (a.pdf) >>", None),
+            ("<< /EF << /F 4 0 R >> >>", None),
+            ("/other.pdf", None),
+            ("()", None),
+            ("", None),
+        ] {
+            let to = follows(&format!("/S /GoToR /D [0 /Fit] /F {spec}"), "(four.pdf)");
+            let file = name.map(|name| LinkTarget::File {
+                file: name.into(),
+                place: Some(Target::Page(0)),
+            });
+            assert_eq!(to, file, "{spec}");
+        }
+    }
+
+    #[test]
+    fn a_link_to_a_file_with_an_endless_name_is_dropped() {
+        let file = |spec: &str| match follows(&format!("/S /GoToR /F {spec}"), "null") {
+            Some(LinkTarget::File { file, .. }) => Some(file.len()),
+            _ => None,
+        };
+        let longest = "n".repeat(4096);
+        assert_eq!(file(&format!("({longest})")), Some(4096));
+        assert_eq!(file(&format!("({longest}n)")), None);
+        assert_eq!(file(&format!("<< /UF ({longest}n) >>")), None);
+        // Short in the PDF, and too long once decoded: Latin-1, UTF-16.
+        assert_eq!(file(&format!("<{}>", "E5".repeat(2048))), Some(4096));
+        assert_eq!(file(&format!("<{}>", "E5".repeat(2049))), None);
+        assert_eq!(file(&format!("<FEFF{}>", "20AC".repeat(1365))), Some(4095));
+        assert_eq!(file(&format!("<FEFF{}>", "20AC".repeat(1366))), None);
+        // The other name will do.
+        let both = format!("<< /UF ({longest}n) /F (a.pdf) >>");
+        assert_eq!(file(&both), Some(5));
+    }
+
+    #[test]
+    fn a_link_to_another_file_has_a_place_in_it_if_that_can_be_told() {
+        let named = |name: &str| Some(Target::Named(name.into()));
+        let longest = "n".repeat(MAX_PLACE_NAME);
+        for (dest, place) in [
+            ("[3 /Fit]", Some(Target::Page(3))),
+            ("[3 /XYZ 72 600 null]", Some(Target::Page(3))),
+            ("(sec.1)", named("sec.1")),
+            ("/sec.1", named("sec.1")),
+            ("<73C3A5>", named("så")),
+            (&format!("({longest})"), named(&longest)),
+            // These open the file all the same.
+            (&format!("({longest}n)"), None),
+            ("<73E5>", None),
+            ("()", None),
+            ("[-1 /Fit]", None),
+            ("[3 0 R /Fit]", None),
+            ("[]", None),
+            ("null", None),
+            ("", None),
+        ] {
+            let dest = format!("{}{dest}", if dest.is_empty() { "" } else { "/D " });
+            let to = follows(&format!("/S /GoToR /F (a.pdf) {dest}"), "null");
+            let file = LinkTarget::File {
+                file: "a.pdf".into(),
+                place,
+            };
+            assert_eq!(to, Some(file), "{dest}");
+        }
+    }
+
+    #[test]
+    fn other_actions_and_those_after_a_first_are_no_links() {
+        let next = "/Next << /S /Named /N /NextPage >>";
+        for action in [
+            "/S /Launch /F (a.pdf)",
+            "/S /Launch /Win << /F (a.exe) >>",
+            "/S /GoToE /F (a.pdf) /D [0 /Fit]",
+            "/S /JavaScript /JS (x)",
+            "/S /Named /N /Print",
+        ] {
+            assert_eq!(
+                follows(&format!("{action} {next}"), "null"),
+                None,
+                "{action}"
+            );
+        }
+        let to = follows(
+            "/S /Named /N /LastPage /Next << /S /URI /URI (https://example.org/) >>",
+            "null",
+        );
+        assert_eq!(to, Some(LinkTarget::Step(PageStep::Last)));
     }
 
     #[test]

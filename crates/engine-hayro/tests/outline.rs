@@ -73,7 +73,17 @@ fn entries_without_a_usable_target_are_kept() {
     assert_eq!(tree[2].target, None);
     assert_eq!(tree[2].children[0].target, None);
     assert_eq!(tree[4].target, None);
-    assert_eq!(tree[5].target, None);
+}
+
+#[test]
+fn an_entry_can_lead_to_another_file() {
+    assert_eq!(
+        fixture()[5].target,
+        Some(LinkTarget::File {
+            file: "other.pdf".into(),
+            place: Some(noido_engine::Target::Page(0)),
+        })
+    );
 }
 
 #[test]
