@@ -981,9 +981,10 @@ fn captions_room(
 /// The height of the headings that keep figure or table `i` and its
 /// caption with them: their lines and the space after each, and before
 /// each but the first (dropped at the page's top); with the space over
-/// the captions under them. Those furthest from `i` that would make it more
-/// than `most` stay on a page before it, as do those before a heading that
-/// starts a page.
+/// the captions under them. Of a heading taller than a page, that is its
+/// last three lines: it gives up two to what it keeps, but not two of
+/// three. Those furthest from `i` that would make it more than `most` stay
+/// on a page before it, as do those before a heading that starts a page.
 fn headings_before(paras: &[Para], set: &[Vec<SetLine>], ties: &[Tie], i: usize, most: f32) -> f32 {
     let mut j = i;
     while j > 0 && is_caption(&paras[j - 1].role) && ties[j - 1].keep {
@@ -999,11 +1000,19 @@ fn headings_before(paras: &[Para], set: &[Vec<SetLine>], ties: &[Tie], i: usize,
     while j > 0 && is_heading(&paras[j - 1].role) && !paras[j].new_page {
         j -= 1;
         let f = flow(&paras[j], &set[j], ties[j], None);
-        let from_here = f.lines.iter().sum::<f32>() + f.after + below;
+        let there = if f.tall {
+            f.lines.len().saturating_sub(3)
+        } else {
+            0
+        };
+        let from_here = f.lines[there..].iter().sum::<f32>() + f.after + below;
         if from_here > most {
             break;
         }
         height = from_here;
+        if f.tall {
+            break; // what is over it is on a page before
+        }
         below = f.before + from_here;
     }
     height
@@ -1052,19 +1061,21 @@ fn flow(para: &Para, lines: &[SetLine], tie: Tie, table: Option<&OnPage>) -> Flo
             new_page: para.new_page,
             ..Flow::plain(Vec::new(), false, false, false)
         },
-        Role::Heading(level) => Flow {
-            lines: lines.iter().map(|l| l.height).collect(),
-            before: match level {
-                1 => 0.0,
-                2 => LEADING,
-                _ => LEADING / 2.0,
-            },
-            after: LEADING / 2.0,
-            split: false,
-            keep: true,
-            new_page: para.new_page,
-            ..Flow::plain(Vec::new(), false, false, false)
-        },
+        Role::Heading(level) => {
+            let lines: Vec<f32> = lines.iter().map(|l| l.height).collect();
+            // One that has no page it fits is broken as a paragraph is.
+            let tall = lines.iter().sum::<f32>() > frame(false);
+            Flow {
+                before: match level {
+                    1 => 0.0,
+                    2 => LEADING,
+                    _ => LEADING / 2.0,
+                },
+                after: LEADING / 2.0,
+                tall,
+                ..Flow::plain(lines, tall, true, para.new_page)
+            }
+        }
         // A page's number is painted into the margin, never paginated.
         Role::Folio => unreachable!("a folio is not part of a part"),
         Role::Cell { .. } => unreachable!("a cell is set inside its table"),
@@ -1210,6 +1221,7 @@ fn one_to_one(text: &Text, i: usize) -> bool {
 mod tests {
     use super::*;
     use crate::fonts::FaceId;
+    use crate::house::FOLIO_BOTTOM;
     use crate::paragraphs::no_images;
     use noido_text::copy_text;
 
@@ -1588,6 +1600,125 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `n` words, each its own: "w0 w1 …".
+    fn words(n: usize) -> String {
+        let all: Vec<_> = (0..n).map(|i| format!("w{i}")).collect();
+        all.join(" ")
+    }
+
+    /// Per page, how many lines of paragraph `flow` it has.
+    fn lines_by_page(set: &SetBook, flow: usize) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for at in set.parts[0].placed.iter().filter(|at| at.flow == flow) {
+            match out.last_mut() {
+                Some((page, n)) if *page == at.page => *n += 1,
+                _ => out.push((at.page, 1)),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_heading_taller_than_a_page_is_all_on_the_paper() {
+        for level in 1..=6 {
+            for n in [100, 400, 3000] {
+                let case = format!("h{level}, {n} words");
+                let text = words(n);
+                let set = set_html(&format!(
+                    "<p>Before it.</p><h{level}>{text}</h{level}><p>{}</p>",
+                    "End ".repeat(100)
+                ));
+                assert_on_the_page(&set, &case);
+                // Each word once, in order, with its place in the source.
+                let mut read = Vec::new();
+                for (page, glyphs) in set.pages.iter().enumerate() {
+                    let text = PageText::new(glyphs.clone());
+                    let copied = copy_text(&[(&text, 0..text.char_count())]);
+                    read.extend(copied.split_whitespace().map(str::to_string));
+                    let at = set.map.location(page, 0).unwrap();
+                    assert_eq!(set.map.line(at).unwrap().0, page, "{case}");
+                    // Nothing else is there, so this is the page's number.
+                    let number = PAPER.height - FOLIO_BOTTOM;
+                    let free = set.ink[page].free_between(number - 2.0, number - 1.0);
+                    assert!(!free, "{case}: no number on page {page}");
+                }
+                let read: Vec<_> = read.iter().filter(|w| w.starts_with('w')).collect();
+                let expected: Vec<_> = text.split(' ').collect();
+                assert_eq!(read, expected, "{case}");
+                // No line of it alone, and two of what follows with its end.
+                let heading = lines_by_page(&set, 1);
+                assert!(heading.iter().all(|&(_, n)| n >= 2), "{case}: {heading:?}");
+                let after = lines_by_page(&set, 2)[0];
+                assert_eq!(after.0, heading.last().unwrap().0, "{case}");
+                assert!(after.1 >= 2, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_heading_as_tall_as_a_page_stays_whole() {
+        let set = |lines: usize| {
+            let lines = vec!["Line"; lines].join("<br/>");
+            set_html(&format!("<p>Before.</p><h3>{lines}</h3><p>After.</p>"))
+        };
+        assert_eq!(lines_by_page(&set(LINES), 1), [(1, LINES)]);
+        // The space over it leaves one line less on the page it starts on.
+        assert_eq!(lines_by_page(&set(LINES + 1), 1), [(0, LINES - 2), (1, 3)]);
+    }
+
+    #[test]
+    fn what_a_long_heading_keeps_leaves_room_for_its_last_lines() {
+        // A figure that would fill the page with its caption, and a table
+        // whose first row would.
+        let row = format!("<tr><td>First {}</td></tr>", "word ".repeat(400));
+        let table = format!("<table><caption>Cap</caption>{row}</table>");
+        let figure = "<figure><img src=\"400.png\"/><figcaption>Cap</figcaption></figure>";
+        for (kept, name) in [(figure, "figure"), (table.as_str(), "table")] {
+            for n in (140..260).step_by(3) {
+                let case = format!("{name}, {n} words");
+                let html = format!("<h1>{}</h1>{kept}<p>After.</p>", words(n));
+                let set = set_with(&html, &mut Images::of_heights(&[400]));
+                assert_on_the_page(&set, &case);
+                let heading = lines_by_page(&set, 0);
+                assert!(heading.len() > 1, "{case}: {heading:?}");
+                assert!(heading.iter().all(|&(_, n)| n >= 2), "{case}: {heading:?}");
+                let last = heading.last().unwrap().0;
+                assert_eq!(pages_with(&set, "Cap"), [last], "{case}");
+                if name == "figure" {
+                    assert_eq!(images_in(&set)[0].0, last, "{case}");
+                } else {
+                    assert_eq!(pages_with(&set, "First"), [last], "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_heading_over_a_long_one_takes_no_room_from_the_figure_under_it() {
+        // It is on a page before the figure's, with the long one's start.
+        let figure = "<figure><img src=\"400.png\"/><figcaption>Cap</figcaption></figure>";
+        let height = |over: &str| {
+            let html = format!("{over}<h2>{}</h2>{figure}<p>After.</p>", words(400));
+            images_in(&set_with(&html, &mut Images::of_heights(&[400])))[0].2
+        };
+        assert_eq!(height("<h3>Short</h3>"), height(""));
+    }
+
+    #[test]
+    fn a_long_heading_is_one_entry_in_the_outline() {
+        let text = words(400);
+        let book = typeset(&format!("Before.\n\n## {text}\n\nAfter.\n\n## Next\n"));
+        let outline = book.outline();
+        let titles: Vec<_> = outline.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, [text.as_str(), "Next"]);
+        let target = |n: usize| match outline[n].target {
+            Some(noido_engine::LinkTarget::Internal(at)) => at.page,
+            ref other => panic!("{other:?}"),
+        };
+        assert_eq!((target(0), target(1)), (0, 1));
+        assert_eq!(book.page_count(), 2);
     }
 
     #[test]
