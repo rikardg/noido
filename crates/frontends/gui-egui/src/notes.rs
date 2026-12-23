@@ -151,6 +151,38 @@ pub const GRIP_SIZE: f32 = 12.0;
 /// more than rounding adds up to.
 pub const CARD_MOVED: f32 = 0.1;
 
+/// The size of a card resized from `from` by `by`, each axis by itself: one
+/// not dragged stays as it was. A card fitting its text can be lower than
+/// `min`; it stays that high until it is dragged past `min`, or the wobble
+/// in a sideways drag would have it jump there.
+pub fn resized(from: Vec2, by: Vec2, min: Vec2) -> Vec2 {
+    let axis = |from: f32, by: f32, min: f32| {
+        let to = from + by;
+        if by.abs() < CARD_MOVED {
+            from
+        } else if to < min {
+            min.min(from)
+        } else {
+            to
+        }
+    };
+    vec2(axis(from.x, by.x, min.x), axis(from.y, by.y, min.y))
+}
+
+/// The size a card keeps when a drag by `by` from the size it was shown at,
+/// `from`, ends: only an axis dragged changes. The other keeps the size it
+/// was `given`, or is kept as shown if it had none.
+pub fn kept_size(given: Option<[f32; 2]>, from: Vec2, by: Vec2, min: Vec2) -> Vec2 {
+    let resized = resized(from, by, min);
+    let given = given.map_or(from, Vec2::from);
+    let still = |axis: f32| axis.abs() < CARD_MOVED;
+    let moved = resized - from;
+    vec2(
+        if still(moved.x) { given.x } else { resized.x },
+        if still(moved.y) { given.y } else { resized.y },
+    )
+}
+
 /// Where a card's parts were drawn, on screen.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Controls {
@@ -466,6 +498,12 @@ pub fn card_height(ctx: &egui::Context, text: &str, width: f32, with_auto: bool)
     let header = rows * (button.max(18.0) + spacing.item_spacing.y);
     let text = body.max(2.0 * row) + 8.0;
     (frame.y + header + text).clamp(CARD_MIN.y, CARD_SIZE.y)
+}
+
+/// The least height of a card `width` wide that the layout places: room for
+/// its header, in one row or two, and two rows of text.
+pub fn card_least_height(ctx: &egui::Context, width: f32, with_auto: bool) -> f32 {
+    card_height(ctx, "", width, with_auto)
 }
 
 /// Whether a card `width` wide has room for its colours and its buttons

@@ -100,7 +100,7 @@ pub fn lay_out(
                 .count();
         let group = &order[start..end];
         let page = pages.iter().find(|p| p.page == page_no);
-        match page.and_then(|p| room(p, view_x).map(|room| (p, room))) {
+        match page.and_then(|p| margin_room(p, view_x).map(|room| (p, room))) {
             Some((page, room)) => margin(page, room, group, &height, &mut placed),
             None => {
                 for card in group {
@@ -118,11 +118,12 @@ pub fn lay_out(
 
 /// Whether `page` has room beside it, on its side, for a margin of cards.
 pub fn has_margin(page: &LaidPage, view_x: (f32, f32)) -> bool {
-    room(page, view_x).is_some()
+    margin_room(page, view_x).is_some()
 }
 
-/// The room beside `page` on its side, after the gaps, if enough.
-fn room(page: &LaidPage, view_x: (f32, f32)) -> Option<f32> {
+/// The room beside `page` on its side, after the gaps, if enough: no card
+/// there is wider.
+pub fn margin_room(page: &LaidPage, view_x: (f32, f32)) -> Option<f32> {
     let room = match page.side {
         Side::Right => view_x.1 - page.rect.right(),
         Side::Left => page.rect.x - view_x.0,

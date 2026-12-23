@@ -89,6 +89,11 @@ a tenth of a point.
 - The same goes for the size and the grip in the corner: a size is saved
   only if the drag left the card another size than it had, so a press on
   the grip leaves a card fitting its text, or at the size it was given.
+- A drag changes, and saves, only the axis it went along. A card that fits
+  its text can be lower than the least height a card is resized to: it
+  keeps its height in a sideways drag, wobble included, until the grip is
+  dragged past that height. The state file keeps a width and a height or
+  neither, so the height such a card is shown at is saved with its width.
 
 ## Two tests that fail under load
 
