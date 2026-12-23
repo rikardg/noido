@@ -8,9 +8,10 @@ use eframe::egui::{self, Color32, Rect, ScrollArea, Sense, Stroke, Vec2, WidgetI
 use noido_core::note_layout::Margins;
 use noido_core::{
     Action, Annotation, Annotations, Defaults, Direction, DragKind, HighlightColour, History, Keep,
-    Key, KeyPress, Keymap, OFFSET_EPSILON, PageRect, PageTextState, Pins, RenderTracker,
-    SidebarState, Spot, Stop, THUMBNAIL_BUDGET, Target, View, ViewMode, ViewState, drag_kind,
-    fit_page, page_point, render_bytes, render_scale, render_side_limit, window_keep, window_order,
+    Key, KeyPress, Keymap, OFFSET_EPSILON, PageRect, PageTextState, Pins, PresetId, RenderTracker,
+    SidebarState, Spot, Stop, THUMBNAIL_BUDGET, Target, TextKind, View, ViewMode, ViewState,
+    drag_kind, fit_page, page_point, render_bytes, render_scale, render_side_limit, window_keep,
+    window_order,
 };
 use noido_render::{DocumentInfo, RenderRequest, Renderer, TextSearcher, Thumbnailer};
 use noido_settings::{LoadError, Settings, SettingsFile};
@@ -25,6 +26,7 @@ use crate::leave::{Question, Unsaved};
 use crate::links::{FLASH_SECONDS, Links, Named};
 use crate::notes;
 use crate::open;
+use crate::presets::PresetsFeed;
 use crate::search::{self, Search};
 use crate::select;
 use crate::settings;
@@ -301,6 +303,13 @@ pub struct NoidoApp {
     locations: noido_engine::LocationMap,
     /// The settings the text was laid out under: the key of its anchors.
     layout_key: Option<String>,
+    /// The typeset presets, and the document's: the one it names, which may
+    /// be gone. Nothing to a document that isn't typeset.
+    presets: Option<Arc<PresetsFeed>>,
+    /// What the presets wake the window with when they change.
+    presets_waker: Option<crate::watch::Waker>,
+    preset: Option<PresetId>,
+    kind: TextKind,
     /// The document's highlights.
     annotations: Annotations,
     /// The pages the reader pinned.
@@ -605,6 +614,10 @@ impl NoidoApp {
             history: History::default(),
             locations: info.locations,
             layout_key: info.layout_key,
+            presets: None,
+            presets_waker: None,
+            preset: None,
+            kind: TextKind::Markdown,
             annotations: Annotations::default(),
             pins: Pins::default(),
             pagelet: None,
@@ -740,6 +753,29 @@ impl NoidoApp {
             Some(source) if !source.bytes.readable() => UNREADABLE_PAGE,
             _ => FAILED_PAGE,
         }
+    }
+
+    /// The document has the preset `preset` of these, and is of this
+    /// `kind`, for when that one is gone; `waker` wakes the window when
+    /// they change.
+    pub fn with_presets(
+        mut self,
+        presets: Arc<PresetsFeed>,
+        kind: TextKind,
+        preset: PresetId,
+        waker: crate::watch::Waker,
+    ) -> Self {
+        presets.wake(&waker);
+        self.presets_waker = Some(waker);
+        self.presets = Some(presets);
+        self.kind = kind;
+        self.preset = Some(preset);
+        self
+    }
+
+    /// Whether the document is laid out by a preset: an EPUB or markdown.
+    fn is_typeset(&self) -> bool {
+        self.layout_key.is_some()
     }
 
     /// Reads the document's info from `source` when asked.
@@ -1946,7 +1982,7 @@ impl NoidoApp {
     /// What is remembered about the document now; `None` without pages.
     fn doc_state(&self) -> Option<DocState> {
         Some(DocState {
-            preset: None,
+            preset: self.preset.clone().filter(|_| self.is_typeset()),
             frame: self.frame,
             view: self.view.state()?,
             sidebar: self.sidebar,
@@ -6431,6 +6467,12 @@ pub(crate) mod tests {
     }
 
     /// The state of a blank document, for tests outside this module.
+    /// What would be saved of `app`, and the size of its first page.
+    pub(crate) fn state_and_page(app: &NoidoApp) -> (DocState, (f32, f32)) {
+        let size = app.view.layout().page_size(0).expect("a page");
+        (app.doc_state().expect("pages"), (size.width, size.height))
+    }
+
     pub(crate) fn blank_state() -> DocState {
         blank_app().doc_state().expect("a blank document has pages")
     }

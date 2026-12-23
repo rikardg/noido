@@ -628,7 +628,10 @@ mod tests {
             }
             data
         };
-        let engine: Arc<dyn PdfEngine> = Arc::new(crate::document::AnyEngine::for_document(&path));
+        let engine: Arc<dyn PdfEngine> = Arc::new(crate::document::AnyEngine::for_document(
+            &path,
+            &noido_core::Typography::pocketbook(),
+        ));
         let version = |source: &str, current: &DocKey| {
             fs::write(&path, source).unwrap();
             open_new(

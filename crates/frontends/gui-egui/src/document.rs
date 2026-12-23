@@ -6,16 +6,17 @@ use std::sync::Arc;
 use eframe::egui;
 use engine_comic::ComicEngine;
 use engine_hayro::HayroEngine;
-use noido_core::Target;
+use noido_core::{Target, TextKind, Typography, preset_of};
 use noido_engine::{Document, EngineError, PdfBytes, PdfEngine};
 use noido_render::{Linker, Renderer, TextSearcher, Thumbnailer};
-use noido_settings::{Settings, SettingsFile};
+use noido_settings::{PresetsFile, Settings, SettingsFile};
 use noido_state::{DocKey, DocState, Slot, Store};
 use noido_typeset::TypesetEngine;
 
 use crate::app::NoidoApp;
 use crate::info;
 use crate::load::load_document;
+use crate::presets::PresetsFeed;
 use crate::watch::{self, Watcher};
 
 /// Documents whose state is kept; older ones are forgotten unless they
@@ -41,13 +42,22 @@ impl AnyEngine {
     /// versions included: markdown finds its images from there. The path
     /// is taken as given, as for the watcher: a symbolic link is where it
     /// points.
-    pub(crate) fn for_document(real: &Path) -> Self {
+    /// What it typesets, it typesets by `typography`.
+    pub(crate) fn for_document(real: &Path, typography: &Typography) -> Self {
+        let folder = real.parent().map(Path::to_owned);
         Self {
-            typeset: TypesetEngine::new(
-                real.parent().map(Path::to_owned),
-                &noido_core::Typography::pocketbook(),
-            ),
+            typeset: TypesetEngine::new(folder, typography),
         }
+    }
+}
+
+/// Which default preset a document gets if it is typeset: an EPUB's, or that
+/// of anything else.
+pub(crate) fn text_kind(bytes: &PdfBytes) -> TextKind {
+    if bytes.starts_with(b"PK\x03\x04") && noido_epub::is_epub(bytes) {
+        TextKind::Epub
+    } else {
+        TextKind::Markdown
     }
 }
 
@@ -82,6 +92,7 @@ pub struct Shared {
     pub settings_file: Option<SettingsFile>,
     pub settings: Settings,
     pub store: Option<Store>,
+    pub presets: Arc<PresetsFeed>,
 }
 
 impl Shared {
@@ -104,6 +115,7 @@ impl Shared {
             settings_file,
             settings,
             store,
+            presets: PresetsFeed::load(PresetsFile::open_default()),
         }
     }
 
@@ -168,8 +180,21 @@ pub fn open(
             .unwrap_or_default(),
     );
 
+    // Another noido may have saved presets since the start.
+    shared.presets.refresh();
+    let (_, presets) = shared.presets.latest();
+    let kind = text_kind(&bytes);
+    let restored = (session.as_ref()).and_then(|(_, _, restored)| restored.as_ref());
+    let preset = preset_of(
+        restored.and_then(|state| state.preset.clone()),
+        restored.is_some(),
+        kind,
+        &presets,
+    );
+    let typography = &presets.resolve(kind, Some(&preset)).typography;
+
     // One engine for every thread: a text file is laid out once.
-    let engine = Arc::new(AnyEngine::for_document(real));
+    let engine = Arc::new(AnyEngine::for_document(real, typography));
     // Shares the document bytes with the renderer; opens it in the background.
     let thumbnailer = Thumbnailer::start(
         engine.clone(),
@@ -230,7 +255,13 @@ pub fn open(
         .with_sidebar_renderer(sidebar_renderer)
         .with_searcher(searcher)
         .with_linker(linker)
-        .with_source(source);
+        .with_source(source)
+        .with_presets(
+            shared.presets.clone(),
+            kind,
+            preset,
+            shared_waker(ctx, viewport),
+        );
     let app = match watcher {
         Some(watcher) => app.with_watcher(watcher),
         None => app,
@@ -246,6 +277,8 @@ pub fn open(
 #[cfg(test)]
 mod tests {
     use eframe::egui::{self, ViewportId};
+    use noido_core::PresetId;
+    use noido_settings::Change;
 
     use super::*;
 
@@ -365,6 +398,98 @@ mod tests {
         assert_eq!(document.page_count(), 4);
     }
 
+    /// The state of `name`, a fixture, as it would be saved once it is open,
+    /// and the size of its first page.
+    fn opened(name: &str, shared: &Shared) -> (DocState, (f32, f32)) {
+        let ctx = egui::Context::default();
+        let app = open_fixture(name, &ctx, shared).unwrap();
+        crate::app::tests::state_and_page(&app)
+    }
+
+    fn near(page: (f32, f32), (width, height): (f32, f32)) {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        assert!(near(page.0, width) && near(page.1, height), "{page:?}");
+    }
+
+    const A4: (f32, f32) = (595.28, 841.89);
+    const POCKETBOOK: (f32, f32) = (365.67, 561.26);
+
+    fn shared(state: &tempfile::TempDir) -> Shared {
+        Shared {
+            settings_file: None,
+            settings: Settings::default(),
+            presets: PresetsFeed::load(None),
+            store: Some(Store::at(state.path())),
+        }
+    }
+
+    /// Saves `state` for `name`, a fixture.
+    fn saved(name: &str, shared: &Shared, state: &DocState) {
+        let path = fixture(name);
+        let bytes = PdfBytes::from(std::fs::read(&path).unwrap());
+        let store = shared.store.as_ref().unwrap();
+        let (slot, _) = store.load(crate::load::doc_key(&bytes, &path));
+        store.save(&slot, state).unwrap();
+        store.flush();
+    }
+
+    #[test]
+    fn a_new_markdown_file_opens_in_a4_and_an_epub_in_pocketbook() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(&dir);
+        let (state, page) = opened("sample.md", &shared);
+        near(page, A4);
+        assert_eq!(state.preset, Some(PresetId::a4()));
+        let (state, page) = opened("book.epub", &shared);
+        near(page, POCKETBOOK);
+        assert_eq!(state.preset, Some(PresetId::pocketbook()));
+    }
+
+    #[test]
+    fn a_new_document_opens_in_the_readers_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(&dir);
+        let _ = (shared.presets).change(Change::Default(TextKind::Epub, PresetId::a4()));
+        near(opened("book.epub", &shared).1, A4);
+    }
+
+    #[test]
+    fn a_file_with_a_state_from_before_presets_opens_in_pocketbook() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(&dir);
+        saved("sample.md", &shared, &crate::app::tests::remembered(0));
+        let (state, page) = opened("sample.md", &shared);
+        near(page, POCKETBOOK);
+        assert_eq!(state.preset, Some(PresetId::pocketbook()));
+    }
+
+    #[test]
+    fn a_file_whose_preset_is_gone_opens_in_the_default_and_still_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(&dir);
+        let gone = Some(PresetId("gone".into()));
+        let state = DocState {
+            preset: gone.clone(),
+            ..crate::app::tests::remembered(0)
+        };
+        saved("book.epub", &shared, &state);
+        saved("sample.md", &shared, &state);
+        let (state, page) = opened("sample.md", &shared);
+        near(page, A4);
+        assert_eq!(state.preset, gone);
+        let (state, page) = opened("book.epub", &shared);
+        near(page, POCKETBOOK);
+        assert_eq!(state.preset, gone);
+    }
+
+    #[test]
+    fn a_pdf_and_a_comic_name_no_preset() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["text.pdf", "comic.cbz"] {
+            assert_eq!(opened(name, &shared(&dir)).0.preset, None, "{name}");
+        }
+    }
+
     fn open_fixture(name: &str, ctx: &egui::Context, shared: &Shared) -> Result<NoidoApp, String> {
         let path = fixture(name);
         open(&path, &path, None, ctx, ViewportId::ROOT, shared)
@@ -380,6 +505,7 @@ mod tests {
         let shared = Shared {
             settings_file: None,
             settings: Settings::default(),
+            presets: PresetsFeed::load(None),
             store: Some(store.clone()),
         };
         let dir = tempfile::TempDir::new().unwrap();
@@ -404,6 +530,7 @@ mod tests {
         let shared = Shared {
             settings_file: None,
             settings: Settings::default(),
+            presets: PresetsFeed::load(None),
             store: None,
         };
         let opened = open_fixture("comic.cbz", &ctx, &shared).unwrap();
@@ -418,6 +545,7 @@ mod tests {
         let shared = Shared {
             settings_file: None,
             settings: Settings::default(),
+            presets: PresetsFeed::load(None),
             store: None,
         };
         let path = fixture("zero-pages.pdf");
@@ -440,6 +568,7 @@ mod tests {
         let shared = Shared {
             settings_file: None,
             settings: Settings::default(),
+            presets: PresetsFeed::load(None),
             store: None,
         };
         for (path, why) in [
@@ -461,6 +590,7 @@ mod tests {
         let shared = Shared {
             settings_file: None,
             settings: Settings::default(),
+            presets: PresetsFeed::load(None),
             store: None,
         };
         let opened = open_fixture("sample.md", &ctx, &shared).unwrap();
@@ -480,6 +610,7 @@ mod tests {
         let shared = Shared {
             settings_file: None,
             settings: Settings::default(),
+            presets: PresetsFeed::load(None),
             store: None,
         };
         let real = std::fs::canonicalize(path).unwrap();
@@ -513,6 +644,7 @@ mod tests {
         let shared = Shared {
             settings_file: Some(file.clone()),
             settings: Settings::default(),
+            presets: PresetsFeed::load(None),
             store: None,
         };
         // Saved in a window after the shell loaded its settings.

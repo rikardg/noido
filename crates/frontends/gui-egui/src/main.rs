@@ -20,6 +20,7 @@ mod load;
 mod notes;
 mod open;
 mod pane;
+mod presets;
 mod rotation_menu;
 mod search;
 mod select;
