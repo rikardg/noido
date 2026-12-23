@@ -233,6 +233,17 @@ fn lookup<'a>(
     None
 }
 
+/// The most entries a destination array has after its page: its kind and
+/// four arguments.
+const MAX_DEST_ENTRIES: usize = 5;
+
+#[cfg(test)]
+thread_local! {
+    /// How many references in destination arrays were followed, for the
+    /// tests.
+    static FOLLOWED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// An explicit destination: `[page kind args…]`.
 fn explicit(pdf: &Pdf, index: &PageIndex, array: &Array<'_>) -> Option<Destination> {
     let mut items = array.raw_iter();
@@ -242,12 +253,20 @@ fn explicit(pdf: &Pdf, index: &PageIndex, array: &Array<'_>) -> Option<Destinati
         MaybeRef::NotRef(_) => return None,
     };
     let target = pdf.pages().get(page)?;
-    let kind = array.iter::<Object>().nth(1);
-    let args: Vec<Option<f64>> = array
-        .iter::<Object>()
-        .skip(2)
-        .map(|o| match o {
-            Object::Number(n) => Some(n.as_f64()),
+    // Not hayro's resolving iterator: it ends at a reference to the page
+    // the array was read from, which a link to its own page starts with.
+    let mut items = items.take(MAX_DEST_ENTRIES).map(|item| match item {
+        MaybeRef::Ref(r) => {
+            #[cfg(test)]
+            FOLLOWED.set(FOLLOWED.get() + 1);
+            pdf.xref().get::<Object>(ObjectIdentifier::from(r))
+        }
+        MaybeRef::NotRef(object) => Some(object),
+    });
+    let kind = items.next().flatten();
+    let args: Vec<Option<f64>> = items
+        .map(|item| match item {
+            Some(Object::Number(n)) => Some(n.as_f64()),
             _ => None,
         })
         .collect();
@@ -290,6 +309,7 @@ fn to_page(transform: Affine, x: Option<f64>, y: Option<f64>) -> (Option<f32>, O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_pdf::pdf_of;
     use hayro::hayro_syntax::object::FromBytes;
 
     /// A 612x792 pt page's transform: PDF space, y up, to page points, y down.
@@ -305,6 +325,36 @@ mod tests {
     /// A number too large for an f64: it reads as infinity.
     fn huge() -> String {
         format!("1{}", "0".repeat(400))
+    }
+
+    /// A PDF of one page and what it has besides its size, with `more`
+    /// objects from 4 on.
+    fn one_page(page: &str, more: &[&str]) -> Pdf {
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] {page} >>"),
+        ];
+        objects.extend(more.iter().map(|o| o.to_string()));
+        pdf_of(&objects)
+    }
+
+    #[test]
+    fn a_destination_is_read_no_further_than_its_arguments() {
+        // The left is in object 4; of the objects after it there is none.
+        let more: String = (5..10_000).map(|n| format!("{n} 0 R ")).collect();
+        let dest = format!("[3 0 R /FitR 4 0 R 20 30 700 {more}]");
+        let annot = format!("<< /Subtype /Link /Rect [0 0 9 9] /Dest {dest} >>");
+        let pdf = one_page(&format!("/Annots [{annot}]"), &["10"]);
+        FOLLOWED.set(0);
+        let links = page_links(&pdf, &page_index(&pdf), 0);
+        let to = Destination {
+            page: 0,
+            x: Some(10.0),
+            y: Some(92.0),
+        };
+        assert_eq!(links[0].target, LinkTarget::Internal(to));
+        assert_eq!(FOLLOWED.get(), 1);
     }
 
     #[test]
