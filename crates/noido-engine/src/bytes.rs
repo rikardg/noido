@@ -87,6 +87,20 @@ impl PdfBytes {
         matches!(self, Self::Mapped(_))
     }
 
+    /// Whether `other` is a clone of these: one read of the file, not
+    /// another that found the same in it.
+    pub fn is_same_read(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Mapped(a), Self::Mapped(b)) => Arc::ptr_eq(a, b),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            (Self::Guarded(a), Self::Guarded(b)) => Arc::ptr_eq(a, b),
+            (Self::Memory(a), Self::Memory(b)) => Arc::ptr_eq(a, b),
+            #[cfg(feature = "test-util")]
+            (Self::Breakable(a, _), Self::Breakable(b, _)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     /// Whether the bytes are fetched from the file itself as they are read:
     /// from a share, that is over a line which one reader takes from another.
     pub fn over_a_network(&self) -> bool {
@@ -471,6 +485,16 @@ mod tests {
         drop(second);
         assert_eq!(map.advised(), normal);
         assert!(bytes.ends_with(b"TAIL"));
+    }
+
+    #[test]
+    fn only_a_clone_is_the_same_read() {
+        let bytes = PdfBytes::from(b"# Hi".to_vec());
+        assert!(bytes.is_same_read(&bytes.clone()));
+        assert!(!bytes.is_same_read(&PdfBytes::from(b"# Hi".to_vec())));
+        let (breakable, _) = PdfBytes::breakable(b"# Hi".to_vec());
+        assert!(breakable.is_same_read(&breakable.clone()));
+        assert!(!breakable.is_same_read(&bytes));
     }
 
     #[test]

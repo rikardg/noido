@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -147,8 +149,12 @@ const LEFT_ALONE_AT_MOST: Duration = Duration::from_secs(5 * 60);
 /// not keep it from opening.
 const PATIENCE: Duration = Duration::from_secs(5);
 
+/// An image file's size as the disk told it: `None` for no image there, an
+/// error when it could not tell.
+type FileSize = io::Result<Option<(u32, u32)>>;
+
 /// Reads an image file's size.
-type ReadSize = Arc<dyn Fn(&Path) -> Option<(u32, u32)> + Send + Sync>;
+type ReadSize = Arc<dyn Fn(&Path) -> FileSize + Send + Sync>;
 
 /// Reads the whole of an image file; `None` when it can't.
 type ReadData = Box<dyn Fn(&Path) -> Option<Vec<u8>> + Send + Sync>;
@@ -157,7 +163,7 @@ type ReadData = Box<dyn Fn(&Path) -> Option<Vec<u8>> + Send + Sync>;
 type Now = Box<dyn Fn() -> Instant + Send + Sync>;
 
 /// A file to read the size of, and where to tell it.
-type Question = (PathBuf, SyncSender<Option<(u32, u32)>>);
+type Question = (PathBuf, SyncSender<FileSize>);
 
 /// A markdown file's folder, and how the images named there are read.
 struct Folder {
@@ -171,6 +177,9 @@ struct Folder {
     /// What is left of the wait for all the files; none, and no more are
     /// asked.
     left: Duration,
+    /// Whether some file's size is not known, for want of time or because
+    /// the disk could not tell. The next layout may find it.
+    unread: bool,
     /// Asks the thread that reads the sizes, from the first one on. The
     /// thread ends when this is dropped.
     reader: Option<Sender<Question>>,
@@ -185,37 +194,47 @@ impl Folder {
             away: Mutex::default(),
             now,
             left: PATIENCE,
+            unread: false,
             reader: None,
         }
     }
 
     fn size(&mut self, path: &str) -> Option<(u32, u32)> {
+        self.ask(path).unwrap_or_else(|Unread| {
+            self.unread = true;
+            None
+        })
+    }
+
+    fn ask(&mut self, path: &str) -> Result<Option<(u32, u32)>, Unread> {
         if self.left.is_zero() {
-            return None;
+            return Err(Unread);
         }
         let reader = match self.reader.take() {
             Some(reader) => reader,
-            None => start_reader(self.read_size.clone())?,
+            None => start_reader(self.read_size.clone()).ok_or(Unread)?,
         };
         let (told, answer) = mpsc::sync_channel(1);
         let asked = (self.now)();
-        reader.send((self.dir.join(path), told)).ok()?;
+        reader
+            .send((self.dir.join(path), told))
+            .map_err(|_| Unread)?;
         let answer = answer.recv_timeout(self.left);
         let waited = (self.now)().saturating_duration_since(asked);
         self.left = self.left.saturating_sub(waited);
         match answer {
             Ok(size) => {
                 self.reader = Some(reader);
-                size
+                size.map_err(|_| Unread)
             }
             // The reader is left behind, and ends when the disk answers.
             Err(RecvTimeoutError::Timeout) => {
                 self.left = Duration::ZERO;
-                None
+                Err(Unread)
             }
-            // The reader panicked: this image's failure alone. The next
-            // gets a new one.
-            Err(RecvTimeoutError::Disconnected) => None,
+            // The reader panicked: this image's failure alone, and it
+            // would do so again. The next gets a new one.
+            Err(RecvTimeoutError::Disconnected) => Ok(None),
         }
     }
 }
@@ -270,6 +289,9 @@ pub(crate) struct Images {
     /// Where each image is and its size in pixels, by id.
     found: Vec<(String, (u32, u32))>,
     cache: Mutex<Cache>,
+    /// Whether a page drawn found an image file that could not be read, or
+    /// one of another size than it was laid out with.
+    outdated: AtomicBool,
     /// Decodes made, for the tests.
     #[cfg(test)]
     pub(crate) decodes: std::sync::atomic::AtomicUsize,
@@ -305,12 +327,24 @@ impl Images {
         )))
     }
 
+    /// Those of a folder on a disk that can't be read now.
+    #[cfg(test)]
+    pub(crate) fn of_a_disk_away() -> Self {
+        let away = |_: &Path| Err(io::ErrorKind::TimedOut.into());
+        Self::of(Source::Folder(Folder::new(
+            PathBuf::new(),
+            Arc::new(away),
+            Box::new(Instant::now),
+        )))
+    }
+
     fn of(source: Source) -> Self {
         Images {
             source,
             known: HashMap::new(),
             found: Vec::new(),
             cache: Mutex::default(),
+            outdated: AtomicBool::new(false),
             #[cfg(test)]
             decodes: Default::default(),
             #[cfg(test)]
@@ -326,6 +360,20 @@ impl Images {
         match &self.source {
             Source::Epub(bytes) => bytes.readable(),
             Source::None | Source::Folder(_) => true,
+        }
+    }
+
+    /// Whether laying the document out again would give the same pages, as
+    /// far as reading its image files has shown: each was read or, by the
+    /// disk's own word, is not there or no image. A file that is missing
+    /// must not count against it, or a document with one broken link would
+    /// be laid out each time it is opened. One found missing by a page that
+    /// shows it does: it was there for the layout, and the next one does
+    /// without it.
+    pub(crate) fn up_to_date(&self) -> bool {
+        match &self.source {
+            Source::Folder(folder) => !folder.unread && !self.outdated.load(Ordering::Relaxed),
+            Source::None | Source::Epub(_) => true,
         }
     }
 
@@ -452,7 +500,19 @@ impl Images {
                 Some(data) => data,
                 None => return Ok(None),
             },
-            Source::Folder(folder) => folder.data(path)?,
+            Source::Folder(folder) => {
+                let data = folder.data(path);
+                // By its header, as for the layout: whatever else is wrong
+                // with a file, the next layout must find it changed or
+                // leave it be.
+                let same = data.as_ref().is_ok_and(|data| {
+                    noido_image::read_header(&mut data.as_slice()).1 == Some(*size)
+                });
+                if !same {
+                    self.outdated.store(true, Ordering::Relaxed);
+                }
+                data?
+            }
         };
         // A file may have changed since the pages were laid out: one of
         // another size would be drawn out of shape.
@@ -564,6 +624,7 @@ mod tests {
 
     /// A folder whose files are read by `read_size`, on the real clock.
     fn folder(read_size: impl Fn(&Path) -> Option<(u32, u32)> + Send + Sync + 'static) -> Folder {
+        let read_size = move |path: &Path| Ok(read_size(path));
         Folder::new("/d".into(), Arc::new(read_size), Box::new(Instant::now))
     }
 
@@ -582,7 +643,7 @@ mod tests {
             Arc::new(move |_| {
                 counted.fetch_add(1, Ordering::SeqCst);
                 reads.fetch_add(EACH, Ordering::SeqCst);
-                Some((1, 2))
+                Ok(Some((1, 2)))
             }),
             Box::new(move || start + Duration::from_secs(clock.load(Ordering::SeqCst))),
         );
@@ -592,6 +653,7 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 10);
         assert_eq!(sizes[..10], [Some((1, 2)); 10]);
         assert_eq!(sizes[10..], [None; 30]);
+        assert!(folder.unread);
     }
 
     #[test]
@@ -618,12 +680,13 @@ mod tests {
         let (told, answer) = channel();
         std::thread::spawn(move || {
             let sizes = [folder.size("stuck.png"), folder.size("b.png")];
-            let _ = told.send(sizes);
+            let _ = told.send((sizes, folder.unread));
         });
-        let sizes = answer
+        let (sizes, unread) = answer
             .recv_timeout(Duration::from_secs(30))
             .expect("the layout waits for the file");
         assert_eq!(sizes, [None, None]);
+        assert!(unread);
         // Whether or not the first was asked before the wait ran out, the
         // next was not.
         assert!(was_asked.try_iter().all(|path| path.ends_with("stuck.png")));
@@ -675,6 +738,18 @@ mod tests {
         assert_eq!(folder.size("a.png"), Some((1, 2)));
         assert_eq!(folder.size("bad.png"), None);
         assert_eq!(folder.size("b.png"), Some((1, 2)));
+        assert!(!folder.unread, "it would panic again");
+    }
+
+    #[test]
+    fn a_disk_that_cannot_tell_is_no_file_that_is_missing() {
+        let mut folder = folder(|_| None);
+        assert_eq!(folder.size("a.png"), None);
+        assert!(!folder.unread);
+        folder.read_size = Arc::new(|_| Err(io::ErrorKind::HostUnreachable.into()));
+        folder.reader = None;
+        assert_eq!(folder.size("b.png"), None);
+        assert!(folder.unread);
     }
 
     /// `id`'s pixels, for an image that can be read.

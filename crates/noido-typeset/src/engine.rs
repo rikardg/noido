@@ -52,15 +52,26 @@ fn fingerprint(bytes: &[u8]) -> Fingerprint {
 /// layout.
 ///
 /// A book holds the sizes its images had when it was laid out, so the same
-/// bytes opened again show no image that changed since.
+/// bytes opened again show no image that changed since, unless a page drawn
+/// found it so, or an image file could not be read: then the next version
+/// of the document is laid out afresh, whatever its bytes.
 #[derive(Default)]
 pub struct TypesetEngine {
     /// Where the document is, if it is a file.
     folder: Option<PathBuf>,
-    last: Mutex<Option<(Fingerprint, Arc<Book>)>>,
+    last: Mutex<Option<Last>>,
     /// How many EPUBs were parsed, for the tests.
     #[cfg(test)]
     parsed: std::sync::atomic::AtomicUsize,
+}
+
+/// The last file opened.
+struct Last {
+    print: Fingerprint,
+    /// The read of the file last given the book: every thread of a version
+    /// opens clones of one, and all of them must have the same pages.
+    bytes: PdfBytes,
+    book: Arc<Book>,
 }
 
 impl TypesetEngine {
@@ -88,11 +99,13 @@ impl PdfEngine for TypesetEngine {
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         // Not one read from bytes that broke since: it may be made of
         // zeros, and its images remembered as unreadable.
-        if let Some((kept, book)) = &*last
-            && *kept == print
-            && book.images.readable()
+        if let Some(kept) = &mut *last
+            && kept.print == print
+            && kept.book.images.readable()
+            && (kept.bytes.is_same_read(&bytes) || kept.book.images.up_to_date())
         {
-            return Ok(Box::new(TypesetDocument(book.clone())));
+            kept.bytes = bytes;
+            return Ok(Box::new(TypesetDocument(kept.book.clone())));
         }
         let book = if epub {
             #[cfg(test)]
@@ -103,7 +116,7 @@ impl PdfEngine for TypesetEngine {
                 noido_epub::EpubError::TooLarge(n) => EngineError::Open(too_large(n)),
                 other => EngineError::Open(other.to_string()),
             })?;
-            typeset_epub(&epub, bytes)
+            typeset_epub(&epub, bytes.clone())
         } else {
             let source = std::str::from_utf8(&bytes)
                 .map_err(|_| EngineError::Open("not a readable document".into()))?;
@@ -113,7 +126,11 @@ impl PdfEngine for TypesetEngine {
             }
         };
         let book = Arc::new(book);
-        *last = Some((print, book.clone()));
+        *last = Some(Last {
+            print,
+            bytes,
+            book: book.clone(),
+        });
         Ok(Box::new(TypesetDocument(book)))
     }
 }
@@ -196,6 +213,8 @@ impl Document for TypesetDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::book::typeset_markdown;
+    use crate::images::Images;
 
     fn bytes(text: &str) -> PdfBytes {
         PdfBytes::from(text.as_bytes().to_vec())
@@ -206,12 +225,12 @@ mod tests {
         let engine = TypesetEngine::default();
         let source = "# Hi\n\nThere.\n";
         engine.open(bytes(source)).unwrap();
-        let first = engine.last.lock().unwrap().as_ref().unwrap().1.clone();
+        let first = engine.last.lock().unwrap().as_ref().unwrap().book.clone();
         engine.open(bytes(source)).unwrap();
-        let second = engine.last.lock().unwrap().as_ref().unwrap().1.clone();
+        let second = engine.last.lock().unwrap().as_ref().unwrap().book.clone();
         assert!(Arc::ptr_eq(&first, &second));
         engine.open(bytes("# Other\n")).unwrap();
-        let third = engine.last.lock().unwrap().as_ref().unwrap().1.clone();
+        let third = engine.last.lock().unwrap().as_ref().unwrap().book.clone();
         assert!(!Arc::ptr_eq(&first, &third));
     }
 
@@ -231,11 +250,113 @@ mod tests {
         let epub = fixture("book.epub").to_vec();
         let (broken, breaker) = PdfBytes::breakable(epub.clone());
         engine.open(broken).unwrap();
-        let first = engine.last.lock().unwrap().as_ref().unwrap().1.clone();
+        let first = engine.last.lock().unwrap().as_ref().unwrap().book.clone();
         breaker.break_now();
         engine.open(PdfBytes::from(epub)).unwrap();
-        let second = engine.last.lock().unwrap().as_ref().unwrap().1.clone();
+        let second = engine.last.lock().unwrap().as_ref().unwrap().book.clone();
         assert!(!Arc::ptr_eq(&first, &second), "the broken book was reused");
+    }
+
+    /// `source` in a file beside an image `a.png`, 40 x 20, opened by an
+    /// engine for its folder.
+    fn with_image() -> (tempfile::TempDir, PathBuf, TypesetEngine) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        image::RgbImage::new(40, 20).save(&path).unwrap();
+        let engine = TypesetEngine::in_folder(dir.path().to_path_buf());
+        (dir, path, engine)
+    }
+
+    /// The book `engine` hands out for `bytes`.
+    fn handed(engine: &TypesetEngine, bytes: PdfBytes) -> Arc<Book> {
+        engine.open(bytes).unwrap();
+        engine.last.lock().unwrap().as_ref().unwrap().book.clone()
+    }
+
+    #[test]
+    fn an_image_not_answered_for_in_time_lays_the_next_version_out_again() {
+        let (_dir, _path, engine) = with_image();
+        let version = bytes(IMAGE);
+        let slow = Arc::new(typeset_markdown(IMAGE, Images::of_a_disk_away()));
+        assert!(slow.images.files_mark().is_none(), "the alt text");
+        *engine.last.lock().unwrap() = Some(Last {
+            print: fingerprint(&version),
+            bytes: version.clone(),
+            book: slow.clone(),
+        });
+        // The rest of this version's threads do not wait once more each.
+        assert!(Arc::ptr_eq(&slow, &handed(&engine, version)));
+        let next = handed(&engine, bytes(IMAGE));
+        assert!(!Arc::ptr_eq(&slow, &next), "the old book was reused");
+        assert!(next.images.files_mark().is_some());
+    }
+
+    fn draw(book: &Book) {
+        let rect = PixelRect {
+            x: 0,
+            y: 0,
+            width: 365,
+            height: 561,
+        };
+        book.render_tile(0, 1.0, rect).unwrap();
+    }
+
+    const IMAGE: &str = "![alt](a.png)\n";
+
+    #[test]
+    fn a_book_with_an_image_that_could_not_be_read_is_laid_out_afresh() {
+        let (dir, path, engine) = with_image();
+        let away = dir.path().join("away");
+        let version = bytes(IMAGE);
+        let first = handed(&engine, version.clone());
+        std::fs::rename(&path, &away).unwrap();
+        draw(&first);
+        std::fs::rename(&away, &path).unwrap();
+        // The threads of one version open the same bytes, each when it
+        // starts, and must have the same pages.
+        assert!(Arc::ptr_eq(&first, &handed(&engine, version)));
+        // A reload reads the file again.
+        let second = handed(&engine, bytes(IMAGE));
+        assert!(!Arc::ptr_eq(&first, &second), "the old book was reused");
+        assert_eq!(first.images.files_mark(), second.images.files_mark());
+        draw(&second);
+        assert!(Arc::ptr_eq(&second, &handed(&engine, bytes(IMAGE))));
+    }
+
+    #[test]
+    fn an_image_that_is_not_there_does_not_lay_the_document_out_again() {
+        let (_dir, path, engine) = with_image();
+        let first = handed(&engine, bytes(IMAGE));
+        // Gone while the pages show it: laid out once without it.
+        std::fs::remove_file(path).unwrap();
+        draw(&first);
+        let second = handed(&engine, bytes(IMAGE));
+        assert!(!Arc::ptr_eq(&first, &second));
+        draw(&second);
+        assert!(Arc::ptr_eq(&second, &handed(&engine, bytes(IMAGE))));
+    }
+
+    #[test]
+    fn an_image_of_another_size_since_lays_the_document_out_once() {
+        let (_dir, path, engine) = with_image();
+        let first = handed(&engine, bytes(IMAGE));
+        image::RgbImage::new(20, 40).save(&path).unwrap();
+        draw(&first);
+        let second = handed(&engine, bytes(IMAGE));
+        assert!(!Arc::ptr_eq(&first, &second), "the old book was reused");
+        draw(&second);
+        assert!(Arc::ptr_eq(&second, &handed(&engine, bytes(IMAGE))));
+    }
+
+    #[test]
+    fn an_image_whose_pixels_are_broken_does_not_lay_the_document_out_again() {
+        let (_dir, path, engine) = with_image();
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..60]).unwrap();
+        let first = handed(&engine, bytes(IMAGE));
+        assert!(first.images.files_mark().is_some(), "its header reads");
+        draw(&first);
+        assert!(Arc::ptr_eq(&first, &handed(&engine, bytes(IMAGE))));
     }
 
     fn open_error(len: usize, fill: u8) -> Option<String> {

@@ -2,19 +2,73 @@
 //! file is opened, and none is read past its limit.
 
 use std::fs::{File, Metadata};
-use std::io::Read;
+use std::io::{self, ErrorKind, Read};
 use std::path::Path;
 
 use crate::{MAX_ENTRY_BYTES, MAX_PIXELS, read_header};
 
 /// The size as shown of the image file at `path`, read from its header
-/// alone. `None` when it is no regular file, is empty or over
-/// [`MAX_ENTRY_BYTES`], or when its header can't be read, or gives a side
-/// of 0 or more than [`MAX_PIXELS`] pixels.
-pub fn file_size(path: &Path) -> Option<(u32, u32)> {
-    let (_, size) = read_header(&mut open(path)?);
-    let (w, h) = size?;
-    (w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_PIXELS).then_some((w, h))
+/// alone. `None` when it is not there or may not be read, is no regular
+/// file, is empty or over [`MAX_ENTRY_BYTES`], or when its header is no
+/// image's, or gives a side of 0 or more than [`MAX_PIXELS`] pixels. An
+/// error is the disk's, which told none of this: a share that is away, or
+/// a read that failed.
+pub fn file_size(path: &Path) -> io::Result<Option<(u32, u32)>> {
+    match open(path) {
+        Ok(Some(file)) => header_size(file),
+        Ok(None) => Ok(None),
+        Err(e) if is_an_answer(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether `error` says something of the file, and not of the disk it
+/// would be on: a link to it is broken, and stays so.
+fn is_an_answer(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        return true;
+    }
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound
+            | ErrorKind::NotADirectory
+            | ErrorKind::PermissionDenied
+            | ErrorKind::InvalidInput
+            | ErrorKind::InvalidFilename
+    )
+}
+
+/// The size in `file`'s header, as [`file_size`] has it.
+fn header_size(file: impl Read) -> io::Result<Option<(u32, u32)>> {
+    let mut file = Noting { file, failed: None };
+    let (_, size) = read_header(&mut file);
+    match file.failed {
+        // What was read before may lack the orientation.
+        Some(error) => Err(error),
+        None => {
+            Ok(size.filter(|&(w, h)| w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_PIXELS))
+        }
+    }
+}
+
+/// Keeps the error a read failed with.
+struct Noting<R> {
+    file: R,
+    failed: Option<io::Error>,
+}
+
+impl<R: Read> Read for Noting<R> {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        self.file.read(into).map_err(|error| {
+            let kind = error.kind();
+            // An interrupted read is simply made again.
+            if kind != ErrorKind::Interrupted {
+                self.failed.get_or_insert(error);
+            }
+            kind.into()
+        })
+    }
 }
 
 /// The whole of the image file at `path`, under the same limits, whatever
@@ -22,7 +76,8 @@ pub fn file_size(path: &Path) -> Option<(u32, u32)> {
 pub fn file_data(path: &Path) -> Option<Vec<u8>> {
     let mut data = Vec::new();
     // A file that grows while it is read is read no further.
-    open(path)?
+    open(path)
+        .ok()??
         .take(MAX_ENTRY_BYTES)
         .read_to_end(&mut data)
         .ok()?;
@@ -32,12 +87,12 @@ pub fn file_data(path: &Path) -> Option<Vec<u8>> {
 /// The file at `path`, if it may be read. Looked at before it is opened,
 /// since opening a device can do something, and after: it may be another
 /// file by then.
-fn open(path: &Path) -> Option<File> {
-    if !readable(&std::fs::metadata(path).ok()?) {
-        return None;
+fn open(path: &Path) -> io::Result<Option<File>> {
+    if !readable(&std::fs::metadata(path)?) {
+        return Ok(None);
     }
-    let file = open_at_once(path).ok()?;
-    readable(&file.metadata().ok()?).then_some(file)
+    let file = open_at_once(path)?;
+    Ok(readable(&file.metadata()?).then_some(file))
 }
 
 /// A regular file with something in it, but not too much. One that says it
@@ -74,6 +129,11 @@ mod tests {
         out.into_inner()
     }
 
+    /// The size of a file on a disk that can be read.
+    fn size(path: &Path) -> Option<(u32, u32)> {
+        file_size(path).expect("the disk answers")
+    }
+
     fn file(dir: &tempfile::TempDir, name: &str, data: &[u8]) -> PathBuf {
         let path = dir.path().join(name);
         std::fs::write(&path, data).unwrap();
@@ -85,17 +145,45 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = png(7, 5);
         let path = file(&dir, "a.png", &data);
-        assert_eq!(file_size(&path), Some((7, 5)));
+        assert_eq!(size(&path), Some((7, 5)));
         assert_eq!(file_data(&path), Some(data));
     }
 
     #[test]
     fn a_missing_or_broken_file_has_no_size() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(file_size(&dir.path().join("no.png")), None);
-        assert_eq!(file_size(&file(&dir, "text.png", b"not a picture")), None);
-        assert_eq!(file_size(&file(&dir, "empty.png", b"")), None);
+        assert_eq!(size(&dir.path().join("no.png")), None);
+        assert_eq!(size(&file(&dir, "text.png", b"not a picture")), None);
+        assert_eq!(size(&file(&dir, "empty.png", b"")), None);
         assert_eq!(file_data(&file(&dir, "empty2.png", b"")), None);
+    }
+
+    #[test]
+    fn a_disk_that_fails_is_told_from_a_broken_link() {
+        /// Reads `data`, and then fails.
+        struct Fails<'a>(&'a [u8]);
+        impl Read for Fails<'_> {
+            fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+                match self.0.read(into)? {
+                    0 => Err(ErrorKind::TimedOut.into()),
+                    n => Ok(n),
+                }
+            }
+        }
+        let data = png(7, 5);
+        assert_eq!(header_size(data.as_slice()).unwrap(), Some((7, 5)));
+        assert_eq!(header_size(&data[..10]).unwrap(), None);
+        for read in [0, 10, data.len()] {
+            let error = header_size(Fails(&data[..read])).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::TimedOut, "after {read}");
+            assert!(!is_an_answer(&error));
+        }
+        // No name a file can have, and one through a file, not a folder.
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "a.png", &data);
+        for link in [dir.path().join("a\0"), path.join("b.png")] {
+            assert_eq!(size(&link), None, "{link:?}");
+        }
     }
 
     #[test]
@@ -111,13 +199,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let side = (MAX_PIXELS / 8192) as i32;
         assert_eq!(
-            file_size(&file(&dir, "most.bmp", &bmp(8192, side))),
+            size(&file(&dir, "most.bmp", &bmp(8192, side))),
             Some((8192, side as u32))
         );
-        assert_eq!(
-            file_size(&file(&dir, "over.bmp", &bmp(8192, side + 1))),
-            None
-        );
+        assert_eq!(size(&file(&dir, "over.bmp", &bmp(8192, side + 1))), None);
     }
 
     #[test]
@@ -127,14 +212,14 @@ mod tests {
         // Sparse: no such bytes are written.
         let grown = File::options().write(true).open(&path).unwrap();
         grown.set_len(MAX_ENTRY_BYTES + 1).unwrap();
-        assert_eq!(file_size(&path), None);
+        assert_eq!(size(&path), None);
         assert_eq!(file_data(&path), None);
     }
 
     #[test]
     fn a_folder_is_not_an_image() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(file_size(dir.path()), None);
+        assert_eq!(size(dir.path()), None);
         assert_eq!(file_data(dir.path()), None);
     }
 
@@ -163,14 +248,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = fifo(&dir);
         assert_eq!(
-            in_time(move || (file_size(&path), file_data(&path))),
+            in_time(move || (size(&path), file_data(&path))),
             (None, None)
         );
         let device = Path::new("/dev/zero");
-        assert_eq!(
-            in_time(|| (file_size(device), file_data(device))),
-            (None, None)
-        );
+        assert_eq!(in_time(|| (size(device), file_data(device))), (None, None));
     }
 
     /// A FIFO put in a file's place after it was looked at: the open does
