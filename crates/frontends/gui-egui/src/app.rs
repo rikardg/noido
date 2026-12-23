@@ -3463,22 +3463,27 @@ impl NoidoApp {
 
     /// Whether `index`'s icon is on a page drawn with margin room beside it.
     fn beside_a_margin(&self, index: usize, view: Rect) -> bool {
-        let Some(page) = self
+        self.margin_room(index, view).is_some()
+    }
+
+    /// The room in the margin beside the page that `index`'s icon is on, if
+    /// it is drawn with one.
+    fn margin_room(&self, index: usize, view: Rect) -> Option<f32> {
+        let page = self
             .note_icons
             .iter()
             .zip(&self.note_icon_pages)
             .find(|((i, _), _)| *i == index)
-            .map(|(_, &page)| page)
-        else {
-            return false;
-        };
-        self.drawn_pages.iter().any(|&(p, rect, left)| {
-            p == page
-                && noido_core::note_layout::has_margin(
+            .map(|(_, &page)| page)?;
+        self.drawn_pages
+            .iter()
+            .filter(|(p, ..)| *p == page)
+            .find_map(|&(p, rect, left)| {
+                noido_core::note_layout::margin_room(
                     &laid_page(p, rect, left),
                     (view.min.x, view.max.x),
                 )
-        })
+            })
     }
 
     /// Where every laid-out card goes this frame, from the icons and pages
@@ -3504,9 +3509,6 @@ impl NoidoApp {
         };
         let height = |index: usize, width: f32| {
             let note = self.annotations.get(index).and_then(|a| a.note.as_ref());
-            if let Some([_, h]) = note.and_then(|n| n.size) {
-                return h;
-            }
             let text = match &self.cards.draft {
                 Some(draft) if self.cards.draft_is(index) => draft.text.as_str(),
                 _ => note.map_or("", |n| n.text.as_str()),
@@ -3518,7 +3520,13 @@ impl NoidoApp {
                 .zip(&self.note_icon_pages)
                 .find(|((i, _), _)| *i == index)
                 .map(|(_, &page)| page);
-            notes::card_height(ctx, text, width, !page.is_some_and(margin))
+            let with_auto = !page.is_some_and(margin);
+            if let Some([_, h]) = note.and_then(|n| n.size) {
+                // Kept from a card that stood alone, or was wider, it may
+                // have no room for the text.
+                return h.max(notes::card_least_height(ctx, width, with_auto));
+            }
+            notes::card_height(ctx, text, width, with_auto)
         };
         // Kept where they are: a card moved by hand on a page without a
         // margin (in a margin, cards are always placed for it), the one
@@ -3686,12 +3694,23 @@ impl NoidoApp {
         // A card given a size is that size, and so is one the layout
         // placed; until then it fits its text, up to the default.
         let exact = resizing || place.is_some() || note.as_ref().is_some_and(|n| n.size.is_some());
-        let size = if resizing && grown.abs().max_elem() < notes::CARD_MOVED {
-            // Pressed, or back where the drag began: as it was, though
-            // that may be lower than a card is resized to.
-            self.cards.resize_from
-        } else if resizing {
-            (self.cards.resize_from + grown).max(notes::card_min(ctx))
+        let with_auto = !new && !in_margin;
+        // What a resize under way will leave, and that size as the card is
+        // shown at it then: letting go changes nothing.
+        let given = note.as_ref().and_then(|n| n.size);
+        let least = notes::card_min(ctx);
+        let kept = notes::kept_size(given, self.cards.resize_from, grown, least);
+        let size = if resizing {
+            let mut width = kept.x.max(least.x);
+            if in_margin && let Some(room) = self.margin_room(index, view) {
+                width = width.min(room);
+            }
+            let height = if place.is_some() {
+                kept.y.max(notes::card_least_height(ctx, width, with_auto))
+            } else {
+                kept.y
+            };
+            vec2(width, height)
         } else if let Some(place) = place {
             place.size()
         } else {
@@ -3722,7 +3741,6 @@ impl NoidoApp {
         let auto_lit = note
             .as_ref()
             .is_some_and(|n| n.offset.is_none() && n.size.is_none());
-        let with_auto = !new && !in_margin;
         let mut auto = None;
         let mut header = None;
         let mut grip = None;
@@ -3819,8 +3837,15 @@ impl NoidoApp {
                         }
                         // The text gets what is left. A laid-out card is
                         // exactly its place, so it overlaps no other; one
-                        // that stands alone may grow to show a few lines.
-                        let least = if place.is_some() { 0.0 } else { 40.0 };
+                        // that stands alone may grow to show two lines, as
+                        // many as a card fitting its text has room for: that
+                        // one looks the same once its height is kept.
+                        let two_rows = 2.0 * ui.text_style_height(&egui::TextStyle::Body);
+                        let least = if place.is_some() {
+                            0.0
+                        } else {
+                            two_rows.min(40.0)
+                        };
                         let used = ui.cursor().min.y - top;
                         let room = (size.y - extra.y - used).max(least);
                         let text_area = egui::ScrollArea::vertical()
@@ -3897,7 +3922,10 @@ impl NoidoApp {
                 // the card keeps the place or the size it was given, if any.
                 let by = match drag {
                     notes::Drag::Move => at.min - stands,
-                    notes::Drag::Resize => size - self.cards.resize_from,
+                    notes::Drag::Resize => {
+                        let from = self.cards.resize_from;
+                        notes::resized(from, grown, least) - from
+                    }
                 };
                 let still = by.abs().max_elem() < notes::CARD_MOVED;
                 match drag {
@@ -3909,7 +3937,7 @@ impl NoidoApp {
                     }
                     notes::Drag::Resize => {
                         self.annotations
-                            .set_card(index, Some([size.x, size.y]), stored_offset);
+                            .set_card(index, Some(kept.into()), stored_offset);
                     }
                 }
             }
@@ -25966,22 +25994,166 @@ pub(crate) mod tests {
 
     #[test]
     fn a_card_resized_by_one_point_is_kept_so() {
-        // The second is lower than a card is resized to.
-        for text in ["one\ntwo\nthree\nfour\nfive", "one"] {
-            for by in [vec2(1.0, 0.0), vec2(0.0, 1.0)] {
+        for by in [vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0)] {
+            let (mut h, _) = selecting();
+            let index = add_spot(&mut h, 0, 7, "one\ntwo\nthree\nfour\nfive");
+            open_card(&mut h, index);
+            let before = controls_of(&h, index).card.size();
+            let grip = controls_of(&h, index).grip.center();
+            h.drag(grip, by);
+            h.frames(2, vec![]);
+            let [w, height] = card_of(&h, index).unwrap().size.expect("not kept");
+            let size = vec2(w, height);
+            assert!((size - before - by).length() < 0.1, "{by:?} gave {size:?}");
+        }
+    }
+
+    /// Two fingers on a trackpad are never quite level: a sideways drag
+    /// wobbles by a point or two.
+    #[test]
+    fn a_low_card_dragged_sideways_keeps_its_height() {
+        for text in ["one", "one\ntwo"] {
+            for by in [vec2(40.0, 0.0), vec2(40.0, 1.0), vec2(40.0, -2.0)] {
                 let (mut h, _) = selecting();
                 let index = add_spot(&mut h, 0, 7, text);
                 open_card(&mut h, index);
                 let before = controls_of(&h, index).card.size();
+                let min = crate::notes::card_min(&h.ctx);
+                assert!(before.y < min.y - 1.0, "not low: {before:?}");
+                let shown = text_shown(&h, text);
                 let grip = controls_of(&h, index).grip.center();
                 h.drag(grip, by);
                 h.frames(2, vec![]);
+                let want = before + vec2(by.x, 0.0);
                 let [w, height] = card_of(&h, index).unwrap().size.expect("not kept");
-                let size = vec2(w, height);
-                let want = (before + by).max(crate::notes::card_min(&h.ctx));
-                assert!((size - want).length() < 0.1, "{by:?} gave {size:?}");
+                assert!((vec2(w, height) - want).length() < 0.1, "{w} × {height}");
+                let after = controls_of(&h, index).card.size();
+                assert!((after - want).length() < 0.6, "{after:?} for {want:?}");
+                assert_eq!(text_shown(&h, text), shown, "the text is cut");
             }
         }
+    }
+
+    /// A card of one line fits it by itself. Made narrow, its buttons take
+    /// a second row: where the layout places it, it can't be as low.
+    #[test]
+    fn a_low_card_laid_out_shows_two_lines_below_its_buttons() {
+        let (mut h, _) = selecting();
+        let text = "one\ntwo";
+        let index = add_spot(&mut h, 0, 7, text);
+        open_card(&mut h, index);
+        let grip = controls_of(&h, index).grip.center();
+        h.drag(grip, vec2(-400.0, 0.0));
+        h.frames(2, vec![]);
+        let given = card_of(&h, index).unwrap().size.expect("not kept");
+        assert!(given[1] < crate::notes::CARD_MIN.y, "{given:?}");
+        h.app.settings.show_notes = true;
+        h.frames(3, vec![]);
+        let c = controls_of(&h, index);
+        assert!(c.delete.top() > c.swatches[0].top() + 10.0, "one row");
+        let (shown, whole) = text_shown(&h, text);
+        assert!(shown > whole - 0.5, "{shown} of {whole}, {:?}", c.card);
+        assert_eq!(card_of(&h, index).unwrap().size, Some(given), "written");
+        // Pulled lower, it stays so while it is dragged and after.
+        let button = |at, pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let at = c.grip.center();
+        let to = at - vec2(0.0, 60.0);
+        h.frames(1, vec![Event::PointerMoved(at)]);
+        h.frames(1, vec![button(at, true)]);
+        h.frames(2, vec![Event::PointerMoved(to)]);
+        assert!(h.app.cards.dragging.is_some(), "not dragged");
+        let dragged = controls_of(&h, index).card;
+        h.frames(1, vec![button(to, false)]);
+        h.frames(2, vec![]);
+        assert_eq!(dragged.height(), c.card.height());
+        assert_eq!(controls_of(&h, index).card.height(), c.card.height());
+        assert_eq!(text_shown(&h, text).0, shown);
+    }
+
+    /// What a drag shows is what the card is once it is let go, also on
+    /// the axis left alone: that keeps the size it was given, which may be
+    /// lower than the card is shown, or wider.
+    #[test]
+    fn a_resized_laid_out_card_keeps_its_size_as_it_is_let_go() {
+        let page = vec2(700.0, 1000.0);
+        let margin = vec2(1600.0, 1000.0);
+        for (what, window, given, by) in [
+            // Made wide, its buttons need one row and no longer two.
+            ("wider", page, [200.0, 60.0], vec2(200.0, 0.0)),
+            ("narrower", page, [400.0, 60.0], vec2(-190.0, 0.0)),
+            (
+                "higher, in a margin",
+                margin,
+                [500.0, 90.0],
+                vec2(0.0, 50.0),
+            ),
+            ("past the margin", margin, [300.0, 90.0], vec2(250.0, 0.0)),
+        ] {
+            let mut h = three_notes(window, egui::Key::F);
+            h.app.annotations.set_card(1, Some(given), None);
+            showing(&mut h);
+            let before = controls_of(&h, 1);
+            let button = |at, pressed| Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let at = before.grip.center();
+            h.frames(1, vec![Event::PointerMoved(at)]);
+            h.frames(1, vec![button(at, true)]);
+            h.frames(3, vec![Event::PointerMoved(at + by)]);
+            assert!(h.app.cards.dragging.is_some(), "{what}: not dragged");
+            let dragged = controls_of(&h, 1).card.size();
+            assert_ne!(dragged, before.card.size(), "{what}: not resized");
+            h.frames(1, vec![button(at + by, false)]);
+            h.frames(2, vec![]);
+            let after = controls_of(&h, 1).card.size();
+            assert!(
+                (dragged - after).length() < 0.1,
+                "{what}: {dragged} {after}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_low_card_dragged_past_the_minimum_height_is_that_high() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "one");
+        open_card(&mut h, index);
+        let before = controls_of(&h, index).card.size();
+        let grip = controls_of(&h, index).grip.center();
+        h.drag(grip, vec2(30.0, 60.0));
+        h.frames(2, vec![]);
+        let [w, height] = card_of(&h, index).unwrap().size.expect("not kept");
+        assert!((vec2(w, height) - before - vec2(30.0, 60.0)).length() < 0.1);
+    }
+
+    /// The axis a drag leaves alone keeps the size it was given, not the
+    /// one it is shown at.
+    #[test]
+    fn dragging_one_axis_saves_only_that_one() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "narrow");
+        // Narrower than its buttons need, so shown wider.
+        let given = Some([150.0, 120.0]);
+        h.app.annotations.set_card(index, given, None);
+        open_card(&mut h, index);
+        let before = controls_of(&h, index).card;
+        assert!(before.width() > 160.0);
+        let grip = controls_of(&h, index).grip.center();
+        h.drag(grip, vec2(0.0, 30.0));
+        h.frames(2, vec![]);
+        let [w, height] = card_of(&h, index).unwrap().size.unwrap();
+        assert_eq!(w, 150.0);
+        assert!((height - before.height() - 30.0).abs() < 0.1, "{height}");
+        let now = controls_of(&h, index).card;
+        assert!((now.width() - before.width()).abs() < 0.1, "{now:?}");
     }
 
     #[test]
