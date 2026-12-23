@@ -8,8 +8,11 @@ use std::sync::{Arc, LazyLock};
 use image::ImageDecoder;
 
 mod files;
+mod profile;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
+
+use profile::{Space, in_srgb};
 
 pub use files::{FileStamp, file_data, file_size, file_stamp, size_as_file};
 
@@ -129,6 +132,20 @@ pub fn orientation(data: &[u8]) -> image::metadata::Orientation {
         .unwrap_or(image::metadata::Orientation::NoTransforms)
 }
 
+/// How to turn `data`'s image (see [`orientation`]), and the colour profile
+/// it carries, if any.
+fn orientation_and_profile(data: &[u8]) -> (image::metadata::Orientation, Option<Vec<u8>>) {
+    let Some(mut decoder) = decoder(Cursor::new(data)) else {
+        return (image::metadata::Orientation::NoTransforms, None);
+    };
+    let profile = decoder.icc_profile().ok().flatten();
+    let orientation = decoder.orientation();
+    (
+        orientation.unwrap_or(image::metadata::Orientation::NoTransforms),
+        profile,
+    )
+}
+
 /// `image` turned and flipped as `orientation` says: what [`decode`] does
 /// after decoding, for a decoder that bypasses `image`.
 pub fn oriented(
@@ -160,8 +177,8 @@ fn decoder<'a>(image: impl BufRead + Seek + 'a) -> Option<impl ImageDecoder + 'a
         .ok()
 }
 
-/// Decodes `data` to premultiplied RGBA8, turned and flipped as its EXIF
-/// orientation says, at its own size: a JPEG over [`MAX_PIXELS`] comes out
+/// Decodes `data` to premultiplied RGBA8 in sRGB, by the colour profile it
+/// carries if any, turned and flipped as its EXIF orientation says, at its own size: a JPEG over [`MAX_PIXELS`] comes out
 /// smaller, and any other image over it is refused.
 pub fn decode(data: &[u8]) -> Result<image::RgbaImage, DecodeError> {
     decode_at_least(data, u32::MAX, u32::MAX)
@@ -180,12 +197,21 @@ fn decode_whole(data: &[u8]) -> Result<image::RgbaImage, DecodeError> {
         image::load_from_memory(data).map_err(|e| DecodeError::Image(e.to_string()))?;
     // Turned before the switch to RGBA: a quarter turn copies the image,
     // and an RGB one is the smaller copy.
-    decoded.apply_orientation(orientation(data));
-    let mut rgba = decoded.into_rgba8();
+    let (orientation, profile) = orientation_and_profile(data);
+    decoded.apply_orientation(orientation);
+    let space = if decoded.color().has_color() {
+        Space::Rgb
+    } else {
+        Space::Grey
+    };
+    let rgba = decoded.into_rgba8();
     let pixels = u64::from(rgba.width()) * u64::from(rgba.height());
     if pixels > MAX_PIXELS {
         return Err(DecodeError::TooManyPixels(pixels));
     }
+    let (width, height) = rgba.dimensions();
+    let pixels = in_srgb(rgba.into_raw(), space, profile.as_deref());
+    let mut rgba = image::RgbaImage::from_raw(width, height, pixels).expect("as many pixels");
     premultiply(&mut rgba);
     Ok(rgba)
 }
@@ -205,14 +231,14 @@ pub fn decode_at_least(
     if !is_jpeg(data) {
         return decode_whole(data);
     }
-    let orientation = orientation(data);
+    let (orientation, profile) = orientation_and_profile(data);
     // libjpeg-turbo scales the image as stored.
     let (width, height) = if turns_a_quarter(orientation) {
         (height, width)
     } else {
         (width, height)
     };
-    match jpeg_at_least(data, width, height) {
+    match jpeg_at_least(data, width, height, profile.as_deref()) {
         Some(Ok(image)) => Ok(oriented(image, orientation)),
         Some(Err(error)) => Err(error),
         None => decode_whole(data).map_err(|error| match error {
@@ -242,13 +268,14 @@ fn is_jpeg(data: &[u8]) -> bool {
     data.starts_with(&[0xff, 0xd8, 0xff])
 }
 
-/// `data`, a JPEG, decoded by libjpeg-turbo as [`decode_at_least`] says
-/// but as stored, without its orientation; or `None` when libjpeg-turbo
+/// `data`, a JPEG that carries `profile`, decoded by libjpeg-turbo as
+/// [`decode_at_least`] says but as stored, without its orientation; or `None` when libjpeg-turbo
 /// cannot turn it into RGBA.
 fn jpeg_at_least(
     data: &[u8],
     width: u32,
     height: u32,
+    profile: Option<&[u8]>,
 ) -> Option<Result<image::RgbaImage, DecodeError>> {
     // The marker of a scan, which compressed pixels can't contain.
     if data.windows(2).filter(|b| *b == [0xff, 0xda]).count() > MAX_SCANS {
@@ -259,9 +286,10 @@ fn jpeg_at_least(
     std::panic::catch_unwind(|| {
         let mut jpeg = mozjpeg::Decompress::new_mem(data).ok()?;
         use mozjpeg::ColorSpace::*;
-        let cmyk = match jpeg.color_space() {
-            JCS_YCbCr | JCS_RGB | JCS_GRAYSCALE => false,
-            JCS_CMYK | JCS_YCCK => true,
+        let space = match jpeg.color_space() {
+            JCS_YCbCr | JCS_RGB => Some(Space::Rgb),
+            JCS_GRAYSCALE => Some(Space::Grey),
+            JCS_CMYK | JCS_YCCK => None,
             _ => return None,
         };
         let (full_width, full_height) = (jpeg.width() as u64, jpeg.height() as u64);
@@ -280,15 +308,17 @@ fn jpeg_at_least(
             })
             .unwrap_or(largest);
         jpeg.scale(n as u8);
-        let mut started = if cmyk {
-            jpeg.to_colorspace(JCS_CMYK).ok()?
-        } else {
-            jpeg.rgba().ok()?
+        let mut started = match space {
+            Some(_) => jpeg.rgba().ok()?,
+            None => jpeg.to_colorspace(JCS_CMYK).ok()?,
         };
         let (width, height) = (started.width() as u32, started.height() as u32);
         let pixels: Vec<u8> = started.read_scanlines().ok()?;
         started.finish().ok()?;
-        let rgba = if cmyk { inks_to_rgba(pixels)? } else { pixels };
+        let rgba = match space {
+            Some(space) => in_srgb(pixels, space, profile),
+            None => inks_to_rgba(pixels)?,
+        };
         // Every pixel's alpha is 255: already premultiplied.
         image::RgbaImage::from_raw(width, height, rgba).map(Ok)
     })
@@ -727,7 +757,7 @@ mod tests {
             many.extend_from_slice(&data[scan..end]);
         }
         many.extend_from_slice(&data[end..]);
-        assert!(jpeg_at_least(&many, 1, 1).is_none());
+        assert!(jpeg_at_least(&many, 1, 1, None).is_none());
         assert!(decode(&many).is_err());
     }
 
