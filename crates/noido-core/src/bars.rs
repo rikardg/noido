@@ -33,7 +33,7 @@ impl Bars {
 pub fn scroll_bars(
     outer: (f32, f32),
     bar: f32,
-    content: impl Fn((f32, f32)) -> (f32, f32),
+    mut content: impl FnMut((f32, f32)) -> (f32, f32),
 ) -> Bars {
     let mut bars = Bars::default();
     // Each round adds a bar or ends; two bars is the most there are.
