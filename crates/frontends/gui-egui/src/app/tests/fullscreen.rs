@@ -212,9 +212,7 @@ fn esc_clears_a_selection_before_it_leaves_fullscreen() {
 }
 
 /// The field's Escs come first: one clears the search, one lets go of
-/// the field; the one after leaves fullscreen. macOS keeps the bar in
-/// fullscreen; off it the bar is hidden, so the field is never there.
-#[cfg(target_os = "macos")]
+/// the field; the one after leaves fullscreen.
 #[test]
 fn esc_in_the_search_field_stays_in_fullscreen() {
     let mut h = fullscreen_harness();
@@ -317,16 +315,18 @@ fn esc_stops_editing_a_highlight_before_it_leaves_fullscreen() {
     assert_eq!(fullscreen_left(&h), 1);
 }
 
-/// A button focused with Tab: Esc lets go of it first. Off macOS the
-/// bar is hidden in fullscreen, so the buttons to focus are the
-/// sidebar's.
+/// A button focused with Tab: Esc lets go of it first. The bar is
+/// hidden in fullscreen, so the buttons to focus are the sidebar's,
+/// after its search field.
 #[test]
 fn esc_lets_go_of_a_focused_button_before_it_leaves_fullscreen() {
     let mut h = fullscreen_harness();
     h.press(egui::Key::F9, Modifiers::NONE);
     h.frames(2, vec![]);
-    h.press(egui::Key::Tab, Modifiers::NONE);
-    h.frames(2, vec![]);
+    for _ in 0..2 {
+        h.press(egui::Key::Tab, Modifiers::NONE);
+        h.frames(2, vec![]);
+    }
     assert!(
         h.ctx.memory(|m| m.focused().is_some()),
         "Tab focused nothing"
@@ -337,17 +337,6 @@ fn esc_lets_go_of_a_focused_button_before_it_leaves_fullscreen() {
     h.frames(1, vec![]);
     h.press(egui::Key::Escape, Modifiers::NONE);
     assert_eq!(fullscreen_left(&h), 1);
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn esc_closing_the_menu_stays_in_fullscreen() {
-    let mut h = fullscreen_harness();
-    h.click(h.app.bar.menu.center());
-    h.frames(2, vec![]);
-    h.press(egui::Key::Escape, Modifiers::NONE);
-    h.frames(2, vec![]);
-    assert_eq!(fullscreen_left(&h), 0);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -395,7 +384,6 @@ fn the_menu_enters_fullscreen() {
 
 /// Fullscreen is the pages and nothing else: no bar, and no menu where
 /// its button was.
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn fullscreen_hides_the_title_bar() {
     let mut h = Harness::new();
@@ -413,14 +401,12 @@ fn fullscreen_hides_the_title_bar() {
 
 /// Fullscreen gives the pages the window: no margin above, below or
 /// beside them. Fit page takes the whole height.
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn fullscreen_fit_page_fills_the_height() {
     let mut h = Harness::new();
     h.press(egui::Key::F, Modifiers::NONE);
-    h.press(egui::Key::F11, Modifiers::NONE);
+    h.fullscreen = true;
     h.frames(3, vec![]);
-    assert!(h.fullscreen);
     let rect = h.app.view.layout().page_rect(0).expect("no page");
     assert_eq!(rect.y, 0.0, "the page keeps a margin above it");
     assert!(
@@ -436,12 +422,11 @@ fn fullscreen_fit_page_fills_the_height() {
 }
 
 /// Fit width in fullscreen fills the width, from the window's top.
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn fullscreen_fit_width_fills_the_width() {
     let mut h = Harness::new();
     h.press(egui::Key::W, Modifiers::NONE);
-    h.press(egui::Key::F11, Modifiers::NONE);
+    h.fullscreen = true;
     h.frames(3, vec![]);
     let rect = h.app.view.layout().page_rect(0).expect("no page");
     assert_eq!(rect.x, 0.0, "the page keeps a margin beside it");
@@ -458,11 +443,10 @@ fn fullscreen_fit_width_fills_the_width() {
 }
 
 /// A custom zoom is no fit, but fullscreen still gives it the window.
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn fullscreen_custom_zoom_keeps_no_margin() {
     let mut h = Harness::new();
-    h.press(egui::Key::F11, Modifiers::NONE);
+    h.fullscreen = true;
     h.frames(2, vec![]);
     assert_eq!(h.app.last_scroll.expect("no pages").inner.top(), 0.0);
     h.press(egui::Key::Equals, Modifiers::COMMAND);
@@ -476,7 +460,6 @@ fn fullscreen_custom_zoom_keeps_no_margin() {
     assert_eq!(pages.left(), 0.0, "the desk's band is back");
 }
 
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn leaving_fullscreen_brings_the_title_bar_back() {
     let mut h = fullscreen_harness();
@@ -487,15 +470,171 @@ fn leaving_fullscreen_brings_the_title_bar_back() {
     assert_ne!(h.app.bar.menu, Rect::NOTHING, "no bar after leaving");
 }
 
-/// Search lives in the bar, so its shortcut goes back to it.
-#[cfg(not(target_os = "macos"))]
+/// The matches' count, as drawn beside the search field.
+fn counter_rect(h: &Harness) -> Rect {
+    let counter = h.app.search_state.counter();
+    assert!(!counter.is_empty(), "no counter");
+    h.text_rect(&counter).expect("the counter is not drawn")
+}
+
+/// Fullscreen has no bar: search is in the sidebar, which it opens.
 #[test]
-fn mod_f_leaves_fullscreen_and_focuses_the_search_field() {
+fn mod_f_in_fullscreen_opens_the_sidebar_and_focuses_its_field() {
     let mut h = fullscreen_harness();
+    assert!(!h.app.sidebar.open);
     h.press(egui::Key::F, Modifiers::COMMAND);
     h.frames(2, vec![]);
-    assert!(!h.fullscreen, "the search field needs the bar");
+    assert!(h.fullscreen, "search left fullscreen");
+    assert!(h.app.sidebar.open, "the sidebar is closed");
     assert!(h.ctx.text_edit_focused(), "the search field is not focused");
+    let field = h.app.bar.search;
+    assert!(field.width() >= 64.0, "{field:?}");
+    assert!(field.right() < h.app.sidebar.width, "{field:?}");
+    assert!(field.left() >= 4.0 && field.top() >= 4.0, "{field:?}");
+    let (_, tab) = h.app.sidebar_view.tab_rects()[0];
+    assert!(field.bottom() <= tab.top(), "{field:?} over {tab:?}");
+}
+
+#[test]
+fn a_click_focuses_the_fullscreen_search_field() {
+    let mut h = fullscreen_harness();
+    h.press(egui::Key::F9, Modifiers::NONE);
+    h.frames(2, vec![]);
+    let field = h.app.bar.search;
+    for at in [
+        field.center(),
+        field.left_top() + vec2(4.0, 4.0),
+        field.right_bottom() - vec2(4.0, 4.0),
+    ] {
+        h.click(at);
+        h.frames(2, vec![]);
+        assert!(h.ctx.text_edit_focused(), "a click at {at:?} in {field:?}");
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(2, vec![]);
+    }
+}
+
+#[test]
+fn mod_f_in_fullscreen_selects_the_text() {
+    let mut h = fullscreen_harness();
+    focus_search(&mut h);
+    h.typed("cat");
+    h.frames(2, vec![]);
+    focus_search(&mut h);
+    h.typed("dog");
+    h.frames(2, vec![]);
+    assert_eq!(h.app.search, "dog");
+}
+
+#[test]
+fn esc_in_fullscreen_closes_only_a_sidebar_that_search_opened() {
+    let mut h = fullscreen_harness();
+    focus_search(&mut h);
+    h.press(egui::Key::Escape, Modifiers::NONE);
+    h.frames(2, vec![]);
+    assert!(!h.app.sidebar.open, "search opened it");
+    assert_eq!(fullscreen_left(&h), 0);
+
+    h.press(egui::Key::F9, Modifiers::NONE);
+    focus_search(&mut h);
+    h.press(egui::Key::Escape, Modifiers::NONE);
+    h.frames(2, vec![]);
+    assert!(h.app.sidebar.open, "the reader opened it");
+    assert_eq!(fullscreen_left(&h), 0);
+    h.press(egui::Key::Escape, Modifiers::NONE);
+    assert_eq!(fullscreen_left(&h), 1);
+}
+
+/// The counter comes in beside the field as the matches do: the cursor
+/// stays in it.
+#[test]
+fn typing_in_fullscreen_finds_matches() {
+    let mut h = searching(&TextEngine::cats());
+    h.fullscreen = true;
+    search_for(&mut h, "cat");
+    h.frames(2, vec![]);
+    assert!(h.app.search_state.hits.len() > 1);
+    assert!(h.ctx.text_edit_focused(), "the field lost the cursor");
+    assert!(counter_rect(&h).left() >= h.app.bar.search.right());
+    let current = |h: &Harness| h.app.search_state.hits.current();
+    assert_eq!(current(&h), Some(0));
+    h.press(egui::Key::Enter, Modifiers::NONE);
+    h.frames(2, vec![]);
+    assert_eq!(current(&h), Some(1));
+    h.press(egui::Key::Enter, Modifiers::SHIFT);
+    h.frames(2, vec![]);
+    assert_eq!(current(&h), Some(0));
+    assert!(h.ctx.text_edit_focused(), "Enter left the field");
+}
+
+/// The sidebar is drawn after the frame's search is brought up to date:
+/// what is typed there waits for the next one, which must come with no
+/// more from the reader. Only the frames egui asks for are run.
+#[test]
+fn what_is_typed_in_fullscreen_is_searched_without_more_input() {
+    let mut h = searching(&TextEngine::cats());
+    h.fullscreen = true;
+    focus_search(&mut h);
+    h.frames(30, vec![]);
+    h.frames(1, vec![Event::Text("c".into())]);
+    for _ in 0..100 {
+        if h.app.search_state.searched() == Some("c") || h.repaint_delay == Duration::MAX {
+            break;
+        }
+        h.time += h.repaint_delay.as_secs_f64();
+        h.frames(1, vec![]);
+    }
+    assert_eq!(h.app.search_state.searched(), Some("c"));
+}
+
+#[test]
+fn f9_while_typing_in_fullscreen_keeps_the_search() {
+    let mut h = searching(&TextEngine::cats());
+    h.fullscreen = true;
+    search_for(&mut h, "cat");
+    h.press(egui::Key::F9, Modifiers::NONE);
+    h.frames(2, vec![]);
+    assert!(!h.app.sidebar.open);
+    assert_eq!(h.app.search, "cat");
+    assert_eq!(h.app.bar.search, Rect::NOTHING);
+    h.press(egui::Key::G, Modifiers::COMMAND);
+    h.frames(2, vec![]);
+    assert_eq!(h.app.search_state.hits.current(), Some(1));
+    h.press(egui::Key::Escape, Modifiers::NONE);
+    assert_eq!(fullscreen_left(&h), 1, "the hidden field kept the Esc");
+}
+
+#[test]
+fn the_fullscreen_search_row_fits_the_narrowest_sidebar() {
+    for engine in [TextEngine::cats(), no_pages_with_text()] {
+        let mut h = searching(&engine);
+        h.fullscreen = true;
+        h.app.sidebar.width = noido_core::SIDEBAR_MIN_WIDTH;
+        search_for(&mut h, "cat");
+        h.frames(3, vec![]);
+        let (field, counter) = (h.app.bar.search, counter_rect(&h));
+        assert_eq!(h.app.sidebar.width, noido_core::SIDEBAR_MIN_WIDTH);
+        assert!(field.width() >= 64.0, "{field:?}");
+        assert!(counter.left() >= field.right(), "{counter:?} {field:?}");
+        assert!(counter.right() <= h.app.sidebar.width, "{counter:?}");
+    }
+}
+
+#[test]
+fn the_fullscreen_search_row_is_on_every_tab() {
+    let mut h = fullscreen_harness();
+    h.press(egui::Key::F9, Modifiers::NONE);
+    h.frames(2, vec![]);
+    for tab in [
+        SidebarTab::Pins,
+        SidebarTab::Outline,
+        SidebarTab::Results,
+        SidebarTab::Thumbnails,
+    ] {
+        click_tab(&mut h, tab);
+        assert_eq!(h.app.sidebar.tab, tab);
+        assert_ne!(h.app.bar.search, Rect::NOTHING, "{tab:?}");
+    }
 }
 
 /// The field and the bar go together: the focus they held must not

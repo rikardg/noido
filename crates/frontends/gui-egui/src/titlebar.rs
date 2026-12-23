@@ -38,9 +38,8 @@ const STATUS_GAP: f32 = 8.0;
 /// Room left for macOS's window buttons at the bar's left: in the unified
 /// bar they end 73 pt in, and the first control comes 15 pt after them.
 const TRAFFIC_LIGHTS_INSET: f32 = 88.0;
-/// Room beside the bar's outermost buttons on macOS: their glyphs, 8 pt
-/// inside the button, are 19 pt from the edge, as the window buttons are
-/// from the left. On the right always, on the left in fullscreen.
+/// Room right of the menu button on macOS: its glyph, 8 pt inside the
+/// button, is 19 pt from the edge, as the window buttons are from the left.
 const SIDE_INSET: f32 = 11.0;
 /// The least room a scrolling menu keeps for itself, in points: enough for
 /// a few entries, even when the window's edge is closer.
@@ -230,13 +229,7 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar, search: &mut String, focus: bool) -> O
         .layout(Layout::left_to_right(Align::Center));
     ui.scope_builder(row, |ui| {
         if cfg!(target_os = "macos") {
-            // In fullscreen, with no window buttons, as far in as the
-            // menu is from the right.
-            ui.add_space(if fullscreen {
-                SIDE_INSET
-            } else {
-                TRAFFIC_LIGHTS_INSET
-            });
+            ui.add_space(TRAFFIC_LIGHTS_INSET);
         }
         let toggle = theme::hover_text(
             ui.add_enabled_ui(!bar.inert, |ui| {

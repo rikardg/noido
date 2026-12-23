@@ -18,6 +18,7 @@ use noido_engine::{LinkTarget, Size};
 use noido_render::{RenderRequest, Renderer};
 
 use crate::image::{Fades, PageImage, paint_page};
+use crate::search_field;
 use crate::select::highlight_fill;
 use crate::texts::Texts;
 use crate::theme;
@@ -50,6 +51,10 @@ const MARGIN: usize = 2;
 const TAB_PADDING: f32 = 4.0;
 /// Space between the strip of tabs and what is below.
 const TAB_GAP: f32 = 4.0;
+/// Space around the search field and its counter.
+const SEARCH_MARGIN: f32 = 4.0;
+/// The narrowest the search field gets beside its counter.
+const SEARCH_MIN_WIDTH: f32 = 64.0;
 /// A tab's corner radius.
 const TAB_ROUNDING: f32 = 4.0;
 /// Space left and right of a tab's label, so a long one truncates inside
@@ -133,6 +138,20 @@ pub struct Input<'a> {
     pub keymap: &'a Keymap,
     /// The page the pagelet shows, if it is open.
     pub preview: Option<usize>,
+    /// The search field, above the tabs: in fullscreen, where there is no
+    /// title bar to hold it.
+    pub search: Option<SearchRow<'a>>,
+}
+
+/// The search field and its match counter.
+pub struct SearchRow<'a> {
+    pub text: &'a mut String,
+    /// Put the cursor in the field.
+    pub focus: bool,
+    /// Empty for none.
+    pub counter: String,
+    /// What the counter is short for, if it is.
+    pub counter_means: Option<String>,
 }
 
 /// The matches of a search, for the sidebar.
@@ -171,6 +190,8 @@ pub struct Output {
     /// A view entry was chosen from a card's right-click menu: an action
     /// for the app to carry out.
     pub action: Option<Action>,
+    /// In the search field, if it is here.
+    pub search: Option<search_field::Output>,
 }
 
 /// A visible outline row, for the tests.
@@ -486,7 +507,8 @@ impl SidebarView {
                     if input.inert {
                         ui.disable();
                     }
-                    // The strip first: the areas below take what is left.
+                    // These first: the areas below take what is left.
+                    let search = input.search.as_mut().map(|row| search_row(ui, row));
                     if let Some(tab) = self.strip(ui, state.tab) {
                         state.choose(tab);
                     }
@@ -502,7 +524,7 @@ impl SidebarView {
                     if state.tab != SidebarTab::Pins {
                         self.pins_shown = false;
                     }
-                    match state.tab {
+                    let output = match state.tab {
                         SidebarTab::Thumbnails => self.scrolled(ui, input),
                         SidebarTab::Results => {
                             self.left();
@@ -525,7 +547,8 @@ impl SidebarView {
                             self.left();
                             self.pins(ui, input)
                         }
-                    }
+                    };
+                    Output { search, ..output }
                 })
             });
         state.width = response.response.rect.width();
@@ -1724,6 +1747,47 @@ struct OutlineDraw<'a> {
     marked: bool,
 }
 
+/// The search field, with the counter in the room it needs beside it; a
+/// counter too long for a narrow sidebar is cut rather than widening it.
+fn search_row(ui: &mut egui::Ui, row: &mut SearchRow) -> search_field::Output {
+    // Off the screen's corner, where it is in fullscreen.
+    let output = egui::Frame::new()
+        .inner_margin(SEARCH_MARGIN)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let room = ui.available_width();
+                let label = egui::RichText::new(&row.counter).weak();
+                let beside = if row.counter.is_empty() {
+                    0.0
+                } else {
+                    let galley = egui::WidgetText::from(label.clone()).into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::TextStyle::Body,
+                    );
+                    galley.size().x.ceil() + ui.spacing().item_spacing.x
+                };
+                let width = (room - beside).max(SEARCH_MIN_WIDTH);
+                let output = search_field::show(ui, row.text, width, row.focus);
+                if !row.counter.is_empty() {
+                    let counter = ui.add(egui::Label::new(label).truncate());
+                    if let Some(means) = row.counter_means.as_deref() {
+                        let counter = theme::hover_text(counter, means);
+                        // A label is known by its value.
+                        ui.ctx()
+                            .accesskit_node_builder(counter.id, |node| node.set_value(means));
+                    }
+                }
+                output
+            })
+            .inner
+        })
+        .inner;
+    ui.add_space(TAB_GAP);
+    output
+}
+
 /// `text` muted, wrapped inside a margin, so it never widens the sidebar.
 fn muted_note(ui: &mut egui::Ui, text: &str) {
     let muted = ui.visuals().weak_text_color();
@@ -2060,6 +2124,52 @@ mod tests {
         assert_eq!(render_order(&(8..10), &kept), [8, 9, 7, 6]);
         assert_eq!(with_margin(&(4..4), 10), 4..4);
         assert!(render_order(&(4..4), &(4..4)).is_empty());
+    }
+
+    /// The search row in `room` points with `counter`: the field's width,
+    /// the whole row's, and whether the counter was cut.
+    fn search_row_in(room: f32, counter: &str) -> (f32, f32, bool) {
+        let ctx = egui::Context::default();
+        crate::theme::install_preset(&ctx, "adwaita");
+        let mut text = String::new();
+        let mut widths = (0.0, 0.0);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            ui.set_max_width(room);
+            let mut row = SearchRow {
+                text: &mut text,
+                focus: false,
+                counter: counter.into(),
+                counter_means: None,
+            };
+            let shown = ui.scope(|ui| search_row(ui, &mut row));
+            widths = (shown.inner.rect.width(), shown.response.rect.width());
+        });
+        let cut = output.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Text(t)
+                if t.galley.text() == counter && t.galley.elided)
+        });
+        output.drop_without_applying_deltas();
+        (widths.0, widths.1, cut)
+    }
+
+    /// In the narrowest sidebar a long counter is cut, and the row stays
+    /// inside; one that fits is shown whole.
+    #[test]
+    fn a_long_counter_does_not_widen_the_search_row() {
+        for (room, counter, cut) in [
+            (140.0, "3 of 41", false),
+            (140.0, "1234 of 5000+ matches", true),
+            (300.0, "1234 of 5000+ matches", false),
+        ] {
+            let (field, row, was_cut) = search_row_in(room, counter);
+            assert!(field >= SEARCH_MIN_WIDTH, "{counter}: a field of {field}");
+            assert!(row <= room + 0.5, "{counter}: a row of {row} in {room}");
+            assert_eq!(was_cut, cut, "{counter} in {room}");
+        }
     }
 
     #[test]

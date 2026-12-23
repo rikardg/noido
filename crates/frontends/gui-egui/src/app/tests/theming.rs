@@ -56,20 +56,6 @@ fn macos_title_bar_is_appkits_unified_bar() {
     assert_eq!(menu.center().y, 26.0, "{menu:?}");
 }
 
-/// In fullscreen there are no window buttons: the first control's
-/// glyph is as far from the left edge as the menu's from the right.
-#[cfg(target_os = "macos")]
-#[test]
-fn macos_fullscreen_title_bar_keeps_its_sides() {
-    let mut h = Harness::new();
-    h.fullscreen = true;
-    h.frames(2, vec![]);
-    let toggle = h.app.bar.sidebar;
-    assert_eq!(toggle.left() + 8.0, 19.0, "{toggle:?}");
-    let menu = h.app.bar.menu;
-    assert_eq!(h.size.x - (menu.right() - 8.0), 19.0, "{menu:?}");
-}
-
 #[test]
 fn the_menu_scrolls_when_the_window_is_short() {
     let mut h = Harness::new();

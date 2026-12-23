@@ -387,7 +387,7 @@ pub struct NoidoApp {
     search: String,
     /// Mod+F was pressed: the search field takes focus next frame.
     search_focus_requested: bool,
-    /// Enter in the search field opened the sidebar, so Esc closes it again.
+    /// Search opened the sidebar, so Esc in its field closes it again.
     sidebar_opened_by_search: bool,
     /// The text thread, and the current query's hits.
     search_state: Search,
@@ -396,7 +396,8 @@ pub struct NoidoApp {
     /// Whether Undo or Redo may bring back highlights with their places in
     /// contents that the document no longer has.
     old_steps: bool,
-    /// Where the title bar's parts were drawn last frame.
+    /// Where the title bar's parts were drawn last frame, and the search
+    /// field also in the sidebar.
     bar: titlebar::Rects,
     /// Esc is down, by noido's count; see `fresh_escape`.
     escape_down: bool,
@@ -2816,12 +2817,10 @@ impl NoidoApp {
                 }
             }
             Action::FocusSearch => {
-                // The field is in the bar, which fullscreen hides: leave it
-                // first, so the field can come back with the cursor in it.
-                if !cfg!(target_os = "macos")
-                    && ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
-                {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                // In fullscreen there is no bar: the field is the sidebar's.
+                if !self.sidebar.open && ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+                    self.sidebar.open = true;
+                    self.sidebar_opened_by_search = true;
                 }
                 self.search_focus_requested = true;
             }
@@ -6275,18 +6274,18 @@ impl NoidoApp {
             // see the resize cursor already set and leave out its hand.
             frame::resize_edges(&ctx);
         }
-        // Off macOS, fullscreen is the pages and nothing else: the bar, and
-        // what it holds, goes. No rect of it may answer in its place.
+        // Fullscreen is the pages and nothing else: the bar goes, and the
+        // sidebar has the search field. No rect of it may answer in its
+        // place.
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        if fullscreen && !cfg!(target_os = "macos") {
+        if fullscreen {
             self.bar = titlebar::Rects::default();
         } else {
             self.title_bar(ui, parent);
         }
         // And the pages get the window's whole area: the margins around
         // them, the desk's and the pages' own, go.
-        let tight = fullscreen && !cfg!(target_os = "macos");
-        let margin = if tight { 0.0 } else { noido_core::MARGIN };
+        let margin = if fullscreen { 0.0 } else { noido_core::MARGIN };
         self.refit(|view| view.set_margin(margin));
         self.update_search(&ctx);
         self.update_anchoring(&ctx);
@@ -6317,7 +6316,14 @@ impl NoidoApp {
             let current_entry = self.current_entry();
             let highlighted = self.highlighted();
             let paper = self.paper_tint(&ctx);
+            let search = fullscreen.then(|| sidebar::SearchRow {
+                text: &mut self.search,
+                focus: std::mem::take(&mut self.search_focus_requested),
+                counter: self.search_state.counter(),
+                counter_means: self.search_state.counter_means(),
+            });
             let mut input = sidebar::Input {
+                search,
                 layout: self.view.layout(),
                 lowres: self.thumbnails.as_ref().map(|t| &t.textures),
                 current,
@@ -6353,6 +6359,13 @@ impl NoidoApp {
                 inert: self.typesetting_page.is_some(),
             };
             let output = self.sidebar_view.show(ui, &mut self.sidebar, &mut input);
+            if let Some(search) = output.search {
+                self.bar.search = search.rect;
+                // The search was brought up to date before the sidebar was
+                // drawn: the next frame takes this in. egui runs one after
+                // every frame with input.
+                self.search_field_used(&ctx, search);
+            }
             if let Some((page, rotation)) = output.rotate {
                 self.set_rotation(page, rotation);
             }
@@ -6437,7 +6450,7 @@ impl NoidoApp {
             // elsewhere: noido's resize edges there would take presses on
             // a bar's outer side.
             frame = frame.inner_margin(0);
-        } else if tight {
+        } else if fullscreen {
             // The pages have the whole window; the desk keeps nothing.
             frame = frame.inner_margin(0);
         }

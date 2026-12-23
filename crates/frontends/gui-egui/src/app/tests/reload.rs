@@ -456,17 +456,14 @@ fn another_fit_scale_on_a_short_version_keeps_the_place() {
             let scale = h.app.view.scale();
             change(h);
             h.frames(3, vec![]);
-            // Off macOS only, full screen takes the margins away.
-            if name != "fullscreen" || !cfg!(target_os = "macos") {
-                assert_ne!(h.app.view.scale(), scale, "{name}: the same fit");
-            }
+            assert_ne!(h.app.view.scale(), scale, "{name}: the same fit");
         });
         assert_eq!(page, 8, "{name}");
     }
 }
 
-/// Off macOS, a new view starts with margins that full screen takes
-/// away in the same frame.
+/// A new view starts with margins that full screen takes away in the
+/// same frame.
 #[test]
 fn a_short_version_in_full_screen_keeps_the_place() {
     let mut h = Harness::new();

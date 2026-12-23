@@ -15,7 +15,7 @@ use objc2_foundation::{MainThreadMarker, NSObjectProtocol};
 /// no toolbar yet an empty unified one, with no line under the bar.
 /// AppKit refuses a toolbar to a window with no title bar. The toolbar
 /// is hidden while its window is fullscreen, where AppKit would keep it
-/// as a grey strip over noido's bar. Called on every frame; off the main
+/// as a grey strip over the page. Called on every frame; off the main
 /// thread it does nothing.
 pub fn unify_title_bars() {
     let Some(mtm) = MainThreadMarker::new() else {
