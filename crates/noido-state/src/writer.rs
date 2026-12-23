@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::Work;
+use crate::{Work, names};
 
 /// An open document: a number of its own for each time one is opened.
 pub(crate) type DocId = u64;
@@ -66,25 +66,40 @@ enum Done {
 pub(crate) enum Job {
     /// Replaces `target` with `text` by way of `temp`. For a `document`'s
     /// file, what is there is kept first if need be, see [`keep_at_risk`].
+    /// A document's `target` is its id: the file is the one that has it, or
+    /// else `named`, and `named` after if it had an old name.
     Write {
         target: PathBuf,
+        named: PathBuf,
         temp: PathBuf,
         text: String,
         /// The document it is for, and what `text` has of the reader's.
         document: Option<(DocId, Arc<Work>)>,
     },
-    /// Moves the file of `document`; best effort. A missing one is not
-    /// moved, nor one that another document, or another process, put there
-    /// since: that stays for the other to find. A file at `to` is kept first
-    /// if need be; the one moved loses nothing, and needs no copy until it
-    /// is replaced in its turn. An entry that doesn't say which contents its
-    /// places are for is made to, or it stays where it is: see
-    /// [`crate::marked_to_move`].
+    /// Moves the file of `document` from one id to another; best effort. A
+    /// missing one is not moved, nor one that another document, or another
+    /// process, put there since: that stays for the other to find. A file
+    /// at `to` is kept first if need be; the one moved loses nothing, and
+    /// needs no copy until it is replaced in its turn, under the name it
+    /// has; without one, or if that is an old name, the file is called
+    /// `named`. An entry that doesn't
+    /// say which contents its places are for is made to, or it stays where
+    /// it is: see [`crate::marked_to_move`].
     Rename {
         from: PathBuf,
+        /// The file that the document was given, if it was looked for by its
+        /// path. Another with the id of `from` may go before it, which is
+        /// not to be moved in its place: it can be another document's.
+        file: Option<PathBuf>,
         to: PathBuf,
+        named: PathBuf,
         document: DocId,
     },
+    /// Has the file of `id` called `named`; best effort. An entry with an
+    /// old name that doesn't say which contents its places are for is made
+    /// to first, as by a [`Job::Rename`]; one that can't be read keeps its
+    /// name. Nothing of the document's work hangs on it, so none is told.
+    Name { id: PathBuf, named: PathBuf },
     /// Panics: for the tests of a job that goes wrong.
     #[cfg(test)]
     Panic,
@@ -95,6 +110,7 @@ impl Job {
         match self {
             Job::Write { target, .. } => target == path,
             Job::Rename { from, to, .. } => from == path || to == path,
+            Job::Name { id, .. } => id == path,
             #[cfg(test)]
             Job::Panic => false,
         }
@@ -105,6 +121,7 @@ impl Job {
         match self {
             Job::Write { document, .. } => document.as_ref().map(|(document, _)| *document),
             Job::Rename { document, .. } => Some(*document),
+            Job::Name { .. } => None,
             #[cfg(test)]
             Job::Panic => None,
         }
@@ -127,6 +144,7 @@ impl Job {
         match self {
             Job::Write {
                 target,
+                named,
                 temp,
                 text,
                 document,
@@ -134,50 +152,72 @@ impl Job {
                 if let Some(dir) = target.parent() {
                     fs::create_dir_all(dir)?;
                 }
-                write_atomically(target, temp, text, || {
-                    document.as_ref().map_or(Ok(()), |(document, _)| {
-                        keep_at_risk(target, &owners(target), *document, text.as_bytes())
-                    })
+                let file = write_atomically(temp, text, || match document {
+                    Some((by, _)) => {
+                        keep_at_risk(target, named, &owners(target), *by, text.as_bytes())
+                    }
+                    None => Ok(named.clone()),
                 })?;
+                give_up_old_name(target, &file, named);
                 Ok(Done::Written(
                     document.as_ref().map(|_| blake3::hash(text.as_bytes())),
                 ))
             }
-            Job::Rename { from, to, document } => {
-                if !from.exists() {
+            Job::Rename {
+                from,
+                file: given,
+                to,
+                named,
+                document,
+            } => {
+                // An entry behind a damaged one of the same id is found by its
+                // path: the damaged one is what the next save replaces.
+                let found = if from == to { None } else { names::find(from)? };
+                let given = |file: &PathBuf| given.as_ref().is_none_or(|given| given == file);
+                let Some(file) = found.map(|found| found.file).filter(given) else {
                     return Ok(Done::NotMoved);
-                }
+                };
                 // One that can't be read now isn't known to be the owner's.
-                let moving_in = fs::read(from).unwrap_or_default();
+                let moving_in = fs::read(&file).unwrap_or_default();
                 let last = owners(from).last;
                 if last.is_some_and(|owner| !owner.is(*document, &moving_in)) {
                     return Ok(Done::NotMoved);
                 }
                 // Without its copy a file stays where it is: the next save
                 // under the new name goes by the same rule.
-                keep_at_risk(to, &owners(to), *document, &moving_in)?;
-                if let Some(marked) = crate::marked_to_move(from, to, &moving_in) {
-                    // Under the old name first, where the mark is right too:
-                    // neither a crash after any step nor a full disk leaves
-                    // the file under the new name without it.
-                    let temp = from.with_extension(format!("tmp-{}", std::process::id()));
-                    let mut replaced = false;
-                    write_atomically(from, &temp, &marked, || {
-                        // What another process has put there since is not
-                        // this document's to move or to replace.
-                        replaced = !fs::read(from).is_ok_and(|now| now == moving_in);
-                        if replaced {
-                            return Err(io::ErrorKind::AlreadyExists.into());
-                        }
-                        Ok(())
-                    })
-                    .or_else(|e| if replaced { Ok(()) } else { Err(e) })?;
-                    if replaced {
-                        return Ok(Done::NotMoved);
-                    }
-                    shared.remarked(from, &moving_in, marked.as_bytes());
+                let to_file = keep_at_risk(to, named, &owners(to), *document, &moving_in)?;
+                if let Some(marked) = crate::marked_to_move(&file, Some(to), &moving_in)
+                    && !shared.mark(from, &file, &moving_in, &marked)?
+                {
+                    return Ok(Done::NotMoved);
                 }
-                fs::rename(from, to)?;
+                go_first(&file, to, &to_file);
+                fs::rename(file, &to_file)?;
+                give_up_old_name(to, &to_file, named);
+                Ok(Done::Moved)
+            }
+            Job::Name { id, named } => {
+                // With more than one, another may have the name.
+                let only = || names::only(id);
+                let Some(file) = only()?.filter(|file| file != named) else {
+                    return Ok(Done::Moved);
+                };
+                // Only an old name says more than the new one will. Any
+                // other file is renamed without a read.
+                if crate::hash_of_name(&file).is_some() {
+                    let bytes = fs::read(&file)?;
+                    if let Some(marked) = crate::marked_to_move(&file, None, &bytes) {
+                        // Looked for again: writing it takes a while.
+                        if !shared.mark(id, &file, &bytes, &marked)?
+                            || only()? != Some(file.clone())
+                        {
+                            return Ok(Done::Moved);
+                        }
+                    } else if !crate::is_marked(&bytes) {
+                        return Ok(Done::Moved);
+                    }
+                }
+                fs::rename(&file, named)?;
                 Ok(Done::Moved)
             }
             #[cfg(test)]
@@ -283,11 +323,37 @@ impl Shared {
         Owners { all, last }
     }
 
-    /// `file` holds `new` in place of `old`, which says the same: whoever
-    /// knew all of the one knows all of the other.
-    fn remarked(&self, file: &Path, old: &[u8], new: &[u8]) {
+    /// Replaces `old` in `file`, the one that `id` stands for, with `marked`:
+    /// the same entry, made to say which contents its places are for. This
+    /// goes before a rename, as under its old name the mark is right too:
+    /// neither a crash after any step nor a full disk leaves the file under
+    /// the new name without it. `false` when it doesn't hold `old` any more:
+    /// what another process has put there is not to be moved or replaced.
+    fn mark(&self, id: &Path, file: &Path, old: &[u8], marked: &str) -> io::Result<bool> {
+        let temp = file.with_extension(format!("tmp-{}", std::process::id()));
+        let mut replaced = false;
+        let written = write_atomically(&temp, marked, || {
+            replaced = !fs::read(file).is_ok_and(|now| now == old);
+            if replaced {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            Ok(file.to_path_buf())
+        });
+        if replaced {
+            return Ok(false);
+        }
+        written?;
+        #[cfg(test)]
+        tests::after_keep();
+        self.remarked(id, old, marked.as_bytes());
+        Ok(true)
+    }
+
+    /// The file of `id` holds `new` in place of `old`, which says the same:
+    /// whoever knew all of the one knows all of the other.
+    fn remarked(&self, id: &Path, old: &[u8], new: &[u8]) {
         let (old, new) = (blake3::hash(old), blake3::hash(new));
-        if let Some(owners) = self.lock().owners.get_mut(file) {
+        if let Some(owners) = self.lock().owners.get_mut(id) {
             for owner in owners.iter_mut().filter(|owner| owner.content == old) {
                 owner.content = new;
             }
@@ -300,7 +366,8 @@ impl Shared {
         // Looked at before the lock, which the window may be waiting for.
         let hidden = result.is_err()
             && match job {
-                Job::Rename { to, .. } => to.exists(),
+                // Also when it can't be told.
+                Job::Rename { to, .. } => !matches!(names::find(to), Ok(None)),
                 _ => false,
             };
         let wake = {
@@ -348,6 +415,11 @@ impl Writer {
             _ => queue.jobs.push_back(job),
         }
         self.shared.changed.notify_all();
+        #[cfg(test)]
+        {
+            drop(queue);
+            tests::after_push(self);
+        }
     }
 
     /// Waits until every job queued so far is done, or given up.
@@ -560,16 +632,25 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>, hidden: bool) 
     {
         queue.finished += 1;
     }
-    let (target, document) = match job {
+    let (target, named, document) = match job {
         Job::Write {
-            target, document, ..
-        } => (target, document),
-        Job::Rename { from, to, document } => {
+            target,
+            named,
+            document,
+            ..
+        } => (target, named, document),
+        Job::Rename {
+            from,
+            to,
+            named,
+            document,
+            ..
+        } => {
             if queue.warned.remove(from) {
                 queue.warned.insert(to.clone());
             }
             if let Err(e) = &result {
-                eprintln!("noido: not moving {}: {e}", from.display());
+                eprintln!("noido: cannot move the state to {}: {e}", named.display());
             }
             if matches!(result, Ok(Done::Moved)) {
                 // Without the claims of others: they go on under the old
@@ -594,6 +675,12 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>, hidden: bool) 
             queue.failed.insert(*document);
             return Some(*document);
         }
+        Job::Name { named, .. } => {
+            if let Err(e) = result {
+                not_named(named, &e);
+            }
+            return None;
+        }
         #[cfg(test)]
         Job::Panic => return None,
     };
@@ -614,7 +701,7 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>, hidden: bool) 
         }
         Err(e) => {
             if queue.warned.insert(target.clone()) {
-                eprintln!("noido: cannot save {}: {e}", target.display());
+                eprintln!("noido: cannot save {}: {e}", named.display());
             }
             let document = document.as_ref().map(|(document, _)| *document)?;
             queue.failed.insert(document);
@@ -644,9 +731,10 @@ fn reason(e: &io::Error, file: &Path) -> String {
 /// milliseconds of the copy before it.
 const KEEP_ROUNDS: usize = 4;
 
-/// Copies `file`, a document's entry, if replacing it with `new`, which is
-/// by `document`, may lose annotations in it: see [`crate::at_risk`].
-/// `owners` are those recorded for the file; each counts only while the file
+/// Gives the file to replace with `new`, which is by `document`: the one
+/// that `id` stands for, or `named` when there is none. It is copied first
+/// if annotations in it may be lost: see [`crate::at_risk`].
+/// `owners` are those recorded for the id; each counts only while the file
 /// holds the very bytes that owner read or wrote. The copy
 /// is `<file>.damaged`, or `<file>.damaged.2` and on where other copies
 /// have the names. An earlier copy with the same annotations will do; none
@@ -655,19 +743,28 @@ const KEEP_ROUNDS: usize = 4;
 /// done, and the file must be left alone.
 ///
 /// Writing a copy takes a while, and another process may save to the file
-/// meanwhile, so it is looked at again after, until it holds what was just
+/// meanwhile, so it is looked up again after, until it holds what was just
 /// kept. The last of [`KEEP_ROUNDS`] moves the file aside in place of a
 /// copy: that takes along whatever is there by then, and the job goes ahead.
 /// To go ahead after one more copy would lose what landed during it, and to
 /// fail the job would leave this document's annotations unsaved for as long
 /// as the other goes on. The first rounds copy all the same: from the move
 /// until the job is done, a document that opens, or a crash, finds no file.
-fn keep_at_risk(file: &Path, owners: &Owners, document: DocId, new: &[u8]) -> io::Result<()> {
+fn keep_at_risk(
+    id: &Path,
+    named: &Path,
+    owners: &Owners,
+    document: DocId,
+    new: &[u8],
+) -> io::Result<PathBuf> {
     let mut kept = None;
     for round in 1..=KEEP_ROUNDS {
+        // Each time by the id: another process may have renamed it.
+        let Some(found) = names::find(id)? else { break };
+        let file = found.file.as_path();
         let bytes = match fs::read(file) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => {
                 let aside = move_aside(file).map_err(|e| not_kept(&e))?;
                 eprintln!(
@@ -681,11 +778,11 @@ fn keep_at_risk(file: &Path, owners: &Owners, document: DocId, new: &[u8]) -> io
             }
         };
         if kept.as_ref() == Some(&bytes) {
-            return Ok(());
+            return Ok(file.to_path_buf());
         }
         let own = owners.know(document, &bytes);
         let Some(why) = crate::at_risk(&bytes, own, new) else {
-            return Ok(());
+            return Ok(file.to_path_buf());
         };
         let copy = if round < KEEP_ROUNDS {
             copy_aside(&bytes, file)
@@ -703,7 +800,52 @@ fn keep_at_risk(file: &Path, owners: &Owners, document: DocId, new: &[u8]) -> io
         #[cfg(test)]
         tests::after_keep();
     }
-    Ok(())
+    Ok(named.to_path_buf())
+}
+
+/// Has `file`, which was just written or moved to as the one of `id`, called
+/// `named` if it has an old name. With that it would go behind the file of an
+/// earlier version that has a new name, when the document has changed and is
+/// looked for by its path: see `Store::find_by_path`. What is in it says by
+/// now which contents its places are for. Best effort, as by a
+/// [`Job::Name`], and done once: two open copies of a document don't rename
+/// their file in turns.
+fn give_up_old_name(id: &Path, file: &Path, named: &Path) {
+    if crate::hash_of_name(file).is_none()
+        || !names::only(id).is_ok_and(|only| only.as_deref() == Some(file))
+    {
+        return;
+    }
+    if let Err(e) = fs::rename(file, named) {
+        not_named(named, &e);
+    }
+}
+
+/// Sees to it that `file`, which is to replace `to_file`, is the one that is
+/// used of the files of the id `to`, as `to_file` is now. Of several the
+/// newest is, and a move leaves a file's time as it was. Best effort, as for
+/// a file that is read-only: the time only tells several apart, and is no
+/// reason not to move it.
+fn go_first(file: &Path, to: &Path, to_file: &Path) {
+    let set_time = || {
+        let files = names::of(to)?;
+        let [.., _, first] = &files[..] else {
+            return Ok(());
+        };
+        if first.file == to_file && fs::metadata(file)?.modified()? < first.modified {
+            let file = fs::File::options().write(true).open(file)?;
+            file.set_modified(first.modified)?;
+        }
+        io::Result::Ok(())
+    };
+    let _ = set_time();
+}
+
+fn not_named(named: &Path, e: &io::Error) {
+    eprintln!(
+        "noido: a state file can't be called {}: {e}",
+        named.display()
+    );
 }
 
 fn not_kept(e: &io::Error) -> io::Error {
@@ -781,48 +923,62 @@ fn copy_aside(bytes: &[u8], file: &Path) -> io::Result<Option<PathBuf>> {
     }
 }
 
-/// Writes `text` to `target` by way of `temp`, so a reader sees the old
-/// file or the new one and never a half-written one. The new copy is
-/// flushed before the rename: without that, a crash can record the rename
-/// before the data, leaving an empty file where the entry was. `keep` sees
-/// to the old file in between, when the new one is safe: it may move it. A
-/// failure on any step takes the temp file with it.
+/// Writes `text` by way of `temp` to the file that `keep` gives, so a
+/// reader sees the old file or the new one and never a half-written one.
+/// The new copy is flushed before the rename: without that, a crash can
+/// record the rename before the data, leaving an empty file where the entry
+/// was. `keep` sees to the old file in between, when the new one is safe:
+/// it may move it. Gives the file written. A failure on any step takes the temp file with it.
 fn write_atomically(
-    target: &Path,
     temp: &Path,
     text: &str,
-    keep: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
+    keep: impl FnOnce() -> io::Result<PathBuf>,
+) -> io::Result<PathBuf> {
     fs::File::create(temp)
         .and_then(|mut file| {
             file.write_all(text.as_bytes())?;
             file.sync_data()
         })
         .and_then(|()| keep())
-        .and_then(|()| fs::rename(temp, target))
+        .and_then(|target| fs::rename(temp, &target).map(|()| target))
         .inspect_err(|_| {
             let _ = fs::remove_file(temp);
         })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
     use std::fs;
     use std::io;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::{Arc, mpsc};
-    use std::time::Duration;
+    use std::time::{Duration, UNIX_EPOCH};
 
     use tempfile::TempDir;
+
+    use crate::names;
 
     use super::{DocId, Done, Job, Shared, Work, Writer, reason};
 
     thread_local! {
         /// What a job run on this thread is to do each time it has kept a
-        /// file, before it goes on: what another process may do then.
+        /// file or marked one, before it goes on: what another process may
+        /// do then.
         static AFTER_KEEP: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// Whether a job pushed on this thread is done before the push
+        /// returns, as it may be when the disk is fast.
+        pub(crate) static AT_ONCE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn after_push(writer: &Writer) {
+        if AT_ONCE.get() {
+            writer.flush();
+        }
     }
 
     pub(super) fn after_keep() {
@@ -862,6 +1018,7 @@ mod tests {
         writer.push(Job::Panic);
         writer.push(Job::Write {
             target: target.clone(),
+            named: target.clone(),
             temp: dir.path().join("after.toml.tmp-1"),
             text: "written".into(),
             document: None,
@@ -884,17 +1041,26 @@ mod tests {
     /// The document whose jobs the tests queue.
     const DOCUMENT: DocId = 1;
 
-    /// A name with room for `.toml` or a temp file's ending, and none for a
-    /// copy's: 255 bytes is the limit nearly everywhere.
+    /// Its file's name without the document's.
+    const ID: &str = "0123456789abcdef.toml";
+
+    /// What stands for the document's file `file`.
+    fn id(file: &Path) -> PathBuf {
+        file.with_file_name(ID)
+    }
+
+    /// A name for the document's file, with no room for a copy's ending: 255
+    /// bytes is the limit nearly everywhere.
     fn long_name() -> String {
-        "a".repeat(250)
+        format!("{}-{ID}", "a".repeat(228))
     }
 
     /// Queues a write of `text` over `target`, a document's file, and says
     /// whether it failed.
     fn write_fails(writer: &Writer, target: &Path, text: &str) -> bool {
         writer.push(Job::Write {
-            target: target.to_path_buf(),
+            target: id(target),
+            named: target.to_path_buf(),
             temp: target.with_file_name("temp"),
             text: text.into(),
             document: Some((DOCUMENT, Arc::default())),
@@ -913,7 +1079,7 @@ mod tests {
             fs::write(&target, text).unwrap();
             let writer = Writer::default();
             if own {
-                writer.own(&target, DOCUMENT, blake3::hash(text.as_bytes()));
+                writer.own(&id(&target), DOCUMENT, blake3::hash(text.as_bytes()));
             }
             for _ in 0..2 {
                 assert!(write_fails(&writer, &target, "new"), "{text}");
@@ -924,7 +1090,7 @@ mod tests {
         }
         // The healthy one is replaced by the document that read it.
         let writer = Writer::default();
-        writer.own(&target, DOCUMENT, blake3::hash(HEALTHY.as_bytes()));
+        writer.own(&id(&target), DOCUMENT, blake3::hash(HEALTHY.as_bytes()));
         assert!(!write_fails(&writer, &target, "new"));
     }
 
@@ -957,14 +1123,15 @@ mod tests {
     #[test]
     fn a_file_stays_when_what_would_replace_it_cannot_be_written() {
         let dir = TempDir::new().unwrap();
-        let target = dir.path().join("a.toml");
+        let target = dir.path().join(format!("a-{ID}"));
         fs::write(&target, "locked").unwrap();
         if !lock(&target) {
             return;
         }
         let writer = Writer::default();
         writer.push(Job::Write {
-            target: target.clone(),
+            target: id(&target),
+            named: target.clone(),
             temp: dir.path().join("no such directory").join("temp"),
             text: "new".into(),
             document: Some((DOCUMENT, Arc::default())),
@@ -985,13 +1152,15 @@ mod tests {
         // Damaged, and in good order but never read.
         for text in ["not toml {{", HEALTHY] {
             let dir = TempDir::new().unwrap();
-            let (from, to) = (dir.path().join("from"), dir.path().join(long_name()));
+            let (from, to) = (dir.path().join(FROM), dir.path().join(long_name()));
             fs::write(&from, "moved").unwrap();
             fs::write(&to, text).unwrap();
             let writer = Writer::default();
             writer.push(Job::Rename {
                 from: from.clone(),
-                to: to.clone(),
+                file: None,
+                to: id(&to),
+                named: to.clone(),
                 document: DOCUMENT,
             });
             for _ in 0..2 {
@@ -1008,14 +1177,14 @@ mod tests {
     fn work_is_not_on_disk_once_its_file_cannot_move_over_another() {
         for taken in [true, false] {
             let dir = TempDir::new().unwrap();
-            let from = dir.path().join("from");
+            let from = dir.path().join(FROM);
             fs::write(&from, "moved").unwrap();
             let to = if taken {
                 let to = dir.path().join(long_name());
                 fs::write(&to, HEALTHY).unwrap();
                 to
             } else {
-                dir.path().join("no such directory").join("to")
+                dir.path().join("no such directory").join(ID)
             };
             let writer = Writer::default();
             let work = Work {
@@ -1025,7 +1194,9 @@ mod tests {
             writer.landed(DOCUMENT, work.clone());
             writer.push(Job::Rename {
                 from: from.clone(),
-                to,
+                file: None,
+                to: id(&to),
+                named: to,
                 document: DOCUMENT,
             });
             writer.flush();
@@ -1034,7 +1205,14 @@ mod tests {
         }
     }
 
-    /// A file for an unmarked entry, and one to move it to, in `dir`.
+    /// What stands for the file `old`, which has an old name.
+    fn id_of_old(old: &Path) -> PathBuf {
+        let name = old.file_name().unwrap().to_str().unwrap();
+        old.with_file_name(format!("{}.toml", &name[..16]))
+    }
+
+    /// A file for an unmarked entry, and one to move it to, in `dir`: both
+    /// with old names.
     fn hashed(dir: &Path) -> (PathBuf, PathBuf) {
         let name = |c: &str| dir.join(format!("{}.toml", c.repeat(64)));
         fs::write(name("a"), HEALTHY).unwrap();
@@ -1050,8 +1228,10 @@ mod tests {
         fs::create_dir(&temp).unwrap();
         let writer = Writer::default();
         let rename = Job::Rename {
-            from: from.clone(),
-            to: to.clone(),
+            from: id_of_old(&from),
+            file: None,
+            to: id_of_old(&to),
+            named: to.clone(),
             document: DOCUMENT,
         };
         writer.push(rename.clone());
@@ -1076,11 +1256,13 @@ mod tests {
         let open = [Arc::new(OTHER), Arc::new(DOCUMENT)];
         for id in &open {
             writer.opened(id);
-            writer.own(&from, **id, blake3::hash(HEALTHY.as_bytes()));
+            writer.own(&id_of_old(&from), **id, blake3::hash(HEALTHY.as_bytes()));
         }
         writer.push(Job::Rename {
-            from: from.clone(),
-            to: dir.path().join("none").join(to.file_name().unwrap()),
+            from: id_of_old(&from),
+            file: None,
+            to: dir.path().join("none").join(ID),
+            named: dir.path().join("none").join(to.file_name().unwrap()),
             document: DOCUMENT,
         });
         writer.flush();
@@ -1089,13 +1271,117 @@ mod tests {
         assert!(marked.contains(&"a".repeat(64)), "{marked}");
         // The other drops the pin.
         writer.push(Job::Write {
-            target: from.clone(),
+            target: id_of_old(&from),
+            named: from.clone(),
             temp: dir.path().join("temp"),
             text: HEALTHY.replace("[3]", "[]"),
             document: Some((OTHER, Arc::default())),
         });
         writer.flush();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "copied");
+    }
+
+    /// Only its name was to change: it is as much its owners' as before, and
+    /// none of them has anything to save again.
+    #[test]
+    fn an_entry_that_was_marked_and_not_renamed_stays_its_owners() {
+        const OTHER: DocId = DOCUMENT + 1;
+        let dir = TempDir::new().unwrap();
+        let (file, _) = hashed(dir.path());
+        let id = id_of_old(&file);
+        let writer = Writer::default();
+        let open = [Arc::new(OTHER), Arc::new(DOCUMENT)];
+        let work = Work {
+            pins: noido_core::Pins::from_sorted([3]),
+            ..Work::default()
+        };
+        for document in &open {
+            writer.opened(document);
+            writer.own(&id, **document, blake3::hash(HEALTHY.as_bytes()));
+            writer.landed(**document, work.clone());
+        }
+        writer.push(Job::Name {
+            id: id.clone(),
+            named: dir.path().join("none").join(ID),
+        });
+        writer.flush();
+        let marked = fs::read_to_string(&file).unwrap();
+        assert!(marked.contains(&"a".repeat(64)), "{marked}");
+        for document in [OTHER, DOCUMENT] {
+            assert!(!writer.take_failure(document));
+            assert!(writer.has_landed(document, &work));
+            // Each drops the pin, and the first has it back before the next.
+            writer.push(Job::Write {
+                target: id.clone(),
+                named: file.clone(),
+                temp: dir.path().join("temp"),
+                text: HEALTHY.replace("[3]", "[]"),
+                document: Some((document, Arc::default())),
+            });
+            writer.flush();
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "copied");
+            fs::write(&file, &marked).unwrap();
+        }
+    }
+
+    /// All of the hash is in its old name, and nowhere else.
+    #[test]
+    fn an_old_entry_that_cannot_be_read_keeps_its_name() {
+        for text in [
+            "not toml {{",
+            &HEALTHY.replace("version = 1", "version = 2"),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let (file, _) = hashed(dir.path());
+            fs::write(&file, text).unwrap();
+            let id = id_of_old(&file);
+            let named = id.clone();
+            let done = Job::Name { id, named }.run(&Shared::default());
+            assert!(done.is_ok());
+            assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        }
+    }
+
+    /// Another process saves the document while its old entry is marked, in
+    /// a file that has the name this one was to get.
+    #[test]
+    fn an_entry_is_not_renamed_over_one_that_came_as_it_was_marked() {
+        let dir = TempDir::new().unwrap();
+        let (file, _) = hashed(dir.path());
+        let id = id_of_old(&file);
+        let named = id.with_file_name(format!("a-{}", id.file_name().unwrap().display()));
+        let other = named.clone();
+        AFTER_KEEP.set(Some(Box::new(move || {
+            fs::write(&other, pinned(6)).unwrap();
+        })));
+        let done = Job::Name {
+            id,
+            named: named.clone(),
+        }
+        .run(&Shared::default());
+        AFTER_KEEP.set(None);
+        assert!(done.is_ok());
+        assert_eq!(fs::read_to_string(&named).unwrap(), pinned(6));
+        assert!(fs::read_to_string(&file).unwrap().ends_with(HEALTHY));
+    }
+
+    /// Opening a document that was renamed reads its file only the once.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_with_a_new_name_is_renamed_without_a_read() {
+        let dir = TempDir::new().unwrap();
+        let (file, named) = (dir.path().join(format!("a-{ID}")), dir.path().join(ID));
+        fs::write(&file, HEALTHY).unwrap();
+        if !lock(&file) {
+            return;
+        }
+        let id = id(&file);
+        let job = Job::Name {
+            id,
+            named: named.clone(),
+        };
+        assert!(job.run(&Shared::default()).is_ok());
+        assert!(named.exists() && !file.exists());
     }
 
     /// Another process saves to the file while the one in the way is kept.
@@ -1107,8 +1393,10 @@ mod tests {
         let file = from.clone();
         AFTER_KEEP.set(Some(Box::new(move || fs::write(&file, pinned(6)).unwrap())));
         let job = Job::Rename {
-            from: from.clone(),
-            to: to.clone(),
+            from: id_of_old(&from),
+            file: None,
+            to: id_of_old(&to),
+            named: to.clone(),
             document: DOCUMENT,
         };
         let done = job.run(&Shared::default());
@@ -1118,6 +1406,67 @@ mod tests {
         assert_eq!(fs::read_to_string(&to).unwrap(), pinned(4));
     }
 
+    /// Gives a file to move, older than the two with [`ID`]: `b`, and `a`,
+    /// which goes first.
+    fn one_to_move_to_two(dir: &TempDir) -> PathBuf {
+        let file = |name: &str| dir.path().join(format!("{name}-{ID}"));
+        let from = dir.path().join(FROM);
+        for (file, pin, seconds) in [(&from, 1, 10), (&file("b"), 2, 20), (&file("a"), 3, 30)] {
+            // With a mark, so that it isn't written again as it moves.
+            fs::write(file, format!("anchored_in = \"\"\n{}", pinned(pin))).unwrap();
+            let time = UNIX_EPOCH + Duration::from_secs(seconds);
+            let file = fs::File::options().write(true).open(file).unwrap();
+            file.set_modified(time).unwrap();
+        }
+        from
+    }
+
+    /// Of two files with an id the newer one is used, and what is moved over
+    /// that is no newer for it: it has to go first all the same.
+    #[test]
+    fn a_file_moved_over_the_first_of_two_is_the_one_that_is_found() {
+        let dir = TempDir::new().unwrap();
+        let file = |name: &str| dir.path().join(format!("{name}-{ID}"));
+        let from = one_to_move_to_two(&dir);
+        let id = id(&from);
+        let first = || names::find(&id).unwrap().unwrap().file;
+        assert_eq!(first(), file("a"));
+        let job = Job::Rename {
+            from,
+            file: None,
+            to: id.clone(),
+            named: file("c"),
+            document: DOCUMENT,
+        };
+        assert!(matches!(job.run(&Shared::default()), Ok(Done::Moved)));
+        assert!(fs::read_to_string(first()).unwrap().contains("pins = [1]"));
+    }
+
+    /// Its time can't be set, which is no reason to leave it where the document
+    /// is no longer looked for.
+    #[test]
+    fn a_read_only_file_is_moved_over_the_first_of_two() {
+        let dir = TempDir::new().unwrap();
+        let file = |name: &str| dir.path().join(format!("{name}-{ID}"));
+        let from = one_to_move_to_two(&dir);
+        let mut permissions = fs::metadata(&from).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&from, permissions).unwrap();
+        let job = Job::Rename {
+            to: id(&from),
+            from,
+            file: None,
+            named: file("c"),
+            document: DOCUMENT,
+        };
+        assert!(matches!(job.run(&Shared::default()), Ok(Done::Moved)));
+        let moved = fs::read_to_string(file("a")).unwrap();
+        assert!(moved.contains("pins = [1]"));
+    }
+
+    /// The name of a file that is moved: an id, so it stands for itself.
+    const FROM: &str = "00000000000000ff.toml";
+
     fn pinned(pin: usize) -> String {
         HEALTHY.replace("[3]", &format!("[{pin}]"))
     }
@@ -1126,16 +1475,19 @@ mod tests {
     /// save, or a move.
     fn replacing(target: &Path, moves: bool) -> Job {
         if moves {
-            let from = target.with_file_name("from");
+            let from = target.with_file_name(FROM);
             fs::write(&from, pinned(1)).unwrap();
             return Job::Rename {
                 from,
-                to: target.to_path_buf(),
+                file: None,
+                to: id(target),
+                named: target.to_path_buf(),
                 document: DOCUMENT,
             };
         }
         Job::Write {
-            target: target.to_path_buf(),
+            target: id(target),
+            named: target.to_path_buf(),
             temp: target.with_file_name("temp"),
             text: pinned(1),
             document: Some((DOCUMENT, Arc::default())),
@@ -1149,7 +1501,7 @@ mod tests {
         for (moves, unreadable) in [(false, false), (true, false), (false, true), (true, true)] {
             let case = format!("moves: {moves}, unreadable: {unreadable}");
             let dir = TempDir::new().unwrap();
-            let target = dir.path().join("a.toml");
+            let target = dir.path().join(format!("a-{ID}"));
             fs::write(&target, pinned(4)).unwrap();
             #[cfg(unix)]
             if unreadable && !lock(&target) {
@@ -1171,8 +1523,10 @@ mod tests {
             let done = job.run(&Shared::default());
             AFTER_KEEP.set(None);
             assert!(done.is_ok(), "{case}");
-            assert_eq!(fs::read_to_string(&target).unwrap(), pinned(1), "{case}");
-            let kept = fs::read_to_string(dir.path().join("a.toml.damaged.2"));
+            // One that is moved gets a mark, before all that was in it.
+            let there = fs::read_to_string(&target).unwrap();
+            assert!(there.ends_with(&pinned(1)), "{case}: {there}");
+            let kept = fs::read_to_string(super::kept_name(&target, 2));
             assert_eq!(kept.ok(), Some(pinned(6)), "{case}: the save was lost");
             // The two that were kept, and what replaced them.
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3, "{case}");
@@ -1185,7 +1539,7 @@ mod tests {
     fn a_file_that_never_stops_changing_is_moved_aside_in_the_end() {
         for moves in [false, true] {
             let dir = TempDir::new().unwrap();
-            let target = dir.path().join("a.toml");
+            let target = dir.path().join(format!("a-{ID}"));
             fs::write(&target, pinned(100)).unwrap();
             let job = replacing(&target, moves);
             let (file, last) = (target.clone(), Rc::new(Cell::new(100)));
@@ -1202,7 +1556,8 @@ mod tests {
             let done = job.run(&Shared::default());
             AFTER_KEEP.set(None);
             assert!(done.is_ok(), "moves: {moves}");
-            assert_eq!(fs::read_to_string(&target).unwrap(), pinned(1));
+            let there = fs::read_to_string(&target).unwrap();
+            assert!(there.ends_with(&pinned(1)), "moves: {moves}: {there}");
             assert!(
                 last.get() > 101,
                 "moves: {moves}: looked again once at most"
@@ -1212,5 +1567,56 @@ mod tests {
                 assert_eq!(kept.ok(), Some(pinned(pin)), "moves: {moves}: lost");
             }
         }
+    }
+
+    /// Another process renames the file while a save keeps what is in it:
+    /// the save goes to where the file is, and there is still only one.
+    #[test]
+    fn a_file_renamed_while_it_is_kept_is_replaced_under_its_new_name() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join(format!("a-{ID}"));
+        let renamed = dir.path().join(format!("b-{ID}"));
+        fs::write(&target, pinned(4)).unwrap();
+        let (from, to) = (target.clone(), renamed.clone());
+        AFTER_KEEP.set(Some(Box::new(move || {
+            let _ = fs::rename(&from, &to);
+        })));
+        let done = replacing(&target, false).run(&Shared::default());
+        AFTER_KEEP.set(None);
+        assert!(done.is_ok());
+        assert!(!target.exists(), "a second file for the document");
+        assert_eq!(fs::read_to_string(&renamed).unwrap(), pinned(1));
+        let kept = fs::read_to_string(super::kept_name(&target, 1));
+        assert_eq!(kept.ok(), Some(pinned(4)));
+    }
+
+    /// Renamed and saved to by another process at each look.
+    #[test]
+    fn a_file_that_never_keeps_its_name_loses_nothing() {
+        let dir = TempDir::new().unwrap();
+        let named = |n: usize| dir.path().join(format!("a{n}-{ID}"));
+        fs::write(named(100), pinned(100)).unwrap();
+        let (last, root) = (Rc::new(Cell::new(100)), dir.path().to_path_buf());
+        let pin = last.clone();
+        AFTER_KEEP.set(Some(Box::new(move || {
+            let file = |n: usize| root.join(format!("a{n}-{ID}"));
+            let n = pin.get();
+            assert!(n < 200, "the save is held for ever");
+            if fs::rename(file(n), file(n + 1)).is_ok() {
+                fs::write(file(n + 1), pinned(n + 1)).unwrap();
+                pin.set(n + 1);
+            }
+        })));
+        let done = replacing(&named(100), false).run(&Shared::default());
+        AFTER_KEEP.set(None);
+        assert!(done.is_ok());
+        let files = fs::read_dir(dir.path()).unwrap();
+        let texts: Vec<_> = files
+            .map(|file| fs::read_to_string(file.unwrap().path()).unwrap())
+            .collect();
+        for pin in 100..=last.get() {
+            assert!(texts.contains(&pinned(pin)), "{pin} was lost");
+        }
+        assert!(texts.contains(&pinned(1)));
     }
 }
