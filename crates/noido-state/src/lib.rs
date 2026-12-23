@@ -103,6 +103,21 @@ pub struct Slot {
     /// What a newer noido wrote into the entry it was given, to write back
     /// with each save.
     unknown: Unknown,
+    /// Called when a save fails, see [`Store::wake_on_failure`]. The writer
+    /// has it only as long as the document does.
+    wake: Option<Wake>,
+}
+
+/// What wakes a document's window, from any thread.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone)]
+struct Wake(#[expect(dead_code, reason = "kept for the writer")] Waker);
+
+impl std::fmt::Debug for Wake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Wake")
+    }
 }
 
 impl Slot {
@@ -241,6 +256,14 @@ impl Store {
         self.writer.take_failure(slot.id)
     }
 
+    /// Calls `wake` from the writer's thread each time there is something
+    /// for [`take_failure`](Self::take_failure) to tell `slot`'s document,
+    /// so that its window needn't look. `wake` must not wait for the store.
+    pub fn wake_on_failure(&self, slot: &mut Slot, wake: Waker) {
+        self.writer.wake_on_failure(slot.id, &wake);
+        slot.wake = Some(Wake(wake));
+    }
+
     /// Whether a write or move of `slot`'s state is queued or under way.
     pub fn pending(&self, slot: &Slot) -> bool {
         self.writer.pending(&self.state_file(&slot.key))
@@ -299,6 +322,7 @@ impl Store {
                 edited: false,
                 id,
                 unknown: Unknown::default(),
+                wake: None,
             };
             return (slot, None);
         };
@@ -321,6 +345,7 @@ impl Store {
             edited,
             id,
             unknown: entry.unknown(),
+            wake: None,
         };
         (slot, Some(entry.state()))
     }
@@ -1464,11 +1489,13 @@ mod writer_tests {
     use std::cell::RefCell;
     use std::fs;
     use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use noido_core::{DocPoint, History, PageTransforms, Pins, SidebarState, ViewState, ZoomMode};
     use tempfile::TempDir;
 
-    use super::{DocKey, DocState, Entry, Store, at_risk};
+    use super::{DocKey, DocState, Entry, Slot, Store, at_risk};
 
     thread_local! {
         /// What the next load on this thread is to do between reading its
@@ -1735,6 +1762,52 @@ mod writer_tests {
         store.flush();
         assert!(store.take_failure(&slot));
         assert!(!store.take_failure(&slot));
+    }
+
+    /// A document whose failed saves count up, and the count.
+    fn counting(store: &Store, name: &str) -> (Slot, Arc<AtomicUsize>) {
+        let (mut slot, _) = store.load(key(name));
+        let woken: Arc<AtomicUsize> = Arc::default();
+        let count = woken.clone();
+        store.wake_on_failure(
+            &mut slot,
+            Arc::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        (slot, woken)
+    }
+
+    #[test]
+    fn a_failed_write_wakes_its_document_and_no_other() {
+        let dir = TempDir::new().unwrap();
+        // A file where the `docs` directory belongs.
+        let docs = dir.path().join("docs");
+        fs::write(&docs, "not a directory").unwrap();
+        let store = Store::at(dir.path());
+        let (slot, woken) = counting(&store, "a");
+        let (_other, other_woken) = counting(&store, "b");
+        store.save(&slot, &state(1)).unwrap();
+        store.flush();
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
+        assert_eq!(other_woken.load(Ordering::SeqCst), 0);
+        assert!(store.take_failure(&slot), "woken before it could be told");
+        // One that lands leaves it asleep.
+        fs::remove_file(&docs).unwrap();
+        store.save(&slot, &state(1)).unwrap();
+        store.flush();
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
+    }
+
+    /// It is to be saved again then, too.
+    #[test]
+    fn a_move_that_finds_no_file_wakes_its_document() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (mut slot, woken) = counting(&store, "a");
+        store.rekey(&mut slot, key("b"));
+        store.flush();
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
     }
 
     /// Two files with the same contents, both open on the one entry.

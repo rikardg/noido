@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 
 /// An open document: a number of its own for each time one is opened.
@@ -125,6 +125,8 @@ struct Queue {
     /// Documents whose last write failed, or whose file was not moved,
     /// until that is taken. Not by file: another document's may be the same.
     failed: HashSet<DocId>,
+    /// What wakes a document when it gets into `failed`, while it is open.
+    wakers: HashMap<DocId, Weak<dyn Fn() + Send + Sync>>,
     /// Files whose failure was printed, until a write of them lands.
     warned: HashSet<PathBuf>,
     /// The open document that each document's file is from: the last that
@@ -155,6 +157,22 @@ impl Shared {
         self.lock().owners.get(file).copied()
     }
 
+    /// Records how `job` went, and wakes the document that is to hear of it:
+    /// not under the lock, which it may want.
+    fn finish(&self, job: &Job, result: io::Result<Done>) {
+        let wake = {
+            let mut queue = self.lock();
+            finish(&mut queue, job, result)
+                .and_then(|document| queue.wakers.get(&document)?.upgrade())
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+        // Last, so that whoever waited for the job finds all of it done.
+        self.lock().current = None;
+        self.changed.notify_all();
+    }
+
     fn wait<'a>(&self, queue: MutexGuard<'a, Queue>) -> MutexGuard<'a, Queue> {
         self.changed.wait(queue).unwrap_or_else(|e| e.into_inner())
     }
@@ -174,7 +192,7 @@ impl Writer {
         if !self.start() {
             // Without a thread, the job is done here: nothing is lost.
             let result = job.run(|file| self.shared.owner(file));
-            finish(&mut self.shared.lock(), &job, result);
+            self.shared.finish(&job, result);
             return;
         }
         let mut queue = self.shared.lock();
@@ -253,6 +271,14 @@ impl Writer {
         self.shared.lock().failed.remove(&document)
     }
 
+    /// Calls `wake` when `document` gets something for
+    /// [`take_failure`](Self::take_failure) to tell, as long as `wake` lives.
+    pub(crate) fn wake_on_failure(&self, document: DocId, wake: &Arc<dyn Fn() + Send + Sync>) {
+        let mut queue = self.shared.lock();
+        queue.wakers.retain(|_, waker| waker.strong_count() > 0);
+        queue.wakers.insert(document, Arc::downgrade(wake));
+    }
+
     #[cfg(test)]
     pub(crate) fn hold(&self, held: bool) {
         self.shared.lock().held = held;
@@ -325,19 +351,16 @@ fn work(shared: &Shared) {
             job.run(|file| shared.owner(file))
         }))
         .unwrap_or_else(|_| Err(io::Error::other("the write panicked")));
-        let mut queue = shared.lock();
-        queue.current = None;
-        finish(&mut queue, &job, result);
-        drop(queue);
-        shared.changed.notify_all();
+        shared.finish(&job, result);
     }
 }
 
 /// Records how `job` went: a failed write is printed once and kept for
 /// [`Writer::take_failure`]; one that lands clears both. That it was
 /// printed goes along with a move. A move that doesn't happen is told too:
-/// the document may have nothing new to save, and no file there.
-fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>) {
+/// the document may have nothing new to save, and no file there. Returns
+/// the document that is to hear of a failure.
+fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>) -> Option<DocId> {
     #[cfg(test)]
     {
         queue.finished += 1;
@@ -358,13 +381,13 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>) {
                     Some(owner) => queue.owners.insert(to.clone(), owner),
                     None => queue.owners.remove(to),
                 };
-            } else {
-                queue.failed.insert(*document);
+                return None;
             }
-            return;
+            queue.failed.insert(*document);
+            return Some(*document);
         }
         #[cfg(test)]
-        Job::Panic => return,
+        Job::Panic => return None,
     };
     match result {
         Ok(done) => {
@@ -374,12 +397,14 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>) {
                 let owner = Owner { document, content };
                 queue.owners.insert(target.clone(), owner);
             }
+            None
         }
         Err(e) => {
             if queue.warned.insert(target.clone()) {
                 eprintln!("noido: cannot save {}: {e}", target.display());
             }
             queue.failed.extend(*document);
+            *document
         }
     }
 }
