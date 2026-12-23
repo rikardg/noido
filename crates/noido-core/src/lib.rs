@@ -18,6 +18,7 @@ mod page_numbers;
 mod paper;
 mod pins;
 mod place;
+mod presets;
 mod preview;
 #[cfg(test)]
 mod reflow_tests;
@@ -49,6 +50,7 @@ pub use page_numbers::*;
 pub use paper::*;
 pub use pins::*;
 pub use place::*;
+pub use presets::*;
 pub use preview::*;
 pub use selection::*;
 pub use sidebar::*;
