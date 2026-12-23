@@ -407,7 +407,7 @@ mod tests {
         let document = TypesetEngine::default().open(bytes("# Hi\n")).unwrap();
         assert_eq!(
             document.layout_key().as_deref(),
-            Some("b-format 11/14 images lists tables ragged headers signs emoji")
+            Some("b-format 11/14 images lists tables ragged headers signs emoji captions")
         );
     }
 

@@ -20,6 +20,14 @@
 //!   between them, never leaves one row alone at either side of a break,
 //!   needs its header and two rows to start on a page (`min_start`), and
 //!   repeats its header at the top of each page it goes on to (`head`);
+//! - a flow that is split and keeps what follows (a table with its caption
+//!   under it) gives up its last two lines to it (one, if only one can, or
+//!   if a table's last two have no room with it under the header) when
+//!   there is no room for it after them;
+//! - on a page that so far holds only flows that keep what follows, moving
+//!   on would leave them there alone: what fits of a table is placed (at
+//!   least its header or top rule and one row), and a flow that is not
+//!   split goes on only where what it keeps then has room;
 //! - a run of turned flows (a table set sideways) has pages of its own,
 //!   placed in a frame `turned_height` tall from y = 0;
 //! - after a `grid_after` flow, y goes on to the next whole leading from
@@ -70,6 +78,17 @@ impl Flow {
             turned: false,
         }
     }
+
+    /// Its first line is a table's header or top rule.
+    fn is_table(&self) -> bool {
+        self.min_start > 2
+    }
+
+    /// The fewest lines that open it where it can't start with
+    /// `min_start`: never a header or a table's top rule alone.
+    fn least(&self) -> usize {
+        self.min_start - 1
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,6 +106,19 @@ pub(crate) struct Placed {
 use crate::house::LEADING;
 
 const EPS: f32 = 1e-3;
+
+#[cfg(test)]
+thread_local! {
+    /// How many line heights were read, to bound the work in tests.
+    static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The height of `lines` together.
+fn height_of(lines: &[f32]) -> f32 {
+    #[cfg(test)]
+    READ.set(READ.get() + lines.len());
+    lines.iter().sum()
+}
 
 /// How many of `lines`, starting at `start`, go on this page.
 /// `splittable` false: all or nothing. `fresh`: the page is empty, so
@@ -110,6 +142,8 @@ fn take(
         y += h;
         fit += 1;
     }
+    #[cfg(test)]
+    READ.set(READ.get() + n.min(fit + 1));
     if fit == n {
         return n;
     }
@@ -129,6 +163,50 @@ fn take(
     k
 }
 
+/// Where the flow after `f` starts, `f` ending at `y` on a page whose text
+/// starts at `frame_top`.
+fn y_after(f: &Flow, y: f32, frame_top: f32) -> f32 {
+    let y = y + f.after;
+    if f.grid_after {
+        let lines = ((y + LEADING / 2.0 - frame_top) / LEADING - EPS).ceil();
+        frame_top + lines * LEADING
+    } else {
+        y
+    }
+}
+
+/// Whether what `f` keeps with it fits after it, `f` ending at `end`:
+/// `rest`, the flows after it, through those that are not split and keep,
+/// all of one that is not split, or the lines that must open one that is.
+/// One that is split but too short to give any lines up counts as one that
+/// is not. `led`: nothing but flows that keep is over them on the page,
+/// where a table may start with fewer rows.
+fn kept_fits(f: &Flow, rest: &[Flow], end: f32, (frame_top, limit): (f32, f32), led: bool) -> bool {
+    let mut end = y_after(f, end, frame_top);
+    for next in rest.iter().filter(|n| !n.lines.is_empty()) {
+        if next.new_page || next.turned != f.turned {
+            return true;
+        }
+        let at = end + next.before;
+        let opens = led && next.is_table();
+        let got = take(&next.lines, at, limit, next.split, opens, next.min_start);
+        let n = next.lines.len();
+        let least = if opens { next.least() } else { next.min_start };
+        let needed = if next.split { n.min(least) } else { n };
+        if got < needed {
+            return false;
+        }
+        // One that is split leaves lines behind when what it keeps has no
+        // room; too short for that, it moves on whole.
+        let gives = if opens { n > least } else { n >= least + 2 };
+        if !next.keep || got < n || (next.split && gives) {
+            return true;
+        }
+        end = y_after(next, at + height_of(&next.lines), frame_top);
+    }
+    true
+}
+
 pub(crate) fn paginate(
     flows: &[Flow],
     top: f32,
@@ -141,6 +219,8 @@ pub(crate) fn paginate(
     let (mut frame_top, mut limit) = (top, top + height);
     let mut y = top;
     let mut fresh = true;
+    // The page holds only flows that keep what comes after them.
+    let mut led = false;
 
     for (i, f) in flows.iter().enumerate() {
         let n = f.lines.len();
@@ -185,37 +265,42 @@ pub(crate) fn paginate(
             let start = y + before;
             let rest = &f.lines[done..];
             let min_start = if done == 0 { f.min_start } else { 2 };
-            let mut k = take(rest, start, limit, f.split, fresh, min_start);
+            let led_here = led && !fresh && f.is_table() && start + rest[0] <= limit + EPS;
+            let opens = fresh || led_here;
+            let mut k = take(rest, start, limit, f.split, opens, min_start);
+            if led_here && k < n.min(f.least()) {
+                k = 0;
+            }
+            let fits =
+                |end: f32, led: bool| kept_fits(f, &flows[i + 1..], end, (frame_top, limit), led);
+            // Where `f` opens the page, all on it keeps what follows.
+            let led_after = fresh || led;
             // Keep only binds the flow's end: a flow broken over the page
             // has its end on a later one.
-            if k > 0 && k == rest.len() && f.keep && !fresh {
-                // Keep with what follows: through further flows that are
-                // not split and keep, all of one that is not split, or the
-                // lines that must open one that is.
-                let mut end = start + rest.iter().sum::<f32>() + f.after;
-                for next in flows[i + 1..].iter().filter(|n| !n.lines.is_empty()) {
-                    if next.new_page || next.turned != f.turned {
-                        break;
-                    }
-                    let at = end + next.before;
-                    if !next.split {
-                        let got = take(&next.lines, at, limit, false, false, next.min_start);
-                        if got == 0 {
-                            k = 0;
-                            break;
-                        }
-                        end = at + next.lines.iter().sum::<f32>() + next.after;
-                        if !next.keep {
-                            break;
-                        }
-                    } else {
-                        let need = next.lines.len().min(next.min_start);
-                        let got = take(&next.lines, at, limit, true, false, next.min_start);
-                        if got < need {
-                            k = 0;
-                        }
-                        break;
-                    }
+            if k > 0 && k == rest.len() && f.keep && !fits(start + height_of(rest), led_after) {
+                if f.split {
+                    // Its last lines go on with what follows. Where it
+                    // opens the page, any line may stay behind.
+                    let least = match (opens, done) {
+                        (true, 0) => f.least(),
+                        (true, _) => 1,
+                        _ => min_start,
+                    };
+                    // Whether two of them have room on the page they go to.
+                    let two_fit = || {
+                        let head = f.head.unwrap_or(0.0);
+                        let two = height_of(&rest[rest.len() - 2..]);
+                        fits(frame_top + head + two, true)
+                    };
+                    k = match rest.len() {
+                        n if n >= least + 2 && f.is_table() && !two_fit() => n - 1,
+                        n if n >= least + 2 => n - 2,
+                        n if opens && n > least => n - 1,
+                        n if opens => n,
+                        _ => 0,
+                    };
+                } else if !fresh && (!led || fits(frame_top + height_of(rest), true)) {
+                    k = 0;
                 }
             }
             if k == 0 {
@@ -235,6 +320,7 @@ pub(crate) fn paginate(
                 });
                 y += h;
             }
+            led = (fresh || led) && f.keep;
             fresh = false;
             done += k;
             if done < n {
@@ -242,11 +328,7 @@ pub(crate) fn paginate(
                 y = frame_top;
                 fresh = true;
             } else {
-                y += f.after;
-                if f.grid_after {
-                    let lines = ((y + LEADING / 2.0 - frame_top) / LEADING - EPS).ceil();
-                    y = frame_top + lines * LEADING;
-                }
+                y = y_after(f, y, frame_top);
             }
         }
     }
@@ -343,6 +425,112 @@ mod tests {
         let (placed, _) = run(&[para(4), caption(2, true), table(&rows(26.0, 4), true)]);
         assert_eq!(pages_of(&placed, 0), [0, 0, 0, 0]);
         assert_eq!(pages_of(&placed, 1), [1, 1]);
+    }
+
+    #[test]
+    fn a_caption_moves_on_with_a_short_table_whose_caption_after_has_no_room() {
+        // Over at line 5, the table on 6 to 9, no line left for under.
+        let short = Flow {
+            keep: true,
+            ..table(&[L; 4], true)
+        };
+        let (placed, _) = run(&[para(5), caption(1, true), short, caption(1, false)]);
+        assert_eq!(pages_of(&placed, 1), [1]);
+        assert_eq!(pages_of(&placed, 2), [1; 4]);
+        assert_eq!(pages_of(&placed, 3), [1]);
+    }
+
+    #[test]
+    fn a_table_gives_its_last_two_rows_to_the_caption_under_it() {
+        // 26 + 6 · 19 = 140 fills the page: the caption takes two with it.
+        let over = Flow {
+            keep: true,
+            ..table(&rows(26.0, 6), true)
+        };
+        let (placed, _) = run(&[over, caption(1, false)]);
+        assert_eq!(pages_of(&placed, 0), [0, 0, 0, 0, 0, 1, 1]);
+        assert_eq!(pages_of(&placed, 1), [1]);
+    }
+
+    #[test]
+    fn a_table_gives_one_row_where_two_have_no_room_with_the_caption() {
+        let over = |units: &[f32]| Flow {
+            keep: true,
+            ..table(units, true)
+        };
+        // The header, the last two rows and the caption are 11 lines.
+        let units = [L, L, 4.0 * L, 4.0 * L];
+        let (placed, _) = run(&[over(&units), caption(2, false)]);
+        assert_eq!(pages_of(&placed, 0), [0, 0, 0, 1]);
+        assert_eq!(pages_of(&placed, 1), [1, 1]);
+        // The same on a page the table goes on to.
+        let units = [L, 9.0 * L, L, 4.0 * L, 4.0 * L];
+        let (placed, _) = run(&[over(&units), caption(2, false)]);
+        assert_eq!(pages_of(&placed, 0), [0, 0, 1, 1, 2]);
+        assert_eq!(pages_of(&placed, 1), [2, 2]);
+        // And on a page it shares with text.
+        let units = [L, L, L, 3.0 * L, 3.0 * L];
+        let (placed, _) = run(&[para(1), over(&units), caption(4, false)]);
+        assert_eq!(pages_of(&placed, 1), [0, 0, 0, 0, 1]);
+        assert_eq!(pages_of(&placed, 2), [1; 4]);
+    }
+
+    #[test]
+    fn a_long_paragraph_gives_two_lines_to_what_it_keeps() {
+        // Also where the two have no room with it: only a table gives one.
+        let text = Flow {
+            lines: vec![L, L, 4.0 * L, 4.0 * L],
+            keep: true,
+            ..para(0)
+        };
+        let (placed, _) = run(&[text, caption(3, false)]);
+        assert_eq!(pages_of(&placed, 0), [0, 0, 1, 2]);
+    }
+
+    #[test]
+    fn a_table_opening_a_page_never_leaves_its_top_rule_alone_there() {
+        // The rule and two rows fill the page, no room for the caption.
+        let tall = Flow {
+            min_start: 3,
+            keep: true,
+            ..table(&[7.0, 60.0, 60.0], false)
+        };
+        let (placed, _) = run(&[tall, caption(2, false)]);
+        assert_eq!(pages_of(&placed, 0), [0, 0, 1]);
+        assert_eq!(pages_of(&placed, 1), [1, 1]);
+    }
+
+    #[test]
+    fn the_last_lines_of_a_long_caption_stay_together_over_a_table() {
+        // They open a page with room for the header and one row under them,
+        // not two.
+        let long = Flow {
+            keep: true,
+            ..para(7)
+        };
+        let units = [L, 4.0 * L, 4.0 * L];
+        let (placed, _) = run(&[long, table(&units, true)]);
+        assert_eq!(pages_of(&placed, 0), [0, 0, 0, 0, 0, 1, 1]);
+        assert_eq!(pages_of(&placed, 1), [1, 1, 2]);
+    }
+
+    #[test]
+    fn a_table_too_tall_for_the_rest_of_its_captions_page_starts_there() {
+        // Under the caption the header and one row fit: with no text above
+        // them, moving on would leave the caption alone.
+        let units = [26.0, 60.0, 60.0, 60.0];
+        let (placed, _) = run(&[para(1), caption(1, true), table(&units, true)]);
+        assert_eq!(pages_of(&placed, 0), [0]);
+        assert_eq!(pages_of(&placed, 1), [1]);
+        assert_eq!(pages_of(&placed, 2), [1, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_table_leaves_no_header_without_a_row_under_a_heading() {
+        // The header fits under the heading, the first row does not.
+        let tall = table(&[26.0, 110.0, 19.0, 19.0], true);
+        let (placed, _) = run(&[heading(true), tall]);
+        assert_eq!(pages_of(&placed, 1), [1, 1, 2, 2]);
     }
 
     #[test]
@@ -535,6 +723,18 @@ mod tests {
     }
 
     #[test]
+    fn a_long_flow_is_not_read_again_for_every_page() {
+        for keep in [false, true] {
+            let n = 20_000;
+            let long = Flow { keep, ..para(n) };
+            READ.set(0);
+            let (placed, pages) = run(&[long, para(3)]);
+            assert_eq!((placed.len(), pages), (n + 3, 2001));
+            assert!(READ.get() <= 3 * n, "keep {keep}: {} read", READ.get());
+        }
+    }
+
+    #[test]
     fn nothing_gives_one_blank_page() {
         let (placed, pages) = run(&[]);
         assert!(placed.is_empty());
@@ -639,6 +839,34 @@ mod tests {
     }
 
     #[test]
+    fn the_last_of_a_page_of_headings_goes_with_its_text() {
+        // Sixteen `<h3>`, their space around them, fill 31 lines.
+        let h3 = || Flow {
+            before: L / 2.0,
+            after: L / 2.0,
+            ..heading(false)
+        };
+        for headings in 14..20 {
+            let mut flows: Vec<Flow> = (0..headings).map(|_| h3()).collect();
+            flows.push(para(5));
+            let (placed, _) = paginate(&flows, 0.0, 31.0 * L, 31.0 * L);
+            let text = pages_of(&placed, headings);
+            assert_eq!(pages_of(&placed, headings - 1)[0], text[0], "{headings}");
+            assert_eq!(text[0], text[1], "{headings}: two lines of it at least");
+        }
+    }
+
+    #[test]
+    fn a_figure_under_a_heading_moves_on_with_a_caption_that_has_no_room() {
+        let (placed, _) = run(&[heading(true), figure(8.0, true), caption(2, false)]);
+        assert_eq!(pages_of(&placed, 1), [1]);
+        assert_eq!(pages_of(&placed, 2), [1, 1]);
+        // Nowhere is there room for both: the figure stays.
+        let (placed, _) = run(&[heading(true), figure(9.0, true), caption(2, false)]);
+        assert_eq!(pages_of(&placed, 1), [0]);
+    }
+
+    #[test]
     fn a_heading_looks_past_an_empty_flow() {
         let (placed, pages) = run(&[para(9), heading(false), para(0), para(3)]);
         assert_eq!(per_page(&placed, pages), [9, 4]);
@@ -707,7 +935,8 @@ mod tests {
                 }
             }
             // A kept flow is never last on its page when its next flow
-            // starts on the following page.
+            // starts on the following page, but where flows that keep fill
+            // the page from its top and what it keeps has no room there.
             for (i, f) in flows.iter().enumerate() {
                 if !f.keep || f.lines.is_empty() {
                     continue;
@@ -722,8 +951,25 @@ mod tests {
                 }
                 let next = placed.iter().find(|p| p.flow == nj).unwrap();
                 if next.page > last.page {
+                    let alone = (0..=i).all(|j| {
+                        flows[j].keep || !placed.iter().any(|p| p.flow == j && p.page == last.page)
+                    });
+                    // Through all it keeps, to the lines that must open
+                    // what is split.
+                    let mut end = last.y + f.lines[last.line] + f.after;
+                    for next in flows[nj..].iter().filter(|n| !n.lines.is_empty()) {
+                        let need = match (next.split, next.lines.len()) {
+                            (true, n) if n > 3 => 2,
+                            (_, n) => n,
+                        };
+                        end += next.before + next.lines[..need].iter().sum::<f32>();
+                        if next.split || !next.keep || end > top + height {
+                            break;
+                        }
+                        end += next.after;
+                    }
                     assert!(
-                        first.y == top && first.page == last.page,
+                        alone && first.page == last.page && end > top + height,
                         "case {case}: heading {i} stranded"
                     );
                 }

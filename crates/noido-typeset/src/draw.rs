@@ -82,6 +82,11 @@ pub(crate) struct PageInk {
 }
 
 impl PageInk {
+    #[cfg(test)]
+    pub(crate) fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
     /// A line whose top is at `top`; positions as the glyph quads of
     /// `Book::glyphs` have them.
     pub(crate) fn add_line(&mut self, line: &SetLine, top: f32) {

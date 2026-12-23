@@ -296,10 +296,39 @@ pub(crate) struct SetTable {
     pub head: bool,
     /// How many units the header (or the top rule) takes.
     pub head_units: usize,
+    /// How many rows it has under the header.
+    pub rows: usize,
     /// The table's left within the width it was set in, and its width.
     pub x: f32,
     pub width: f32,
     pub size: f32,
+}
+
+impl SetTable {
+    /// What must fit under the headings that keep the table: its header
+    /// (or its top rule) and its first row, or a few lines of it. An only
+    /// row too short to split has the captions `under` it there too.
+    pub(crate) fn opening(&self, under: f32) -> f32 {
+        let rows = &self.units[self.head_units..];
+        let lines: usize = rows.iter().map(|u| u.lines.len()).sum();
+        let height: f32 = rows.iter().map(|u| u.height).sum();
+        let row = if self.rows == 1 && lines < 2 * FEW {
+            height + under
+        } else {
+            let first = rows.first().map_or(0.0, |u| u.height);
+            first.min(few(&spacing(self.size)))
+        };
+        self.units[0].height + row
+    }
+}
+
+/// The lines a row is split to at least.
+const FEW: usize = 3;
+
+/// Split to less than a few lines, a row reads worse than one apart from
+/// its caption.
+fn few(s: &Spacing) -> f32 {
+    FEW as f32 * s.leading + 2.0 * s.pad
 }
 
 fn spec_of(table: &Para) -> &TableSpec {
@@ -402,7 +431,10 @@ fn mark_x(line: &SetLine, cell: &str, mark: char, start: usize) -> f32 {
 /// Lays a table out at `placement`'s size in `avail` points, on pages
 /// `frame` tall. A header taller than half the frame is not repeated. A
 /// row that does not fit a page, under the header where that is
-/// repeated, is split into several units, and so is a header.
+/// repeated, is split into several units, and so is a header. `captions`
+/// is the room its captions over and under it take, with the headings
+/// over it: the first and the last row fit a page with them, or are split.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn set_table(
     shaper: &mut Shaper,
     table: &Para,
@@ -411,6 +443,7 @@ pub(crate) fn set_table(
     placement: Placement,
     avail: f32,
     frame: f32,
+    captions: (f32, f32),
 ) -> SetTable {
     let spec = spec_of(table);
     let (size, squeeze) = match placement {
@@ -536,7 +569,7 @@ pub(crate) fn set_table(
                 outer: s.after_mid - s.pad,
             }
         };
-        units.extend(units_of(&placed[0], &s, (top, under), frame));
+        units.extend(units_of(&placed[0], &s, (top, under), Room::same(frame)));
     } else {
         units.push(Unit {
             height: s.top_rule + (s.after_top - s.pad),
@@ -548,12 +581,32 @@ pub(crate) fn set_table(
     // Repeated, a tall header would leave its rows little of each page.
     let head = spec.head && head_units == 1 && units[0].height <= frame / 2.0;
     let room = if head { frame - units[0].height } else { frame };
+    // Over the first row there is the header even if it isn't repeated, or
+    // the top rule.
+    let first_room = frame - units[0].height - captions.0;
+    let last_room = room - captions.1;
+    let few = few(&s);
     for (k, row) in placed[body..].iter().enumerate() {
         let under = if k + 1 == rows_after_head {
             bottom
         } else {
             pad
         };
+        let mut room = Room::same(room);
+        if k == 0 && head_units == 1 && captions.0 > 0.0 && first_room >= few {
+            room.first = room.first.min(first_room);
+        }
+        if k + 1 == rows_after_head && captions.1 > 0.0 && last_room >= few {
+            room.last = room.last.min(last_room);
+        }
+        room.whole = room.first.min(room.last);
+        // The only row has both on its page, unless it is split; it is
+        // not when it is too short to have a few lines on either side.
+        let both = first_room - captions.1;
+        let splits = both >= few || row.iter().map(Vec::len).sum::<usize>() >= 2 * FEW;
+        if rows_after_head == 1 && head_units == 1 && captions.1 > 0.0 && splits {
+            room.whole = room.whole.min(both);
+        }
         units.extend(units_of(row, &s, (pad, under), room));
     }
     SetTable {
@@ -561,6 +614,7 @@ pub(crate) fn set_table(
         units,
         head,
         head_units,
+        rows: rows_after_head,
         x,
         width,
         size,
@@ -591,8 +645,60 @@ impl Edge {
     }
 }
 
+/// How tall a row's units may be: the row as one, or split, its first
+/// unit, its last, and those between them.
+#[derive(Clone, Copy, PartialEq)]
+struct Room {
+    whole: f32,
+    first: f32,
+    middle: f32,
+    last: f32,
+}
+
+impl Room {
+    fn same(room: f32) -> Self {
+        Room {
+            whole: room,
+            first: room,
+            middle: room,
+            last: room,
+        }
+    }
+}
+
+/// How many of a split row's `n` lines each of its units holds, `room`
+/// counted in lines. Each is filled, but next to a caption the last one
+/// has a few of them at least.
+fn split_lines(n: usize, room: Room) -> Vec<usize> {
+    let few = if room == Room::same(room.middle) {
+        1
+    } else {
+        (room.last as usize).min(FEW)
+    };
+    let mut out = Vec::new();
+    let mut left = n;
+    while left > 0 {
+        let (most, end) = if out.is_empty() {
+            (room.first, room.whole)
+        } else {
+            (room.middle, room.last)
+        };
+        let (most, end) = (most as usize, end as usize);
+        let count = if left <= end {
+            left
+        } else {
+            most.min(left.saturating_sub(few))
+        };
+        // A line at least, however little room there is.
+        let count = count.max(1);
+        out.push(count);
+        left -= count;
+    }
+    out
+}
+
 /// A row (or the header), its cells' lines side by side: one unit, or,
-/// taller than `max_unit`, several no taller than that. Split, its cells'
+/// taller than its `room`, several no taller than that. Split, its cells'
 /// lines follow one another (each cell starting below the one before it,
 /// in its own column), so that the units read in the order of the text
 /// when they fall on different pages; between the units it has a row's
@@ -601,7 +707,7 @@ fn units_of(
     row: &[Vec<usize>],
     s: &Spacing,
     (above, below): (Edge, Edge),
-    max_unit: f32,
+    room: Room,
 ) -> Vec<Unit> {
     let tallest = row.iter().map(Vec::len).max().unwrap_or(0).max(1);
     let unit = |lines: Vec<(usize, usize)>, count: usize, above: Edge, below: Edge| {
@@ -623,7 +729,7 @@ fn units_of(
             rules,
         }
     };
-    if above.height() + tallest as f32 * s.leading + below.height() <= max_unit {
+    if above.height() + tallest as f32 * s.leading + below.height() <= room.whole {
         let lines = row
             .iter()
             .flat_map(|ids| ids.iter().enumerate().map(|(k, &i)| (i, k)))
@@ -632,9 +738,26 @@ fn units_of(
     }
     let pad = Edge::pad(s);
     let edges = above.height().max(s.pad) + below.height().max(s.pad);
-    let per_unit = (((max_unit - edges) / s.leading).floor() as usize).max(1);
+    let count = |room: f32| ((room - edges) / s.leading).floor().max(1.0);
     let all: Vec<usize> = row.iter().flatten().copied().collect();
-    let chunks: Vec<&[usize]> = all.chunks(per_unit).collect();
+    let counts = split_lines(
+        all.len(),
+        Room {
+            whole: count(room.whole),
+            first: count(room.first),
+            middle: count(room.middle),
+            last: count(room.last),
+        },
+    );
+    let mut rest = &all[..];
+    let chunks: Vec<&[usize]> = counts
+        .into_iter()
+        .map(|count| {
+            let (chunk, after) = rest.split_at(count);
+            rest = after;
+            chunk
+        })
+        .collect();
     let n = chunks.len();
     chunks
         .into_iter()
@@ -697,6 +820,7 @@ mod tests {
             placement,
             avail,
             frame,
+            (0.0, 0.0),
         )
     }
 
@@ -803,6 +927,7 @@ mod tests {
             Placement::Upright(11.0),
             270.0,
             434.0,
+            (0.0, 0.0),
         );
         assert!(!t.head);
         assert_eq!(t.units[0].rules.len(), 1);
@@ -1168,5 +1293,67 @@ mod tests {
         assert_eq!(mark_at("12.25", '.'), 2);
         assert_eq!(mark_at("6 650", '.'), 5);
         assert_eq!(mark_at("1,234.5", '.'), 5);
+    }
+
+    /// The lines of each unit but the header's, of a table laid out with
+    /// `captions` over and under it.
+    fn rows_between(md: &str, captions: (f32, f32)) -> (Vec<usize>, Vec<f32>) {
+        let (para, notes) = table_of(md);
+        let place = Placement::Upright(11.0);
+        let t = set_table(
+            &mut Shaper::new(),
+            &para,
+            &notes,
+            Lang::English,
+            place,
+            270.0,
+            434.0,
+            captions,
+        );
+        let head = t.units[0].height;
+        let units = t.units[1..].iter();
+        let room = units.clone().map(|u| 434.0 - head - u.height).collect();
+        (units.map(|u| u.lines.len()).collect(), room)
+    }
+
+    #[test]
+    fn only_the_ends_of_a_split_row_leave_room_for_the_captions() {
+        // One row of some four pages: one column, so its lines are its
+        // text's.
+        let md = format!("| H |\n|---|\n| {} |\n", "word ".repeat(1000));
+        let (plain, _) = rows_between(&md, (0.0, 0.0));
+        let full = plain[0];
+        let (lines, room) = rows_between(&md, (200.0, 150.0));
+        assert_eq!(lines.iter().sum::<usize>(), plain.iter().sum::<usize>());
+        let last = lines.len() - 1;
+        assert!(room[0] >= 200.0 && room[0] < 200.0 + 14.0, "{room:?}");
+        assert!(room[last] >= 150.0, "{room:?}");
+        assert!(last >= 3, "{lines:?}");
+        // Full, but where the last would be left a line or two.
+        assert!(lines[1..last - 1].iter().all(|&n| n == full), "{lines:?}");
+        assert!(lines[last - 1] >= full - 3 || lines[last] >= 3, "{lines:?}");
+        // The first of several rows, and the last, likewise.
+        let long = "word ".repeat(700);
+        let md = format!("| H |\n|---|\n| {long} |\n| x |\n| {long} |\n");
+        let (lines, _) = rows_between(&md, (200.0, 150.0));
+        let x = lines.iter().position(|&n| n == 1).unwrap();
+        assert!(lines[0] < full && lines[1] == full, "{lines:?}");
+        assert!(lines[x + 1] == full, "{lines:?}");
+    }
+
+    #[test]
+    fn the_last_piece_of_a_split_row_is_a_few_lines_at_least() {
+        for words in (300..800).step_by(7) {
+            let md = format!("| H |\n|---|\n| {} |\n", "word ".repeat(words));
+            let (lines, room) = rows_between(&md, (0.0, 200.0));
+            let last = lines.len() - 1;
+            assert!(room[last] >= 200.0, "{words}: {room:?}");
+            // Shortened for the caption, the piece before it gives it no
+            // less than three lines.
+            let (plain, _) = rows_between(&md, (0.0, 0.0));
+            if lines != plain {
+                assert!(lines[last] >= 3, "{words}: {lines:?}");
+            }
+        }
     }
 }

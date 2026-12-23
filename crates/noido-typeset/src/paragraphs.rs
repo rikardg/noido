@@ -21,8 +21,11 @@ pub(crate) enum Role {
     Heading(u8),
     Code,
     /// Marked as a caption by the reader; set as a body paragraph, never
-    /// indented. Kept with the figure next to it, if there is one.
-    Caption,
+    /// indented. Kept with the figure or table next to it, if there is
+    /// one. `next`: it is the `<caption>` of the table after it.
+    Caption {
+        next: bool,
+    },
     /// A table cell, set ragged and hyphenated at the table's `size`;
     /// a header cell in italic.
     Cell {
@@ -347,7 +350,12 @@ impl Out<'_> {
                 self.text_blocks(Role::Heading(*level), text, *level == 1);
             }
             BlockKind::Paragraph(text) => self.body(text),
-            BlockKind::Caption(text) => self.text_blocks(Role::Caption, text, false),
+            BlockKind::Caption(text) => {
+                self.text_blocks(Role::Caption { next: false }, text, false);
+            }
+            BlockKind::TableCaption(text) => {
+                self.text_blocks(Role::Caption { next: true }, text, false);
+            }
             BlockKind::Code { text, .. } => {
                 self.paras.push(Para {
                     role: Role::Code,
@@ -515,7 +523,8 @@ fn collect(blocks: &[Block], refs: &mut Vec<String>, defined: &mut Vec<String>) 
         match &block.kind {
             BlockKind::Heading { text, .. }
             | BlockKind::Paragraph(text)
-            | BlockKind::Caption(text) => refs_in(text, refs),
+            | BlockKind::Caption(text)
+            | BlockKind::TableCaption(text) => refs_in(text, refs),
             BlockKind::Table { head, rows, .. } => {
                 for cell in head.iter().chain(rows.iter().flatten()) {
                     refs_in(&cell.text, refs);

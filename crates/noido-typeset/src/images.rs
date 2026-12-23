@@ -327,6 +327,20 @@ impl Images {
         )))
     }
 
+    /// Images that only have a size, each named by its height in points
+    /// ("200.png"), 270 pt wide.
+    #[cfg(test)]
+    pub(crate) fn of_heights(heights: &[u32]) -> Self {
+        let mut images = Self::none();
+        for (i, h) in heights.iter().enumerate() {
+            let size = (360, h * 4 / 3);
+            images.found.push((format!("{h}.png"), size));
+            let id = ImageId(i as u32);
+            images.known.insert(format!("{h}.png"), Some((id, size)));
+        }
+        images
+    }
+
     /// Those of a folder on a disk that can't be read now.
     #[cfg(test)]
     pub(crate) fn of_a_disk_away() -> Self {

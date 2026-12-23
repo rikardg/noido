@@ -29,6 +29,9 @@ pub enum BlockKind {
     /// A paragraph marked as a caption (`<figcaption>`, a class naming
     /// one); whether it captions a figure is the typesetter's call.
     Caption(Text),
+    /// A `<caption>` that comes first in its table: the table is the next
+    /// block, or the one after more of these.
+    TableCaption(Text),
     /// Its text as written: no styles, whitespace kept.
     Code {
         info: Option<String>,

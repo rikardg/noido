@@ -21,6 +21,7 @@ fn texts(tree: &Tree) -> Vec<(&Text, Range<usize>)> {
                 BlockKind::Heading { text, .. }
                 | BlockKind::Paragraph(text)
                 | BlockKind::Caption(text)
+                | BlockKind::TableCaption(text)
                 | BlockKind::Code { text, .. } => out.push((text, span)),
                 BlockKind::Quote(blocks) | BlockKind::Footnote { blocks, .. } => walk(blocks, out),
                 BlockKind::List { items, .. } => {
