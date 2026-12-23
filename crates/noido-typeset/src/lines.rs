@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use noido_blocks::{Style, Text};
+use noido_blocks::{Style, Styled, Text};
 use parley::{FontContext, FontFamily, FontStyle, FontWeight, LayoutContext, StyleProperty};
 use percent_encoding::percent_decode_str;
 use skrifa::instance::{LocationRef, Size};
@@ -268,9 +268,17 @@ impl Shaper {
             _ => Metrics::of(extent, size),
         };
         let mut atoms = atoms_of(&layout, &shape, &para.role);
-        // An image in the line: one glyph at the text's height at most.
+        // An image in the line: one glyph at the text's height at most. The
+        // atoms are in the order they are read in, which may not be that
+        // of the text.
+        let at: HashMap<usize, usize> = match shape.inline.is_empty() {
+            true => HashMap::new(),
+            false => (atoms.iter().enumerate())
+                .map(|(n, a)| (a.range.start, n))
+                .collect(),
+        };
         for inline in &shape.inline {
-            let Some(atom) = atoms.iter_mut().find(|a| a.range.start == inline.at) else {
+            let Some(atom) = at.get(&inline.at).map(|&n| &mut atoms[n]) else {
                 debug_assert!(
                     false,
                     "no atom starts at the inline image's offset {}; it would draw as nothing",
@@ -284,30 +292,27 @@ impl Shaper {
             atom.image = Some((inline.image, height, inline.text.clone()));
         }
 
-        let scripts = |wanted: Style| -> Vec<Range<usize>> {
+        let scripts = |wanted: Style| {
             para.text
                 .styles
                 .iter()
-                .filter(|s| s.style == wanted)
+                .filter(move |s| s.style == wanted)
                 .map(|s| shape.pos(s.drawn.start)..shape.pos(s.drawn.end))
-                .collect()
         };
-        let mut raised: Vec<Range<usize>> = shape
+        let notes = shape
             .reps
             .iter()
             .zip(&shape.kinds)
             .filter(|(_, k)| **k == RepKind::Note)
-            .map(|(r, _)| r.shape.clone())
-            .collect();
-        raised.extend(scripts(Style::Superscript));
+            .map(|(r, _)| r.shape.clone());
         let ctx = Ctx {
             para,
             shape: &shape,
             size,
             lang,
             width,
-            raised,
-            lowered: scripts(Style::Subscript),
+            raised: Spans::covering(notes.chain(scripts(Style::Superscript))),
+            lowered: Spans::covering(scripts(Style::Subscript)),
         };
         let mut lines = Vec::new();
         for (n, segment) in segments(&atoms).into_iter().enumerate() {
@@ -325,8 +330,8 @@ impl Shaper {
         for line in &mut lines {
             line.height = metrics.height;
             line.ascent = metrics.ascent;
-            ctx.decorate(line);
         }
+        ctx.decorate(&mut lines);
         lines
     }
 
@@ -407,6 +412,53 @@ struct Replacement {
 thread_local! {
     /// How many times a position was tested against an inline code span.
     static SPAN_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times anything else was tested against a span or a line of
+    /// the paragraph, or a glyph against a style.
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many of `spans`, from the first, `is_before` holds for. It holds
+/// for none after one it does not hold for.
+fn until<T>(spans: &[T], is_before: impl Fn(&T) -> bool) -> usize {
+    spans.partition_point(|span| {
+        #[cfg(test)]
+        STEPS.set(STEPS.get() + 1);
+        is_before(span)
+    })
+}
+
+/// Stretches of a text: in order, none overlapping another.
+#[derive(Default)]
+struct Spans(Vec<Range<usize>>);
+
+impl Spans {
+    /// Those that `ranges` cover, in any order: a style within another (in
+    /// a book) comes before it.
+    fn covering(ranges: impl Iterator<Item = Range<usize>>) -> Self {
+        let mut spans: Vec<Range<usize>> = ranges.collect();
+        spans.sort_by_key(|s| s.start);
+        spans.dedup_by(|next, last| {
+            let within = next.start < last.end;
+            if within {
+                last.end = last.end.max(next.end);
+            }
+            within
+        });
+        Spans(spans)
+    }
+
+    /// The one the position `at` is in.
+    fn at(&self, at: usize) -> Option<&Range<usize>> {
+        let after = until(&self.0, |s| s.start <= at);
+        self.0[..after].last().filter(|s| at < s.end)
+    }
+
+    /// Whether one overlaps `range`.
+    fn overlap(&self, range: &Range<usize>) -> bool {
+        self.0
+            .get(until(&self.0, |s| s.end <= range.start))
+            .is_some_and(|s| s.start < range.end)
+    }
 }
 
 /// What is shaped: the prefix, then the drawn text with its stand-ins.
@@ -417,9 +469,8 @@ struct Shape {
     kinds: Vec<RepKind>,
     /// The images drawn in the line, each shaped as one object character.
     inline: Vec<Inline>,
-    /// The inline code spans, as ranges of `text`: in order, none
-    /// overlapping another.
-    code: Vec<Range<usize>>,
+    /// The inline code spans, as ranges of `text`.
+    code: Spans,
 }
 
 /// An image set in the line.
@@ -438,13 +489,17 @@ impl Shape {
         let drawn = &para.text.string;
         let mut stand_ins: Vec<(Range<usize>, String, RepKind)> = Vec::new();
         let mut inline_images: Vec<(usize, ImageId, (f32, f32), String)> = Vec::new();
+        let images: HashMap<&Range<usize>, _> = para
+            .images
+            .iter()
+            .map(|(at, image, natural)| (at, (image, natural)))
+            .collect();
         for styled in &para.text.styles {
             let (text, kind) = match &styled.style {
                 Style::Image { src, alt, .. } => {
-                    let drawn = para.images.iter().find(|(r, ..)| *r == styled.drawn);
-                    match drawn {
+                    match images.get(&styled.drawn) {
                         // Drawn: an object character, kept out of the stand-ins.
-                        Some((_, image, natural)) => {
+                        Some(&(image, natural)) => {
                             inline_images.push((
                                 styled.drawn.start,
                                 *image,
@@ -498,24 +553,15 @@ impl Shape {
             reps,
             kinds,
             inline: Vec::new(),
-            code: Vec::new(),
+            code: Spans::default(),
         };
-        shape.code = para
-            .text
-            .styles
-            .iter()
-            .filter(|s| s.style == Style::Code)
-            .map(|s| shape.pos(s.drawn.start)..shape.pos(s.drawn.end))
-            .collect();
-        // A span within another (in a book) comes before it.
-        shape.code.sort_by_key(|c| c.start);
-        shape.code.dedup_by(|next, last| {
-            let within = next.start < last.end;
-            if within {
-                last.end = last.end.max(next.end);
-            }
-            within
-        });
+        shape.code = Spans::covering(
+            para.text
+                .styles
+                .iter()
+                .filter(|s| s.style == Style::Code)
+                .map(|s| shape.pos(s.drawn.start)..shape.pos(s.drawn.end)),
+        );
         // The images drawn in the line are the object characters the
         // text already has.
         shape.inline = inline_images
@@ -532,17 +578,18 @@ impl Shape {
 
     /// The inline code span that `at`, a position in `text`, is in.
     fn code_at(&self, at: usize) -> Option<&Range<usize>> {
-        let after = self.code.partition_point(|c| {
+        let after = self.code.0.partition_point(|c| {
             #[cfg(test)]
             SPAN_TESTS.set(SPAN_TESTS.get() + 1);
             c.start <= at
         });
-        self.code[..after].last().filter(|c| at < c.end)
+        self.code.0[..after].last().filter(|c| at < c.end)
     }
 
     /// The position in the shaped string of a position in the drawn text.
     fn pos(&self, drawn: usize) -> usize {
-        match self.reps.iter().rev().find(|r| r.drawn.end <= drawn) {
+        let after = until(&self.reps, |r| r.drawn.end <= drawn);
+        match self.reps[..after].last() {
             Some(r) => r.shape.end + (drawn - r.drawn.end),
             None => self.prefix + drawn,
         }
@@ -553,15 +600,16 @@ impl Shape {
         if shaped.start < self.prefix {
             return None;
         }
+        let after = |p: usize| until(&self.reps, |r| r.shape.end <= p);
         if let Some(r) = self
             .reps
-            .iter()
-            .find(|r| r.shape.start <= shaped.start && shaped.start < r.shape.end)
+            .get(after(shaped.start))
+            .filter(|r| r.shape.start <= shaped.start)
         {
             // The stand-in's first glyph carries the whole of it.
             return (shaped.start == r.shape.start).then(|| r.drawn.clone());
         }
-        let back = |p: usize| match self.reps.iter().rev().find(|r| r.shape.end <= p) {
+        let back = |p: usize| match self.reps[..after(p)].last() {
             Some(r) => r.drawn.end + (p - r.shape.end),
             None => p - self.prefix,
         };
@@ -1119,9 +1167,9 @@ struct Ctx<'a> {
     lang: hypher::Lang,
     width: f32,
     /// Shaped ranges raised as footnote numbers or superscripts.
-    raised: Vec<Range<usize>>,
+    raised: Spans,
     /// Shaped ranges lowered as subscripts.
-    lowered: Vec<Range<usize>>,
+    lowered: Spans,
 }
 
 impl Ctx<'_> {
@@ -1129,9 +1177,9 @@ impl Ctx<'_> {
     fn emit(&self, atom: &Atom, x: f32, advance: Option<f32>, out: &mut Vec<SetGlyph>) {
         let text = &self.shape.text[atom.range.clone()];
         let drawn = self.shape.drawn(&atom.range);
-        let rise = if self.raised.iter().any(|r| r.contains(&atom.range.start)) {
+        let rise = if self.raised.at(atom.range.start).is_some() {
             NOTE_RISE * self.size
-        } else if self.lowered.iter().any(|r| r.contains(&atom.range.start)) {
+        } else if self.lowered.at(atom.range.start).is_some() {
             -SUB_DROP * self.size
         } else {
             0.0
@@ -1193,7 +1241,7 @@ impl Ctx<'_> {
                 continue;
             };
             let word = &text[start..i];
-            let in_code = code.iter().any(|c| start < c.end && i > c.start);
+            let in_code = code.overlap(&(start..i));
             if start < self.shape.prefix || in_code || word.chars().count() < MIN_HYPHENATED {
                 continue;
             }
@@ -1244,8 +1292,8 @@ impl Ctx<'_> {
         if atom.image.is_some()
             || is_emoji(atom.face)
             || atom.range.start < self.shape.prefix
-            || self.raised.iter().any(|r| r.contains(&atom.range.start))
-            || self.lowered.iter().any(|r| r.contains(&atom.range.start))
+            || self.raised.at(atom.range.start).is_some()
+            || self.lowered.at(atom.range.start).is_some()
             || matches!(self.para.role, Role::Folio | Role::Cell { .. })
         {
             return (0.0, 0.0);
@@ -1474,7 +1522,7 @@ impl Ctx<'_> {
                     cluster: Some(n), ..
                 } => {
                     let r = &atoms[n].range;
-                    code.iter().any(|c| c.start <= r.start && r.end <= c.end)
+                    code.at(r.start).is_some_and(|c| r.end <= c.end)
                 }
                 _ => false,
             })
@@ -1603,8 +1651,19 @@ impl Ctx<'_> {
         });
     }
 
-    /// Underlines, strike-throughs and link areas over the line's glyphs.
-    fn decorate(&self, line: &mut SetLine) {
+    /// Underlines, strike-throughs and link areas over the lines' glyphs.
+    fn decorate(&self, lines: &mut [SetLine]) {
+        // Where the glyphs with a source start in it, and their lines, in
+        // the text's order. The lines are not in it where directions mix.
+        let mut at: Vec<(usize, usize)> = lines
+            .iter()
+            .enumerate()
+            .flat_map(|(n, line)| {
+                let drawn = line.glyphs.iter().filter_map(|g| g.drawn.as_ref());
+                drawn.map(move |d| (d.start, n))
+            })
+            .collect();
+        at.sort_unstable();
         for styled in &self.para.text.styles {
             let kinds: &[Decoration] = match styled.style {
                 Style::Strikethrough => &[Decoration::Strike],
@@ -1613,41 +1672,58 @@ impl Ctx<'_> {
                 // Superscript and subscript carry no link or decoration.
                 _ => continue,
             };
-            let mut extent: Option<(f32, f32)> = None;
-            // The source end of the last glyph with a source.
-            let mut before: Option<usize> = None;
-            for g in &line.glyphs {
-                // An added hyphen (no source) belongs to the style when an
-                // earlier glyph on the line is in it (sources run forward,
-                // so the glyph before the hyphen is too) and the style goes
-                // on past the break.
-                let inside = match &g.drawn {
-                    Some(d) => {
-                        before = Some(d.end);
-                        d.start >= styled.drawn.start && d.end <= styled.drawn.end
-                    }
-                    None => {
-                        g.text == "\u{ad}"
-                            && extent.is_some()
-                            && before.is_some_and(|b| b < styled.drawn.end)
-                    }
-                };
-                if inside {
-                    let (x0, x1) = extent.unwrap_or((g.x, g.x + g.advance));
-                    extent = Some((x0.min(g.x), x1.max(g.x + g.advance)));
+            let from = until(&at, |g| g.0 < styled.drawn.start);
+            let to = until(&at, |g| g.0 <= styled.drawn.end);
+            let mut on: Vec<usize> = (at.get(from..to).into_iter().flatten())
+                .map(|g| g.1)
+                .collect();
+            on.sort_unstable();
+            on.dedup();
+            for n in on {
+                self.decorate_line(&mut lines[n], styled, kinds);
+            }
+        }
+    }
+
+    /// Adds what `styled` draws on `line`, `kinds` and its link, if it has
+    /// glyphs there.
+    fn decorate_line(&self, line: &mut SetLine, styled: &Styled, kinds: &[Decoration]) {
+        let mut extent: Option<(f32, f32)> = None;
+        // The source end of the last glyph with a source.
+        let mut before: Option<usize> = None;
+        for g in &line.glyphs {
+            #[cfg(test)]
+            STEPS.set(STEPS.get() + 1);
+            // An added hyphen (no source) belongs to the style when an
+            // earlier glyph on the line is in it (sources run forward,
+            // so the glyph before the hyphen is too) and the style goes
+            // on past the break.
+            let inside = match &g.drawn {
+                Some(d) => {
+                    before = Some(d.end);
+                    d.start >= styled.drawn.start && d.end <= styled.drawn.end
                 }
+                None => {
+                    g.text == "\u{ad}"
+                        && extent.is_some()
+                        && before.is_some_and(|b| b < styled.drawn.end)
+                }
+            };
+            if inside {
+                let (x0, x1) = extent.unwrap_or((g.x, g.x + g.advance));
+                extent = Some((x0.min(g.x), x1.max(g.x + g.advance)));
             }
-            let Some((x0, x1)) = extent else { continue };
-            for &kind in kinds {
-                line.decorations.push((kind, x0, x1));
-            }
-            match &styled.style {
-                Style::Link { dest } => line.links.push((dest.clone(), x0, x1)),
-                // A footnote's name starts with '^', which no heading
-                // slug has.
-                Style::FootnoteRef { label } => line.links.push((format!("#^{label}"), x0, x1)),
-                _ => {}
-            }
+        }
+        let Some((x0, x1)) = extent else { return };
+        for &kind in kinds {
+            line.decorations.push((kind, x0, x1));
+        }
+        match &styled.style {
+            Style::Link { dest } => line.links.push((dest.clone(), x0, x1)),
+            // A footnote's name starts with '^', which no heading
+            // slug has.
+            Style::FootnoteRef { label } => line.links.push((format!("#^{label}"), x0, x1)),
+            _ => {}
         }
     }
 }
@@ -3254,6 +3330,126 @@ mod tests {
         assert!((line.links[0].1 - l.x).abs() < 1e-3);
     }
 
+    /// What a line draws for its styles: decorations and links.
+    type Drawn = (Vec<(Decoration, f32, f32)>, Vec<(String, f32, f32)>);
+
+    /// What `styles` draw on `line`, by looking at each of its glyphs for
+    /// each of them.
+    fn looked_for(line: &SetLine, styles: &[Styled]) -> Drawn {
+        let mut found = Drawn::default();
+        for styled in styles {
+            let (kind, link) = match &styled.style {
+                Style::Strikethrough => (Some(Decoration::Strike), None),
+                Style::Link { dest } => (Some(Decoration::Underline), Some(dest.clone())),
+                Style::FootnoteRef { label } => (None, Some(format!("#^{label}"))),
+                _ => continue,
+            };
+            let mut extent: Option<(f32, f32)> = None;
+            let mut before = None;
+            for g in &line.glyphs {
+                let inside = match &g.drawn {
+                    Some(d) => {
+                        before = Some(d.end);
+                        styled.drawn.start <= d.start && d.end <= styled.drawn.end
+                    }
+                    None => {
+                        g.text == "\u{ad}"
+                            && extent.is_some()
+                            && before.is_some_and(|b| b < styled.drawn.end)
+                    }
+                };
+                if inside {
+                    let (x0, x1) = extent.unwrap_or((g.x, g.x + g.advance));
+                    extent = Some((x0.min(g.x), x1.max(g.x + g.advance)));
+                }
+            }
+            let Some((x0, x1)) = extent else { continue };
+            found.0.extend(kind.map(|k| (k, x0, x1)));
+            found.1.extend(link.map(|l| (l, x0, x1)));
+        }
+        found
+    }
+
+    /// Sets `md` in a narrow measure, with links over `overlapping` added,
+    /// and checks that every line has what its styles draw there. The
+    /// lines are not in the text's order.
+    fn assert_every_style_is_drawn(name: &str, md: &str, overlapping: &[Range<usize>]) {
+        let (mut paras, notes) = paragraphs(&parse(md), &mut no_images, &mut Shaper::new());
+        let para = &mut paras[0];
+        for (n, drawn) in overlapping.iter().enumerate() {
+            para.text.styles.push(Styled {
+                style: Style::Link {
+                    dest: format!("#{n}"),
+                },
+                span: drawn.clone(),
+                drawn: drawn.clone(),
+            });
+        }
+        let lines = Shaper::new().set_at(para, &notes, Lang::English, 90.0);
+        let starts: Vec<usize> = lines
+            .iter()
+            .filter_map(|l| {
+                l.glyphs
+                    .iter()
+                    .filter_map(|g| Some(g.drawn.as_ref()?.start))
+                    .min()
+            })
+            .collect();
+        assert!(
+            !starts.is_sorted(),
+            "{name}: the lines are in order, {starts:?}"
+        );
+        let mut drawn = 0;
+        for (n, line) in lines.iter().enumerate() {
+            let found = looked_for(line, &para.text.styles);
+            drawn += found.0.len() + found.1.len();
+            assert_eq!(
+                (&line.decorations, &line.links),
+                (&found.0, &found.1),
+                "{name}, line {n}"
+            );
+        }
+        assert!(drawn > 0, "{name}: nothing to draw");
+    }
+
+    #[test]
+    fn styles_are_drawn_where_the_lines_are_not_in_the_text_s_order() {
+        // "shalom olam", several times over.
+        let words = |n| "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd} ".repeat(n);
+        let (few, many) = (words(2), words(8));
+        let few = few.trim_end();
+        assert_every_style_is_drawn(
+            "a link, then a bold word",
+            &format!("{many}[{few}](#x) {many}**{few}** {many}"),
+            &[],
+        );
+        assert_every_style_is_drawn(
+            "struck text, then a number",
+            &format!("{many}~~{few}~~ {many}1234 {many}"),
+            &[],
+        );
+        assert_every_style_is_drawn(
+            "a phrase in left-to-right text, partly linked",
+            &format!(
+                "Some words before {many}[{few} **{few}** {few}](#x) {many}and some after it."
+            ),
+            &[],
+        );
+        assert_every_style_is_drawn(
+            "notes",
+            &format!(
+                "{many}{few}[^a] {many}**{few}** {many}{few}[^b] {many}\n\n[^a]: A.\n\n[^b]: B.\n"
+            ),
+            &[],
+        );
+        // From a book: one link within another, one over the end of both.
+        assert_every_style_is_drawn(
+            "overlapping links",
+            &format!("{many}**{few}** {many}"),
+            &[18..54, 0..90, 72..180],
+        );
+    }
+
     /// The lines of `md` at `width` that end in an added hyphen.
     fn hyphenated_lines(md: &str, width: f32) -> Vec<SetLine> {
         let lines = set_md_at(md, width);
@@ -3479,8 +3675,8 @@ mod tests {
                 .remove(0)
         };
         let shape = Shape::new(&para, &Notes(HashMap::new()));
-        assert_eq!(shape.code.len(), 1);
-        assert_eq!(shape.code[0], 2..8);
+        assert_eq!(shape.code.0.len(), 1);
+        assert_eq!(shape.code.0[0], 2..8);
         let inside = |at| shape.code_at(at).is_some();
         assert_eq!(
             [0, 1, 2, 4, 7, 8].map(inside),
@@ -3495,6 +3691,30 @@ mod tests {
             let tests = span_tests(&"`a` b ".repeat(n));
             let halvings = n.ilog2() as usize + 1;
             assert!(tests <= 2 * n * halvings, "{n}: {tests}");
+        }
+    }
+
+    #[test]
+    fn a_paragraph_is_not_searched_once_for_every_span_in_it() {
+        let notes = |n| format!("{}\n\n[^a]: Note.\n", "a[^a] b ".repeat(n));
+        let all: [(&str, &dyn Fn(usize) -> String); 6] = [
+            ("code", &|n| "`a` b ".repeat(n)),
+            ("links", &|n| "[a](#x) b ".repeat(n)),
+            ("struck", &|n| "~~a~~ b ".repeat(n)),
+            ("notes", &notes),
+            ("images", &|n| "![a](b.png) b\n".repeat(n)),
+            ("nested", &|n| "[*a **b `c`***](#x) ".repeat(n)),
+        ];
+        for (name, md) in all {
+            for n in [100, 800] {
+                // Halving finds a span; a few searches for each span and
+                // each word.
+                STEPS.set(0);
+                set_md(&md(n));
+                let steps = STEPS.get();
+                let halvings = n.ilog2() as usize + 1;
+                assert!(steps <= 60 * n * halvings, "{name}, {n}: {steps}");
+            }
         }
     }
 
