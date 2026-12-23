@@ -8,6 +8,10 @@ Features:
 - Fast viewer.
 - Highlights and notes.
 - Files are never modified. All edits are saved separately.
+- EPUB and markdown are typeset by presets of paper, margins, fonts and text
+  size: Pocketbook, A4 and your own. Choose one under "Typeset as" in the
+  menu; "Edit presets…" makes and changes them. Yours are kept in
+  `presets.toml`, beside noido's `settings.toml`.
 
 Supported formats:
 

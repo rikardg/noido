@@ -40,9 +40,13 @@ is the daily driver; macOS and Windows build but are unchecked.
   de-hyphenation).
 - `noido-core`: pure, no GUI: layout (`spread_of` / `spread_pages` /
   `spread_count`; every spread question goes through these), view state
-  and actions, keymap, menu. Most behaviour is tested here.
+  and actions, keymap, menu; typeset presets, their limits and which one
+  a document gets. Most behaviour is tested here.
 - `noido-render`: render, thumbnail and search threads.
 - `noido-state`: per-document view state, TOML via serde.
+- `noido-settings`: `settings.toml`, and the reader's typeset presets in
+  `presets.toml`: a change is made in the file as it is then, and a
+  damaged file is never overwritten unasked.
 - `frontends/gui-egui`: the `noido` binary (eframe/egui 0.37). `app.rs`
   has a headless test harness (`Harness`: real app, fake engine, key
   presses and window sizes via `RawInput`); GUI behaviour is tested there.
