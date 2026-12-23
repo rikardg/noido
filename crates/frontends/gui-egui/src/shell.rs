@@ -11,8 +11,9 @@ use noido_core::Target;
 use noido_settings::Settings;
 use noido_state::Frame;
 
-use crate::app::{Incoming, NoidoApp};
+use crate::app::{Incoming, NoidoApp, RETRY_WAIT};
 use crate::instance::{Activation, Answer, AppRequests, Reply};
+use crate::leave::{Leaving, Question, Unsaved};
 use crate::pane::Pane;
 use crate::windows::Windows;
 
@@ -28,12 +29,19 @@ pub enum Request {
     },
     /// Show the file picker.
     OpenPanel,
-    /// Close every window and quit.
+    /// Close every window and quit, but ask first if there is something
+    /// that can't be saved.
     Quit,
+    /// Quit, though the reader was told what isn't saved.
+    QuitAnyway,
+    /// Quit without asking: nobody may be there to answer.
+    QuitNow,
     /// The settings were saved in a window; the others take them.
     SettingsSaved(Settings),
     /// The window was asked to close (its close button, Mod+W).
     Closed(ViewportId),
+    /// Close the window, though the reader was told that it isn't saved.
+    CloseAnyway(ViewportId),
     /// The menu's "Clear recent" was chosen.
     ClearRecent,
     /// The document of the load `load` turned out to be the file `real`,
@@ -85,6 +93,9 @@ pub type TakeMenu = Box<dyn FnMut() -> Vec<MenuCommand>>;
 /// document: the menu's items for one are disabled without.
 pub type SayDocument = Arc<dyn Fn(bool) + Send + Sync>;
 
+/// Shows the app if it is hidden.
+pub type Unhide = Box<dyn Fn()>;
+
 /// A way to send [`Request`]s to the shell and wake it: the shell's
 /// hidden root only runs when woken.
 #[derive(Clone)]
@@ -109,7 +120,9 @@ impl Requests {
     /// from here on, not once the shell gets to it: until then it would
     /// send them to a window about to go.
     pub fn send(&self, request: Request) {
-        if let (Request::Quit, Some(launches)) = (&request, &self.app_requests) {
+        if let (Request::Quit | Request::QuitAnyway | Request::QuitNow, Some(launches)) =
+            (&request, &self.app_requests)
+        {
             launches.quit();
         }
         let _ = self.tx.send(request);
@@ -152,6 +165,15 @@ type LookUp = Arc<dyn Fn(&Path) -> PathBuf + Send + Sync>;
 /// How long an open waits for the file's real path before its window comes
 /// up without it. A share that is busy or asleep takes seconds to answer.
 const LOOK_UP_WAIT: Duration = Duration::from_millis(if cfg!(test) { 30_000 } else { 100 });
+
+/// How long closing one window waits for its save, to say so if it fails.
+/// Past that it closes, and the save goes on: the other windows must not
+/// hang along with a disk.
+const CLOSE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 1 });
+
+/// How long quitting with something unsaved waits for the list of open
+/// documents, which is written after it.
+const LIST_WAIT: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 2 });
 
 /// Where a file is, as far as is known when its window comes up.
 struct Found {
@@ -311,6 +333,9 @@ pub struct Shell {
     spawn: Spawn,
     look_up: LookUp,
     look_up_wait: Duration,
+    close_wait: Duration,
+    retry_wait: Duration,
+    list_wait: Duration,
     /// Documents loading on workers, by real path as far as it is known.
     loading: Vec<(PathBuf, Loading)>,
     /// Loads started so far, to tell them apart.
@@ -323,6 +348,7 @@ pub struct Shell {
     /// The native menu's commands.
     menu: Option<TakeMenu>,
     say_document: Option<SayDocument>,
+    unhide: Option<Unhide>,
     theme: Option<crate::theme::Live>,
     /// Root frames run so far, up to [`HIDE_FRAMES`].
     frames: u32,
@@ -342,6 +368,9 @@ pub struct Shell {
     /// The document asked for last (not restored), by path:
     /// restored windows stay behind it.
     requested: Option<PathBuf>,
+    /// The quit went ahead with changes that couldn't be saved, and that
+    /// was said: they aren't tried once more on the way out.
+    left_unsaved: bool,
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -359,6 +388,9 @@ impl Shell {
             spawn: on_a_thread(),
             look_up: Arc::new(Windows::<Window>::canonical),
             look_up_wait: LOOK_UP_WAIT,
+            close_wait: CLOSE_WAIT,
+            retry_wait: RETRY_WAIT,
+            list_wait: LIST_WAIT,
             loading: Vec::new(),
             loads: 0,
             requests: Requests::new(tx, root_waker(ctx)),
@@ -367,6 +399,7 @@ impl Shell {
             incoming: None,
             menu: None,
             say_document: None,
+            unhide: None,
             theme: None,
             frames: 0,
             open_at_quit: None,
@@ -376,6 +409,7 @@ impl Shell {
             looks: 0,
             start_panel: StartPanel::default(),
             requested: None,
+            left_unsaved: false,
         }
     }
 
@@ -401,6 +435,12 @@ impl Shell {
     /// Tells `say` whether the window in focus shows its document.
     pub fn with_document_said(mut self, say: SayDocument) -> Self {
         self.say_document = Some(say);
+        self
+    }
+
+    /// Has `unhide` show the app, if it is hidden, before it asks something.
+    pub fn with_unhide(mut self, unhide: Unhide) -> Self {
+        self.unhide = Some(unhide);
         self
     }
 
@@ -487,10 +527,15 @@ impl Shell {
                 );
             }
             Request::Quit => {
-                self.shut_down();
-                paint_root(ctx);
-                ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+                let unsaved = self.save_all();
+                self.quit_or_ask(ctx, unsaved);
             }
+            Request::QuitAnyway => {
+                let unsaved = self.save_again();
+                self.leave_unsaved(unsaved);
+                self.quit(ctx);
+            }
+            Request::QuitNow => self.quit(ctx),
             Request::SettingsSaved(settings) => {
                 for (_, window) in self.windows.iter() {
                     if let Some(app) = lock(&window.pane).app() {
@@ -513,16 +558,161 @@ impl Shell {
                 #[cfg(target_os = "macos")]
                 noido_macos::clear_recent();
             }
-            Request::Closed(id) => {
-                if let Some(window) = self.windows.remove(id) {
-                    if let Some(app) = lock(&window.pane).app() {
-                        app.save_now();
-                    }
-                    self.give_up(id);
-                    paint_root(ctx);
+            Request::Closed(id) => match self.save_window(id) {
+                Some(unsaved) if unsaved.lost => {
+                    let unsaved = vec![(id, unsaved)];
+                    self.ask(ctx, Leaving::Window, unsaved, Request::CloseAnyway(id));
                 }
+                Some(unsaved) => {
+                    eprintln!("noido: {unsaved}");
+                    self.close(ctx, id);
+                }
+                None => self.close(ctx, id),
+            },
+            Request::CloseAnyway(id) => {
+                if let Some(unsaved) = self.save_window(id) {
+                    eprintln!("noido: {unsaved}");
+                }
+                self.close(ctx, id);
             }
         }
+    }
+
+    /// Saves the document in the window `id`, about to close: why that
+    /// can't be done.
+    fn save_window(&self, id: ViewportId) -> Option<Unsaved> {
+        let (_, window) = self.windows.iter().find(|(i, _)| *i == id)?;
+        lock(&window.pane).app()?.save_or_why(Some(self.close_wait))
+    }
+
+    /// Drops the window `id`, whose document is saved, or given up.
+    fn close(&mut self, ctx: &egui::Context, id: ViewportId) {
+        if self.windows.remove(id).is_some() {
+            self.give_up(id);
+            paint_root(ctx);
+        }
+    }
+
+    /// Quits if none of the reader's work is among what is `unsaved`, else
+    /// asks about the documents where it is.
+    fn quit_or_ask(&mut self, ctx: &egui::Context, unsaved: Vec<(ViewportId, Unsaved)>) {
+        if unsaved.iter().any(|(_, unsaved)| unsaved.lost) {
+            let lost = unsaved.into_iter().filter(|(_, unsaved)| unsaved.lost);
+            self.ask(ctx, Leaving::App, lost.collect(), Request::QuitAnyway);
+        } else {
+            self.leave_unsaved(unsaved);
+            self.quit(ctx);
+        }
+    }
+
+    /// Saves every document and ends the app.
+    fn quit(&mut self, ctx: &egui::Context) {
+        self.shut_down();
+        paint_root(ctx);
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+    }
+
+    /// Saves every document, and gives the windows of those that can't be.
+    fn save_all(&self) -> Vec<(ViewportId, Unsaved)> {
+        // As `save_or_why` does for one, but a step at a time for all: the
+        // writes, and the wait for the second try, go on side by side.
+        self.each_app(|app| app.save_now());
+        // The windows share one store and one writer; a test's may not.
+        self.each_app(|app| app.flush_saves());
+        self.save_again()
+    }
+
+    /// Tries once more to save every document, waiting no longer than for
+    /// one, and gives the windows of those that can't be.
+    fn save_again(&self) -> Vec<(ViewportId, Unsaved)> {
+        self.each_app(|app| app.save_now());
+        let end = Instant::now() + self.retry_wait;
+        self.windows
+            .iter()
+            .filter_map(|(id, window)| {
+                let left = end.saturating_duration_since(Instant::now());
+                Some((id, lock(&window.pane).app()?.unsaved_after(left)?))
+            })
+            .collect()
+    }
+
+    /// Runs `act` on every document that is in.
+    fn each_app(&self, act: impl Fn(&mut NoidoApp)) {
+        for (_, window) in self.windows.iter() {
+            if let Some(app) = lock(&window.pane).app() {
+                act(app);
+            }
+        }
+    }
+
+    /// Says on stderr what is lost by quitting now, if anything.
+    fn leave_unsaved(&mut self, unsaved: Vec<(ViewportId, Unsaved)>) {
+        for (_, unsaved) in unsaved {
+            eprintln!("noido: {unsaved}");
+            self.left_unsaved = true;
+        }
+        if self.left_unsaved {
+            // Some may hang rather than fail.
+            self.each_app(|app| app.give_up_saving());
+        }
+    }
+
+    /// Asks whether to leave `unsaved` behind, and sends `anyway` if so. One
+    /// window asks, for all of them: the one in use if it is concerned. A
+    /// question still open in any window is over.
+    fn ask(
+        &self,
+        ctx: &egui::Context,
+        leaving: Leaving,
+        unsaved: Vec<(ViewportId, Unsaved)>,
+        anyway: Request,
+    ) {
+        // The app goes on until the answer, and so do its launches.
+        if let Some(launches) = &self.requests.app_requests {
+            launches.stay();
+        }
+        for (id, window) in self.windows.iter() {
+            if let Some(app) = lock(&window.pane).app() {
+                app.stop_asking();
+            }
+            ctx.request_repaint_of(id);
+        }
+        let concerned = unsaved.iter().map(|(id, _)| *id);
+        let Some(id) = concerned
+            .clone()
+            .find(|id| focused(ctx, *id))
+            .or(concerned.clone().next())
+        else {
+            return;
+        };
+        let requests = self.requests.clone();
+        let anyway = Mutex::new(Some(anyway));
+        let question = Question::new(
+            leaving,
+            unsaved.into_iter().map(|(_, unsaved)| unsaved).collect(),
+            move || {
+                if let Some(anyway) = lock(&anyway).take() {
+                    requests.send(anyway);
+                }
+            },
+        );
+        self.show_in(ctx, id, |pane, _| {
+            if let Some(app) = pane.app() {
+                app.ask(question);
+            }
+        });
+        // A window of a hidden app doesn't take the focus.
+        if let Some(unhide) = &self.unhide {
+            unhide();
+        }
+        self.forward(ctx, id, None);
+        // Nor can an app that isn't in front bring itself there: a quit
+        // from the Dock would seem to do nothing. The Dock's icon bounces
+        // until noido is in front.
+        ctx.send_viewport_cmd_to(
+            id,
+            ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical),
+        );
     }
 
     /// Forgets the load for the window `id`, closed before its document
@@ -920,7 +1110,9 @@ impl Shell {
     /// Tells the launches waiting for an answer that the app is quitting,
     /// saves every window and notes which are open; a document still
     /// loading counts as open. Then waits for the writes to land: the
-    /// process may end as soon as this returns. Some quits come here twice.
+    /// process may end as soon as this returns. What can't be saved is said
+    /// on stderr: this is past asking. Some quits come here twice; with
+    /// something left unsaved, the disk may hang, and is waited for once.
     fn shut_down(&mut self) {
         if let Some(requests) = &self.requests.app_requests {
             requests.quit();
@@ -929,10 +1121,12 @@ impl Shell {
         for mut answer in waiting.filter_map(Option::take) {
             answer(Answer::Quitting);
         }
-        for (_, window) in self.windows.iter() {
-            if let Some(app) = lock(&window.pane).app() {
-                app.save_now();
-            }
+        if self.left_unsaved && self.open_at_quit.is_some() {
+            return;
+        }
+        if !self.left_unsaved {
+            let unsaved = self.save_all();
+            self.leave_unsaved(unsaved);
         }
         let mut open = self.open_paths();
         // The restored ones among them have no window yet.
@@ -942,14 +1136,13 @@ impl Shell {
             }
         }
         self.record_open(open);
-        // The windows share one store and one writer; a test's may not.
-        for (_, window) in self.windows.iter() {
-            if let Some(app) = lock(&window.pane).app() {
-                app.flush_saves();
-            }
-        }
         if let Some(store) = &self.open_list {
-            store.flush();
+            if self.left_unsaved {
+                // Given up, it waits for nothing by itself.
+                store.flush_within(self.list_wait);
+            } else {
+                store.flush();
+            }
         }
     }
 
@@ -1255,7 +1448,7 @@ mod tests {
     use noido_state::{DocKey, DocState, Frame, Store};
 
     use super::*;
-    use crate::app::tests::{blank_app, settings_of};
+    use crate::app::tests::{blank_app, pin_first_page, settings_of};
 
     fn fixture(name: &str) -> PathBuf {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures");
@@ -2143,6 +2336,422 @@ mod tests {
         assert_eq!(shell.open_at_quit, Some(shell.open_paths()));
         assert_eq!(shell.open_paths().len(), 2);
         assert!(root_commands(&ctx).contains(&ViewportCommand::Close));
+    }
+
+    /// A shell with `paths` open, a page pinned in each, whose saves all
+    /// fail: a file is where the store's `docs` directory belongs, the path
+    /// given.
+    fn unsaveable(
+        ctx: &egui::Context,
+        dir: &tempfile::TempDir,
+        paths: &[&PathBuf],
+    ) -> (Shell, PathBuf) {
+        let blocked = dir.path().join("docs");
+        std::fs::write(&blocked, "not a directory").unwrap();
+        let store = Store::at(dir.path());
+        let mut shell = shell_with(ctx, Some(store.clone()));
+        shell.open_list = Some(store);
+        for path in paths {
+            handle_now(&mut shell, ctx, open((*path).clone(), None));
+        }
+        shell.each_app(pin_first_page);
+        (shell, blocked)
+    }
+
+    /// Takes the pin off the document at `at`: only its place isn't saved.
+    fn unpin(shell: &Shell, ctx: &egui::Context, at: usize) {
+        shell.show_in(ctx, id_at(shell, at), |pane, _| {
+            crate::app::tests::unpin_first_page(pane.app().unwrap());
+        });
+    }
+
+    #[test]
+    fn a_quit_that_loses_only_the_place_does_not_ask() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ctx = egui::Context::default();
+        let (a, b) = (fixture("text.pdf"), fixture("two-pages.pdf"));
+        let (mut shell, _) = unsaveable(&ctx, &dir, &[&a, &b]);
+        unpin(&shell, &ctx, 0);
+        // Of the two, one has something to lose.
+        shell.handle(&ctx, Request::Quit);
+        assert!(!quits(&ctx));
+        let asking = asking(&shell, &ctx);
+        assert_eq!(asking.len(), 1, "{asking:?}");
+        assert_eq!(asking[0].0, id_at(&shell, 1));
+        let texts = &asking[0].1;
+        assert!(texts.iter().any(|t| t.contains("“two-pages.pdf”")));
+        assert!(!texts.iter().any(|t| t.contains("“text.pdf”")), "{texts:?}");
+        unpin(&shell, &ctx, 1);
+        shell.handle(&ctx, Request::Quit);
+        assert!(quits(&ctx), "asked about a reading place");
+        assert!(shell.left_unsaved, "said nothing");
+    }
+
+    #[test]
+    fn a_window_that_loses_only_the_place_closes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ctx = egui::Context::default();
+        let a = fixture("text.pdf");
+        let (mut shell, _) = unsaveable(&ctx, &dir, &[&a]);
+        unpin(&shell, &ctx, 0);
+        shell.handle(&ctx, Request::Closed(id_at(&shell, 0)));
+        assert!(shell.open_paths().is_empty());
+    }
+
+    /// The app may be hidden, or another one in front, when it is told to
+    /// quit from the Dock: a window that asks unseen looks like a quit that
+    /// does nothing.
+    #[test]
+    fn a_question_shows_the_app_and_calls_for_attention() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ctx = egui::Context::default();
+        let a = fixture("text.pdf");
+        let (shell, _) = unsaveable(&ctx, &dir, &[&a]);
+        let id = id_at(&shell, 0);
+        let marks = ctx.clone();
+        let mark = ViewportCommand::Title("unhidden".to_owned());
+        let unhidden = mark.clone();
+        let mut shell = shell.with_unhide(Box::new(move || {
+            marks.send_viewport_cmd_to(id, unhidden.clone());
+        }));
+        shell.handle(&ctx, Request::Quit);
+        let commands = commands_to(&shown(&shell, &ctx), id);
+        let at = |command: &ViewportCommand| commands.iter().position(|c| c == command);
+        let focus = at(&ViewportCommand::Focus).expect("no focus");
+        assert!(at(&mark).is_some_and(|at| at < focus), "{commands:?}");
+        // Until the app is in front, not for a moment.
+        let critical = ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical);
+        assert!(at(&critical).is_some(), "{commands:?}");
+    }
+
+    /// The document's last save hangs, and is given up. The list of open
+    /// documents comes after it, and can still be written once it is done.
+    #[cfg(unix)]
+    #[test]
+    fn the_open_documents_are_waited_for_when_quitting_anyway() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ctx = egui::Context::default();
+        let a = fixture("text.pdf");
+        let (mut shell, blocked) = unsaveable(&ctx, &dir, &[&a]);
+        let store = shell.open_list.clone().unwrap();
+        shell.handle(&ctx, Request::Quit);
+        std::fs::remove_file(&blocked).unwrap();
+        let pipe = store.state_path(&store.load(DocKey::new(b"x", &a)).0);
+        std::fs::create_dir_all(pipe.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        shell.retry_wait = Duration::ZERO;
+        let hanging = pipe.clone();
+        let lets_go = std::thread::spawn(move || {
+            // By now a quit that doesn't wait is long over.
+            std::thread::sleep(Duration::from_millis(300));
+            let end = std::fs::OpenOptions::new().write(true).open(&hanging);
+            std::fs::remove_file(&hanging).unwrap();
+            drop(end.unwrap());
+        });
+        shell.handle(&ctx, Request::QuitAnyway);
+        assert!(shell.left_unsaved);
+        // Read by a store of its own: this one knows what is still queued.
+        let listed = Store::at(dir.path()).load_open();
+        lets_go.join().unwrap();
+        assert_eq!(listed, vec![a]);
+    }
+
+    /// The windows that show the question, and the texts in them.
+    fn asking(shell: &Shell, ctx: &egui::Context) -> Vec<(ViewportId, Vec<String>)> {
+        crate::configure(ctx);
+        shell
+            .windows
+            .iter()
+            .filter_map(|(id, _)| {
+                // The first frame only measures the question.
+                window_texts(shell, ctx, id);
+                let texts = window_texts(shell, ctx, id);
+                texts
+                    .iter()
+                    .any(|text| text == "Cancel")
+                    .then_some((id, texts))
+            })
+            .collect()
+    }
+
+    /// The texts the window `id` paints.
+    fn window_texts(shell: &Shell, ctx: &egui::Context, id: ViewportId) -> Vec<String> {
+        fn collect(shape: &egui::Shape, into: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => into.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, into)),
+                _ => {}
+            }
+        }
+        let pane = shell.windows.iter().find(|(i, _)| *i == id).unwrap().1;
+        let input = RawInput {
+            viewport_id: id,
+            viewports: std::iter::once((id, egui::ViewportInfo::default())).collect(),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| lock(&pane.pane).show(ui, None));
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut texts);
+        }
+        output.drop_without_applying_deltas();
+        texts
+    }
+
+    fn id_at(shell: &Shell, at: usize) -> ViewportId {
+        shell.windows.iter().nth(at).unwrap().0
+    }
+
+    fn quits(ctx: &egui::Context) -> bool {
+        root_commands(ctx).contains(&ViewportCommand::Close)
+    }
+
+    #[test]
+    fn a_quit_that_cannot_save_asks_once_for_all_windows() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ctx = egui::Context::default();
+        let (a, b) = (fixture("text.pdf"), fixture("two-pages.pdf"));
+        let (mut shell, _) = unsaveable(&ctx, &dir, &[&a, &b]);
+        shell.handle(&ctx, Request::Quit);
+        assert!(!quits(&ctx), "quit with the changes lost");
+        assert_eq!(shell.open_at_quit, None);
+        let asking = asking(&shell, &ctx);
+        assert_eq!(asking.len(), 1, "{asking:?}");
+        let (id, texts) = &asking[0];
+        assert_eq!(*id, id_at(&shell, 0));
+        for wanted in ["Quit anyway?", "“text.pdf”: ", "“two-pages.pdf”: "] {
+            assert!(
+                texts.iter().any(|t| t.starts_with(wanted)),
+                "{wanted}: {texts:?}"
+            );
+        }
+        // Asked again, there is still one question.
+        shell.handle(&ctx, Request::Quit);
+        assert!(!quits(&ctx));
+        assert_eq!(self::asking(&shell, &ctx).len(), 1);
+    }
+
+    /// Only one of two can't be saved: a folder is where its file belongs.
+    #[test]
+    fn a_quit_names_only_what_is_not_saved() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ctx = egui::Context::default();
+        let store = Store::at(dir.path());
+        let mut shell = shell_with(&ctx, Some(store.clone()));
+        let (a, b) = (fixture("text.pdf"), fixture("two-pages.pdf"));
+        for path in [&a, &b] {
+            handle_now(&mut shell, &ctx, open(path.clone(), None));
+        }
+        // The fakes all have the same contents, and so one file: the
+        // second document gets one of its own.
+        let id = id_at(&shell, 1);
+        let (slot, _) = store.load(DocKey::new(b"y", &b));
+        let blocked = store.state_path(&slot);
+        std::fs::create_dir_all(blocked.join("in the way")).unwrap();
+        shell.show_in(&ctx, id, |pane, _| {
+            pane.fill(
+                blank_app()
+                    .with_name("two-pages.pdf".to_owned())
+                    .with_persistence(store.clone(), slot, None),
+            );
+            pin_first_page(pane.app().unwrap());
+        });
+        shell.handle(&ctx, Request::Quit);
+        let asking = asking(&shell, &ctx);
+        assert_eq!(asking.len(), 1, "{asking:?}");
+        assert_eq!(asking[0].0, id);
+        let texts = &asking[0].1;
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.starts_with("The latest changes to “two-pages.pdf” ")),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t.contains("“text.pdf”")), "{texts:?}");
+    }
+
+    #[test]
+    fn the_window_in_use_asks_and_comes_forward() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ctx = egui::Context::default();
+        let (a, b) = (fixture("text.pdf"), fixture("two-pages.pdf"));
+        let (mut shell, _) = unsaveable(&ctx, &dir, &[&a, &b]);
+        let id = id_at(&shell, 1);
+        focus(&ctx, Some(id));
+        shell.handle(&ctx, Request::Quit);
+        let commands = commands_to(&shown(&shell, &ctx), id);
+        assert!(commands.contains(&ViewportCommand::Minimized(false)));
+        assert!(commands.contains(&ViewportCommand::Focus), "{commands:?}");
+        let asking = asking(&shell, &ctx);
+        assert_eq!(asking.len(), 1, "{asking:?}");
+        assert_eq!(asking[0].0, id);
+    }
+
+    #[test]
+    fn a_quit_anyway_quits_and_says_it_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ctx = egui::Context::default();
+        let a = fixture("text.pdf");
+        let (mut shell, _) = unsaveable(&ctx, &dir, &[&a]);
+        shell.handle(&ctx, Request::Quit);
+        shell.handle(&ctx, Request::QuitAnyway);
+        assert!(quits(&ctx));
+        assert_eq!(shell.open_at_quit, Some(shell.open_paths()));
+        assert!(shell.left_unsaved);
+        eframe::App::on_exit(&mut shell);
+    }
+
+    /// The disk has room again, and the reader quits once more.
+    #[test]
+    fn after_cancel_the_next_quit_saves_and_quits() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ctx = egui::Context::default();
+        let a = fixture("text.pdf");
+        let (mut shell, blocked) = unsaveable(&ctx, &dir, &[&a]);
+        shell.handle(&ctx, Request::Quit);
+        assert_eq!(asking(&shell, &ctx).len(), 1);
+        std::fs::remove_file(&blocked).unwrap();
+        shell.handle(&ctx, Request::Quit);
+        assert!(quits(&ctx));
+        let store = Store::at(dir.path());
+        assert!(store.load(DocKey::new(b"x", &a)).1.is_some());
+    }
+
+    #[test]
+    fn closing_a_window_that_cannot_be_saved_asks_and_keeps_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ctx = egui::Context::default();
+        let (a, b) = (fixture("text.pdf"), fixture("two-pages.pdf"));
+        let (mut shell, _) = unsaveable(&ctx, &dir, &[&a, &b]);
+        // A question about quitting gives way to the newer one.
+        shell.handle(&ctx, Request::Quit);
+        let id = id_at(&shell, 1);
+        shell.handle(&ctx, Request::Closed(id));
+        assert_eq!(shell.open_paths().len(), 2);
+        let asking = asking(&shell, &ctx);
+        assert_eq!(asking.len(), 1, "{asking:?}");
+        assert_eq!(asking[0].0, id);
+        assert!(asking[0].1.iter().any(|t| t == "Close anyway?"));
+        shell.handle(&ctx, Request::CloseAnyway(id));
+        assert_eq!(shell.open_paths(), vec![a]);
+        assert!(!quits(&ctx));
+    }
+
+    #[test]
+    fn the_questions_button_reaches_the_shell() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ctx = egui::Context::default();
+        let a = fixture("text.pdf");
+        let (mut shell, _) = unsaveable(&ctx, &dir, &[&a]);
+        shell.handle(&ctx, Request::Quit);
+        let id = id_at(&shell, 0);
+        shell.show_in(&ctx, id, |pane, _| {
+            crate::app::tests::go_anyway(pane.app().unwrap());
+        });
+        shell.receive(&ctx);
+        assert!(quits(&ctx));
+    }
+
+    /// Neither has anyone to ask: a signal may be the session's end, and at
+    /// `on_exit` the windows are gone.
+    #[test]
+    fn a_signal_and_the_exit_do_not_ask() {
+        let a = fixture("text.pdf");
+        for signal in [true, false] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let ctx = egui::Context::default();
+            let (mut shell, _) = unsaveable(&ctx, &dir, &[&a]);
+            if signal {
+                shell.handle(&ctx, Request::QuitNow);
+                assert!(quits(&ctx));
+            } else {
+                eframe::App::on_exit(&mut shell);
+            }
+            assert!(shell.left_unsaved, "said nothing, signal {signal}");
+            assert!(asking(&shell, &ctx).is_empty(), "signal {signal}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launches_are_taken_in_again_while_a_quit_is_asked_about() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ctx = egui::Context::default();
+        let a = fixture("text.pdf");
+        let (requests, launch) = waiting_launch(a.clone());
+        let (shell, _) = unsaveable(&ctx, &dir, &[&a]);
+        let mut shell = shell.with_app_requests(requests.clone());
+        shell.requests().send(Request::Quit);
+        assert!(requests.is_quitting());
+        shell.receive(&ctx);
+        assert!(!quits(&ctx));
+        assert!(!requests.is_quitting(), "turned away by an app that stays");
+        assert!(matches!(
+            launch.join().unwrap(),
+            crate::instance::AppClaim::Quitting
+        ));
+    }
+
+    /// The first saves failed; the last try, for which a pipe is where the
+    /// document's file belongs, never ends.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_hangs_does_not_hold_up_quitting_anyway() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ctx = egui::Context::default();
+        let a = fixture("text.pdf");
+        let (mut shell, blocked) = unsaveable(&ctx, &dir, &[&a]);
+        shell.handle(&ctx, Request::Quit);
+        std::fs::remove_file(&blocked).unwrap();
+        let store = Store::at(dir.path());
+        let pipe = store.state_path(&store.load(DocKey::new(b"x", &a)).0);
+        std::fs::create_dir_all(pipe.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        shell.retry_wait = Duration::ZERO;
+        shell.list_wait = Duration::ZERO;
+        shell.handle(&ctx, Request::QuitAnyway);
+        assert!(quits(&ctx));
+        assert!(shell.left_unsaved);
+        eframe::App::on_exit(&mut shell);
+        drop(shell);
+        // Lets the writer go, as below.
+        let end = std::fs::OpenOptions::new().write(true).open(&pipe);
+        std::fs::remove_file(&pipe).unwrap();
+        drop(end.unwrap());
+    }
+
+    /// A pipe is where the document's file belongs: the write waits for
+    /// somebody at its other end.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_hangs_does_not_keep_a_window_open() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ctx = egui::Context::default();
+        let a = fixture("text.pdf");
+        let store = Store::at(dir.path());
+        let mut shell = shell_with(&ctx, Some(store.clone()));
+        handle_now(&mut shell, &ctx, open(a.clone(), None));
+        let (slot, _) = store.load(DocKey::new(b"x", &a));
+        let pipe = store.state_path(&slot);
+        std::fs::create_dir_all(pipe.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        shell.close_wait = Duration::ZERO;
+        let id = id_at(&shell, 0);
+        shell.handle(&ctx, Request::Closed(id));
+        assert!(shell.open_paths().is_empty(), "waits for the disk");
+        // Lets the writer go: it reads an empty file, gone when it looks
+        // again.
+        let end = std::fs::OpenOptions::new().write(true).open(&pipe);
+        std::fs::remove_file(&pipe).unwrap();
+        drop(end.unwrap());
+        store.flush();
     }
 
     #[test]

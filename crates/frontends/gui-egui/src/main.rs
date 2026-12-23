@@ -14,6 +14,7 @@ mod image;
 mod info;
 mod instance;
 mod interrupt;
+mod leave;
 mod links;
 mod load;
 mod notes;
@@ -530,6 +531,7 @@ fn run_app(
                 take: Box::new(noido_macos::take_opened),
             })
             .with_document_said(Arc::new(noido_macos::set_document_shown))
+            .with_unhide(Box::new(noido_macos::unhide))
             .with_menu(Box::new(|| {
                 use noido_macos::MenuCommand as Native;
                 use shell::MenuCommand;

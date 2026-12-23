@@ -437,6 +437,18 @@ impl AppRequests {
         }
     }
 
+    /// The app goes on after all, and takes requests again.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn stay(&self) {
+        self.lock().quitting = false;
+    }
+
+    /// Whether requests are turned away.
+    #[cfg(test)]
+    pub fn is_quitting(&self) -> bool {
+        self.lock().quitting
+    }
+
     /// Adds a request for the app to take, unless it is quitting: then the
     /// request is answered here. Whether it was added.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]

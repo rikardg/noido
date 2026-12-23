@@ -19,6 +19,7 @@ use crate::frame;
 use crate::image::{FAILED_PAGE, Fades, PageImage, UNREADABLE_PAGE, paint_failure, paint_page};
 use crate::info;
 use crate::instance::Activation;
+use crate::leave::{Question, Unsaved};
 use crate::links::{FLASH_SECONDS, Links, Named};
 use crate::notes;
 use crate::open;
@@ -60,6 +61,10 @@ const TRACKPAD_FLIP_DISTANCE: f32 = 125.0;
 
 /// Seconds the view must stay unchanged before its state is saved.
 const SAVE_DELAY: f64 = 2.0;
+
+/// How long a quit waits for the second try of a save that failed. The
+/// first is waited for as long as it takes.
+pub const RETRY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 2 });
 /// The outline around the link under the pointer, in points.
 const LINK_OUTLINE_WIDTH: f32 = 1.5;
 /// The outline flashed at a link's target, in points.
@@ -388,6 +393,8 @@ pub struct NoidoApp {
     page_key_repeated: bool,
     /// Where to ask the shell to open and quit, when there is one.
     requests: Option<crate::shell::Requests>,
+    /// The question whether to leave changes behind that can't be saved.
+    question: Option<Question>,
     /// The recently opened files, newest first, as the menu offers them.
     recent: Vec<PathBuf>,
     /// The desktop's own recent list, where this window notes what it opens
@@ -417,6 +424,9 @@ struct Persistence {
     changed: Option<(DocState, f64)>,
     /// Whether a failed save was already reported.
     warned: bool,
+    /// Why the state couldn't even be written out for the store, until it
+    /// can.
+    unqueued: Option<String>,
 }
 
 impl Persistence {
@@ -457,6 +467,7 @@ impl Persistence {
             Ok(()) => {
                 self.saved = Some(state);
                 self.changed = None;
+                self.unqueued = None;
                 true
             }
             Err(e) => {
@@ -468,6 +479,7 @@ impl Persistence {
                 // settled again; with the clock started again it is not tried
                 // every frame.
                 self.changed = None;
+                self.unqueued = Some(e.to_string());
                 false
             }
         }
@@ -563,6 +575,7 @@ impl NoidoApp {
             cards: notes::Cards::default(),
             pick: Box::new(open::pick_document),
             requests: None,
+            question: None,
             open: Arc::new(open::open),
             show_folder: Arc::new(open::show_folder),
             screen_edge: None,
@@ -1235,6 +1248,73 @@ impl NoidoApp {
         }
     }
 
+    /// Saves the document's state now, waits for the write, and tries once
+    /// more if it failed: why the state isn't on disk even so. The first
+    /// write is waited for as long as it takes, or for `limit`, past which
+    /// it is left to go on; the second for [`RETRY_WAIT`].
+    pub fn save_or_why(&mut self, limit: Option<Duration>) -> Option<Unsaved> {
+        self.save_now();
+        let persistence = self.persistence.as_ref()?;
+        match limit {
+            None => persistence.store.flush(),
+            Some(limit) => {
+                if !persistence.store.flush_within(limit) {
+                    return None;
+                }
+            }
+        }
+        // Saves what the first save didn't, and nothing if it landed.
+        self.save_again()
+    }
+
+    /// Tries once more to save the document's state: why it isn't on disk
+    /// even so. Waits no longer than [`RETRY_WAIT`].
+    pub fn save_again(&mut self) -> Option<Unsaved> {
+        self.save_now();
+        self.unsaved_after(RETRY_WAIT)
+    }
+
+    /// Why the state isn't on disk once the save under way has landed or
+    /// failed, or hasn't done either within `limit`.
+    pub fn unsaved_after(&self, limit: Duration) -> Option<Unsaved> {
+        let Persistence {
+            store,
+            slot,
+            unqueued,
+            ..
+        } = self.persistence.as_ref()?;
+        let landed = store.flush_within(limit) || !store.pending(slot);
+        let why = if landed {
+            unqueued.clone().or_else(|| store.save_error(slot))
+        } else {
+            Some("the disk does not answer".to_owned())
+        };
+        why.map(|why| Unsaved {
+            name: self.name.clone(),
+            why,
+            lost: self
+                .doc_state()
+                .is_some_and(|state| store.loses_work(slot, &state)),
+        })
+    }
+
+    /// Asks `question` over the window, in place of one asked before.
+    pub fn ask(&mut self, question: Question) {
+        self.question = Some(question);
+    }
+
+    /// Takes back the question, as if answered by Cancel.
+    pub fn stop_asking(&mut self) {
+        self.question = None;
+    }
+
+    /// Leaves behind what isn't saved: nothing waits for the disk any more.
+    pub fn give_up_saving(&self) {
+        if let Some(persistence) = &self.persistence {
+            persistence.store.give_up();
+        }
+    }
+
     /// Waits until the saves made so far have landed: for a quit.
     pub fn flush_saves(&self) {
         if let Some(persistence) = &self.persistence {
@@ -1636,6 +1716,7 @@ impl NoidoApp {
             saved: restored,
             changed: None,
             warned: false,
+            unqueued: None,
         });
         self.anchor_opened();
         self
@@ -1774,14 +1855,14 @@ impl NoidoApp {
         }
     }
 
-    /// Whether the settings or document info page is open: it covers the
-    /// document, so the document's highlights must not change behind it.
+    /// Whether the settings or document info page is open, or the question
+    /// whether to leave unsaved changes behind: it covers the document, so the document's highlights must not change behind it.
     /// Presses (all but Quit and Close window) and the selection's bar wait
     /// for it to close, and Undo, Redo and the delete keys are held back;
     /// view actions still reach the document, from the menu and the title
     /// bar.
     fn page_open(&self) -> bool {
-        self.settings_page.is_some() || self.info_page.is_some()
+        self.settings_page.is_some() || self.info_page.is_some() || self.question.is_some()
     }
 
     /// Whether a plain Esc went down this frame from up, by noido's own
@@ -2066,6 +2147,10 @@ impl NoidoApp {
     /// Carries out `action`, from a key or the menu. `parent` is the
     /// window, for dialogs that ask for it.
     fn apply(&mut self, ctx: &egui::Context, parent: Option<&eframe::Frame>, action: Action) {
+        // From the native menu too, whose keys come past the question.
+        if self.question.is_some() && !matches!(action, Action::Quit | Action::CloseWindow) {
+            return;
+        }
         match action {
             Action::ToggleScaleToFit => self.toggle_scale_to_fit(),
             Action::ToggleFullScreen => {
@@ -5191,6 +5276,10 @@ impl NoidoApp {
         }
         self.settings_page(&ctx);
         self.info_page(&ctx);
+        // Last, so it is over the pages.
+        if self.question.as_mut().is_some_and(|q| q.show(&ctx)) {
+            self.question = None;
+        }
         self.persist(&ctx);
         self.select.widget_focused = ctx.memory(|m| m.focused().is_some());
     }
@@ -5471,7 +5560,7 @@ pub(crate) mod tests {
     use std::{
         fs,
         path::{Path, PathBuf},
-        sync::{Arc, Mutex},
+        sync::{Arc, Mutex, atomic::AtomicUsize},
     };
 
     use egui::{Event, Modifiers, RawInput, pos2};
@@ -5946,6 +6035,23 @@ pub(crate) mod tests {
     /// The state of a blank document, for tests outside this module.
     pub(crate) fn blank_state() -> DocState {
         blank_app().doc_state().expect("a blank document has pages")
+    }
+
+    /// Pins the first page of `app`: something to lose, for tests outside
+    /// this module.
+    pub(crate) fn pin_first_page(app: &mut NoidoApp) {
+        assert!(app.pins.toggle(0, &app.locations), "pinned already");
+    }
+
+    /// Takes back [`pin_first_page`].
+    pub(crate) fn unpin_first_page(app: &mut NoidoApp) {
+        assert!(!app.pins.toggle(0, &app.locations), "not pinned");
+    }
+
+    /// Answers the question `app` asks by going ahead, for tests outside
+    /// this module.
+    pub(crate) fn go_anyway(app: &mut NoidoApp) {
+        app.question.take().expect("no question").go_anyway();
     }
 
     /// Where `app` is going once its window shows, for tests outside this
@@ -8597,6 +8703,203 @@ pub(crate) mod tests {
             store.load(test_key()).1.map(|state| state.view),
             h.app.view.state()
         );
+    }
+
+    /// An app that can't save: a file is where the store's `docs` directory
+    /// belongs, the path given.
+    fn unsaveable(dir: &tempfile::TempDir) -> (Harness, Store, std::path::PathBuf) {
+        let blocked = dir.path().join("docs");
+        fs::write(&blocked, "not a directory").unwrap();
+        let store = Store::at(dir.path());
+        let h =
+            Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
+        (h, store, blocked)
+    }
+
+    #[test]
+    fn a_save_that_fails_twice_says_why() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, store, blocked) = unsaveable(&dir);
+        h.app.name = "a.pdf".to_owned();
+        let unsaved = h.app.save_or_why(None).expect("said to be saved");
+        assert_eq!(unsaved.name, "a.pdf");
+        assert_eq!(Some(unsaved.why), {
+            let persistence = h.app.persistence.as_ref().unwrap();
+            store.save_error(&persistence.slot)
+        });
+        // The usual tries go on.
+        assert!(!store.state_path(&test_slot(dir.path())).exists());
+        fs::remove_file(&blocked).unwrap();
+        h.frames(180, vec![]);
+        store.flush();
+        assert!(store.load(test_key()).1.is_some(), "not tried again");
+        assert_eq!(h.app.save_or_why(None), None);
+    }
+
+    /// Only what the reader put on the document is worth a question: the
+    /// place is not.
+    #[test]
+    fn a_failed_save_says_whether_the_readers_work_is_lost() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, store, blocked) = unsaveable(&dir);
+        let lost = |h: &mut Harness| h.app.save_or_why(None).expect("said to be saved").lost;
+        assert!(!lost(&mut h), "nothing but the place");
+        pin_first_page(&mut h.app);
+        assert!(lost(&mut h), "a pin");
+        unpin_first_page(&mut h.app);
+        assert!(!lost(&mut h), "the pin was taken off again");
+        h.app.set_rotation(0, noido_core::Rotation::R90);
+        h.frames(2, vec![]);
+        assert!(lost(&mut h), "a turned page");
+        // On disk, only what changes after that can be lost.
+        fs::remove_file(&blocked).unwrap();
+        assert_eq!(h.app.save_or_why(None), None);
+        fs::remove_dir_all(&blocked).unwrap();
+        fs::write(&blocked, "not a directory").unwrap();
+        h.press(egui::Key::PageDown, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert!(!lost(&mut h), "the turn is on disk");
+        h.app.set_rotation(0, noido_core::Rotation::R0);
+        h.frames(2, vec![]);
+        assert!(lost(&mut h), "turned back");
+        store.flush();
+    }
+
+    /// What was in the way of the first try is gone at the second: here
+    /// the write itself, as it can't tell anyone before it has failed.
+    #[test]
+    fn a_save_that_lands_the_second_time_is_saved() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, store, blocked) = unsaveable(&dir);
+        let slot = &mut h.app.persistence.as_mut().unwrap().slot;
+        let clears = Arc::new(move || {
+            let _ = fs::remove_file(&blocked);
+        });
+        store.wake_on_failure(slot, clears);
+        assert_eq!(h.app.save_or_why(None), None);
+        assert_eq!(
+            store.load(test_key()).1.map(|state| state.view),
+            h.app.view.state()
+        );
+    }
+
+    /// Asks about leaving `a.pdf` behind; counts how often the reader goes
+    /// ahead.
+    fn asked(h: &mut Harness, leaving: crate::leave::Leaving) -> Arc<AtomicUsize> {
+        let gone: Arc<AtomicUsize> = Arc::default();
+        let count = gone.clone();
+        let unsaved = vec![Unsaved {
+            name: "a.pdf".to_owned(),
+            why: "the disk is full".to_owned(),
+            lost: true,
+        }];
+        h.app.ask(Question::new(leaving, unsaved, move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        h.frames(3, vec![]);
+        gone
+    }
+
+    fn times(count: &AtomicUsize) -> usize {
+        count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn the_question_says_what_is_lost_and_why() {
+        let mut h = Harness::new();
+        asked(&mut h, crate::leave::Leaving::App);
+        for text in [
+            "Quit anyway?",
+            "The latest changes to “a.pdf” couldn't be saved: the disk is full.",
+            "They are lost if noido quits now.",
+            "Cancel",
+            "Quit anyway",
+        ] {
+            assert!(h.text_rect(text).is_some(), "{text}: {:?}", h.texts());
+        }
+        asked(&mut h, crate::leave::Leaving::Window);
+        assert!(h.text_rect("Close anyway?").is_some());
+        assert!(h.text_rect("Quit anyway?").is_none(), "two questions");
+    }
+
+    #[test]
+    fn the_question_goes_ahead_only_by_its_button() {
+        type Answer = fn(&mut Harness);
+        let answers: [(&str, Answer, usize); 6] = [
+            ("Quit anyway", |h| h.click_text("Quit anyway"), 1),
+            ("Cancel", |h| h.click_text("Cancel"), 0),
+            ("Esc", |h| h.press(egui::Key::Escape, Modifiers::NONE), 0),
+            // The focus is on Cancel.
+            ("Enter", |h| h.press(egui::Key::Enter, Modifiers::NONE), 0),
+            ("Space", |h| h.press(egui::Key::Space, Modifiers::NONE), 0),
+            ("beside it", |h| h.click(pos2(5.0, h.size.y / 2.0)), 0),
+        ];
+        for (name, answer, went) in answers {
+            let mut h = Harness::new();
+            let gone = asked(&mut h, crate::leave::Leaving::App);
+            answer(&mut h);
+            h.frames(2, vec![]);
+            assert_eq!(times(&gone), went, "{name}");
+            assert!(h.app.question.is_none(), "{name}: still asked");
+            assert!(h.text_rect("Quit anyway?").is_none(), "{name}: still shown");
+        }
+    }
+
+    #[test]
+    fn tab_and_enter_reach_the_other_button() {
+        let mut h = Harness::new();
+        let gone = asked(&mut h, crate::leave::Leaving::App);
+        h.press(egui::Key::Tab, Modifiers::NONE);
+        h.frames(1, vec![]);
+        h.press(egui::Key::Enter, Modifiers::NONE);
+        h.frames(1, vec![]);
+        assert_eq!(times(&gone), 1);
+    }
+
+    #[test]
+    fn the_document_takes_no_keys_behind_the_question() {
+        let mut h = Harness::new();
+        asked(&mut h, crate::leave::Leaving::App);
+        let before = h.app.view.state();
+        h.press(egui::Key::PageDown, Modifiers::NONE);
+        h.press(egui::Key::F9, Modifiers::NONE);
+        // As from the native menu, whose keys come past the window.
+        h.app.queue(Action::OpenSettings);
+        h.frames(2, vec![]);
+        assert_eq!(h.app.view.state(), before);
+        assert!(!h.app.sidebar.open);
+        assert!(h.app.settings_page.is_none());
+        // Quit asks again, or quits.
+        press_quit(&mut h);
+        assert!(h.commands.contains(&egui::ViewportCommand::Close));
+    }
+
+    #[test]
+    fn esc_answers_the_question_and_leaves_the_page_under_it() {
+        let mut h = Harness::new();
+        open_settings(&mut h);
+        let gone = asked(&mut h, crate::leave::Leaving::App);
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert!(h.app.question.is_none());
+        assert!(h.app.settings_page.is_some(), "closed along with it");
+        assert_eq!(times(&gone), 0);
+    }
+
+    /// The text of a note being written has the keys until then.
+    #[test]
+    fn the_question_takes_the_keys_from_a_text_field() {
+        let mut h = searching(&TextEngine::new(&[&["the cat"]]));
+        h.press(egui::Key::F, Modifiers::COMMAND);
+        h.frames(2, vec![]);
+        assert!(h.ctx.text_edit_focused(), "no field has the keys");
+        let gone = asked(&mut h, crate::leave::Leaving::App);
+        h.frames(1, vec![Event::Text("x".to_owned())]);
+        assert!(!h.texts().iter().any(|t| t == "x"), "typed in the field");
+        h.press(egui::Key::Enter, Modifiers::NONE);
+        h.frames(1, vec![]);
+        assert!(h.app.question.is_none(), "Enter didn't reach Cancel");
+        assert_eq!(times(&gone), 0);
     }
 
     #[test]
