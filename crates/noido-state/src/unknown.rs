@@ -4,8 +4,11 @@
 //!
 //! Three kinds are kept: keys at the top of the entry, fields on a
 //! highlight or note row (matched again to the row by its place, and
-//! among rows at one place by their order), and
-//! whole note rows of a kind this build doesn't know.
+//! among rows at one place by their order), and whole rows that this build
+//! doesn't read: notes of a kind, and notes and highlights in a colour,
+//! that it doesn't know.
+
+use crate::StoredColour;
 
 /// The fields that name a highlight row: its ends.
 const HIGHLIGHT_ID: &[&str] = &["start_part", "start_char", "end_part", "end_char"];
@@ -30,6 +33,7 @@ pub(crate) struct Unknown {
     top: toml::Table,
     highlights: Vec<(RowId, toml::Table)>,
     notes: Vec<(RowId, toml::Table)>,
+    foreign_highlights: Vec<toml::Value>,
     foreign_notes: Vec<toml::Value>,
 }
 
@@ -53,31 +57,23 @@ impl Unknown {
                 })
                 .unwrap_or_default()
         };
-        let known_highlights = rows(known, "highlights");
-        let raw_highlights: Vec<_> = rows(raw, "highlights").into_iter().map(unalias).collect();
-        let highlights = raw_highlights
-            .iter()
-            .zip(ids(&raw_highlights, HIGHLIGHT_ID))
-            .zip(&known_highlights)
-            .filter_map(|((row, id), known)| extra(row, known, id))
-            .collect();
-        let known_notes = rows(known, "notes");
-        let mut notes = Vec::new();
-        let mut foreign_notes = Vec::new();
-        let raw_notes = rows(raw, "notes");
-        let note_ids = ids(&raw_notes, NOTE_ID);
-        for ((row, id), known) in raw_notes.into_iter().zip(note_ids).zip(&known_notes) {
-            let kind = row.get("kind").and_then(toml::Value::as_str);
-            if kind.is_some_and(|kind| KNOWN_KINDS.contains(&kind)) {
-                notes.extend(extra(&row, known, id));
-            } else {
-                foreign_notes.push(toml::Value::Table(row));
-            }
-        }
+        let raw_highlights = rows(raw, "highlights").into_iter().map(unalias).collect();
+        let (highlights, foreign_highlights) = split(
+            raw_highlights,
+            &rows(known, "highlights"),
+            HIGHLIGHT_ID,
+            has_unknown_colour,
+        );
+        let (notes, foreign_notes) =
+            split(rows(raw, "notes"), &rows(known, "notes"), NOTE_ID, |row| {
+                let kind = row.get("kind").and_then(toml::Value::as_str);
+                kind.is_none_or(|kind| !KNOWN_KINDS.contains(&kind)) || has_unknown_colour(row)
+            });
         Self {
             top,
             highlights,
             notes,
+            foreign_highlights,
             foreign_notes,
         }
     }
@@ -91,6 +87,7 @@ impl Unknown {
         self.top.is_empty()
             && self.highlights.is_empty()
             && self.notes.is_empty()
+            && self.foreign_highlights.is_empty()
             && self.foreign_notes.is_empty()
     }
 
@@ -102,15 +99,50 @@ impl Unknown {
         }
         merge_rows(table, "highlights", HIGHLIGHT_ID, &self.highlights);
         merge_rows(table, "notes", NOTE_ID, &self.notes);
-        if !self.foreign_notes.is_empty() {
-            let notes = table
-                .entry("notes")
-                .or_insert_with(|| toml::Value::Array(Vec::new()));
-            if let Some(notes) = notes.as_array_mut() {
-                notes.extend(self.foreign_notes.iter().cloned());
-            }
-        }
+        add_rows(table, "highlights", &self.foreign_highlights);
+        add_rows(table, "notes", &self.foreign_notes);
     }
+}
+
+/// Puts `foreign` after the rows of `table[name]`.
+fn add_rows(table: &mut toml::Table, name: &str, foreign: &[toml::Value]) {
+    if foreign.is_empty() {
+        return;
+    }
+    let rows = table
+        .entry(name)
+        .or_insert_with(|| toml::Value::Array(Vec::new()));
+    if let Some(rows) = rows.as_array_mut() {
+        rows.extend(foreign.iter().cloned());
+    }
+}
+
+/// Of the rows `raw`, which this build writes as `known`: the fields that
+/// it doesn't know on those it reads, by their places, named by `fields`;
+/// and the rows it doesn't read, which are `foreign`, whole.
+fn split(
+    raw: Vec<toml::Table>,
+    known: &[toml::Table],
+    fields: &[&str],
+    foreign: impl Fn(&toml::Table) -> bool,
+) -> (Vec<(RowId, toml::Table)>, Vec<toml::Value>) {
+    let (whole, read): (Vec<_>, Vec<_>) = raw
+        .into_iter()
+        .zip(known)
+        .partition(|(row, _)| foreign(row));
+    // Numbered without the foreign rows, as the rows of a save are.
+    let ids = ids(read.iter().map(|(row, _)| row), fields);
+    let extras = read
+        .iter()
+        .zip(ids)
+        .filter_map(|((row, known), id)| extra(row, known, id))
+        .collect();
+    let whole = whole.into_iter().map(|(row, _)| toml::Value::Table(row));
+    (extras, whole.collect())
+}
+
+fn has_unknown_colour(row: &toml::Table) -> bool {
+    row.get("colour").is_some_and(StoredColour::is_unknown)
 }
 
 /// `row` with its old field names given the new ones.

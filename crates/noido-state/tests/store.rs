@@ -2386,7 +2386,7 @@ fn a_file_that_cannot_be_read_is_moved_aside_before_a_move() {
 /// an entry [`damaged`] wrote, with one put first in each.
 fn with_bad_rows(text: String) -> Vec<u8> {
     let highlight = "[[highlights]]\nstart_part = 0\nstart_char = 1\nend_part = 0\n\
-         end_char = 4\ncolour = \"bad row\"\n\n";
+         end_char = \"bad row\"\ncolour = \"green\"\n\n";
     let note = "[[notes]]\nkind = \"spot\"\npart = \"bad row\"\nnote = \"lost\"\n\n";
     let edited = text
         .replacen("[[highlights]]", &format!("{highlight}[[highlights]]"), 1)
@@ -3082,4 +3082,89 @@ fn an_empty_list_in_a_file_is_replaced_without_a_copy() {
     store.save(&slot, &state(4)).unwrap();
     store.flush();
     assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
+}
+
+/// A highlight row in a colour that this build doesn't know.
+const NEW_COLOUR: &str = "\n[[highlights]]\nstart_part = 1\nstart_char = 3\n\
+     end_part = 1\nend_char = 9\ncolour = \"mauve\"\nquote = \"a word\"\n\
+     note = \"on mauve\"\nfuture_row = \"m\"\n";
+
+#[test]
+fn a_highlight_in_an_unknown_colour_is_kept_as_it_was() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+    // Before a known highlight on the same range, which has an unknown
+    // field of its own.
+    let (store, _) = damaged(&dir, &key, |text| {
+        text.replacen(
+            "[[highlights]]",
+            &format!("{NEW_COLOUR}\n[[highlights]]\nfuture_row = \"known\""),
+            1,
+        )
+        .into_bytes()
+    });
+    let row = toml::from_str::<toml::Table>(NEW_COLOUR).unwrap()["highlights"][0].clone();
+    let (mut slot, state) = store.load(key.clone());
+    let mut state = state.unwrap();
+    assert_eq!(state.annotations.len(), 2, "shown: {:?}", state.annotations);
+    store.save(&slot, &state).unwrap();
+    store.rekey(&mut slot, DocKey::new(b"pdf b", key_path()));
+    store.save(&slot, &state).unwrap();
+    store.flush();
+    let rows = |slot: &Slot| {
+        let text = fs::read_to_string(store.state_path(slot)).unwrap();
+        toml::from_str::<toml::Table>(&text).unwrap()["highlights"].clone()
+    };
+    let saved = rows(&slot);
+    let saved = saved.as_array().unwrap();
+    assert_eq!(saved.len(), 2);
+    assert!(saved.contains(&row), "{saved:?}");
+    let known = saved.iter().find(|r| **r != row).unwrap();
+    assert_eq!(known["future_row"].as_str(), Some("known"));
+
+    // Also when it is all there is.
+    state.annotations.clear();
+    store.save(&slot, &state).unwrap();
+    store.flush();
+    assert_eq!(rows(&slot).as_array(), Some(&vec![row]));
+    assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
+    set_age(&store.state_path(&slot), 60);
+    store.prune(0);
+    assert!(store.state_path(&slot).exists(), "pruned");
+}
+
+fn key_path() -> &'static Path {
+    Path::new("/papers/a.pdf")
+}
+
+#[test]
+fn a_note_in_an_unknown_colour_is_kept_as_it_was() {
+    let row = "[[notes]]\nkind = \"spot\"\npart = 2\nchar = 4\ncolour = \"mauve\"\nnote = \"n\"\n";
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", key_path());
+    let (store, _) = damaged(&dir, &key, |text| format!("{text}\n{row}").into_bytes());
+    let (slot, state) = store.load(key.clone());
+    let state = state.unwrap();
+    assert_eq!(state.annotations.len(), 2);
+    store.save(&slot, &state).unwrap();
+    store.flush();
+    let row = toml::from_str::<toml::Table>(row).unwrap()["notes"][0].clone();
+    let text = fs::read_to_string(file_of(&dir, &key)).unwrap();
+    let saved = toml::from_str::<toml::Table>(&text).unwrap();
+    assert!(saved["notes"].as_array().unwrap().contains(&row), "{text}");
+    assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
+}
+
+#[test]
+fn a_colour_that_is_no_name_is_damage() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", key_path());
+    let (store, _) = damaged(&dir, &key, |text| {
+        let bad = NEW_COLOUR.replace("\"mauve\"", "3");
+        format!("{text}{bad}").into_bytes()
+    });
+    let (slot, state) = store.load(key);
+    store.save(&slot, &state.unwrap()).unwrap();
+    store.flush();
+    assert_eq!(copies(&dir).len(), 1);
 }

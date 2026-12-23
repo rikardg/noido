@@ -1283,18 +1283,18 @@ impl Entry {
     }
 
     /// Whether some of the entry's annotations are missing from its
-    /// [`state`](Self::state). A note of a newer build's kind isn't lost:
-    /// the next save writes it back, unless there is no `raw` to take it
-    /// from.
+    /// [`state`](Self::state). A note of a newer build's kind, or one or a
+    /// highlight in its colour, isn't lost: the next save writes it back,
+    /// unless there is no `raw` to take it from.
     fn loses_annotations(&self) -> bool {
-        let spots = self.notes.iter().filter(|note| note.is_spot()).count();
-        self.dropped
-            || self.raw.is_none()
-            || self.state().annotations.len() < self.highlights.len() + spots
+        let known = |h: &&StoredHighlight| h.colour.colour().is_some();
+        let highlights = self.highlights.iter().filter(known).count();
+        let notes = self.notes.iter().filter(|note| note.is_known()).count();
+        self.dropped || self.raw.is_none() || self.state().annotations.len() < highlights + notes
     }
 
-    /// Whether the entry has highlights, notes or pins, a newer build's
-    /// kinds of notes among them.
+    /// Whether the entry has highlights, notes or pins, those of a newer
+    /// build's kinds and colours among them.
     fn has_annotations(&self) -> bool {
         !(self.highlights.is_empty() && self.notes.is_empty() && self.pins.is_empty())
     }
@@ -1331,7 +1331,7 @@ impl Entry {
             annotations: Annotations::from_items(
                 self.highlights
                     .iter()
-                    .map(StoredHighlight::highlight)
+                    .filter_map(StoredHighlight::highlight)
                     .chain(self.notes.iter().filter_map(StoredNote::annotation))
                     .collect(),
             )
@@ -1475,14 +1475,16 @@ impl StoredNote {
         })
     }
 
-    fn is_spot(&self) -> bool {
-        self.kind == "spot"
+    /// Whether the row is one this build reads: of a kind and in a colour
+    /// that it knows.
+    fn is_known(&self) -> bool {
+        self.kind == "spot" && !matches!(self.colour, Some(StoredColour::Unknown(_)))
     }
 
-    /// The note this row holds; `None` for a kind this build doesn't
-    /// know, or a row without its text.
+    /// The note this row holds; `None` for a kind or a colour this build
+    /// doesn't know, or a row without its text.
     fn annotation(&self) -> Option<Annotation> {
-        if !self.is_spot() {
+        if !self.is_known() {
             return None;
         }
         let at = Location {
@@ -1490,7 +1492,7 @@ impl StoredNote {
             char: self.char,
         };
         Some(Annotation {
-            colour: self.colour.as_ref().map(StoredColour::colour),
+            colour: self.colour.as_ref().and_then(StoredColour::colour),
             quote: self.quote.as_ref().map(|exact| Quote {
                 exact: exact.clone(),
                 prefix: self.prefix.clone().unwrap_or_default(),
@@ -1520,8 +1522,10 @@ impl StoredHighlight {
         }
     }
 
-    fn highlight(&self) -> Annotation {
-        Annotation {
+    /// The highlight this row holds; `None` for one in a colour that this
+    /// build doesn't know.
+    fn highlight(&self) -> Option<Annotation> {
+        Some(Annotation {
             target: AnnotationTarget::Range {
                 start: Location {
                     part: self.start_part,
@@ -1532,7 +1536,7 @@ impl StoredHighlight {
                     char: self.end_char,
                 },
             },
-            colour: Some(self.colour.colour()),
+            colour: Some(self.colour.colour()?),
             note: self.note.note(),
             // A quote loads only with its exact text; a missing prefix
             // or suffix is empty.
@@ -1542,11 +1546,12 @@ impl StoredHighlight {
                 suffix: self.suffix.clone().unwrap_or_default(),
             }),
             orphaned: self.orphaned,
-        }
+        })
     }
 }
 
-/// A [`HighlightColour`] as TOML writes it.
+/// A [`HighlightColour`] as TOML writes it, or the name of one that only a
+/// newer noido has: a row in such a colour is kept as it was, not shown.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum StoredColour {
@@ -1555,6 +1560,8 @@ enum StoredColour {
     Blue,
     Pink,
     Purple,
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 impl StoredColour {
@@ -1568,14 +1575,21 @@ impl StoredColour {
         }
     }
 
-    fn colour(&self) -> HighlightColour {
-        match self {
+    /// The colour; `None` for one that this build doesn't know.
+    fn colour(&self) -> Option<HighlightColour> {
+        Some(match self {
             Self::Yellow => HighlightColour::Yellow,
             Self::Green => HighlightColour::Green,
             Self::Blue => HighlightColour::Blue,
             Self::Pink => HighlightColour::Pink,
             Self::Purple => HighlightColour::Purple,
-        }
+            Self::Unknown(_) => return None,
+        })
+    }
+
+    /// Whether `value`, a row's colour, is a name this build doesn't know.
+    fn is_unknown(value: &toml::Value) -> bool {
+        matches!(value.clone().try_into(), Ok(Self::Unknown(_)))
     }
 }
 
