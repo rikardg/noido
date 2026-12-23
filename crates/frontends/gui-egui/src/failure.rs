@@ -19,7 +19,7 @@ pub fn report(message: &str) {
     let ctx = egui::Context::default();
     crate::configure(&ctx);
     // Ctrl-C closes it, as it closes a document's window.
-    crate::interrupt::close_on_interrupt(ctx.clone());
+    crate::interrupt::close_on_interrupt(ctx.clone(), Default::default());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("noido")

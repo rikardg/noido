@@ -5,10 +5,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
-use eframe::egui::{self, ViewportId};
+use eframe::egui::{self, ViewportCommand, ViewportId};
 use noido_core::Target;
 
 use crate::app::{NoidoApp, come_forward};
+use crate::leave::{Leaving, Question};
 use crate::pane::Pane;
 use crate::shell::{GIVEN_UP, OpenDoc, Spawn, load_guarded};
 use crate::windows::Windows;
@@ -31,6 +32,13 @@ pub struct Single {
     done: (mpsc::Sender<Done>, mpsc::Receiver<Done>),
     /// See [`Single::failed`].
     failed: Arc<AtomicBool>,
+    /// Whether a signal ends the process: the window closes without asking
+    /// about changes that can't be saved.
+    ending: Arc<AtomicBool>,
+    /// Whether it closes with changes not saved: the reader was asked, or
+    /// has nothing to lose.
+    anyway: Arc<AtomicBool>,
+    retry_wait: std::time::Duration,
 }
 
 impl Single {
@@ -53,9 +61,18 @@ impl Single {
             finish: Some(finish),
             done: mpsc::channel(),
             failed: Arc::default(),
+            ending: Arc::default(),
+            anyway: Arc::default(),
+            retry_wait: crate::app::RETRY_WAIT,
         };
         single.load(ctx, target);
         single
+    }
+
+    /// Closes without a question once `ending` is set.
+    pub fn with_ending(mut self, ending: Arc<AtomicBool>) -> Self {
+        self.ending = ending;
+        self
     }
 
     /// Whether the document couldn't be opened, or was given up: for after
@@ -106,6 +123,38 @@ impl Single {
             self.load(ctx, request.target);
         }
         self.pane.logic_pass(ctx);
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.ending.load(Ordering::SeqCst)
+            && !self.anyway.load(Ordering::SeqCst)
+        {
+            self.save_or_stay(ctx);
+        }
+    }
+
+    /// Saves the document of the window, which is about to close. If that
+    /// can't be done, and the reader's work would be lost, the window stays,
+    /// and asks.
+    fn save_or_stay(&mut self, ctx: &egui::Context) {
+        let Some(app) = self.pane.app() else {
+            return;
+        };
+        let Some(unsaved) = app.save_or_why(None) else {
+            return;
+        };
+        if !unsaved.lost {
+            // Said on stderr once the window has closed. Tried twice by
+            // now, it isn't waited for as long as a first save is.
+            self.anyway.store(true, Ordering::SeqCst);
+            return;
+        }
+        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        let (anyway, window) = (self.anyway.clone(), ctx.clone());
+        app.ask(Question::new(Leaving::App, vec![unsaved], move || {
+            anyway.store(true, Ordering::SeqCst);
+            window.send_viewport_cmd(ViewportCommand::Close);
+        }));
+        come_forward(ctx);
+        ctx.request_repaint();
     }
 
     /// Says why the document isn't open, on stderr as well: at once, not
@@ -121,8 +170,17 @@ impl Single {
         if self.pane.is_opening() {
             self.fail(format!("{}: {GIVEN_UP}", self.path.display()));
         } else if let Some(app) = self.pane.app() {
-            app.save_now();
-            app.flush_saves();
+            // Too late to ask. The first save of a quit is waited for as
+            // long as it takes; one that has failed before is not.
+            let unsaved = if self.anyway.load(Ordering::SeqCst) {
+                app.save_again(self.retry_wait)
+            } else {
+                app.save_or_why(None)
+            };
+            if let Some(unsaved) = unsaved {
+                eprintln!("noido: {unsaved}");
+                app.give_up_saving();
+            }
         }
     }
 }
@@ -151,10 +209,10 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
-    use eframe::egui::{RawInput, ViewportCommand};
+    use eframe::egui::RawInput;
 
     use super::*;
-    use crate::app::tests::{arrival_of, blank_app};
+    use crate::app::tests::{arrival_of, blank_app, pin_first_page, unpin_first_page};
     use crate::instance::Activation;
     use crate::shell::Job;
 
@@ -206,10 +264,45 @@ mod tests {
 
         /// One pass of the window; the commands it sent.
         fn pass(&mut self) -> Vec<ViewportCommand> {
+            self.pass_with(RawInput::default())
+        }
+
+        /// A pass in which the window is asked to close, by its button or
+        /// the desktop; the commands it sent.
+        fn close_requested(&mut self) -> Vec<ViewportCommand> {
+            let info = egui::ViewportInfo {
+                events: vec![egui::ViewportEvent::Close],
+                ..Default::default()
+            };
+            self.pass_with(RawInput {
+                viewports: std::iter::once((ViewportId::ROOT, info)).collect(),
+                ..Default::default()
+            })
+        }
+
+        /// A window with a page pinned whose saves all fail: a file is
+        /// where the store's `docs` directory belongs, the path given.
+        fn unsaveable(dir: &tempfile::TempDir) -> (Held, std::path::PathBuf) {
+            let blocked = dir.path().join("docs");
+            std::fs::write(&blocked, "not a directory").unwrap();
+            let store = noido_state::Store::at(dir.path());
+            let mut held = Held::new(Arc::new(move |path, _, _, _| {
+                let (slot, restored) = store.load(noido_state::DocKey::new(b"x", path));
+                Ok(blank_app().with_persistence(store.clone(), slot, restored))
+            }));
+            held.work();
+            held.pass();
+            pin_first_page(held.single.pane.app().unwrap());
+            (held, blocked)
+        }
+
+        fn asks(&mut self) -> bool {
+            self.single.pane.app().unwrap().is_asking()
+        }
+
+        fn pass_with(&mut self, input: RawInput) -> Vec<ViewportCommand> {
             let single = &mut self.single;
-            let output = self
-                .ctx
-                .run_ui(RawInput::default(), |ui| single.logic_pass(ui.ctx()));
+            let output = self.ctx.run_ui(input, |ui| single.logic_pass(ui.ctx()));
             let commands = output.viewport_output[&ViewportId::ROOT].commands.clone();
             output.drop_without_applying_deltas();
             commands
@@ -313,6 +406,119 @@ mod tests {
         assert!(!held.has_failed());
         held.single.close();
         assert!(held.has_failed());
+    }
+
+    #[test]
+    fn a_close_that_cannot_save_asks_instead() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut held, _) = Held::unsaveable(&dir);
+        assert!(!held.asks());
+        let commands = held.close_requested();
+        assert!(
+            commands.contains(&ViewportCommand::CancelClose),
+            "{commands:?}"
+        );
+        assert!(commands.contains(&ViewportCommand::Focus), "{commands:?}");
+        assert!(held.asks());
+        // Not again by itself.
+        assert!(!held.pass().contains(&ViewportCommand::CancelClose));
+        // Going ahead closes, and is not asked about.
+        crate::app::tests::go_anyway(held.single.pane.app().unwrap());
+        assert!(held.pass().contains(&ViewportCommand::Close));
+        assert!(
+            !held
+                .close_requested()
+                .contains(&ViewportCommand::CancelClose)
+        );
+        assert!(!held.asks());
+        held.single.close();
+    }
+
+    #[test]
+    fn a_close_that_loses_only_the_place_does_not_ask() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut held, _) = Held::unsaveable(&dir);
+        unpin_first_page(held.single.pane.app().unwrap());
+        let commands = held.close_requested();
+        assert!(
+            !commands.contains(&ViewportCommand::CancelClose),
+            "{commands:?}"
+        );
+        assert!(!held.asks());
+        // It has been waited for: on the way out only as after a question.
+        assert!(held.single.anyway.load(Ordering::SeqCst));
+    }
+
+    /// The first saves failed; the last try, for which a pipe is where the
+    /// document's file belongs, never ends.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_hangs_does_not_hold_up_quitting_anyway() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut held, blocked) = Held::unsaveable(&dir);
+        held.close_requested();
+        std::fs::remove_file(&blocked).unwrap();
+        let store = noido_state::Store::at(dir.path());
+        let key = noido_state::DocKey::new(b"x", std::path::Path::new("/books/x.pdf"));
+        let pipe = store.state_path(&store.load(key).0);
+        std::fs::create_dir_all(pipe.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        held.single.retry_wait = std::time::Duration::ZERO;
+        crate::app::tests::go_anyway(held.single.pane.app().unwrap());
+        held.single.close();
+        drop(held);
+        // Lets the writer go: it reads an empty file, gone when it looks
+        // again.
+        let end = std::fs::OpenOptions::new().write(true).open(&pipe);
+        std::fs::remove_file(&pipe).unwrap();
+        drop(end.unwrap());
+    }
+
+    #[test]
+    fn a_close_that_saves_goes_ahead() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut held, blocked) = Held::unsaveable(&dir);
+        // Asked about once; then there is room again.
+        held.close_requested();
+        std::fs::remove_file(&blocked).unwrap();
+        assert!(
+            !held
+                .close_requested()
+                .contains(&ViewportCommand::CancelClose)
+        );
+        let store = noido_state::Store::at(dir.path());
+        let key = noido_state::DocKey::new(b"x", std::path::Path::new("/books/x.pdf"));
+        assert!(store.load(key).1.is_some());
+    }
+
+    /// A signal may be the end of the session, which doesn't wait.
+    #[test]
+    fn a_close_by_a_signal_does_not_ask() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (held, _) = Held::unsaveable(&dir);
+        let ending = Arc::new(AtomicBool::new(false));
+        let mut held = Held {
+            single: held.single.with_ending(ending.clone()),
+            ..held
+        };
+        ending.store(true, Ordering::SeqCst);
+        assert!(
+            !held
+                .close_requested()
+                .contains(&ViewportCommand::CancelClose)
+        );
+        assert!(!held.asks());
+    }
+
+    #[test]
+    fn a_window_without_its_document_closes() {
+        let mut held = Held::new(opens(Arc::default()));
+        assert!(
+            !held
+                .close_requested()
+                .contains(&ViewportCommand::CancelClose)
+        );
     }
 
     #[test]
