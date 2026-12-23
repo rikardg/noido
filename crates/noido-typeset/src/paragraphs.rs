@@ -96,42 +96,81 @@ struct Figure {
     alone: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times a style, a segment or an image was looked at to cut a
+    /// paragraph into pieces, to bound the work in tests.
+    static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many of `sorted`, from the first, `is_before` holds for. It holds
+/// for none after one it does not hold for.
+fn until<T>(sorted: &[T], is_before: impl Fn(&T) -> bool) -> usize {
+    sorted.partition_point(|item| {
+        looked_at();
+        is_before(item)
+    })
+}
+
+/// Counts a style, a segment or an image looked at.
+fn looked_at() {
+    #[cfg(test)]
+    LOOKED_AT.set(LOOKED_AT.get() + 1);
+}
+
 /// The part of `text` in `range` (bytes of its string, on the edge of
 /// a segment): its styles clipped to it, its segments kept, so that the
 /// source map is the original's.
 pub(crate) fn clip(text: &Text, range: Range<usize>) -> Text {
-    let styles = text
-        .styles
+    clip_all(text, &[range]).remove(0)
+}
+
+/// [`clip`] for each of `ranges`, which are in order and don't overlap:
+/// the text is gone over once.
+fn clip_all(text: &Text, ranges: &[Range<usize>]) -> Vec<Text> {
+    let end_of = |i: usize| {
+        let next = text.segments.get(i + 1);
+        next.map_or(text.string.len(), |n| n.drawn)
+    };
+    let ends: Vec<usize> = (0..text.segments.len()).map(end_of).collect();
+    let mut out: Vec<Text> = ranges
         .iter()
-        .filter_map(|s| {
-            let start = s.drawn.start.max(range.start);
-            let end = s.drawn.end.min(range.end);
-            (start < end).then(|| Styled {
-                style: s.style.clone(),
-                drawn: start - range.start..end - range.start,
-                span: s.span.clone(),
-            })
+        .map(|range| {
+            let from = until(&ends, |&end| end <= range.start);
+            let segments = text.segments[from..]
+                .iter()
+                .inspect(|_| looked_at())
+                .take_while(|s| s.drawn < range.end)
+                .map(|s| Segment {
+                    drawn: s.drawn.saturating_sub(range.start),
+                    source: s.source.clone(),
+                });
+            Text {
+                string: text.string[range.clone()].to_string(),
+                styles: Vec::new(),
+                segments: segments.collect(),
+            }
         })
         .collect();
-    let mut segments: Vec<Segment> = Vec::new();
-    for (i, segment) in text.segments.iter().enumerate() {
-        let end = text
-            .segments
-            .get(i + 1)
-            .map_or(text.string.len(), |n| n.drawn);
-        if end <= range.start || segment.drawn >= range.end {
-            continue;
+    for s in &text.styles {
+        let from = until(ranges, |r| r.end <= s.drawn.start);
+        for (range, piece) in ranges.iter().zip(&mut out).skip(from) {
+            looked_at();
+            if range.start >= s.drawn.end {
+                break;
+            }
+            let start = s.drawn.start.max(range.start);
+            let end = s.drawn.end.min(range.end);
+            if start < end {
+                piece.styles.push(Styled {
+                    style: s.style.clone(),
+                    drawn: start - range.start..end - range.start,
+                    span: s.span.clone(),
+                });
+            }
         }
-        segments.push(Segment {
-            drawn: segment.drawn.saturating_sub(range.start),
-            source: segment.source.clone(),
-        });
     }
-    Text {
-        string: text.string[range].to_string(),
-        styles,
-        segments,
-    }
+    out
 }
 
 /// Footnote label to its number: the order of its first reference.
@@ -233,9 +272,11 @@ impl Out<'_> {
         }
         pieces.push((at..text.string.len(), None));
 
+        let ranges: Vec<_> = pieces.iter().map(|(range, _)| range.clone()).collect();
+        let texts = clip_all(text, &ranges);
         let first = self.paras.len();
         let mut ends_in_text = false;
-        for (range, figure) in pieces {
+        for ((range, figure), clipped) in pieces.into_iter().zip(texts) {
             let alone = figures.len() == 1 && figure.is_some_and(|f| f.alone);
             let role = match figure {
                 Some(f) => Role::Figure {
@@ -257,14 +298,15 @@ impl Out<'_> {
                 },
             };
             ends_in_text = figure.is_none();
-            let images = inline
+            let images = inline[until(&inline, |(at, ..)| at.start < range.start)..]
                 .iter()
-                .filter(|(at, ..)| range.start <= at.start && at.end <= range.end)
+                .inspect(|_| looked_at())
+                .take_while(|(at, ..)| at.end <= range.end)
                 .map(|(at, id, size)| (at.start - range.start..at.end - range.start, *id, *size))
                 .collect();
             self.paras.push(Para {
                 role,
-                text: clip(text, range),
+                text: clipped,
                 prefix: None,
                 markers: Vec::new(),
                 inset: self.inset,
@@ -1095,6 +1137,74 @@ pub(crate) mod tests {
         // " after." follows the image, which has no characters.
         assert_eq!(p[0].text.segments[0].source, 0..7);
         assert_eq!(p[2].text.segments[0].source, 7..14);
+    }
+
+    /// Paragraphs of an XHTML body whose images are 10 points each way, but
+    /// for `tall.png`, which is 100.
+    fn with_tall(body: &str) -> Vec<Para> {
+        let html = format!(
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>t</title></head>\
+             <body>{body}</body></html>"
+        );
+        let tree = noido_blocks::xhtml::parse(html.as_bytes()).unwrap().tree;
+        let mut resolve = |src: &str, _: Option<u32>, _: Option<u32>| {
+            let (id, side) = if src == "tall.png" {
+                (1, 100.0)
+            } else {
+                (0, 10.0)
+            };
+            Some((ImageId::test(id), (side, side)))
+        };
+        paragraphs(&tree, &mut resolve, &mut Shaper::new()).0
+    }
+
+    #[test]
+    fn pieces_between_tall_images_have_their_own_styles_and_images() {
+        let p = with_tall(
+            "<p>a <i>b <b>c <img src=\"s.png\"/><img src=\"tall.png\"/>d</b> \
+             <img src=\"tall.png\"/><s>e</s> f</i> <img src=\"s.png\"/></p>",
+        );
+        let texts: Vec<_> = p.iter().map(|p| p.text.string.as_str()).collect();
+        let image = "\u{fffc}";
+        assert_eq!(
+            texts,
+            ["a b c \u{fffc}", image, "d ", image, "e f \u{fffc}"]
+        );
+        // The inner style first, as in the paragraph; each cut to its piece.
+        let styles = |n: usize| -> Vec<(Style, Range<usize>)> {
+            (p[n].text.styles.iter())
+                .filter(|s| !matches!(s.style, Style::Image { .. }))
+                .map(|s| (s.style.clone(), s.drawn.clone()))
+                .collect()
+        };
+        assert_eq!(styles(0), [(Style::Strong, 4..9), (Style::Emphasis, 2..9)]);
+        assert_eq!(styles(1), [(Style::Strong, 0..3), (Style::Emphasis, 0..3)]);
+        assert_eq!(styles(2), [(Style::Strong, 0..1), (Style::Emphasis, 0..2)]);
+        assert_eq!(styles(3), [(Style::Emphasis, 0..3)]);
+        assert_eq!(
+            styles(4),
+            [(Style::Strikethrough, 0..1), (Style::Emphasis, 0..3)]
+        );
+        let images: Vec<_> = p.iter().map(|p| p.images.clone()).collect();
+        let small = |at| vec![(at, ImageId::test(0), (10.0, 10.0))];
+        assert_eq!(images, [small(6..9), vec![], vec![], vec![], small(4..7)]);
+        let sources: Vec<_> = p.iter().map(|p| p.text.source_of(0)).collect();
+        assert_eq!(sources, [0, 6, 6, 8, 8]);
+    }
+
+    #[test]
+    fn a_paragraph_is_not_gone_over_for_each_tall_image_in_it() {
+        for n in [100, 800] {
+            let piece = "<b>a</b> <img src=\"s.png\"/> <img src=\"tall.png\"/>";
+            LOOKED_AT.set(0);
+            let p = with_tall(&format!("<p>{}</p>", piece.repeat(n)));
+            assert_eq!(p.len(), 2 * n);
+            // Three styles, a few segments and an image for each; halving
+            // finds a style's first piece and a piece's first segment.
+            let halvings = n.ilog2() as usize + 1;
+            let looked = LOOKED_AT.get();
+            assert!(looked <= 20 * n * halvings, "{n}: {looked}");
+        }
     }
 
     #[test]
