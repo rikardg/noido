@@ -2,10 +2,17 @@
 //! file is opened, and none is read past its limit.
 
 use std::fs::{File, Metadata};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, BufReader, Cursor, ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::{MAX_ENTRY_BYTES, can_decode, read_header};
+use image::ImageFormat;
+
+use crate::{
+    MAX_ENTRY_BYTES, MAX_HEADER_BYTES, can_decode, read_header, shown_size, shown_size_in,
+};
+
+/// How much of a file is read first. Most headers are in it.
+const FIRST_BYTES: u64 = 4096;
 
 /// The size as shown of the image file at `path`, read from its header
 /// alone. `None` when it is not there or may not be read, is no regular
@@ -39,14 +46,74 @@ fn is_an_answer(error: &io::Error) -> bool {
     )
 }
 
-/// The size in `file`'s header, as [`file_size`] has it.
-fn header_size(file: impl Read) -> io::Result<Option<(u32, u32)>> {
+/// The size [`file_size`] gives for a file that holds `data`: found in the
+/// same way, so that a file that hasn't changed has the same.
+pub fn size_as_file(data: &[u8]) -> Option<(u32, u32)> {
+    header_size(Cursor::new(data)).ok()?
+}
+
+/// The size in `file`'s header, as [`file_size`] has it. Read as
+/// [`read_header`] does, but for a TIFF or a WebP that its first bytes
+/// don't settle: a TIFF's directory may be anywhere, and a WebP's EXIF is
+/// after its pixels, so the decoder seeks in those.
+fn header_size(file: impl Read + Seek) -> io::Result<Option<(u32, u32)>> {
     let mut file = Noting { file, failed: None };
-    let (data, size) = read_header(&mut file);
+    let mut start = Vec::new();
+    let _ = file.by_ref().take(FIRST_BYTES).read_to_end(&mut start);
+    let mut size = shown_size(&start);
+    if !matches!(size, Some((_, true))) && file.failed.is_none() {
+        size = match image::guess_format(&start) {
+            Ok(ImageFormat::Tiff | ImageFormat::WebP) => sought_size(&mut file),
+            _ => None,
+        };
+    }
+    let size = match size {
+        Some((size, true)) => Some(size),
+        // As far as the start of it tells.
+        _ if file.failed.is_none() => {
+            let _ = file.seek(SeekFrom::Start(start.len() as u64));
+            read_header(&mut start.chain(&mut file)).1
+        }
+        _ => None,
+    };
     match file.failed {
         // What was read before may lack the orientation.
         Some(error) => Err(error),
-        None => Ok(size.filter(|&size| can_decode(&data, size))),
+        None => Ok(size.filter(|&size| can_decode(&start, size))),
+    }
+}
+
+/// The size of the image in `file`, for its decoder to seek and read in it
+/// up to a limit, and whether its orientation was read.
+fn sought_size(file: &mut (impl Read + Seek)) -> Option<((u32, u32), bool)> {
+    file.rewind().ok()?;
+    shown_size_in(BufReader::new(Bounded {
+        file,
+        left: MAX_HEADER_BYTES,
+    }))
+}
+
+/// Fails once so many bytes were read, however the reader seeks.
+struct Bounded<R> {
+    file: R,
+    left: u64,
+}
+
+impl<R: Read> Read for Bounded<R> {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 {
+            return Err(io::Error::other("too much read for a size"));
+        }
+        let n = self.file.read(into)?;
+        // A small one costs a disk as much, so that reads are counted too.
+        self.left = self.left.saturating_sub((n as u64).max(4096));
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for Bounded<R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.file.seek(to)
     }
 }
 
@@ -62,6 +129,19 @@ impl<R: Read> Read for Noting<R> {
             let kind = error.kind();
             // An interrupted read is simply made again.
             if kind != ErrorKind::Interrupted {
+                self.failed.get_or_insert(error);
+            }
+            kind.into()
+        })
+    }
+}
+
+impl<R: Seek> Seek for Noting<R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.file.seek(to).map_err(|error| {
+            let kind = error.kind();
+            // A header can name a place that no file has.
+            if kind != ErrorKind::InvalidInput {
                 self.failed.get_or_insert(error);
             }
             kind.into()
@@ -113,11 +193,10 @@ fn open_at_once(path: &Path) -> std::io::Result<File> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
     use std::path::PathBuf;
 
     use super::*;
-    use crate::test_util::jpeg_claiming;
+    use crate::test_util::{jpeg_claiming, tiff, webp_turned, webp_with_junk};
     use crate::{MAX_ENTRY_BYTES, MAX_JPEG_PIXELS, MAX_PIXELS};
 
     fn png(width: u32, height: u32) -> Vec<u8> {
@@ -160,7 +239,7 @@ mod tests {
     #[test]
     fn a_disk_that_fails_is_told_from_a_broken_link() {
         /// Reads `data`, and then fails.
-        struct Fails<'a>(&'a [u8]);
+        struct Fails<'a>(Cursor<&'a [u8]>);
         impl Read for Fails<'_> {
             fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
                 match self.0.read(into)? {
@@ -169,11 +248,16 @@ mod tests {
                 }
             }
         }
+        impl Seek for Fails<'_> {
+            fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+                self.0.seek(to)
+            }
+        }
         let data = png(7, 5);
-        assert_eq!(header_size(data.as_slice()).unwrap(), Some((7, 5)));
-        assert_eq!(header_size(&data[..10]).unwrap(), None);
+        assert_eq!(header_size(Cursor::new(&data)).unwrap(), Some((7, 5)));
+        assert_eq!(header_size(Cursor::new(&data[..10])).unwrap(), None);
         for read in [0, 10, data.len()] {
-            let error = header_size(Fails(&data[..read])).unwrap_err();
+            let error = header_size(Fails(Cursor::new(&data[..read]))).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::TimedOut, "after {read}");
             assert!(!is_an_answer(&error));
         }
@@ -206,13 +290,100 @@ mod tests {
 
     #[test]
     fn a_jpeg_has_its_size_up_to_the_limit_for_jpegs() {
-        let of = |width, height, tag| header_size(&jpeg_claiming(width, height, tag)[..]).unwrap();
+        let of = |width, height, tag| {
+            header_size(Cursor::new(jpeg_claiming(width, height, tag))).unwrap()
+        };
         // 48 megapixels, and turned a quarter.
         assert_eq!(of(8000, 6000, None), Some((8000, 6000)));
         assert_eq!(of(8000, 6000, Some(6)), Some((6000, 8000)));
         let most = (MAX_JPEG_PIXELS / 8192) as u16;
         assert_eq!(of(8192, most, None), Some((8192, most.into())));
         assert_eq!(of(8192, most + 1, None), None);
+    }
+
+    /// Counts the reads made, and the bytes they gave.
+    struct Counts {
+        data: Cursor<Vec<u8>>,
+        reads: u64,
+        bytes: u64,
+    }
+
+    impl Read for Counts {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            let n = self.data.read(into)?;
+            self.reads += 1;
+            self.bytes += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Seek for Counts {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.data.seek(to)
+        }
+    }
+
+    /// The size of the image file `data`, and the reads and bytes it took.
+    fn counted(data: Vec<u8>) -> (Option<(u32, u32)>, u64, u64) {
+        let mut file = Counts {
+            data: Cursor::new(data),
+            reads: 0,
+            bytes: 0,
+        };
+        let size = header_size(&mut file).unwrap();
+        (size, file.reads, file.bytes)
+    }
+
+    #[test]
+    fn a_large_tiff_has_a_size() {
+        let data = tiff(3000, 3000);
+        assert!(data.len() as u64 > MAX_HEADER_BYTES);
+        let (size, _, bytes) = counted(data);
+        assert_eq!(size, Some((3000, 3000)));
+        assert!(bytes < 100_000, "{bytes} bytes read");
+    }
+
+    #[test]
+    fn a_large_webp_has_its_size_as_turned() {
+        let data = webp_with_junk(&webp_turned(100), MAX_HEADER_BYTES as u32, 1);
+        let (size, _, bytes) = counted(data);
+        assert_eq!(size, Some((8, 16)));
+        assert!(bytes < 100_000, "{bytes} bytes read");
+    }
+
+    #[test]
+    fn a_size_is_looked_for_in_a_bounded_part_of_a_file() {
+        // Nothing but small chunks, and ones just past what a read gets.
+        for (size, count) in [(8, 1_500_000), (8 * 1024, 4_000)] {
+            let data = webp_with_junk(&webp_turned(100), size, count);
+            assert!(data.len() as u64 > 2 * MAX_HEADER_BYTES);
+            let (found, reads, bytes) = counted(data);
+            assert_eq!(found, None);
+            assert!(bytes <= 2 * MAX_HEADER_BYTES + 4096, "{bytes} bytes read");
+            assert!(reads < 5_000, "{reads} reads");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_image_is_read_no_further_than_its_header() {
+        // Noise, so that it stays large.
+        let mut seed = 1u32;
+        let noise = image::RgbImage::from_fn(300, 200, |_, _| {
+            image::Rgb([(); 3].map(|()| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            }))
+        });
+        use image::ImageFormat::*;
+        for format in [Png, Jpeg, WebP, Bmp, Gif] {
+            let mut data = Cursor::new(Vec::new());
+            noise.write_to(&mut data, format).unwrap();
+            let data = data.into_inner();
+            assert!(data.len() > 40_000, "{format:?}");
+            let (size, _, bytes) = counted(data);
+            assert_eq!(size, Some((300, 200)), "{format:?}");
+            assert_eq!(bytes, 4096, "{format:?}");
+        }
     }
 
     #[test]

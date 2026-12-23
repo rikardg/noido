@@ -40,3 +40,43 @@ pub fn jpeg_claiming(width: u16, height: u16, orientation: Option<u16>) -> Vec<u
     data[sof + 7..sof + 9].copy_from_slice(&width.to_be_bytes());
     data
 }
+
+/// A 16x8 lossless WebP with an EXIF chunk saying `Orientation=6`,
+/// padded to `exif_len` bytes. WebP puts EXIF after the image data.
+pub fn webp_turned(exif_len: usize) -> Vec<u8> {
+    let image = image::RgbaImage::from_pixel(16, 8, image::Rgba([255, 0, 0, 255]));
+    let mut exif = exif_orientation(6);
+    exif.resize(exif_len, 0);
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
+    encoder.set_exif_metadata(exif).unwrap();
+    encoder
+        .write_image(image.as_raw(), 16, 8, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    out
+}
+
+/// `webp` with chunks of `size` bytes that mean nothing, `count` of them,
+/// before its EXIF: with the pixels, all that is between header and EXIF.
+pub fn webp_with_junk(webp: &[u8], size: u32, count: usize) -> Vec<u8> {
+    let exif = webp.windows(4).position(|w| w == b"EXIF").expect("EXIF");
+    let mut out = webp[..exif].to_vec();
+    for _ in 0..count {
+        out.extend(b"JUNK");
+        out.extend(size.to_le_bytes());
+        out.resize(out.len() + size as usize, 0);
+    }
+    out.extend(&webp[exif..]);
+    let riff = out.len() as u32 - 8;
+    out[4..8].copy_from_slice(&riff.to_le_bytes());
+    out
+}
+
+/// A grey TIFF, with its directory after its pixels.
+pub fn tiff(width: u32, height: u32) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::GrayImage::new(width, height)
+        .write_to(&mut out, image::ImageFormat::Tiff)
+        .unwrap();
+    out.into_inner()
+}

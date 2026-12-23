@@ -2,7 +2,7 @@
 //! cap, and resizing, shared by the comic engine and the typesetter.
 
 use std::fmt;
-use std::io::{Cursor, Read};
+use std::io::{BufRead, Cursor, Read, Seek};
 use std::sync::{Arc, LazyLock};
 
 use image::ImageDecoder;
@@ -11,7 +11,7 @@ mod files;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 
-pub use files::{file_data, file_size};
+pub use files::{file_data, file_size, size_as_file};
 
 // libjpeg-turbo reports a refused JPEG by unwinding; under abort, every
 // broken comic page would end the process.
@@ -100,7 +100,12 @@ pub fn dimensions(data: &[u8]) -> Option<(u32, u32)> {
 /// The size as shown, and whether the orientation was read. One that can't
 /// be read (EXIF cut short) counts as `NoTransforms`.
 fn shown_size(data: &[u8]) -> Option<((u32, u32), bool)> {
-    let mut decoder = decoder(data)?;
+    shown_size_in(Cursor::new(data))
+}
+
+/// [`shown_size`], of an image that is read as its decoder asks.
+fn shown_size_in(image: impl BufRead + Seek) -> Option<((u32, u32), bool)> {
+    let mut decoder = decoder(image)?;
     let (width, height) = decoder.dimensions();
     let orientation = decoder.orientation();
     let read = orientation.is_ok();
@@ -119,7 +124,7 @@ fn shown_size(data: &[u8]) -> Option<((u32, u32), bool)> {
 /// pixels for showing. No tag, or a header that doesn't parse, is
 /// `NoTransforms`.
 pub fn orientation(data: &[u8]) -> image::metadata::Orientation {
-    decoder(data)
+    decoder(Cursor::new(data))
         .and_then(|mut decoder| decoder.orientation().ok())
         .unwrap_or(image::metadata::Orientation::NoTransforms)
 }
@@ -147,8 +152,8 @@ fn turns_a_quarter(orientation: image::metadata::Orientation) -> bool {
     )
 }
 
-fn decoder(data: &[u8]) -> Option<impl ImageDecoder + '_> {
-    image::ImageReader::new(Cursor::new(data))
+fn decoder<'a>(image: impl BufRead + Seek + 'a) -> Option<impl ImageDecoder + 'a> {
+    image::ImageReader::new(image)
         .with_guessed_format()
         .ok()?
         .into_decoder()
@@ -368,7 +373,7 @@ pub fn premultiply(image: &mut image::RgbaImage) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::{exif_orientation, jpeg_claiming};
+    use crate::test_util::{exif_orientation, jpeg_claiming, webp_turned};
     use std::io::Cursor;
 
     fn png_1x1(pixel: [u8; 4]) -> Vec<u8> {
@@ -495,23 +500,6 @@ mod tests {
         let plain = decode(&jpeg_red_blue(None)).unwrap();
         assert_eq!(plain.dimensions(), (16, 8));
         assert!(is_red(plain.get_pixel(2, 4).0));
-    }
-
-    /// A 16x8 lossless WebP with an EXIF chunk saying `Orientation=6`,
-    /// padded to `exif_len` bytes. WebP puts EXIF after the image data.
-    fn webp_turned(exif_len: usize) -> Vec<u8> {
-        use image::ImageEncoder;
-
-        let image = image::RgbaImage::from_pixel(16, 8, image::Rgba([255, 0, 0, 255]));
-        let mut exif = exif_orientation(6);
-        exif.resize(exif_len, 0);
-        let mut out = Vec::new();
-        let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
-        encoder.set_exif_metadata(exif).unwrap();
-        encoder
-            .write_image(image.as_raw(), 16, 8, image::ExtendedColorType::Rgba8)
-            .unwrap();
-        out
     }
 
     #[test]
