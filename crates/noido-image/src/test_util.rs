@@ -41,6 +41,19 @@ pub fn jpeg_claiming(width: u16, height: u16, orientation: Option<u16>) -> Vec<u
     data
 }
 
+/// `jpeg` with an APP2 segment for each of `parts`, before all others.
+#[cfg(test)]
+pub(crate) fn with_app2(jpeg: &[u8], parts: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = jpeg[..2].to_vec();
+    for part in parts {
+        out.extend([0xff, 0xe2]);
+        out.extend((part.len() as u16 + 2).to_be_bytes());
+        out.extend(part);
+    }
+    out.extend(&jpeg[2..]);
+    out
+}
+
 /// A 16x8 lossless WebP with an EXIF chunk saying `Orientation=6`,
 /// padded to `exif_len` bytes. WebP puts EXIF after the image data.
 pub fn webp_turned(exif_len: usize) -> Vec<u8> {
