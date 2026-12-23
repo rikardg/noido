@@ -689,9 +689,10 @@ impl Store {
 
     /// The entry in `file`, read to open a document, and the hash of the
     /// text it was read from. One that is there and isn't given in full,
-    /// whether damaged or out of reach just now, has no owner from then on:
-    /// the document is saved without those annotations, so the writer keeps
-    /// the file before it is replaced, however well it reads by then.
+    /// whether damaged or out of reach just now, isn't the document's own:
+    /// that is saved without those annotations, so the writer keeps the file
+    /// before it is replaced, however well it reads by then. Nor does it
+    /// stay one of a document that was closed, or it couldn't be moved.
     fn read_for_document(&self, file: &Path) -> Option<(Entry, blake3::Hash)> {
         let entry = match fs::read_to_string(file) {
             Ok(text) => read_hashed(&text),
@@ -1865,6 +1866,28 @@ mod writer_tests {
             assert!(kept.contains("pins = [4, 6]"), "{opened}: {kept}");
             assert_eq!(store.load(key(opened)).1, Some(pinned(&[4], 2)));
         }
+    }
+
+    /// A load can be slow enough for a save by the document that is open to
+    /// land between its read and its word on what it read.
+    #[test]
+    fn a_load_that_ends_late_costs_no_copy() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let noted = changed(|s| s.annotations = vec![a_note("one")]);
+        let (first, _) = store.load(key("a"));
+        store.save(&first, &noted).unwrap();
+        let (writing, open) = (store.clone(), first.clone());
+        let more = changed(|s| s.annotations = vec![a_note("one"), a_note("two")]);
+        AFTER_READ.set(Some(Box::new(move || {
+            writing.save(&open, &more).unwrap();
+            writing.flush();
+        })));
+        drop(store.load(key("a")));
+        store.save(&first, &noted).unwrap();
+        store.flush();
+        let copy = format!("{}.damaged", store.state_path(&first).display());
+        assert!(!Path::new(&copy).exists(), "copied for nothing");
     }
 
     /// The line on stderr is all there is to say why a healthy file was

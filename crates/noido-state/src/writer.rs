@@ -15,7 +15,7 @@ use crate::Work;
 /// An open document: a number of its own for each time one is opened.
 pub(crate) type DocId = u64;
 
-/// Who a document's file is from.
+/// An open document that a document's file is known to in full.
 #[derive(Clone, Copy)]
 struct Owner {
     document: DocId,
@@ -29,6 +29,25 @@ impl Owner {
     /// Whether the file, which holds `bytes`, is `document`'s own.
     fn is(&self, document: DocId, bytes: &[u8]) -> bool {
         self.document == document && self.content == blake3::hash(bytes)
+    }
+}
+
+/// A file's owners, as they are for one document's job.
+#[derive(Default)]
+struct Owners {
+    /// Each document that read the file or wrote it, with what it held then:
+    /// one that opens the file later takes nothing from the others.
+    all: Vec<Owner>,
+    /// The last of them that is open still, or that the job is for; the last
+    /// of all where there is none. The file is where that one finds it.
+    last: Option<Owner>,
+}
+
+impl Owners {
+    /// Whether `document` was given all that is in the file, `bytes`, or
+    /// wrote it.
+    fn know(&self, document: DocId, bytes: &[u8]) -> bool {
+        self.all.iter().any(|owner| owner.is(document, bytes))
     }
 }
 
@@ -100,8 +119,8 @@ impl Job {
         }
     }
 
-    /// Does the job; `owner` gives [`Queue::owners`].
-    fn run(&self, owner: impl Fn(&Path) -> Option<Owner>) -> io::Result<Done> {
+    /// Does the job; `owners` gives [`Shared::owners`].
+    fn run(&self, owners: impl Fn(&Path) -> Owners) -> io::Result<Done> {
         match self {
             Job::Write {
                 target,
@@ -114,7 +133,7 @@ impl Job {
                 }
                 write_atomically(target, temp, text, || {
                     document.as_ref().map_or(Ok(()), |(document, _)| {
-                        keep_at_risk(target, owner(target), *document, text.as_bytes())
+                        keep_at_risk(target, &owners(target), *document, text.as_bytes())
                     })
                 })?;
                 Ok(Done::Written(
@@ -127,12 +146,13 @@ impl Job {
                 }
                 // One that can't be read now isn't known to be the owner's.
                 let moving_in = fs::read(from).unwrap_or_default();
-                if owner(from).is_some_and(|owner| !owner.is(*document, &moving_in)) {
+                let last = owners(from).last;
+                if last.is_some_and(|owner| !owner.is(*document, &moving_in)) {
                     return Ok(Done::NotMoved);
                 }
                 // Without its copy a file stays where it is: the next save
                 // under the new name goes by the same rule.
-                keep_at_risk(to, owner(to), *document, &moving_in)?;
+                keep_at_risk(to, &owners(to), *document, &moving_in)?;
                 fs::rename(from, to)?;
                 Ok(Done::Moved)
             }
@@ -162,11 +182,12 @@ struct Queue {
     wakers: HashMap<DocId, Weak<dyn Fn() + Send + Sync>>,
     /// Files whose failure was printed, until a write of them lands.
     warned: HashSet<PathBuf>,
-    /// The open document that each document's file is from: the last that
-    /// read it in full or wrote it. Only that one was made with all of the
-    /// annotations in it, and only in the bytes it read or wrote. The owner
-    /// goes along when the file is moved.
-    owners: HashMap<PathBuf, Owner>,
+    /// The documents that read each document's file in full or wrote it, the
+    /// last one last, each once. Only those were made with all of the
+    /// annotations in it, and only in the bytes they read or wrote. Of a
+    /// file that is moved, only the one that moves it goes along; one that
+    /// can't move it is no owner of it any more.
+    owners: HashMap<PathBuf, Vec<Owner>>,
     /// The writer is being dropped: finish the queue, then stop.
     closing: bool,
     /// Nobody waits any more for the jobs that aren't done.
@@ -186,6 +207,21 @@ struct Shared {
 impl Queue {
     fn busy(&self) -> bool {
         !self.jobs.is_empty() || self.current.is_some()
+    }
+
+    /// Makes `owner` the last one of `file`, in place of what it was to it
+    /// before and of the owners that are gone.
+    fn own(&mut self, file: &Path, owner: Owner) {
+        let owners = self.owners.entry(file.to_path_buf()).or_default();
+        owners
+            .retain(|old| old.document != owner.document && self.open.contains_key(&old.document));
+        owners.push(owner);
+    }
+
+    fn is_open(&self, document: DocId) -> bool {
+        self.open
+            .get(&document)
+            .is_some_and(|slot| slot.strong_count() > 0)
     }
 
     /// Forgets the documents that were closed, but for those with a job to
@@ -213,8 +249,14 @@ impl Shared {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn owner(&self, file: &Path) -> Option<Owner> {
-        self.lock().owners.get(file).copied()
+    /// The owners of `file` for a job by `document`.
+    fn owners(&self, file: &Path, document: Option<DocId>) -> Owners {
+        let queue = self.lock();
+        let all = queue.owners.get(file).cloned().unwrap_or_default();
+        let here =
+            |owner: &&Owner| Some(owner.document) == document || queue.is_open(owner.document);
+        let last = all.iter().rfind(here).or(all.last()).copied();
+        Owners { all, last }
     }
 
     /// Records how `job` went, and wakes the document that is to hear of it:
@@ -261,7 +303,7 @@ impl Writer {
     pub(crate) fn push(&self, job: Job) {
         if !self.start() {
             // Without a thread, the job is done here: nothing is lost.
-            let result = job.run(|file| self.shared.owner(file));
+            let result = job.run(|file| self.shared.owners(file, job.document()));
             self.shared.finish(&job, result);
             return;
         }
@@ -349,17 +391,25 @@ impl Writer {
             .any(|job| job.touches(path))
     }
 
-    /// Makes `document` the owner of `file`, for as long as that holds what
+    /// Makes `document` an owner of `file`, for as long as that holds what
     /// the document was given all of: bytes with the hash `content`.
     pub(crate) fn own(&self, file: &Path, document: DocId, content: blake3::Hash) {
         let owner = Owner { document, content };
-        self.shared.lock().owners.insert(file.to_path_buf(), owner);
+        self.shared.lock().own(file, owner);
     }
 
-    /// Leaves `file` without an owner: it wasn't given in full to the
-    /// document it was read for.
+    /// Leaves `file` without the owners that are closed: it wasn't given in
+    /// full to the document it was read for, which may move it all the same.
+    /// Those that are open know what they were given.
     pub(crate) fn disown(&self, file: &Path) {
-        self.shared.lock().owners.remove(file);
+        let mut queue = self.shared.lock();
+        let Some(mut owners) = queue.owners.remove(file) else {
+            return;
+        };
+        owners.retain(|owner| queue.is_open(owner.document));
+        if !owners.is_empty() {
+            queue.owners.insert(file.to_path_buf(), owners);
+        }
     }
 
     /// Whether the last write by `document` failed, or a move left it
@@ -459,7 +509,7 @@ fn work(shared: &Shared) {
         // A job that panics fails like one that errs: the thread carries
         // on, or every flush after it, the quit's too, would wait forever.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            job.run(|file| shared.owner(file))
+            job.run(|file| shared.owners(file, job.document()))
         }))
         .unwrap_or_else(|_| Err(io::Error::other("the write panicked")));
         shared.finish(&job, result);
@@ -489,11 +539,18 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>, hidden: bool) 
                 eprintln!("noido: not moving {}: {e}", from.display());
             }
             if matches!(result, Ok(Done::Moved)) {
-                match queue.owners.remove(from) {
-                    Some(owner) => queue.owners.insert(to.clone(), owner),
-                    None => queue.owners.remove(to),
-                };
+                // Without the claims of others: they go on under the old
+                // name, and know nothing of what comes to be in this one.
+                let mut owners = queue.owners.remove(from).unwrap_or_default();
+                owners.retain(|owner| owner.document == *document);
+                queue.owners.insert(to.clone(), owners);
                 return None;
+            }
+            // It goes on under the new name, and what it drops there, it
+            // drops for itself: the old file may be another's too. Back on
+            // it, the document is as good as one that never read it.
+            if let Some(owners) = queue.owners.get_mut(from) {
+                owners.retain(|owner| owner.document != *document);
             }
             // One that failed is still where it was, and the next start
             // finds it by its path, unless a file has the new name already:
@@ -518,7 +575,7 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>, hidden: bool) 
                     document: *document,
                     content,
                 };
-                queue.owners.insert(target.clone(), owner);
+                queue.own(target, owner);
             }
             None
         }
@@ -556,8 +613,8 @@ const KEEP_ROUNDS: usize = 4;
 
 /// Copies `file`, a document's entry, if replacing it with `new`, which is
 /// by `document`, may lose annotations in it: see [`crate::at_risk`].
-/// `owner` is the last one recorded for the file, if any; it counts only
-/// while the file holds the very bytes that owner read or wrote. The copy
+/// `owners` are those recorded for the file; each counts only while the file
+/// holds the very bytes that owner read or wrote. The copy
 /// is `<file>.damaged`, or `<file>.damaged.2` and on where other copies
 /// have the names. An earlier copy with the same annotations will do; none
 /// is ever replaced. A file that can't be read can't be judged or copied:
@@ -572,7 +629,7 @@ const KEEP_ROUNDS: usize = 4;
 /// fail the job would leave this document's annotations unsaved for as long
 /// as the other goes on. The first rounds copy all the same: from the move
 /// until the job is done, a document that opens, or a crash, finds no file.
-fn keep_at_risk(file: &Path, owner: Option<Owner>, document: DocId, new: &[u8]) -> io::Result<()> {
+fn keep_at_risk(file: &Path, owners: &Owners, document: DocId, new: &[u8]) -> io::Result<()> {
     let mut kept = None;
     for round in 1..=KEEP_ROUNDS {
         let bytes = match fs::read(file) {
@@ -593,7 +650,7 @@ fn keep_at_risk(file: &Path, owner: Option<Owner>, document: DocId, new: &[u8]) 
         if kept.as_ref() == Some(&bytes) {
             return Ok(());
         }
-        let own = owner.is_some_and(|owner| owner.is(document, &bytes));
+        let own = owners.know(document, &bytes);
         let Some(why) = crate::at_risk(&bytes, own, new) else {
             return Ok(());
         };
@@ -727,7 +784,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{DocId, Job, Work, Writer, reason};
+    use super::{DocId, Job, Owners, Work, Writer, reason};
 
     thread_local! {
         /// What a job run on this thread is to do each time it has kept a
@@ -994,7 +1051,7 @@ mod tests {
                     fs::rename(&temp, &file).unwrap();
                 }
             })));
-            let done = job.run(|_| None);
+            let done = job.run(|_| Owners::default());
             AFTER_KEEP.set(None);
             assert!(done.is_ok(), "{case}");
             assert_eq!(fs::read_to_string(&target).unwrap(), pinned(1), "{case}");
@@ -1025,7 +1082,7 @@ mod tests {
                     fs::write(&file, pinned(pin.get())).unwrap();
                 }
             })));
-            let done = job.run(|_| None);
+            let done = job.run(|_| Owners::default());
             AFTER_KEEP.set(None);
             assert!(done.is_ok(), "moves: {moves}");
             assert_eq!(fs::read_to_string(&target).unwrap(), pinned(1));

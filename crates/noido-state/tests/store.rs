@@ -3362,3 +3362,129 @@ fn prune_keeps_an_old_entry_with_something_it_does_not_know() {
     let there: Vec<_> = keys.iter().map(|k| file_of(&dir, k).exists()).collect();
     assert_eq!(there, [false, true, true, false, true]);
 }
+
+/// A store with [`annotated`]'s entry for `key`, given to the open document
+/// whose slot this is.
+fn given(dir: &TempDir, key: &DocKey) -> (Store, Slot) {
+    plant(dir, key, &annotated(3));
+    let store = Store::at(dir.path());
+    let slot = slot(&store, key);
+    (store, slot)
+}
+
+/// A window gives up on a load that is still running, and the document is
+/// opened in another: the load reads the file all the same.
+#[test]
+fn a_load_that_was_given_up_costs_no_copy() {
+    for given_up in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let key = DocKey::new(b"pdf a", key_path());
+        let (store, first) = given(&dir, &key);
+        let late = slot(&store, &key);
+        let late = (!given_up).then_some(late);
+        // Without the annotations: the reader has deleted them.
+        store.save(&first, &state(3)).unwrap();
+        store.flush();
+        assert!(copies(&dir).is_empty(), "given up: {given_up}");
+        drop(late);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_load_that_could_not_read_the_file_costs_no_copy() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", key_path());
+    let (store, first) = given(&dir, &key);
+    if !lock(&file_of(&dir, &key)) {
+        return;
+    }
+    let late = store.load(key.clone());
+    assert_eq!(late.1, None);
+    set_mode(&file_of(&dir, &key), 0o600);
+    store.save(&first, &state(3)).unwrap();
+    store.flush();
+    assert!(copies(&dir).is_empty());
+    // It is the other that was given nothing.
+    store.save(&first, &annotated(4)).unwrap();
+    store.save(&late.0, &state(5)).unwrap();
+    store.flush();
+    assert_eq!(copies(&dir).len(), 1);
+}
+
+#[test]
+fn a_load_that_was_given_up_leaves_the_file_to_be_moved() {
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"pdf a", key_path());
+    let (store, mut first) = given(&dir, &key);
+    drop(slot(&store, &key));
+    let rebuilt = DocKey::new(b"pdf a, rebuilt", key_path());
+    store.rekey(&mut first, rebuilt.clone());
+    store.flush();
+    assert!(!store.take_failure(&first), "not moved");
+    assert!(!file_of(&dir, &key).exists());
+    assert!(file_of(&dir, &rebuilt).exists());
+    // What the document was given goes along.
+    store.save(&first, &state(3)).unwrap();
+    store.flush();
+    assert!(copies(&dir).is_empty());
+}
+
+/// Two files with the same contents, one of them built anew and then back:
+/// what it dropped in between was its own, not the other's.
+#[test]
+fn a_document_back_on_an_entry_it_left_keeps_the_others_annotations() {
+    let same = |path: &str| DocKey::new(b"same", Path::new(path));
+    let (last, draft) = ("/papers/final.pdf", "/papers/draft.pdf");
+    // The entry stays when the one that opened it last is the other, and
+    // goes with the draft otherwise.
+    for draft_first in [true, false] {
+        let dir = TempDir::new().unwrap();
+        plant(&dir, &same(last), &annotated(3));
+        let store = Store::at(dir.path());
+        let (mut drafts, others) = if draft_first {
+            let drafts = slot(&store, &same(draft));
+            (drafts, slot(&store, &same(last)))
+        } else {
+            let others = slot(&store, &same(last));
+            (slot(&store, &same(draft)), others)
+        };
+        let rebuilt = DocKey::new(b"draft two", Path::new(draft));
+        store.rekey(&mut drafts, rebuilt);
+        store.flush();
+        assert_eq!(store.take_failure(&drafts), draft_first);
+        // The reader deletes the draft's annotations.
+        store.save(&drafts, &state(3)).unwrap();
+        if !draft_first {
+            store.save(&others, &annotated(3)).unwrap();
+        }
+        store.rekey(&mut drafts, same(draft));
+        store.flush();
+        assert_eq!(copies(&dir).len(), 1, "draft first: {draft_first}");
+        let kept = fs::read_to_string(copy_of(&dir, &same(last))).unwrap();
+        assert!(kept.contains("kept"), "{kept}");
+    }
+}
+
+/// The same the other way round: the document that stayed goes where the
+/// other took the entry they shared.
+#[test]
+fn a_document_that_follows_a_shared_entry_keeps_the_others_annotations() {
+    let same = |path: &str| DocKey::new(b"same", Path::new(path));
+    let (last, draft) = ("/papers/final.pdf", "/papers/draft.pdf");
+    let dir = TempDir::new().unwrap();
+    plant(&dir, &same(last), &annotated(3));
+    let store = Store::at(dir.path());
+    let mut others = slot(&store, &same(last));
+    let mut drafts = slot(&store, &same(draft));
+    store.rekey(&mut drafts, DocKey::new(b"two", Path::new(draft)));
+    store.save(&others, &state(3)).unwrap();
+    store.rekey(&mut others, DocKey::new(b"two", Path::new(last)));
+    store.flush();
+    let kept = fs::read_to_string(copy_of(&dir, drafts.key())).unwrap_or_default();
+    assert!(
+        kept.contains("kept"),
+        "the draft's are gone: {:?}",
+        copies(&dir)
+    );
+}
