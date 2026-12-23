@@ -668,7 +668,7 @@ impl State {
             if drag.kind != DragKind::Pan && drag.moved && !collapsed {
                 self.bar_doc = pointer
                     .and_then(|pos| {
-                        let pos = viewport.shrink(1.0).clamp(pos);
+                        let pos = nearest_seen(viewport, pos);
                         layout.doc_point(pos.x - content.min.x, pos.y - content.min.y)
                     })
                     .map(|doc| BarPoint {
@@ -696,6 +696,15 @@ impl State {
                 })
         });
     }
+}
+
+/// The place nearest `pos` that shows in `viewport`: a point in from its
+/// top and left edges, and from the others where it is large enough.
+fn nearest_seen(viewport: Rect, pos: Pos2) -> Pos2 {
+    let Rect { min, max } = viewport.shrink(1.0);
+    // Under 2 points wide or tall, it has shrunk past itself, and a clamp
+    // to that panics.
+    pos.clamp(min, max.max(min))
 }
 
 /// Where `caret` is drawn: an end at the start of a page after the
@@ -759,6 +768,20 @@ mod tests {
         let view = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, height));
         let (pos, pivot) = bar_place((at, at), lines, view, view, SIZE, GAP, outside);
         pivot.anchor_size(pos, SIZE)
+    }
+
+    #[test]
+    fn a_drag_ends_where_it_can_be_seen_in_any_window() {
+        let near = |width: f32, height: f32, x: f32, y: f32| {
+            let viewport = Rect::from_min_size(pos2(10.0, 20.0), vec2(width, height));
+            nearest_seen(viewport, pos2(x, y))
+        };
+        assert_eq!(near(100.0, 50.0, 40.0, 30.0), pos2(40.0, 30.0));
+        assert_eq!(near(100.0, 50.0, 0.0, 500.0), pos2(11.0, 69.0));
+        // Too narrow or too low to have a point inside its edges.
+        assert_eq!(near(1.0, 50.0, 40.0, 30.0), pos2(11.0, 30.0));
+        assert_eq!(near(100.0, 1.5, 40.0, 0.0), pos2(40.0, 21.0));
+        assert_eq!(near(0.0, 0.0, 40.0, 30.0), pos2(11.0, 21.0));
     }
 
     #[test]
