@@ -82,6 +82,17 @@ impl Pane {
         }
     }
 
+    /// A window that comes up to say that something can't be opened, for the
+    /// reason `message`: a link that names no document to wait for.
+    pub fn failed(message: String, requests: Option<Requests>) -> Pane {
+        Pane {
+            name: "noido".to_owned(),
+            activation: Activation::default(),
+            requests,
+            stage: Stage::Failed(message),
+        }
+    }
+
     /// Hands the window to the document: the reader has the window as they
     /// want it, so it neither moves nor comes forward.
     pub fn fill(&mut self, mut app: NoidoApp) {
@@ -124,6 +135,15 @@ impl Pane {
     /// Whether the document couldn't be opened.
     pub fn is_failed(&self) -> bool {
         matches!(self.stage, Stage::Failed(_))
+    }
+
+    /// Why the document couldn't be opened, if it couldn't.
+    #[cfg(test)]
+    pub fn failure(&self) -> Option<&str> {
+        match &self.stage {
+            Stage::Failed(message) => Some(message),
+            Stage::Opening { .. } | Stage::Document(_) => None,
+        }
     }
 
     /// The document, once it is open.
