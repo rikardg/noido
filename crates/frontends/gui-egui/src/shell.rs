@@ -1547,7 +1547,11 @@ impl Shell {
                 // the windows that have none yet their toolbar; the first
                 // pass after a window is made does it.
                 #[cfg(target_os = "macos")]
-                noido_macos::unify_title_bars();
+                {
+                    noido_macos::unify_title_bars();
+                    // Once for the app; here, on its main thread, it runs.
+                    noido_macos::leave_out_moves_while_pressed();
+                }
                 // On the first frame the window is up, in front. Not to a
                 // window gone meanwhile: eframe would make it again.
                 if let Some(to) = lock(&hand_focus).take()

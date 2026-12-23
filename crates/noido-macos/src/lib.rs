@@ -24,6 +24,9 @@ mod open_panel;
 mod open_urls;
 
 #[cfg(target_os = "macos")]
+mod pointer;
+
+#[cfg(target_os = "macos")]
 mod quit;
 
 #[cfg(target_os = "macos")]
@@ -52,6 +55,9 @@ pub use open_panel::pick_documents;
 
 #[cfg(target_os = "macos")]
 pub use open_urls::{install_open_urls, take_opened};
+
+#[cfg(target_os = "macos")]
+pub use pointer::leave_out_moves_while_pressed;
 
 #[cfg(target_os = "macos")]
 pub use quit::install_quit;
