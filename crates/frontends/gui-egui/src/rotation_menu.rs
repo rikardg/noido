@@ -4,17 +4,17 @@
 
 use eframe::egui;
 use noido_core::{
-    Action, Check, Keymap, MenuEntry, Platform, Rotation, ViewMode, select_tool_entry,
+    Action, Check, Keymap, MenuEntry, Platform, PresetId, Rotation, ViewMode, select_tool_entry,
     shortcut_label, view_entries,
 };
 
 use crate::theme;
-use crate::titlebar::{self, mark, name_entry};
+use crate::titlebar::{self, Typeset, TypesetAs, mark, name_entry};
 
 /// What the page menu shows: the page's turn, how the pages are laid
 /// out, and whether the select tool is on.
-#[derive(Clone, Copy, Debug)]
-pub struct State {
+#[derive(Clone, Copy)]
+pub struct State<'a> {
     pub rotation: Rotation,
     pub mode: ViewMode,
     pub odd_left: bool,
@@ -30,9 +30,12 @@ pub struct State {
     /// leaves the entry out (a thumbnail, a pin card), `Some(false)`
     /// shows it disabled (a page without text).
     pub note_here: Option<bool>,
+    /// The presets for a document that is typeset: `None` leaves the
+    /// submenu out (a PDF, a thumbnail, a pin card).
+    pub typeset_as: Option<&'a TypesetAs>,
 }
 
-impl State {
+impl State<'_> {
     /// Whether the entry with `check` is checked in this state.
     fn checked(&self, check: Option<Check>) -> bool {
         match check {
@@ -49,7 +52,7 @@ impl State {
 }
 
 /// What the reader chose from a page's menu.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Choice {
     /// Turn the page to this absolute angle.
     Rotation(Rotation),
@@ -61,6 +64,8 @@ pub enum Choice {
     CopyLink { markdown: bool },
     /// Start a note where the menu was opened.
     AddNoteHere,
+    /// Typeset the document by this preset.
+    Preset(PresetId),
 }
 
 /// The side of a View mode submenu button, in points.
@@ -101,7 +106,7 @@ fn label_inset(ui: &egui::Ui) -> f32 {
 
 /// Tells a screen reader that the choice drawn as `response` is one of
 /// several, of which one is always on.
-fn one_of_several(response: &egui::Response) {
+pub(crate) fn one_of_several(response: &egui::Response) {
     response.ctx.accesskit_node_builder(response.id, |node| {
         node.set_role(egui::Role::RadioButton);
     });
@@ -109,7 +114,7 @@ fn one_of_several(response: &egui::Response) {
 
 /// Tells a screen reader that the choices in `ui` are one group, called
 /// `name`: nothing drawn says it for them all.
-fn name_group(ui: &egui::Ui, name: &str) {
+pub(crate) fn name_group(ui: &egui::Ui, name: &str) {
     ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
         node.set_role(egui::Role::RadioGroup);
         node.set_label(name);
@@ -163,7 +168,7 @@ fn turn_label(rotation: Rotation) -> String {
 }
 
 /// The menu's entries, in `ui`; gives what was chosen.
-fn page_menu(ui: &mut egui::Ui, state: State, keymap: &Keymap) -> Option<Choice> {
+fn page_menu(ui: &mut egui::Ui, state: State<'_>, keymap: &Keymap) -> Option<Choice> {
     let platform = if cfg!(target_os = "macos") {
         Platform::Mac
     } else {
@@ -231,6 +236,13 @@ fn page_menu(ui: &mut egui::Ui, state: State, keymap: &Keymap) -> Option<Choice>
             ui.close();
         }
     }
+    if let Some(offered) = state.typeset_as {
+        match titlebar::typeset_submenu(ui, offered) {
+            Some(Typeset::As(preset)) => chosen = Some(Choice::Preset(preset)),
+            Some(Typeset::Edit) => chosen = Some(Choice::Action(Action::EditPresets)),
+            None => {}
+        }
+    }
     ui.separator();
     // The angles live in a submenu: turning is rarer than linking, and
     // four rows of degrees would keep the links apart.
@@ -270,7 +282,7 @@ fn page_menu(ui: &mut egui::Ui, state: State, keymap: &Keymap) -> Option<Choice>
 /// The menu on a right-click of `response`. `None` while it is shut;
 /// otherwise what was chosen this frame, if anything. It closes on a click
 /// outside it or on a choice.
-pub fn on(response: &egui::Response, state: State, keymap: &Keymap) -> Option<Option<Choice>> {
+pub fn on(response: &egui::Response, state: State<'_>, keymap: &Keymap) -> Option<Option<Choice>> {
     let theme = theme::Theme::current(&response.ctx);
     let mode = response.ctx.theme();
     egui::Popup::context_menu(response)

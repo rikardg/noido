@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use noido_core::{PresetId, TextKind, Typography};
+use noido_core::{PresetId, Presets, TextKind, Typography};
 use noido_engine::{PdfBytes, PdfEngine};
 use noido_render::Transforms;
 
@@ -67,6 +67,11 @@ impl Typesetting {
             asked: None,
             relayout: Relayout::new(waker),
         }
+    }
+
+    /// The presets there are.
+    pub fn presets(&self) -> Arc<Presets> {
+        self.presets.latest().1
     }
 
     /// The engine for the preset as it is now.
