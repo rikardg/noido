@@ -5,8 +5,8 @@
 //!
 //! AppKit's actions (Quit, Close Window, the Edit and Window items) go
 //! along the responder chain as in any Mac app: Quit reaches eframe's
-//! `on_exit` through `applicationWillTerminate:`, Close Window becomes
-//! the window's close request. The Edit items find no taker in a document
+//! `on_exit` through `applicationWillTerminate:`, unless `quit` holds it
+//! back, Close Window becomes the window's close request. The Edit items find no taker in a document
 //! window (winit's view has no `copy:`), so AppKit disables them there
 //! and ⌘C and the rest go on to egui; in the Open panel's fields they
 //! work. About noido shows its panel from here, with or without a
@@ -48,6 +48,8 @@ pub enum MenuCommand {
     Reopen,
     /// The recent files' "Clear Menu" was chosen.
     ClearRecent,
+    /// Quitting, by ⌘Q or any other way, found changes that can't be saved.
+    Quit,
 }
 
 /// What a menu item does.
@@ -169,12 +171,13 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 static DOCUMENT_SHOWN: AtomicBool = AtomicBool::new(false);
 
 /// The commands a shell item can carry, by its tag.
-const COMMANDS: [MenuCommand; 5] = [
+const COMMANDS: [MenuCommand; 6] = [
     MenuCommand::Settings,
     MenuCommand::DocumentInfo,
     MenuCommand::Open,
     MenuCommand::Reopen,
     MenuCommand::ClearRecent,
+    MenuCommand::Quit,
 ];
 
 /// The tag of an item that carries no command. Not 0, a new item's tag,
@@ -213,7 +216,9 @@ fn chosen(tag: isize) {
 fn enabled(tag: isize, key: bool, document: bool) -> bool {
     command_of(tag).is_none_or(|command| match command {
         MenuCommand::Settings | MenuCommand::DocumentInfo => key && document,
-        MenuCommand::Open | MenuCommand::Reopen | MenuCommand::ClearRecent => true,
+        MenuCommand::Open | MenuCommand::Reopen | MenuCommand::ClearRecent | MenuCommand::Quit => {
+            true
+        }
     })
 }
 
@@ -243,7 +248,7 @@ fn reopened(visible: bool) {
 }
 
 /// Queues `command` for [`take_commands`] and wakes the shell.
-fn queue(command: MenuCommand) {
+pub(crate) fn queue(command: MenuCommand) {
     if let Ok(mut queue) = QUEUE.lock() {
         queue.push(command);
     }

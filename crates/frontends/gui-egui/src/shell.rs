@@ -3,7 +3,8 @@
 //! deferred viewport of a hidden root.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, TryLockError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, ViewportBuilder, ViewportCommand, ViewportId};
@@ -84,6 +85,8 @@ pub enum MenuCommand {
     Reopen,
     /// The recent files' "Clear Menu".
     ClearRecent,
+    /// macOS asked noido to quit, and [`Shell::saver`] said not to yet.
+    Quit,
 }
 
 /// Where the shell takes the menu's commands from.
@@ -336,6 +339,8 @@ pub struct Shell {
     close_wait: Duration,
     retry_wait: Duration,
     list_wait: Duration,
+    /// Every window's pane, for [`Shell::saver`].
+    panes: Arc<Mutex<Vec<Weak<Mutex<Pane>>>>>,
     /// Documents loading on workers, by real path as far as it is known.
     loading: Vec<(PathBuf, Loading)>,
     /// Loads started so far, to tell them apart.
@@ -370,7 +375,10 @@ pub struct Shell {
     requested: Option<PathBuf>,
     /// The quit went ahead with changes that couldn't be saved, and that
     /// was said: they aren't tried once more on the way out.
-    left_unsaved: bool,
+    left_unsaved: Arc<AtomicBool>,
+    /// [`Shell::saver`] was last called in the middle of a frame, and saved
+    /// nothing.
+    saver_skipped: Arc<AtomicBool>,
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -391,6 +399,7 @@ impl Shell {
             close_wait: CLOSE_WAIT,
             retry_wait: RETRY_WAIT,
             list_wait: LIST_WAIT,
+            panes: Arc::default(),
             loading: Vec::new(),
             loads: 0,
             requests: Requests::new(tx, root_waker(ctx)),
@@ -409,7 +418,8 @@ impl Shell {
             looks: 0,
             start_panel: StartPanel::default(),
             requested: None,
-            left_unsaved: false,
+            left_unsaved: Arc::default(),
+            saver_skipped: Arc::default(),
         }
     }
 
@@ -622,6 +632,57 @@ impl Shell {
         self.save_again()
     }
 
+    /// Saves every document, for macOS asking noido to quit, which happens
+    /// between the shell's frames: whether it may quit, as none of the
+    /// reader's work would be lost. It tries as
+    /// [`save_all`](Self::save_all) does.
+    pub fn saver(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let (panes, retry_wait) = (self.panes.clone(), self.retry_wait);
+        let (skipped, left_unsaved) = (self.saver_skipped.clone(), self.left_unsaved.clone());
+        move || {
+            skipped.store(false, Ordering::SeqCst);
+            let panes: Vec<_> = lock(&panes).iter().filter_map(Weak::upgrade).collect();
+            let mut held = Vec::new();
+            for pane in &panes {
+                match pane.try_lock() {
+                    Ok(pane) => held.push(pane),
+                    Err(TryLockError::Poisoned(pane)) => held.push(pane.into_inner()),
+                    // In the middle of a frame: the shell sees to it after.
+                    Err(TryLockError::WouldBlock) => {
+                        skipped.store(true, Ordering::SeqCst);
+                        return false;
+                    }
+                }
+            }
+            let mut apps: Vec<_> = held.iter_mut().filter_map(|pane| pane.app()).collect();
+            for app in &mut apps {
+                app.save_now();
+            }
+            for app in &apps {
+                app.flush_saves();
+            }
+            let end = Instant::now() + retry_wait;
+            let again = |app: &mut &mut NoidoApp| {
+                app.save_again(end.saturating_duration_since(Instant::now()))
+            };
+            let unsaved: Vec<_> = apps.iter_mut().filter_map(again).collect();
+            if unsaved.iter().any(|unsaved| unsaved.lost) {
+                return false;
+            }
+            // As `leave_unsaved` does: noido quits now.
+            for unsaved in &unsaved {
+                eprintln!("noido: {unsaved}");
+            }
+            if !unsaved.is_empty() {
+                left_unsaved.store(true, Ordering::SeqCst);
+                for app in &apps {
+                    app.give_up_saving();
+                }
+            }
+            true
+        }
+    }
+
     /// Tries once more to save every document, waiting no longer than for
     /// one, and gives the windows of those that can't be.
     fn save_again(&self) -> Vec<(ViewportId, Unsaved)> {
@@ -645,13 +706,17 @@ impl Shell {
         }
     }
 
+    fn has_left_unsaved(&self) -> bool {
+        self.left_unsaved.load(Ordering::SeqCst)
+    }
+
     /// Says on stderr what is lost by quitting now, if anything.
     fn leave_unsaved(&mut self, unsaved: Vec<(ViewportId, Unsaved)>) {
         for (_, unsaved) in unsaved {
             eprintln!("noido: {unsaved}");
-            self.left_unsaved = true;
+            self.left_unsaved.store(true, Ordering::SeqCst);
         }
-        if self.left_unsaved {
+        if self.has_left_unsaved() {
             // Some may hang rather than fail.
             self.each_app(|app| app.give_up_saving());
         }
@@ -748,6 +813,17 @@ impl Shell {
             MenuCommand::DocumentInfo => noido_core::Action::ShowDocumentInfo,
             MenuCommand::ClearRecent => {
                 self.handle(ctx, Request::ClearRecent);
+                return;
+            }
+            MenuCommand::Quit => {
+                // The saver tried twice by now, and what hangs hangs. But
+                // it did nothing if it came in the middle of a frame.
+                let unsaved = if self.saver_skipped.load(Ordering::SeqCst) {
+                    self.save_all()
+                } else {
+                    self.save_again()
+                };
+                self.quit_or_ask(ctx, unsaved);
                 return;
             }
         };
@@ -1103,6 +1179,11 @@ impl Shell {
 
     /// Adds `window`, and has the root show it.
     fn insert(&mut self, ctx: &egui::Context, id: ViewportId, path: PathBuf, window: Window) {
+        {
+            let mut panes = lock(&self.panes);
+            panes.retain(|pane| pane.strong_count() > 0);
+            panes.push(Arc::downgrade(&window.pane));
+        }
         self.windows.insert(id, path, window);
         paint_root(ctx);
     }
@@ -1121,10 +1202,10 @@ impl Shell {
         for mut answer in waiting.filter_map(Option::take) {
             answer(Answer::Quitting);
         }
-        if self.left_unsaved && self.open_at_quit.is_some() {
+        if self.has_left_unsaved() && self.open_at_quit.is_some() {
             return;
         }
-        if !self.left_unsaved {
+        if !self.has_left_unsaved() {
             let unsaved = self.save_all();
             self.leave_unsaved(unsaved);
         }
@@ -1137,7 +1218,7 @@ impl Shell {
         }
         self.record_open(open);
         if let Some(store) = &self.open_list {
-            if self.left_unsaved {
+            if self.has_left_unsaved() {
                 // Given up, it waits for nothing by itself.
                 store.flush_within(self.list_wait);
             } else {
@@ -2384,7 +2465,7 @@ mod tests {
         unpin(&shell, &ctx, 1);
         shell.handle(&ctx, Request::Quit);
         assert!(quits(&ctx), "asked about a reading place");
-        assert!(shell.left_unsaved, "said nothing");
+        assert!(shell.left_unsaved.load(Ordering::SeqCst), "said nothing");
     }
 
     #[test]
@@ -2450,7 +2531,7 @@ mod tests {
             drop(end.unwrap());
         });
         shell.handle(&ctx, Request::QuitAnyway);
-        assert!(shell.left_unsaved);
+        assert!(shell.left_unsaved.load(Ordering::SeqCst));
         // Read by a store of its own: this one knows what is still queued.
         let listed = Store::at(dir.path()).load_open();
         lets_go.join().unwrap();
@@ -2602,7 +2683,7 @@ mod tests {
         shell.handle(&ctx, Request::QuitAnyway);
         assert!(quits(&ctx));
         assert_eq!(shell.open_at_quit, Some(shell.open_paths()));
-        assert!(shell.left_unsaved);
+        assert!(shell.left_unsaved.load(Ordering::SeqCst));
         eframe::App::on_exit(&mut shell);
     }
 
@@ -2620,6 +2701,83 @@ mod tests {
         assert!(quits(&ctx));
         let store = Store::at(dir.path());
         assert!(store.load(DocKey::new(b"x", &a)).1.is_some());
+    }
+
+    /// ⌘Q, the Dock: AppKit asks first, between the shell's frames.
+    #[test]
+    fn a_quit_from_macos_saves_or_is_asked_about() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ctx = egui::Context::default();
+        let (a, b) = (fixture("text.pdf"), fixture("two-pages.pdf"));
+        let (mut shell, blocked) = unsaveable(&ctx, &dir, &[&a]);
+        let save = shell.saver();
+        handle_now(&mut shell, &ctx, open(b, None));
+        assert!(!save(), "said to be saved");
+        shell.menu(&ctx, MenuCommand::Quit);
+        assert!(!quits(&ctx));
+        assert_eq!(asking(&shell, &ctx).len(), 1);
+        // There is room again at the next one.
+        std::fs::remove_file(&blocked).unwrap();
+        assert!(save());
+        let store = Store::at(dir.path());
+        assert!(store.load(DocKey::new(b"x", &a)).1.is_some());
+        shell.menu(&ctx, MenuCommand::Quit);
+        assert!(quits(&ctx));
+    }
+
+    #[test]
+    fn a_quit_from_macos_during_a_frame_is_left_to_the_shell() {
+        let ctx = egui::Context::default();
+        let mut shell = shell_with(&ctx, None);
+        let save = shell.saver();
+        assert!(save(), "nothing is open");
+        handle_now(&mut shell, &ctx, open(fixture("text.pdf"), None));
+        let pane = shell.windows.iter().next().unwrap().1.pane.clone();
+        let frame = lock(&pane);
+        assert!(!save());
+        drop(frame);
+        assert!(save());
+    }
+
+    /// The saver saved nothing then: the shell tries as often as for a quit
+    /// of noido's own.
+    #[test]
+    fn a_quit_from_macos_during_a_frame_is_tried_twice() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ctx = egui::Context::default();
+        let a = fixture("text.pdf");
+        let (mut shell, blocked) = unsaveable(&ctx, &dir, &[&a]);
+        let pane = shell.windows.iter().next().unwrap().1.pane.clone();
+        // What is in the way of the first try is gone at the second.
+        crate::app::tests::on_failed_save(
+            lock(&pane).app().unwrap(),
+            Arc::new(move || {
+                let _ = std::fs::remove_file(&blocked);
+            }),
+        );
+        let save = shell.saver();
+        let frame = lock(&pane);
+        assert!(!save());
+        drop(frame);
+        shell.menu(&ctx, MenuCommand::Quit);
+        assert!(quits(&ctx), "asked after one try");
+    }
+
+    #[test]
+    fn a_quit_from_macos_that_loses_only_the_place_goes_ahead() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ctx = egui::Context::default();
+        let a = fixture("text.pdf");
+        let (mut shell, _) = unsaveable(&ctx, &dir, &[&a]);
+        let save = shell.saver();
+        assert!(!save(), "a pin is lost");
+        assert!(!shell.left_unsaved.load(Ordering::SeqCst));
+        unpin(&shell, &ctx, 0);
+        assert!(save(), "held back for a reading place");
+        // Said by the saver, and given up: the exit waits for no more.
+        assert!(shell.left_unsaved.load(Ordering::SeqCst));
+        eframe::App::on_exit(&mut shell);
+        assert_eq!(Store::at(dir.path()).load_open(), vec![a]);
     }
 
     #[test]
@@ -2672,7 +2830,10 @@ mod tests {
             } else {
                 eframe::App::on_exit(&mut shell);
             }
-            assert!(shell.left_unsaved, "said nothing, signal {signal}");
+            assert!(
+                shell.left_unsaved.load(Ordering::SeqCst),
+                "said nothing, signal {signal}"
+            );
             assert!(asking(&shell, &ctx).is_empty(), "signal {signal}");
         }
     }
@@ -2717,7 +2878,7 @@ mod tests {
         shell.list_wait = Duration::ZERO;
         shell.handle(&ctx, Request::QuitAnyway);
         assert!(quits(&ctx));
-        assert!(shell.left_unsaved);
+        assert!(shell.left_unsaved.load(Ordering::SeqCst));
         eframe::App::on_exit(&mut shell);
         drop(shell);
         // Lets the writer go, as below.
