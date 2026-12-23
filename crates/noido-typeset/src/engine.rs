@@ -408,7 +408,7 @@ mod tests {
         assert_eq!(
             document.layout_key().as_deref(),
             Some(
-                "b-format 11/14 images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split"
+                "b-format 11/14 images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs"
             )
         );
     }

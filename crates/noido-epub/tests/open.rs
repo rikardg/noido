@@ -1,6 +1,7 @@
 use std::io::{Cursor, Write};
 
 use noido_epub::{EpubError, PartKind, TocEntry, image_data, image_size, is_epub, open};
+use noido_image::test_util::jpeg_claiming;
 use zip::write::SimpleFileOptions;
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -21,10 +22,15 @@ fn kind(k: &PartKind) -> &'static str {
 }
 
 fn zip_of(files: &[(&str, &str)]) -> Vec<u8> {
+    let files: Vec<_> = files.iter().map(|(n, d)| (*n, d.as_bytes())).collect();
+    zip_of_bytes(&files)
+}
+
+fn zip_of_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for (name, data) in files {
         w.start_file(*name, SimpleFileOptions::default()).unwrap();
-        w.write_all(data.as_bytes()).unwrap();
+        w.write_all(data).unwrap();
     }
     w.finish().unwrap().into_inner()
 }
@@ -581,6 +587,18 @@ fn image_size_reads_only_the_header() {
     assert_eq!(image_size(&bytes, "OEBPS/img/huge.png"), None);
     assert_eq!(image_size(&bytes, "OEBPS/img/broken.png"), None);
     assert_eq!(image_size(&bytes, "OEBPS/img/missing.png"), None);
+}
+
+#[test]
+fn a_jpeg_has_a_size_up_to_the_limit_for_jpegs() {
+    let bytes = zip_of_bytes(&[
+        ("wide.jpg", &jpeg_claiming(8000, 6000, None)),
+        ("turned.jpg", &jpeg_claiming(8000, 6000, Some(6))),
+        ("over.jpg", &jpeg_claiming(12_000, 12_000, None)),
+    ]);
+    assert_eq!(image_size(&bytes, "wide.jpg"), Some((8000, 6000)));
+    assert_eq!(image_size(&bytes, "turned.jpg"), Some((6000, 8000)));
+    assert_eq!(image_size(&bytes, "over.jpg"), None);
 }
 
 #[test]

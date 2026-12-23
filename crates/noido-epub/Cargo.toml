@@ -17,5 +17,8 @@ flate2.workspace = true
 roxmltree.workspace = true
 percent-encoding.workspace = true
 
+[dev-dependencies]
+noido-image = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true
