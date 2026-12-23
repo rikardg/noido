@@ -33,6 +33,7 @@ fn main() {
                 Some(SearchUpdate::Done {
                     generation: g,
                     cut_short,
+                    ..
                 }) if g == generation => break cut_short,
                 Some(_) => {}
                 None => std::thread::sleep(Duration::from_micros(200)),

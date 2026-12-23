@@ -281,6 +281,7 @@ impl Search {
                 SearchUpdate::Done {
                     generation,
                     cut_short,
+                    ..
                 } if generation == self.generation && self.searched.is_some() => {
                     self.done = Some(cut_short);
                     if self.first == First::Back {
