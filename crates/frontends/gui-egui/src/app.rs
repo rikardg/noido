@@ -171,6 +171,76 @@ pub(crate) fn glide_of(ctx: &egui::Context, id: Option<egui::Id>) -> (bool, bool
     (velocity != Vec2::ZERO, speed >= GLIDE_CUTOFF)
 }
 
+/// The offset, the scale and, for paged mode, the spread shown.
+type PagesPlace = ((f32, f32), f32, Option<usize>);
+
+fn pages_place(view: &View) -> PagesPlace {
+    (view.offset(), view.scale(), view.current_spread())
+}
+
+/// Where a window keeps whether its coast is stopped (see [`stop_coast`]).
+/// macOS windows share a context: each has its own.
+fn coast_key(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("noido coast stopped", ctx.viewport_id()))
+}
+
+/// Whether the rest of the window's coast is dropped.
+fn coast_stopped(ctx: &egui::Context) -> bool {
+    let key = coast_key(ctx);
+    ctx.data(|d| d.get_temp(key).unwrap_or(false))
+}
+
+/// Whether the system is scrolling on after a flick on the trackpad. macOS
+/// does that itself, with wheel events; elsewhere egui glides.
+fn coasting(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.scroll_source()) == Some(egui::MouseWheelSource::Momentum)
+}
+
+/// Drops the rest of a trackpad's coast, from this frame on: noido moved
+/// what is under the pointer, which would drift on in its new place.
+pub(crate) fn stop_coast(ctx: &egui::Context) {
+    if coasting(ctx) {
+        let key = coast_key(ctx);
+        ctx.data_mut(|d| d.insert_temp(key, true));
+        ctx.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+    }
+}
+
+/// Keeps a stopped coast from scrolling this frame, until a gesture starts
+/// or ends or something else scrolls. Called once a frame, first.
+fn drop_stopped_coast(ctx: &egui::Context) {
+    if !coast_stopped(ctx) {
+        return;
+    }
+    let over = ctx.input(|i| {
+        i.events.iter().any(|event| {
+            matches!(event, egui::Event::MouseWheel { phase, source, .. }
+                if *source != egui::MouseWheelSource::Momentum
+                    || *phase != egui::TouchPhase::Move)
+        })
+    });
+    if over {
+        let key = coast_key(ctx);
+        ctx.data_mut(|d| d.remove::<bool>(key));
+    } else {
+        ctx.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+    }
+}
+
+/// How much to zoom this frame: egui's, without what a stopped coast adds.
+fn zoom_delta(ctx: &egui::Context) -> f32 {
+    if !coast_stopped(ctx) {
+        return ctx.input(|i| i.zoom_delta());
+    }
+    ctx.input(|i| {
+        let pinches = i.events.iter().filter_map(|event| match event {
+            egui::Event::Zoom(factor) => Some(*factor),
+            _ => None,
+        });
+        pinches.product()
+    })
+}
+
 /// Asking the text thread to find the highlights again, and what is
 /// owed from it.
 #[derive(Default)]
@@ -361,6 +431,11 @@ pub struct NoidoApp {
     /// Whether the clicks counting toward a double or triple click began
     /// with one that stopped a glide: that one counts for none.
     clicks_after_glide: bool,
+    /// Where the pages stood before anything moved them this frame, and
+    /// again once the wheel has: what else moves them stops a trackpad's
+    /// coast over them. Not where egui's offset is brought in line: that
+    /// follows on the coast's own zoom.
+    stood: Option<PagesPlace>,
     /// The note icons drawn this frame, in drawing order, with the index
     /// of their note: what a press on the pages hits first.
     note_icons: Vec<(usize, Rect)>,
@@ -582,6 +657,7 @@ impl NoidoApp {
             press_in_menu: false,
             press_stopped_glide: false,
             clicks_after_glide: false,
+            stood: None,
             note_icons: Vec::new(),
             note_icon_pages: Vec::new(),
             drawn_pages: Vec::new(),
@@ -2039,6 +2115,8 @@ impl NoidoApp {
     }
 
     fn handle_input(&mut self, ctx: &egui::Context, parent: Option<&eframe::Frame>) {
+        drop_stopped_coast(ctx);
+        let start = self.stood.take();
         // Counted whatever has the keys, so no release goes unseen.
         let fresh = self.fresh_escape(ctx);
         let editing = ctx.text_edit_focused();
@@ -2058,7 +2136,7 @@ impl NoidoApp {
             }
             return;
         }
-        let (wheel, zoom, pointer, repeated) = ctx.input(|i| {
+        let (wheel, pointer, repeated) = ctx.input(|i| {
             let wheel: Vec<WheelStep> = i
                 .events
                 .iter()
@@ -2090,7 +2168,7 @@ impl NoidoApp {
                     }
                 )
             });
-            (wheel, i.zoom_delta(), i.pointer.hover_pos(), repeated)
+            (wheel, i.pointer.hover_pos(), repeated)
         });
         self.page_key_repeated |= repeated;
 
@@ -2198,6 +2276,9 @@ impl NoidoApp {
                 })
             });
         let over_pages = !elsewhere && !over_popup;
+        if over_pages && start.is_some_and(|start| start != pages_place(&self.view)) {
+            stop_coast(ctx);
+        }
         if over_pages && through_card && !self.view.wheel_flips() {
             // egui scrolls only the area under the pointer, which here is
             // the card: scroll the pages as egui would have.
@@ -2216,6 +2297,7 @@ impl NoidoApp {
                 self.reader_moved();
             }
         }
+        let zoom = zoom_delta(ctx);
         if zoom != 1.0 {
             self.reader_moved();
             let anchor = self.last_scroll.and_then(|last| {
@@ -2225,6 +2307,7 @@ impl NoidoApp {
             });
             self.view.zoom_by(zoom, anchor);
         }
+        self.stood = over_pages.then(|| pages_place(&self.view));
     }
 
     /// Draws the title bar and acts on what the reader did in it.
@@ -5155,6 +5238,7 @@ impl NoidoApp {
         let lowres = self.thumbnails.as_ref().map(|t| &t.textures);
         self.sidebar_view.receive(&ctx, lowres, &self.transforms);
         self.sync_from_egui();
+        self.stood = Some(pages_place(&self.view));
         if let Some(mode) = self.pending_view_mode.take() {
             self.choose_view_mode(mode);
         }
@@ -5366,6 +5450,9 @@ impl NoidoApp {
         } else if tight {
             // The pages have the whole window; the desk keeps nothing.
             frame = frame.inner_margin(0);
+        }
+        if (self.stood.take()).is_some_and(|stood| stood != pages_place(&self.view)) {
+            stop_coast(ui.ctx());
         }
         let area = ui.available_rect_before_wrap() - frame.total_margin();
         // Solid bars take room from the pages: lay them out beside the bars
@@ -5844,6 +5931,8 @@ pub(crate) mod tests {
     use noido_render::{TextSearcher, Thumbnailer};
     use noido_settings::{Settings, SettingsFile};
     use noido_state::{DocKey, DocState, Frame, Store};
+
+    use egui::MouseWheelSource;
 
     use super::*;
     use crate::image::paper_colour;
@@ -8581,6 +8670,296 @@ pub(crate) mod tests {
         );
         h.frames(1, vec![coast]);
         assert_eq!(h.app.view.current_spread(), Some(0));
+    }
+
+    /// Cmd as macOS reports it, which makes the wheel zoom.
+    const CMD: Modifiers = Modifiers {
+        alt: false,
+        ctrl: false,
+        shift: false,
+        mac_cmd: true,
+        command: true,
+    };
+
+    /// One frame of a trackpad scroll by `dy` points, from `source`.
+    fn trackpad(h: &mut Harness, phase: egui::TouchPhase, dy: f32, source: MouseWheelSource) {
+        let event = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, dy),
+            phase,
+            source,
+            modifiers: h.modifiers,
+        };
+        h.frames(1, vec![event]);
+    }
+
+    /// A flick with the pointer at `at`, let go: the system coasts on.
+    fn coast_at(h: &mut Harness, at: egui::Pos2) {
+        use egui::TouchPhase::{End, Move, Start};
+        h.frames(1, vec![Event::PointerMoved(at)]);
+        for (phase, dy) in [(Start, 0.0), (Move, -40.0), (End, 0.0)] {
+            trackpad(h, phase, dy, MouseWheelSource::Trackpad);
+        }
+        trackpad(h, Start, 0.0, MouseWheelSource::Momentum);
+        coast_on(h);
+    }
+
+    /// Five more frames of a coast down.
+    fn coast_on(h: &mut Harness) {
+        for _ in 0..5 {
+            trackpad(h, egui::TouchPhase::Move, -20.0, MouseWheelSource::Momentum);
+        }
+        // The view takes egui's offset a frame later.
+        h.frames(1, vec![]);
+    }
+
+    /// Thirty pages, coasting under the pointer.
+    fn coasting() -> Harness {
+        let mut h = Harness::build_with(Arc::new(BlankEngine30), |app| app);
+        h.frames(2, vec![]);
+        let at = h.app.last_scroll.unwrap().inner.center();
+        coast_at(&mut h, at);
+        let before = h.app.view.offset().1;
+        coast_on(&mut h);
+        assert_eq!(h.app.view.offset().1, before + 100.0, "no coast");
+        h
+    }
+
+    /// Presses `key` in a frame that has some of the coast too.
+    fn key_in_coast(h: &mut Harness, key: egui::Key, modifiers: Modifiers) {
+        let was = std::mem::replace(&mut h.modifiers, modifiers);
+        let press = Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let coast = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -20.0),
+            phase: egui::TouchPhase::Move,
+            source: MouseWheelSource::Momentum,
+            modifiers,
+        };
+        h.frames(1, vec![press, coast]);
+        h.modifiers = was;
+        h.frames(2, vec![]);
+    }
+
+    #[test]
+    fn noido_moving_the_pages_stops_a_coast() {
+        for (name, key, modifiers) in [
+            ("a key", egui::Key::PageDown, Modifiers::NONE),
+            ("a jump", egui::Key::End, Modifiers::NONE),
+            ("a jump back", egui::Key::Home, Modifiers::NONE),
+            ("a zoom", egui::Key::Plus, CMD),
+        ] {
+            let mut h = coasting();
+            key_in_coast(&mut h, key, modifiers);
+            // A zoom settles.
+            h.frames(10, vec![]);
+            let after = (h.app.view.offset(), h.app.view.scale());
+            coast_on(&mut h);
+            let now = (h.app.view.offset(), h.app.view.scale());
+            assert_eq!(now, after, "{name}: drifted on");
+        }
+    }
+
+    /// Not a frame later: the key's own frame has some of the coast.
+    #[test]
+    fn a_jump_in_a_coast_lands_where_it_was_going() {
+        let mut h = coasting();
+        key_in_coast(&mut h, egui::Key::Home, Modifiers::NONE);
+        assert_eq!(h.app.view.offset(), (0.0, 0.0));
+    }
+
+    /// From two pages that fit the window to the first of them, which is
+    /// taller at the window's width: shown from its top, so that only the
+    /// scale differs.
+    #[test]
+    fn a_new_scale_at_the_same_offset_stops_a_coast() {
+        let mut h = Harness::build_with(Arc::new(BlankEngine30), |app| app);
+        for key in [egui::Key::C, egui::Key::W, egui::Key::D] {
+            h.press(key, Modifiers::NONE);
+        }
+        h.frames(2, vec![]);
+        assert!(h.app.view.wheel_flips(), "the pages don't fit");
+        let at = h.app.last_scroll.unwrap().inner.center();
+        coast_at(&mut h, at);
+        let before = pages_place(&h.app.view);
+        key_in_coast(&mut h, egui::Key::D, Modifiers::NONE);
+        let after = pages_place(&h.app.view);
+        assert_eq!((after.0, after.2), (before.0, before.2));
+        assert!(after.1 > before.1, "the same scale");
+        assert!(!h.app.view.wheel_flips(), "the page fits");
+        coast_on(&mut h);
+        assert_eq!(pages_place(&h.app.view), after, "drifted on");
+    }
+
+    /// Cmd pressed for the next key while the system still sends the coast.
+    #[test]
+    fn a_stopped_coast_does_not_zoom() {
+        let mut h = coasting();
+        h.press(egui::Key::PageDown, Modifiers::NONE);
+        h.frames(1, vec![]);
+        let after = pages_place(&h.app.view);
+        h.modifiers = CMD;
+        coast_on(&mut h);
+        assert_eq!(pages_place(&h.app.view), after);
+        // A pinch is no part of the coast.
+        h.frames(1, vec![Event::Zoom(1.5)]);
+        assert!(h.app.view.scale() > after.1);
+    }
+
+    /// The native menu's keys come between frames, and a page turned to in
+    /// paged mode can have the same offset.
+    #[test]
+    fn a_page_turned_from_the_menu_stops_a_coast() {
+        let mut h = Harness::build_with(Arc::new(BlankEngine30), |app| app);
+        h.press(egui::Key::C, Modifiers::NONE);
+        h.press(egui::Key::W, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert!(!h.app.view.wheel_flips(), "the page fits");
+        let at = h.app.last_scroll.unwrap().inner.center();
+        h.frames(1, vec![Event::PointerMoved(at)]);
+        trackpad(
+            &mut h,
+            egui::TouchPhase::Start,
+            0.0,
+            MouseWheelSource::Momentum,
+        );
+        let before = (h.app.view.offset(), h.app.view.current_spread());
+        h.app.queue(Action::LastPage);
+        h.frames(1, vec![]);
+        let after = (h.app.view.offset(), h.app.view.current_spread());
+        assert_eq!(after.0, before.0);
+        assert_ne!(after.1, before.1);
+        coast_on(&mut h);
+        assert_eq!(h.app.view.offset(), after.0, "drifted on");
+    }
+
+    /// Fingers on the trackpad scroll again, and so does the coast after.
+    #[test]
+    fn the_next_flick_after_a_stopped_coast_scrolls() {
+        let mut h = coasting();
+        h.press(egui::Key::PageDown, Modifiers::NONE);
+        coast_on(&mut h);
+        let stopped = h.app.view.offset().1;
+        let at = h.app.last_scroll.unwrap().inner.center();
+        coast_at(&mut h, at);
+        assert_eq!(h.app.view.offset().1, stopped + 140.0);
+    }
+
+    /// Cmd held through a flick: the coast zooms, and is not cut short by
+    /// the zoom it makes.
+    #[test]
+    fn a_coast_that_zooms_goes_on() {
+        let mut h = Harness::build_with(Arc::new(BlankEngine30), |app| app);
+        h.frames(2, vec![]);
+        h.press(egui::Key::PageDown, Modifiers::NONE);
+        let at = h.app.last_scroll.unwrap().inner.center();
+        h.modifiers = CMD;
+        coast_at(&mut h, at);
+        // Out, then in, which takes egui's offset some frames to follow.
+        for dy in [-20.0, -20.0, 20.0, 20.0, 20.0] {
+            let before = h.app.view.scale();
+            trackpad(
+                &mut h,
+                egui::TouchPhase::Move,
+                dy,
+                MouseWheelSource::Momentum,
+            );
+            let now = h.app.view.scale();
+            assert!((now - before) * dy > 0.0, "stopped: {before} {now}");
+            h.frames(3, vec![]);
+        }
+    }
+
+    /// The sidebar following the page is none of the pages' coast, nor is
+    /// a jump of the pages one of the sidebar's.
+    #[test]
+    fn a_coast_goes_on_where_noido_moves_only_the_other_part() {
+        let mut h = sidebar_on(Arc::new(BlankEngine30));
+        let at = h.app.last_scroll.unwrap().inner.center();
+        coast_at(&mut h, at);
+        let sidebar = h.app.sidebar_view.offset();
+        for _ in 0..40 {
+            let before = h.app.view.offset().1;
+            coast_on(&mut h);
+            assert_eq!(h.app.view.offset().1, before + 100.0, "stopped");
+        }
+        assert!(h.app.sidebar_view.offset() > sidebar, "never followed");
+
+        // The second page's thumbnail is in view: the list stays.
+        // The menu's actions move the pages later in the frame than a key.
+        for menu in [false, true] {
+            let mut h = sidebar_on(Arc::new(BlankEngine30));
+            coast_at(&mut h, pos2(100.0, 500.0));
+            let pages = h.app.view.offset();
+            if menu {
+                h.app.queue(Action::ScrollScreenDown);
+                h.frames(1, vec![]);
+            } else {
+                h.press(egui::Key::PageDown, Modifiers::NONE);
+            }
+            assert_ne!(h.app.view.offset(), pages);
+            let before = thumbnails_offset(&h);
+            coast_on(&mut h);
+            assert_eq!(thumbnails_offset(&h), before + 100.0, "menu: {menu}");
+        }
+    }
+
+    #[test]
+    fn a_sidebar_coast_stops_where_the_list_follows() {
+        for (name, mut h, offset, (key, modifiers)) in lists_scrolled_off() {
+            let before = offset(&h);
+            coast_at(&mut h, pos2(100.0, 500.0));
+            assert!(offset(&h) > before, "{name}: no coast");
+            h.press(key, modifiers);
+            h.frames(1, vec![]);
+            let after = offset(&h);
+            assert!(after < before - 100.0, "{name} didn't follow: {after}");
+            coast_on(&mut h);
+            assert_eq!(offset(&h), after, "{name} drifted on");
+        }
+    }
+
+    #[test]
+    fn a_coast_over_a_card_scrolls_on_until_a_jump() {
+        let (mut h, _) = selecting();
+        h.size = vec2(700.0, 500.0);
+        h.press(egui::Key::W, Modifiers::NONE);
+        h.press(egui::Key::Home, Modifiers::NONE);
+        h.frames(2, vec![]);
+        let index = add_spot(&mut h, 0, 2, "short");
+        open_card(&mut h, index);
+        let controls = controls_of(&h, index);
+        let at = controls.text.intersect(controls.card).center();
+        hover(&mut h, at);
+        trackpad(
+            &mut h,
+            egui::TouchPhase::Start,
+            0.0,
+            MouseWheelSource::Momentum,
+        );
+        // The card moves with its page: small steps keep it under the
+        // pointer.
+        for _ in 0..4 {
+            let before = h.app.view.offset().1;
+            trackpad(
+                &mut h,
+                egui::TouchPhase::Move,
+                -2.0,
+                MouseWheelSource::Momentum,
+            );
+            assert_eq!(h.app.view.offset().1, before + 2.0, "stopped");
+        }
+        h.press(egui::Key::End, Modifiers::NONE);
+        h.press(egui::Key::Home, Modifiers::NONE);
+        let after = h.app.view.offset();
+        coast_on(&mut h);
+        assert_eq!(h.app.view.offset(), after, "drifted on");
     }
 
     #[test]
