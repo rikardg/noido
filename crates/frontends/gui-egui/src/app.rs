@@ -255,8 +255,9 @@ pub struct NoidoApp {
     /// frame for the same reason: the scrolling egui reports for the frame
     /// it was chosen in belongs to the old arrangement.
     pending_view_mode: Option<ViewMode>,
-    /// A hit moved the view since the reader last did: later hits, of this
-    /// search or a new one, add no history entry.
+    /// A hit moved the view since the reader last did, by scrolling or by
+    /// a jump: later hits, of this search or a new one, add no history
+    /// entry.
     searched_away: bool,
     thumbnails: Option<Thumbnails>,
     /// The page at the window centre.
@@ -841,6 +842,8 @@ impl NoidoApp {
         let left = self.moved(go);
         if let Some(from) = left {
             self.history.leave(from);
+            // The next hit is a jump of its own, from here.
+            self.searched_away = false;
         }
         left.is_some()
     }
@@ -21512,6 +21515,48 @@ pub(crate) mod tests {
         mouse_button(&mut h, egui::PointerButton::Extra1);
         assert_eq!(h.app.view.centre_page(), Some(0));
         assert!(h.app.history.back_entries().is_empty());
+    }
+
+    #[test]
+    fn back_stops_at_a_thumbnail_clicked_between_hits() {
+        let mut h = searching(&more_cats());
+        search_for(&mut h, "cat");
+        assert_eq!(h.app.view.centre_page(), Some(2));
+        click_tab(&mut h, SidebarTab::Thumbnails);
+        h.frames(3, vec![]);
+        click_thumbnail(&mut h, 0);
+        let opened = h.app.view.offset().1;
+        assert_eq!(back_count(&h), 2);
+        // On to page 7, one entry: from the thumbnail on it is one jump.
+        for page in [2, 2, 5, 7] {
+            h.press(egui::Key::G, Modifiers::COMMAND);
+            h.frames(2, vec![]);
+            assert_eq!(current_hit_page(&h), Some(page));
+            assert_eq!(back_count(&h), 3, "at the hit on page {page}");
+        }
+        h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+        h.frames(2, vec![]);
+        let now = h.app.view.offset().1;
+        assert!((now - opened).abs() < 1.0, "back at {now}, not {opened}");
+        h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+        assert_eq!(h.app.view.centre_page(), Some(2));
+    }
+
+    #[test]
+    fn a_thumbnail_that_moves_nothing_adds_no_entry_between_hits() {
+        let mut h = searching(&more_cats());
+        h.press(egui::Key::C, Modifiers::NONE);
+        search_for(&mut h, "cat");
+        assert_eq!(h.app.view.current_spread(), Some(2));
+        assert_eq!(back_count(&h), 1);
+        click_tab(&mut h, SidebarTab::Thumbnails);
+        h.frames(3, vec![]);
+        click_thumbnail(&mut h, 2);
+        while h.app.view.current_spread() == Some(2) {
+            h.press(egui::Key::G, Modifiers::COMMAND);
+        }
+        assert_eq!(h.app.view.current_spread(), Some(5));
+        assert_eq!(back_count(&h), 1);
     }
 
     #[test]
