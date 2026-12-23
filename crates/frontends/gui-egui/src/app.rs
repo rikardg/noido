@@ -3904,6 +3904,13 @@ impl NoidoApp {
         let mut field = None;
         let mut scrolls = false;
         let one_row = notes::header_fits(ctx, size.x, with_auto);
+        // egui has the whole card lie over the sidebar and the bars, also
+        // the part that is cut off, and wouldn't scroll those under it.
+        let dragged = self.cards.dragging.is_some_and(|(i, ..)| i == index);
+        let takes_pointer = dragged
+            || ctx
+                .input(|i| i.pointer.hover_pos())
+                .is_none_or(|at| view.contains(at));
         // Cut off at the edges of the pages, as the pages are, rather than
         // drawn over the bars: a laid-out card scrolls with its page. Its
         // presses are cut there too. Not pushed back in view.
@@ -3911,6 +3918,7 @@ impl NoidoApp {
             .order(egui::Order::Foreground)
             .constrain_to(view)
             .constrain(false)
+            .interactable(takes_pointer)
             .fixed_pos(at.min)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
@@ -27084,6 +27092,47 @@ pub(crate) mod tests {
             pos2(card.center().x, (card.top() + view.top()) / 2.0),
         );
         assert_eq!(h.app.cards.lit, None, "lit from under the title bar");
+    }
+
+    /// The sidebar scrolls where a card's hidden part lies under it, and
+    /// the card stays as it was: written in, or on its way somewhere.
+    #[test]
+    fn the_wheel_over_the_sidebar_passes_a_card_hidden_under_it() {
+        let (mut h, _) = selecting();
+        h.size = vec2(900.0, 400.0);
+        h.press(egui::Key::W, Modifiers::NONE);
+        h.press(egui::Key::F9, Modifiers::NONE);
+        h.press(egui::Key::Home, Modifiers::NONE);
+        h.frames(4, vec![]);
+        let index = add_spot(&mut h, 0, 2, "under the sidebar");
+        let view = h.app.last_scroll.unwrap().inner;
+        let to_sidebar = view.left() - icon_of(&h, index).left() - 200.0;
+        h.app
+            .annotations
+            .set_card(index, None, Some([to_sidebar, 40.0]));
+        showing(&mut h);
+        let c = controls_of(&h, index);
+        assert!(c.card.left() < view.left() && c.card.right() > view.left());
+        let under = pos2((c.card.left() + view.left()) / 2.0, c.card.center().y);
+        let before = h.app.sidebar_view.offset();
+        let shown = pos2((view.left() + c.card.right()) / 2.0, c.text.center().y);
+        h.click(shown);
+        h.frames(1, vec![]);
+        wheel_at(&mut h, under);
+        h.frames(30, vec![]);
+        assert!(h.app.sidebar_view.offset() > before + 1.0, "stayed put");
+        // Still written in.
+        h.typed("!");
+        h.frames(1, vec![]);
+        let draft = h.app.cards.draft.as_ref().expect("the field let go");
+        assert!(draft.text.contains('!'), "{draft:?}");
+        // A drag goes on out there.
+        let grip = controls_of(&h, index).grip.center();
+        let width = controls_of(&h, index).card.width();
+        h.drag(grip, pos2(view.left() - 20.0, grip.y) - grip);
+        h.frames(2, vec![]);
+        let narrower = controls_of(&h, index).card.width();
+        assert!(narrower < width - 50.0, "{narrower} from {width}");
     }
 
     #[test]
