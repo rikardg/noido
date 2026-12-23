@@ -110,6 +110,17 @@ struct Pending {
     saved: Option<(DocPoint, Option<ViewAnchor>)>,
 }
 
+/// The place kept by the last [`View::reflow`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Held {
+    at: Location,
+    /// How far below the viewport's top its line was.
+    height: f32,
+    /// The first character in view once it was placed: while that is so,
+    /// the reader hasn't gone anywhere since.
+    first: Location,
+}
+
 /// What the reader sees: page arrangement, zoom, viewport size and scroll
 /// position. Scale changes keep an anchor point of the document still on screen.
 pub struct View {
@@ -122,6 +133,7 @@ pub struct View {
     /// The old view's edge after a PageUp/PageDown scroll: where the
     /// reader goes on reading.
     screen_edge: Option<DocPoint>,
+    held: Option<Held>,
 }
 
 impl View {
@@ -143,6 +155,7 @@ impl View {
             offset: (0.0, 0.0),
             pending: None,
             screen_edge: None,
+            held: None,
         };
         view.layout.set_mode(LayoutMode {
             dual: defaults.dual,
@@ -602,8 +615,17 @@ impl View {
     /// the characters are now), keeping the first character in view at
     /// its height on screen if the new layout allows, at the top of the
     /// view otherwise. `old` is where the characters were.
+    ///
+    /// Reflowed again before the reader has gone anywhere, it keeps the same
+    /// character as before: the first in view now is an earlier one when a
+    /// line or a page of the new layout starts before it, and layouts in a
+    /// row would walk backwards through the text.
     pub fn reflow(&mut self, sizes: Vec<Size>, old: &LocationMap, new: &LocationMap) {
-        let anchor = self.reading_anchor(old).or_else(|| self.pending_text(old));
+        let first = |view: &View, map| view.reading_anchor(map).or_else(|| view.pending_text(map));
+        let anchor = first(self, old).map(|(at, height)| match self.held {
+            Some(held) if held.first == at => (held.at, held.height),
+            _ => (at, height),
+        });
         self.pending = None;
         self.layout.replace_pages(sizes);
         match anchor.and_then(|(at, height)| Some((Place::Text(at).point(new)?, height))) {
@@ -614,6 +636,9 @@ impl View {
                 self.clamp_offset();
             }
         }
+        self.held = anchor
+            .zip(first(self, new))
+            .map(|((at, height), (first, _))| Held { at, height, first });
     }
 
     /// Goes to `place`: as [`View::restore_place`] for a point, its line
