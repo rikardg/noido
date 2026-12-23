@@ -4,11 +4,17 @@
 
 use std::fs;
 use std::io;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use directories::ProjectDirs;
 use noido_core::{Defaults, Paper, StartZoom};
 use serde::Serialize;
+
+mod presets;
+
+pub use presets::{Change, PresetsFile, SaveError, fresh_id};
 
 const VERSION: u32 = 1;
 const FILE_NAME: &str = "settings.toml";
@@ -46,6 +52,14 @@ fn config_dir(
         Some(base) if base.is_absolute() => Some(base.join("noido")),
         _ => fallback(),
     }
+}
+
+/// noido's config directory: see [`SettingsFile::open_default`].
+fn default_dir() -> Option<PathBuf> {
+    config_dir(std::env::var_os("XDG_CONFIG_HOME"), || {
+        let dirs = ProjectDirs::from("", "", "noido")?;
+        Some(dirs.config_dir().to_path_buf())
+    })
 }
 
 /// Why a settings file couldn't be read.
@@ -101,11 +115,7 @@ impl SettingsFile {
     /// (the roaming application data directory on Windows, Application
     /// Support on macOS).
     pub fn open_default() -> Option<Self> {
-        let dir = config_dir(std::env::var_os("XDG_CONFIG_HOME"), || {
-            let dirs = ProjectDirs::from("", "", "noido")?;
-            Some(dirs.config_dir().to_path_buf())
-        })?;
-        Some(Self::at(&dir))
+        Some(Self::at(&default_dir()?))
     }
 
     pub fn path(&self) -> &Path {
@@ -134,9 +144,6 @@ impl SettingsFile {
 
     /// Writes the settings; the file is replaced atomically.
     pub fn save(&self, settings: &Settings) -> io::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
-        }
         let file = File {
             version: VERSION,
             new_documents: NewDocuments::from(&settings.new_documents),
@@ -144,14 +151,42 @@ impl SettingsFile {
             show_notes: settings.show_notes,
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
-        let temp = self
-            .path
-            .with_file_name(format!("{FILE_NAME}.tmp-{}", std::process::id()));
-        fs::write(&temp, text)?;
-        fs::rename(&temp, &self.path).inspect_err(|_| {
-            let _ = fs::remove_file(&temp);
-        })
+        write_atomically(&self.path, &text)
     }
+}
+
+/// Replaces the file at `path` with `text` in one step, making its
+/// directory if need be. A link stays one: the file it leads to is replaced.
+fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
+    static WRITTEN: AtomicUsize = AtomicUsize::new(0);
+    let path = &linked(path);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    let nth = WRITTEN.fetch_add(1, Ordering::Relaxed);
+    name.push(format!(".tmp-{}-{nth}", std::process::id()));
+    let temp = path.with_file_name(name);
+    let write = || {
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(text.as_bytes())?;
+        // On the disk before it takes the old one's place: a power cut
+        // leaves one or the other, not an empty file.
+        file.sync_data()?;
+        fs::rename(&temp, path)
+    };
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&temp);
+    })
+}
+
+/// Where `path` leads if it is a link, also to a file yet to be made.
+fn linked(path: &Path) -> PathBuf {
+    let to = || Some(path.parent()?.join(fs::read_link(path).ok()?));
+    fs::canonicalize(path)
+        .ok()
+        .or_else(to)
+        .unwrap_or_else(|| path.to_owned())
 }
 
 /// The settings `contents` holds. A key whose value can't be used takes its
