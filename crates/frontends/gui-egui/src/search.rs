@@ -14,6 +14,10 @@ use noido_text::PageText;
 /// for the title bar.
 pub const NO_TEXT: &str = "This document has no text to search";
 const NO_TEXT_SHORT: &str = "No text";
+/// What a search that could not read every page says, and the short form of
+/// it for the title bar when it found nothing.
+const UNREAD: &str = "Some pages couldn't be read";
+const UNREAD_SHORT: &str = "Incomplete";
 
 /// Seconds after the last change to the field before it is searched.
 pub const DELAY: f64 = 0.2;
@@ -83,6 +87,8 @@ pub struct Search {
     done: Option<bool>,
     /// A search read every page and found no text on any: so will the next.
     no_text: bool,
+    /// The search that finished could not read every page.
+    unread: bool,
     first: First,
     /// The view is where the current hit put it: next and previous go from
     /// that hit rather than from the view.
@@ -108,6 +114,7 @@ impl Search {
             pages_searched: 0,
             done: None,
             no_text: false,
+            unread: false,
             first: First::Done,
             at_hit: false,
             texts: Vec::new(),
@@ -172,6 +179,7 @@ impl Search {
         self.pages_searched = 0;
         self.from_page = from_page;
         self.done = None;
+        self.unread = false;
         self.at_hit = false;
         // Blank text finds nothing; it is no search, not one that never ends.
         if self.text.trim().is_empty() {
@@ -292,9 +300,11 @@ impl Search {
                     generation,
                     cut_short,
                     no_text,
+                    unread,
                 } if generation == self.generation && self.searched.is_some() => {
                     self.done = Some(cut_short);
                     self.no_text = no_text;
+                    self.unread = unread;
                     if self.first == First::Back {
                         self.first = First::Done;
                         let from = self.from_page;
@@ -386,16 +396,33 @@ impl Search {
         self.no_text && self.wanted()
     }
 
+    /// What the match counter is short for, if it is.
+    pub fn counter_means(&self) -> Option<String> {
+        if self.no_text() {
+            Some(NO_TEXT.into())
+        } else if !self.unread {
+            None
+        } else if self.hits.is_empty() {
+            Some(UNREAD.into())
+        } else {
+            let sentence = UNREAD.to_lowercase();
+            Some(format!("{} ({sentence})", self.counter()))
+        }
+    }
+
     /// The match counter for the title bar.
     pub fn counter(&self) -> String {
         if self.no_text() {
             return NO_TEXT_SHORT.into();
         }
+        if self.unread && self.hits.is_empty() {
+            return UNREAD_SHORT.into();
+        }
         counter_text(
             self.searched.is_none(),
             self.hits.current(),
             self.hits.len(),
-            self.done,
+            self.done.map(|cut_short| cut_short || self.unread),
         )
     }
 
@@ -403,6 +430,9 @@ impl Search {
     pub fn status(&self, page_count: usize) -> String {
         if self.no_text() {
             return NO_TEXT.into();
+        }
+        if self.unread {
+            return UNREAD.into();
         }
         status_text(
             self.wanted().then_some(self.pages_searched),
@@ -445,7 +475,8 @@ impl Search {
 }
 
 /// The match counter beside the search field: "3 of 41", "41 matches",
-/// "No matches"; empty with no query (`blank`) or nothing found yet.
+/// "No matches"; empty with no query (`blank`) or nothing found yet. A
+/// search that is `done` with more to find (`Some(true)`) has a "+".
 pub fn counter_text(blank: bool, current: Option<usize>, len: usize, done: Option<bool>) -> String {
     let more = if done == Some(true) { "+" } else { "" };
     match (blank, current, len) {
@@ -453,7 +484,7 @@ pub fn counter_text(blank: bool, current: Option<usize>, len: usize, done: Optio
         (false, Some(i), _) => format!("{} of {len}{more}", i + 1),
         (false, None, 0) if done.is_some() => "No matches".into(),
         (false, None, 0) => String::new(),
-        (false, None, 1) => format!("1 match{more}"),
+        (false, None, 1) if more.is_empty() => "1 match".into(),
         (false, None, _) => format!("{len}{more} matches"),
     }
 }
@@ -498,6 +529,7 @@ mod tests {
         assert_eq!(counter_text(false, None, 1, Some(false)), "1 match");
         assert_eq!(counter_text(false, Some(2), 5000, Some(true)), "3 of 5000+");
         assert_eq!(counter_text(false, None, 5000, Some(true)), "5000+ matches");
+        assert_eq!(counter_text(false, None, 1, Some(true)), "1+ matches");
         assert_eq!(counter_text(false, None, 0, Some(false)), "No matches");
         assert_eq!(counter_text(false, None, 0, None), "");
         assert_eq!(counter_text(true, None, 0, None), "");
