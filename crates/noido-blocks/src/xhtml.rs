@@ -255,7 +255,7 @@ fn drop_empty(blocks: &mut Vec<Block>) {
             kept.push(block);
         } else if matches!(block.kind, BlockKind::Table { .. }) {
             for before in kept.iter_mut().rev() {
-                let BlockKind::TableCaption(text) = &mut before.kind else {
+                let BlockKind::CaptionOver(text) = &mut before.kind else {
                     break;
                 };
                 before.kind = BlockKind::Caption(std::mem::take(text));
@@ -263,6 +263,32 @@ fn drop_empty(blocks: &mut Vec<Block>) {
         }
     }
     *blocks = kept;
+}
+
+/// The captions that open a figure of these `blocks`, right before an image,
+/// are that image's, whatever comes before the figure.
+fn own_captions(blocks: &mut [Block]) {
+    const IMAGE: char = '\u{fffc}';
+    let opens_with_image = |b: &Block| match &b.kind {
+        BlockKind::Paragraph(text) => text.string.trim_start().starts_with(IMAGE),
+        // The image of a figure whose own class names a caption.
+        BlockKind::Caption(text) => text.string.trim() == IMAGE.to_string(),
+        _ => false,
+    };
+    let is_caption =
+        |b: &Block| matches!(b.kind, BlockKind::Caption(_) | BlockKind::CaptionOver(_));
+    let over = blocks
+        .iter()
+        .take_while(|b| is_caption(b) && !opens_with_image(b))
+        .count();
+    if !blocks.get(over).is_some_and(opens_with_image) {
+        return;
+    }
+    for block in &mut blocks[..over] {
+        if let BlockKind::Caption(text) = &mut block.kind {
+            block.kind = BlockKind::CaptionOver(std::mem::take(text));
+        }
+    }
 }
 
 /// Whether a block draws anything, once what is in it and does not is
@@ -591,8 +617,12 @@ impl Reader {
                 self.flush(run, out);
                 let outer = self.caption;
                 self.caption |= name == "figcaption" || names_caption(child);
+                let from = out.len();
                 self.flow(child, run, out);
                 self.flush(run, out);
+                if name == "figure" {
+                    own_captions(&mut out[from..]);
+                }
                 self.caption = outer;
             } else if name == "table" {
                 self.flush(run, out);
@@ -762,7 +792,7 @@ impl Reader {
     fn leading_captions(&mut self, table: Node, out: &mut Vec<Block>) -> usize {
         for (i, child) in table.children().enumerate() {
             if child.is_element() && child.tag_name().name() == "caption" {
-                self.caption_block(child, BlockKind::TableCaption, out);
+                self.caption_block(child, BlockKind::CaptionOver, out);
             } else if child.is_element() {
                 return i;
             } else {
@@ -1112,7 +1142,7 @@ mod tests {
             BlockKind::Heading { text, .. }
             | BlockKind::Paragraph(text)
             | BlockKind::Caption(text)
-            | BlockKind::TableCaption(text)
+            | BlockKind::CaptionOver(text)
             | BlockKind::Code { text, .. } => text,
             other => panic!("no text in {other:?}"),
         }
@@ -1190,6 +1220,7 @@ mod tests {
             .iter()
             .filter_map(|b| match &b.kind {
                 BlockKind::Caption(t) => Some(("caption", t.string.as_str())),
+                BlockKind::CaptionOver(t) => Some(("caption over", t.string.as_str())),
                 BlockKind::Paragraph(t) if !t.string.starts_with('\u{FFFC}') => {
                     Some(("para", t.string.as_str()))
                 }
@@ -1199,7 +1230,7 @@ mod tests {
         assert_eq!(
             kinds,
             [
-                ("caption", "Before"),
+                ("caption over", "Before"),
                 ("caption", "In a p"),
                 ("caption", "Credit"),
                 ("caption", "By class"),
@@ -1210,7 +1241,7 @@ mod tests {
             ]
         );
         // The caption keeps its source map: "Before" starts the part.
-        let BlockKind::Caption(t) = &x.tree.blocks[0].kind else {
+        let BlockKind::CaptionOver(t) = &x.tree.blocks[0].kind else {
             panic!("{:?}", x.tree.blocks[0])
         };
         assert_eq!(t.source_of(0), 0);
@@ -1759,7 +1790,7 @@ mod tests {
         );
         let b = &x.tree.blocks;
         assert!(
-            matches!(b[0].kind, BlockKind::TableCaption(_)),
+            matches!(b[0].kind, BlockKind::CaptionOver(_)),
             "{:?}",
             b[0].kind
         );
@@ -1870,7 +1901,7 @@ mod tests {
                 .iter()
                 .filter_map(|b| match &b.kind {
                     BlockKind::Caption(t) => Some((t.string.clone(), false)),
-                    BlockKind::TableCaption(t) => Some((t.string.clone(), true)),
+                    BlockKind::CaptionOver(t) => Some((t.string.clone(), true)),
                     _ => None,
                 })
                 .collect()
@@ -1882,6 +1913,79 @@ mod tests {
             panic!("{:?}", b[4].kind)
         };
         assert_eq!(captions(&items[0].blocks), [of("d", false)]);
+    }
+
+    /// Which of the captions in `body` are of what comes after them.
+    fn captions_over(body: &str) -> Vec<(String, bool)> {
+        let x = read(body);
+        let blocks = x.tree.blocks.iter();
+        blocks
+            .filter_map(|b| match &b.kind {
+                BlockKind::Caption(t) => Some((t.string.clone(), false)),
+                BlockKind::CaptionOver(t) => Some((t.string.clone(), true)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_caption_that_opens_a_figure_is_of_the_image_right_after_it() {
+        let img = "<img src=\"i.png\"/>";
+        let cap = |t: &str| format!("<figcaption>{t}</figcaption>");
+        let (a, b) = (cap("a"), cap("b"));
+        for (figure, expected) in [
+            (format!("{a}{img}"), vec![("a", true)]),
+            (format!("{a}<div><p>{img}</p></div>"), vec![("a", true)]),
+            (
+                format!("{a}<svg><image href=\"i.png\"/></svg>"),
+                vec![("a", true)],
+            ),
+            (
+                format!("<p class=\"caption\">a</p>{img}"),
+                vec![("a", true)],
+            ),
+            // All of it, and before the first of several images.
+            (
+                format!("<figcaption><p>a</p><p>b</p></figcaption>{img}<p>{img}</p>"),
+                vec![("a", true), ("b", true)],
+            ),
+            // Under its image, or between two.
+            (format!("{img}{a}"), vec![("a", false)]),
+            (format!("{img}<p>{img}</p>{a}"), vec![("a", false)]),
+            (
+                format!("{img}{a}{img}{b}"),
+                vec![("a", false), ("b", false)],
+            ),
+            // A figure in a figure has a caption of its own.
+            (
+                format!("{a}<figure>{img}{b}</figure>"),
+                vec![("a", true), ("b", false)],
+            ),
+            // No image, one in the caption only, or a table.
+            (a.clone(), vec![("a", false)]),
+            (format!("{a}<p>text</p>"), vec![("a", false)]),
+            (
+                format!("<figcaption>a{img}</figcaption>"),
+                vec![("a\u{fffc}", false)],
+            ),
+            (
+                format!("{a}<table><tr><td>{img}</td></tr></table>"),
+                vec![("a", false)],
+            ),
+        ] {
+            let found = captions_over(&format!("<figure>{figure}</figure>{img}"));
+            let found: Vec<_> = found.iter().map(|(t, own)| (t.as_str(), *own)).collect();
+            assert_eq!(found, expected, "{figure}");
+        }
+        // A class that names a caption, on the figure itself.
+        let found = captions_over(&format!("<figure class=\"captioned\">{a}{img}</figure>"));
+        assert_eq!(
+            found,
+            [("a".to_string(), true), ("\u{fffc}".to_string(), false)]
+        );
+        // Outside a figure nothing says so.
+        let found = captions_over(&format!("<div>{a}{img}</div>"));
+        assert_eq!(found, [("a".to_string(), false)]);
     }
 
     /// The kinds of `blocks`, by name, nested ones in brackets.

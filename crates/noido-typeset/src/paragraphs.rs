@@ -22,7 +22,8 @@ pub(crate) enum Role {
     Code,
     /// Marked as a caption by the reader; set as a body paragraph, never
     /// indented. Kept with the figure or table next to it, if there is
-    /// one. `next`: it is the `<caption>` of the table after it.
+    /// one. `next`: it is that of the table or figure after it, by the
+    /// `<table>` or `<figure>` they are in.
     Caption {
         next: bool,
     },
@@ -362,7 +363,7 @@ impl Out<'_> {
             BlockKind::Caption(text) => {
                 self.text_blocks(Role::Caption { next: false }, text, false);
             }
-            BlockKind::TableCaption(text) => {
+            BlockKind::CaptionOver(text) => {
                 self.text_blocks(Role::Caption { next: true }, text, false);
             }
             BlockKind::Code { text, .. } => {
@@ -533,7 +534,7 @@ fn collect(blocks: &[Block], refs: &mut Vec<String>, defined: &mut Vec<String>) 
             BlockKind::Heading { text, .. }
             | BlockKind::Paragraph(text)
             | BlockKind::Caption(text)
-            | BlockKind::TableCaption(text) => refs_in(text, refs),
+            | BlockKind::CaptionOver(text) => refs_in(text, refs),
             BlockKind::Table { head, rows, .. } => {
                 for cell in head.iter().chain(rows.iter().flatten()) {
                     refs_in(&cell.text, refs);
