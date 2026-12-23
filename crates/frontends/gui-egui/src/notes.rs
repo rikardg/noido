@@ -1,6 +1,7 @@
 //! Notes on the page: where a note's icon stands, and how it is drawn.
 
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2, pos2, vec2};
+use noido_core::note_layout::{MARGIN_MIN, Margins};
 use noido_core::{Annotation, Annotations, HighlightColour, Location, LocationMap, Note};
 use noido_text::PageText;
 
@@ -575,6 +576,18 @@ pub fn card_min(ctx: &egui::Context) -> Vec2 {
         CARD_MIN.x.max((buttons + header_frame(ctx)).ceil()),
         CARD_MIN.y,
     )
+}
+
+/// The margins of `view`, whose least room is the layout's, or more where
+/// the interface's text needs it for × and Delete, the buttons of a card
+/// there, on a row of their own.
+pub fn margins(ctx: &egui::Context, view: Rect) -> Margins {
+    let gap = ctx.global_style().spacing.item_spacing.x;
+    let buttons = header_buttons(ctx, false) - gap;
+    Margins {
+        view_x: (view.min.x, view.max.x),
+        least: MARGIN_MIN.max((buttons + header_frame(ctx)).ceil()),
+    }
 }
 
 /// The width of the colours, with the gaps between and after them.

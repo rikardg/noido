@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use eframe::egui::scroll_area::{DragScroll, ScrollSource};
 use eframe::egui::{self, Color32, Rect, ScrollArea, Sense, Stroke, Vec2, WidgetInfo, pos2, vec2};
+use noido_core::note_layout::Margins;
 use noido_core::{
     Action, Annotation, Annotations, Defaults, Direction, DragKind, HighlightColour, History, Keep,
     Key, KeyPress, Keymap, OFFSET_EPSILON, PageRect, PageTextState, Pins, RenderTracker,
@@ -3506,6 +3507,7 @@ impl NoidoApp {
         // The layout places every card shown, or with only some shown,
         // those beside a margin; the rest are drawn by their icons.
         let places = self.card_places(ctx, view);
+        let margins = notes::margins(ctx, view);
         let mut shown: Vec<usize> = places.iter().map(|(i, ..)| *i).collect();
         for index in self.cards.shown() {
             let extra = !self.settings.show_notes
@@ -3520,7 +3522,7 @@ impl NoidoApp {
             let place = places.iter().find(|(i, ..)| *i == index);
             let in_margin = match place {
                 Some((.., margin)) => *margin,
-                None => self.beside_a_margin(index, view),
+                None => self.beside_a_margin(index, &margins),
             };
             self.note_card(ctx, index, view, place.map(|(_, r, _)| *r), in_margin);
             // The indices after a removed spot have moved: the rest are
@@ -3558,20 +3560,20 @@ impl NoidoApp {
     /// Whether the layout places `index`'s card this frame: every card
     /// shown, or one opened or peeked at beside a margin, which goes there
     /// whether or not every card is shown.
-    fn in_layout(&self, index: usize, view: Rect) -> bool {
+    fn in_layout(&self, index: usize, margins: &Margins) -> bool {
         self.laid_out(index)
             || (index != notes::NEW
                 && (self.cards.open.contains(&index) || self.cards.peek == Some(index))
-                && self.beside_a_margin(index, view))
+                && self.beside_a_margin(index, margins))
     }
 
     /// Whether `index`'s card is open on a page without margin room, with
     /// only some cards shown: it hangs from its icon, or is where it was
     /// moved, and the layout only keeps others clear of it.
-    fn hangs(&self, index: usize, view: Rect) -> bool {
+    fn hangs(&self, index: usize, margins: &Margins) -> bool {
         !self.settings.show_notes
             && self.cards.open.contains(&index)
-            && !self.beside_a_margin(index, view)
+            && !self.beside_a_margin(index, margins)
     }
 
     /// A click on `index`'s icon, which stands for every note at its spot:
@@ -3648,13 +3650,13 @@ impl NoidoApp {
     }
 
     /// Whether `index`'s icon is on a page drawn with margin room beside it.
-    fn beside_a_margin(&self, index: usize, view: Rect) -> bool {
-        self.margin_room(index, view).is_some()
+    fn beside_a_margin(&self, index: usize, margins: &Margins) -> bool {
+        self.margin_room(index, margins).is_some()
     }
 
     /// The room in the margin beside the page that `index`'s icon is on, if
     /// it is drawn with one.
-    fn margin_room(&self, index: usize, view: Rect) -> Option<f32> {
+    fn margin_room(&self, index: usize, margins: &Margins) -> Option<f32> {
         let page = self
             .note_icons
             .iter()
@@ -3665,17 +3667,16 @@ impl NoidoApp {
             .iter()
             .filter(|(p, ..)| *p == page)
             .find_map(|&(p, rect, left)| {
-                noido_core::note_layout::margin_room(
-                    &laid_page(p, rect, left),
-                    (view.min.x, view.max.x),
-                )
+                noido_core::note_layout::margin_room(&laid_page(p, rect, left), margins)
             })
     }
 
     /// Where every laid-out card goes this frame, from the icons and pages
     /// just drawn, and whether it is in a margin; clear of those that hang.
     fn card_places(&self, ctx: &egui::Context, view: Rect) -> Vec<(usize, Rect, bool)> {
-        use noido_core::note_layout::{Area, LaidCard, LaidPage, has_margin, lay_out};
+        use noido_core::note_layout::{
+            Area, LaidCard, LaidPage, has_margin, lay_out, margin_room, margin_x,
+        };
         let area = |r: Rect| Area {
             x: r.min.x,
             y: r.min.y,
@@ -3687,11 +3688,11 @@ impl NoidoApp {
             .iter()
             .map(|&(page, rect, left)| laid_page(page, rect, left))
             .collect();
-        let view_x = (view.min.x, view.max.x);
+        let margins = notes::margins(ctx, view);
         let margin = |page: usize| {
             pages
                 .iter()
-                .any(|p| p.page == page && has_margin(p, view_x))
+                .any(|p| p.page == page && has_margin(p, &margins))
         };
         let height = |index: usize, width: f32| {
             let note = self.annotations.get(index).and_then(|a| a.note.as_ref());
@@ -3728,9 +3729,9 @@ impl NoidoApp {
             .iter()
             .zip(&self.note_icon_pages)
             .filter(|((index, _), _)| {
-                self.in_layout(*index, view)
+                self.in_layout(*index, &margins)
                     || (*index == notes::NEW && making)
-                    || self.hangs(*index, view)
+                    || self.hangs(*index, &margins)
             })
             .map(|(&(index, icon), &page)| {
                 let note = self.annotations.get(index).and_then(|a| a.note.as_ref());
@@ -3739,6 +3740,15 @@ impl NoidoApp {
                     .map_or_else(|| notes::card_width(ctx), |[w, _]| w)
                     // A size kept from smaller text is shown wide enough.
                     .max(notes::card_min(ctx).x);
+                // One written in beside a margin is kept only at its height
+                // on the page: it is as wide as there is room for and next
+                // to the page, as the layout would have it.
+                let beside = pages
+                    .iter()
+                    .filter(|p| p.page == page && index != notes::NEW)
+                    .filter(|_| self.cards.pinned.is_some_and(|(i, _)| i == index))
+                    .find_map(|p| margin_room(p, &margins).map(|room| (p, room)));
+                let width = beside.map_or(width, |(_, room)| width.min(room));
                 let from = match self.cards.pinned {
                     Some((i, at)) if i == index => Some(at),
                     _ if index == notes::NEW => {
@@ -3747,7 +3757,7 @@ impl NoidoApp {
                     }
                     // Where it hangs, but for the view's top and bottom,
                     // which can hold it: that moves with a scroll.
-                    _ if self.hangs(index, view) => {
+                    _ if self.hangs(index, &margins) => {
                         let size = vec2(width, height(index, width));
                         let offset = note.and_then(|n| n.offset).map(Vec2::from);
                         let endless = Rect::from_x_y_ranges(
@@ -3760,7 +3770,7 @@ impl NoidoApp {
                     _ => note.and_then(|n| n.offset).map(|[x, y]| vec2(x, y)),
                 };
                 let fixed = from.map(|from| Area {
-                    x: icon.min.x + from.x,
+                    x: beside.map_or(icon.min.x + from.x, |(p, _)| margin_x(p, width)),
                     y: icon.min.y + from.y,
                     width,
                     height: height(index, width),
@@ -3808,11 +3818,11 @@ impl NoidoApp {
                     }
                 })
                 .collect();
-            placed = lay_out(&pages, &round, view_x, self.content_x, height);
+            placed = lay_out(&pages, &round, &margins, self.content_x, height);
         }
         placed
             .into_iter()
-            .filter(|&(index, _)| !self.hangs(index, view))
+            .filter(|&(index, _)| !self.hangs(index, &margins))
             .map(|(index, a)| {
                 let rect = Rect::from_min_size(pos2(a.x, a.y), vec2(a.width, a.height));
                 (index, rect, page_of(index).is_some_and(margin))
@@ -3903,7 +3913,7 @@ impl NoidoApp {
         let kept = notes::kept_size(given, self.cards.resize_from, grown, least);
         let size = if resizing {
             let mut width = kept.x.max(least.x);
-            if in_margin && let Some(room) = self.margin_room(index, view) {
+            if in_margin && let Some(room) = self.margin_room(index, &notes::margins(ctx, view)) {
                 width = width.min(room);
             }
             let height = if place.is_some() {
@@ -28931,6 +28941,150 @@ pub(crate) mod tests {
                 !c.text.intersects(c.delete),
                 "{size}: the text under the buttons"
             );
+        }
+    }
+
+    /// The window made narrower until the cards leave the margin: the last
+    /// card in it, the narrowest there is, still has room for its header.
+    #[test]
+    fn the_narrowest_margin_cards_header_fits_at_any_text_size() {
+        for size in [11.0, 14.67, 20.0] {
+            let mut h = three_notes(vec2(1200.0, 700.0), egui::Key::F);
+            text_size(&mut h, size);
+            showing(&mut h);
+            let mut last = None;
+            while in_the_margin(&h, 1) {
+                let room = h.size.x - page_on_screen(&h, 0).right();
+                last = Some((controls_of(&h, 1), room));
+                h.size.x -= 4.0;
+                h.frames(3, vec![]);
+            }
+            let (c, room) = last.expect("never in the margin");
+            assert!(c.card.width() < 200.0, "{size}: {:?}", c.card);
+            // Buttons too wide for a card push its edge out.
+            assert!(
+                c.card.width() <= room - 2.0 * noido_core::note_layout::GAP,
+                "{size}: {:?} in {room}",
+                c.card
+            );
+            let mut rects: Vec<Rect> = c.swatches.to_vec();
+            rects.extend([c.delete, c.close]);
+            for (i, a) in rects.iter().enumerate() {
+                assert!(
+                    c.card.contains_rect(*a),
+                    "{size}: {a:?} outside {:?}",
+                    c.card
+                );
+                for b in &rects[i + 1..] {
+                    assert!(
+                        !a.intersects(*b) || a.intersect(*b).area() < 0.01,
+                        "{size}: {a:?} on {b:?}"
+                    );
+                }
+            }
+            assert!(!c.text.intersects(c.delete), "{size}: text under a button");
+        }
+    }
+
+    /// Two pages side by side, the left one with a note, whose card goes in
+    /// the left margin.
+    fn note_in_the_left_margin() -> Harness {
+        let size = |height| Size {
+            width: 612.0,
+            height,
+        };
+        let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"]])
+            .with_sizes(vec![size(792.0), size(500.0)]);
+        let mut h = searching(&engine);
+        h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+        h.size = vec2(2200.0, 700.0);
+        h.press(egui::Key::D, Modifiers::NONE);
+        h.press(egui::Key::F, Modifiers::NONE);
+        h.frames(3, vec![]);
+        add_spot(&mut h, 0, 2, "left");
+        h
+    }
+
+    /// Makes the window as narrow as it can be with `index`'s card still in
+    /// the margin.
+    fn narrowest_margin(h: &mut Harness, index: usize) {
+        assert!(in_the_margin(h, index), "never in the margin");
+        while in_the_margin(h, index) {
+            h.size.x -= 4.0;
+            h.frames(3, vec![]);
+        }
+        h.size.x += 4.0;
+        h.frames(3, vec![]);
+        assert!(in_the_margin(h, index), "not back in the margin");
+    }
+
+    /// Written in, and resized meanwhile, a card in the narrowest margin
+    /// stays as wide as the margin has room for, and where it was.
+    #[test]
+    fn a_card_written_in_stays_within_a_narrow_margin() {
+        for size in [11.0, 14.67, 20.0] {
+            let right = three_notes(vec2(1200.0, 700.0), egui::Key::F);
+            for (side, mut h, index) in
+                [("right", right, 1), ("left", note_in_the_left_margin(), 0)]
+            {
+                let what = format!("{side}, {size}");
+                text_size(&mut h, size);
+                showing(&mut h);
+                narrowest_margin(&mut h, index);
+                let before = controls_of(&h, index).card;
+                assert!(before.width() < 200.0, "{what}: {before:?}");
+                let kept = |h: &Harness, when: &str| {
+                    let c = controls_of(h, index);
+                    let near = |a: f32, b: f32| (a - b).abs() < 1.0;
+                    assert!(
+                        near(c.card.left(), before.left())
+                            && near(c.card.right(), before.right())
+                            && near(c.card.top(), before.top()),
+                        "{what}, {when}: {:?}, not {before:?}",
+                        c.card
+                    );
+                    for button in [c.close, c.delete] {
+                        assert!(c.card.contains_rect(button), "{what}, {when}: {button:?}");
+                    }
+                    c.card.height()
+                };
+                type_in(&mut h, index, "x");
+                h.frames(2, vec![]);
+                assert!(focused_on(&h, index), "{what}: not writing");
+                let height = kept(&h, "writing");
+                assert!((height - before.height()).abs() < 1.0, "{what}: {height}");
+                let grip = controls_of(&h, index).grip.center();
+                h.drag(grip, vec2(60.0, 30.0));
+                h.frames(2, vec![]);
+                assert!(focused_on(&h, index), "{what}: writing ended");
+                let resized = kept(&h, "resized");
+                assert!(resized > height + 20.0, "{what}: not resized");
+                let at = away(&h);
+                h.click(at);
+                h.frames(2, vec![]);
+                assert!(!focused_on(&h, index), "{what}: still writing");
+                assert!((kept(&h, "written") - resized).abs() < 1.0, "{what}");
+            }
+        }
+    }
+
+    /// A card made narrower or wider while it is written in stays beside
+    /// its page in the left margin, as one that isn't.
+    #[test]
+    fn a_card_resized_while_written_in_stays_beside_its_page() {
+        let mut h = note_in_the_left_margin();
+        showing(&mut h);
+        type_in(&mut h, 0, "x");
+        for by in [-80.0, 60.0] {
+            let width = controls_of(&h, 0).card.width();
+            let grip = controls_of(&h, 0).grip.center();
+            h.drag(grip, vec2(by, 0.0));
+            h.frames(2, vec![]);
+            assert!(focused_on(&h, 0), "writing ended");
+            let card = controls_of(&h, 0).card;
+            assert!((card.width() - width - by).abs() < 1.0, "{card:?}");
+            let gap = page_on_screen(&h, 0).left() - card.right();
+            assert!((gap - noido_core::note_layout::GAP).abs() < 1.0, "{gap}");
         }
     }
 
