@@ -543,6 +543,7 @@ fn run_app(
                         Native::Open => MenuCommand::Open,
                         Native::Reopen => MenuCommand::Reopen,
                         Native::ClearRecent => MenuCommand::ClearRecent,
+                        Native::Quit => MenuCommand::Quit,
                     })
                     .collect()
             }));
@@ -553,6 +554,7 @@ fn run_app(
             shell = shell.with_app_requests(listener.serve(document::shared_waker(ctx, root)));
         }
         interrupt::quit_on_interrupt(shell.requests());
+        noido_macos::install_quit(shell.saver());
         let restored = open_list
             .as_ref()
             .filter(|_| noido_macos::keeps_windows())

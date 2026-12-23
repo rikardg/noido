@@ -6049,6 +6049,14 @@ pub(crate) mod tests {
         assert!(app.pins.toggle(0, &app.locations), "pinned already");
     }
 
+    /// Calls `then` when a save of `app` has failed.
+    pub(crate) fn on_failed_save(app: &mut NoidoApp, then: noido_state::Waker) {
+        let persistence = app.persistence.as_mut().expect("no persistence");
+        persistence
+            .store
+            .wake_on_failure(&mut persistence.slot, then);
+    }
+
     /// Takes back [`pin_first_page`].
     pub(crate) fn unpin_first_page(app: &mut NoidoApp) {
         assert!(!app.pins.toggle(0, &app.locations), "not pinned");
