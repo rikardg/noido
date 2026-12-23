@@ -26,8 +26,13 @@ pub enum SearchUpdate {
         page: usize,
         hits: Vec<TextHit>,
     },
-    /// Every page searched, or `cut_short` at [`MAX_HITS`].
-    Done { generation: u64, cut_short: bool },
+    /// Every page searched, or `cut_short` at [`MAX_HITS`]. `no_text`:
+    /// every page was read, and none has a character but spaces.
+    Done {
+        generation: u64,
+        cut_short: bool,
+        no_text: bool,
+    },
     /// A page's text, as asked for with [`TextSearcher::request_text`],
     /// and the transform the page had when it was read.
     Text {
@@ -322,6 +327,7 @@ impl<'a> Worker<'a> {
                     self.send(SearchUpdate::Done {
                         generation,
                         cut_short: false,
+                        no_text: self.no_text(),
                     });
                     return;
                 }
@@ -438,6 +444,7 @@ impl<'a> Worker<'a> {
             return self.send(SearchUpdate::Done {
                 generation,
                 cut_short,
+                no_text: self.no_text(),
             });
         }
         self.job = Some(job);
@@ -690,6 +697,15 @@ impl<'a> Worker<'a> {
     /// Whether every page is counted.
     fn counted(&self) -> bool {
         self.counts.iter().all(Option::is_some)
+    }
+
+    /// Whether every page is read and none has text. A page that could not
+    /// be read may have some.
+    fn no_text(&self) -> bool {
+        let blank = |counts: &Option<noido_text::Counts>| {
+            counts.is_some_and(|counts| counts.chars_no_spaces == 0)
+        };
+        self.counts.iter().all(blank) && !self.failed.contains(&true)
     }
 
     /// Sends the document's counts; false once nobody listens.

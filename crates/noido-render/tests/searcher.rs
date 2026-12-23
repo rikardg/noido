@@ -402,6 +402,58 @@ fn search_starts_at_from_page_and_wraps() {
     ));
 }
 
+/// Whether a search in `engine` says there is no text to search.
+fn no_text(engine: &TextEngine) -> bool {
+    let mut searcher = start(engine);
+    let generation = searcher.search("cat", 0);
+    match until_done(&searcher, generation).last() {
+        Some(SearchUpdate::Done { no_text, .. }) => *no_text,
+        other => panic!("not done: {other:?}"),
+    }
+}
+
+#[test]
+fn a_search_says_when_no_page_has_text() {
+    assert!(no_text(&TextEngine::new(&["", " ", ""])));
+    assert!(no_text(&TextEngine::new(&[])));
+    assert!(!no_text(&TextEngine::new(&["", "", "3"])));
+    assert!(!no_text(&TextEngine::new(&["a cat"])));
+}
+
+#[test]
+fn a_page_that_fails_may_have_text() {
+    let mut engine = TextEngine::new(&["", "", ""]);
+    engine.failing = Some(1);
+    assert!(!no_text(&engine));
+    engine.failing = None;
+    engine.panicking = Some(2);
+    assert!(!no_text(&engine));
+}
+
+#[test]
+fn a_search_cut_short_has_found_text() {
+    let page = "x".repeat(MAX_HITS + 1);
+    assert!(!no_text(&TextEngine::new(&[&page.replace('x', "cat"), ""])));
+}
+
+/// Pages whose text the window holds, or that were counted before the
+/// search, are known as well as those it reads.
+#[test]
+fn every_later_search_says_so_too() {
+    let engine = TextEngine::new(&["", ""]);
+    let mut searcher = start(&engine);
+    searcher.request_text(1);
+    searcher.count();
+    for query in ["a", "b"] {
+        let generation = searcher.search(query, 1);
+        let updates = until_done(&searcher, generation);
+        assert!(matches!(
+            updates.last(),
+            Some(SearchUpdate::Done { no_text: true, .. })
+        ));
+    }
+}
+
 #[test]
 fn search_finds_hits_per_page() {
     let engine = TextEngine::new(&["dog", "a cat", "dog", "cat and cat", "dog"]);
