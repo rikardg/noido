@@ -4109,6 +4109,12 @@ impl NoidoApp {
             });
         let card = shown.response.rect;
         let grip_rect = grip.as_ref().map_or(Rect::NOTHING, |g| g.rect);
+        // A click that nothing on the card took; the grip takes only drags.
+        let on_body = shown.response.clicked()
+            && shown
+                .response
+                .interact_pointer_pos()
+                .is_some_and(|at| !grip_rect.contains(at));
         // A moved or laid-out card is tied to its icon by a line; a note
         // being made hangs from it.
         if (place.is_some() && !new) || offset.is_some() || moved != Vec2::ZERO {
@@ -4262,6 +4268,13 @@ impl NoidoApp {
                 self.hide_or_show(index);
             } else {
                 self.cards.close(index, &mut self.annotations);
+            }
+        } else if on_body && self.cards.peek == Some(index) {
+            // As its own icon would.
+            if self.settings.show_notes {
+                self.hide_or_show(index);
+            } else {
+                self.cards.toggle(index, &mut self.annotations);
             }
         }
     }
@@ -27099,6 +27112,83 @@ pub(crate) mod tests {
         h.frames(1, vec![]);
         assert_eq!(h.app.cards.open, [emptied]);
         click_away_an_emptied_note(&mut h, emptied, Some(over - 1));
+    }
+
+    #[test]
+    fn a_click_on_a_peeked_cards_body_opens_it() {
+        for show_notes in [false, true] {
+            let (mut h, _) = selecting();
+            let index = add_spot(&mut h, 0, 7, "one line");
+            h.app
+                .annotations
+                .set_card(index, Some([360.0, 160.0]), None);
+            if show_notes {
+                // Hidden by a click, it peeks all the same.
+                showing(&mut h);
+                h.click(icon_of(&h, index).center());
+                let at = away(&h);
+                hover(&mut h, at);
+                h.frames(30, vec![]);
+                assert!(cards_drawn(&h).is_empty());
+            }
+            let peek = |h: &mut Harness| {
+                hover(h, icon_of(h, index).center());
+                h.frames(2, vec![]);
+                assert_eq!(h.app.cards.peek, Some(index), "no peek");
+                controls_of(h, index)
+            };
+            // Its controls do what they did, and no more.
+            let c = peek(&mut h);
+            h.click(c.swatches[2].center());
+            h.frames(1, vec![]);
+            h.click(c.grip.center());
+            h.frames(1, vec![]);
+            assert_eq!(h.app.cards.peek, Some(index), "opened by a control");
+            assert!(h.app.annotations.items()[index].colour.is_some());
+            // Between the colours and the buttons, and under the text.
+            for at in [
+                pos2(
+                    (c.swatches[4].right() + c.auto.unwrap().0.left()) / 2.0,
+                    c.close.center().y,
+                ),
+                pos2(c.card.left() + 40.0, c.card.bottom() - 20.0),
+            ] {
+                let c = peek(&mut h);
+                assert!(!c.text.contains(at) && c.card.contains(at), "{at} {c:?}");
+                h.click(at);
+                h.frames(1, vec![]);
+                assert_eq!(h.app.cards.peek, None, "still a peek, clicked at {at}");
+                let away = away(&h);
+                hover(&mut h, away);
+                h.frames(30, vec![]);
+                assert_eq!(notes_drawn(&h), vec![index], "{at}");
+                assert_eq!(h.app.cards.draft, None, "written in");
+                // On an open card it does nothing.
+                h.click(at);
+                h.frames(1, vec![]);
+                assert_eq!(notes_drawn(&h), vec![index], "{at}");
+                let close = controls_of(&h, index).close.center();
+                h.click(close);
+                hover(&mut h, away);
+                h.frames(30, vec![]);
+                assert!(cards_drawn(&h).is_empty());
+            }
+        }
+    }
+
+    /// The card peeked at is opened, not the older one its icon goes on to.
+    #[test]
+    fn a_click_on_the_peek_at_a_shared_spot_opens_only_that_one() {
+        let (mut h, _) = selecting();
+        add_spot(&mut h, 0, 7, "first");
+        let second = add_spot(&mut h, 0, 7, "second");
+        let icon = icon_of(&h, second).center();
+        hover(&mut h, icon);
+        h.frames(2, vec![]);
+        let card = controls_of(&h, second).card;
+        h.click(card.left_center() + vec2(4.0, 0.0));
+        h.frames(1, vec![]);
+        assert_eq!(h.app.cards.open, vec![second]);
     }
 
     /// Every card is shown, so the older one can be read; its icon is
