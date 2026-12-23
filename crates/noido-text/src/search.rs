@@ -149,7 +149,7 @@ pub(crate) enum Hyphen {
 }
 
 /// The hyphens that may break a word at a line end, on any page.
-pub(crate) fn is_hyphen(c: char) -> bool {
+pub fn is_hyphen(c: char) -> bool {
     matches!(c, '-' | '\u{2010}' | '¬' | '\u{ad}')
 }
 

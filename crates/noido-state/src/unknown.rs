@@ -6,9 +6,12 @@
 //! highlight or note row (matched again to the row by its place, and
 //! among rows at one place by their order), and whole rows that this build
 //! doesn't read: notes of a kind, and notes and highlights in a colour,
-//! that it doesn't know.
+//! that it doesn't know. Those rows say which contents their places are for
+//! once that is no longer what the entry says of the others.
 
-use crate::StoredColour;
+use std::collections::HashMap;
+
+use crate::{MARK, StoredColour};
 
 /// The fields that name a highlight row: its ends.
 const HIGHLIGHT_ID: &[&str] = &["start_part", "start_char", "end_part", "end_char"];
@@ -31,9 +34,9 @@ const LEFT_OUT: &[&str] = &[
     "window",
 ];
 
-/// A row's place, by the values of its naming fields, then how many rows
-/// before it had the same place.
-type RowId = (Vec<Option<toml::Value>>, usize);
+/// A row's place, by the values of its naming fields written out, then how
+/// many rows before it had the same place.
+type RowId = (String, usize);
 
 /// The unknown parts of one entry.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -43,6 +46,9 @@ pub(crate) struct Unknown {
     notes: Vec<(RowId, toml::Table)>,
     foreign_highlights: Vec<toml::Value>,
     foreign_notes: Vec<toml::Value>,
+    /// The mark of the entry they were read from: which contents the places
+    /// of the foreign rows are for. This build never looks for those rows.
+    pub(crate) anchored_in: String,
 }
 
 impl Unknown {
@@ -83,6 +89,7 @@ impl Unknown {
             notes,
             foreign_highlights,
             foreign_notes,
+            anchored_in: String::new(),
         }
     }
 
@@ -107,13 +114,17 @@ impl Unknown {
         }
         merge_rows(table, "highlights", HIGHLIGHT_ID, &self.highlights);
         merge_rows(table, "notes", NOTE_ID, &self.notes);
-        add_rows(table, "highlights", &self.foreign_highlights);
-        add_rows(table, "notes", &self.foreign_notes);
+        let moved_on =
+            table.get(MARK).and_then(toml::Value::as_str) != Some(self.anchored_in.as_str());
+        let mark = moved_on.then_some(self.anchored_in.as_str());
+        add_rows(table, "highlights", &self.foreign_highlights, mark);
+        add_rows(table, "notes", &self.foreign_notes, mark);
     }
 }
 
-/// Puts `foreign` after the rows of `table[name]`.
-fn add_rows(table: &mut toml::Table, name: &str, foreign: &[toml::Value]) {
+/// Puts `foreign` after the rows of `table[name]`, those without a mark of
+/// their own with `mark`.
+fn add_rows(table: &mut toml::Table, name: &str, foreign: &[toml::Value], mark: Option<&str>) {
     if foreign.is_empty() {
         return;
     }
@@ -121,7 +132,12 @@ fn add_rows(table: &mut toml::Table, name: &str, foreign: &[toml::Value]) {
         .entry(name)
         .or_insert_with(|| toml::Value::Array(Vec::new()));
     if let Some(rows) = rows.as_array_mut() {
-        rows.extend(foreign.iter().cloned());
+        rows.extend(foreign.iter().cloned().map(|mut row| {
+            if let (Some(mark), Some(row)) = (mark, row.as_table_mut()) {
+                row.entry(MARK).or_insert_with(|| mark.into());
+            }
+            row
+        }));
     }
 }
 
@@ -207,16 +223,18 @@ fn unalias(mut row: toml::Table) -> toml::Table {
 
 /// Each of `rows`' places, numbered among the rows at the same place.
 fn ids<'a>(rows: impl IntoIterator<Item = &'a toml::Table>, fields: &[&str]) -> Vec<RowId> {
-    let mut ids: Vec<RowId> = Vec::new();
-    for row in rows {
-        let place: Vec<_> = fields
-            .iter()
-            .map(|field| row.get(*field).cloned())
-            .collect();
-        let before = ids.iter().filter(|(p, _)| *p == place).count();
-        ids.push((place, before));
-    }
-    ids
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    rows.into_iter()
+        .map(|row| {
+            #[cfg(test)]
+            tests::step();
+            let place: Vec<_> = fields.iter().map(|field| row.get(*field)).collect();
+            let place = format!("{place:?}");
+            let count = seen.entry(place.clone()).or_default();
+            *count += 1;
+            (place, *count - 1)
+        })
+        .collect()
 }
 
 /// The fields of `row` that `known`, the same row written by this build,
@@ -233,19 +251,73 @@ fn extra(row: &toml::Table, known: &toml::Table, id: RowId) -> Option<(RowId, to
 /// Gives each row of `table[name]` the kept fields of the row that was in
 /// its place; a row that is gone takes its fields with it.
 fn merge_rows(table: &mut toml::Table, name: &str, fields: &[&str], kept: &[(RowId, toml::Table)]) {
+    if kept.is_empty() {
+        return;
+    }
     let Some(rows) = table.get_mut(name).and_then(toml::Value::as_array_mut) else {
         return;
     };
+    let kept: HashMap<&RowId, &toml::Table> = kept.iter().map(|(id, extra)| (id, extra)).collect();
     let row_ids = ids(rows.iter().filter_map(toml::Value::as_table), fields);
     for (row, row_id) in rows
         .iter_mut()
         .filter_map(toml::Value::as_table_mut)
         .zip(row_ids)
     {
-        if let Some((_, extra)) = kept.iter().find(|(id, _)| *id == row_id) {
-            for (key, value) in extra {
+        if let Some(extra) = kept.get(&row_id) {
+            for (key, value) in *extra {
                 row.entry(key.clone()).or_insert_with(|| value.clone());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::Unknown;
+
+    thread_local! {
+        /// How many rows were looked at to number them.
+        static STEPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn step() {
+        STEPS.set(STEPS.get() + 1);
+    }
+
+    /// An entry with `rows` highlights, two to a place.
+    fn entry(rows: usize) -> toml::Table {
+        let row = |i: usize| {
+            format!(
+                "[[highlights]]\nstart_part = {0}\nstart_char = 1\nend_part = {0}\nend_char = 2\n",
+                i / 2
+            )
+        };
+        toml::from_str(&(0..rows).map(row).collect::<String>()).unwrap()
+    }
+
+    #[test]
+    fn numbering_the_rows_takes_a_step_for_each() {
+        const ROWS: usize = 400;
+        let known = entry(ROWS);
+        let mut raw = known.clone();
+        // Unknown fields on the second of two at one place.
+        raw["highlights"][ROWS - 1]
+            .as_table_mut()
+            .unwrap()
+            .insert("future".into(), 7.into());
+        STEPS.set(0);
+        let unknown = Unknown::between(&raw, &known);
+        let mut saved = known.clone();
+        unknown.merge_into(&mut saved);
+        assert_eq!(saved, raw);
+        assert!(STEPS.get() <= 2 * ROWS, "{} steps", STEPS.get());
+
+        // With nothing kept, not even those.
+        STEPS.set(0);
+        Unknown::default().merge_into(&mut saved);
+        assert_eq!(STEPS.get(), 0);
     }
 }

@@ -24,6 +24,10 @@ mod writer;
 
 const VERSION: u32 = 1;
 const STATE_SUFFIX: &str = ".toml";
+/// The key of an entry's mark, see [`Entry::anchored_in`].
+const MARK: &str = "anchored_in";
+/// The mark of places that aren't known to be for any contents: no hash.
+const NOWHERE: &str = "";
 const OPEN_FILE: &str = "open.toml";
 const RECENT_FILE: &str = "recent.toml";
 /// How many recently opened files the list keeps.
@@ -92,12 +96,18 @@ impl DocKey {
     }
 }
 
-/// Where an open document's state lives: its key, and whether it was found
-/// by path.
+/// Where an open document's state lives: its key, and which contents its
+/// annotations' places are for.
 #[derive(Clone, Debug)]
 pub struct Slot {
     key: DocKey,
-    edited: bool,
+    /// The hash of the contents that the annotations were last looked for
+    /// in, or [`NOWHERE`]; saved with them, so that a start after a move
+    /// whose save never came still looks for them.
+    anchored_in: String,
+    /// The pages of those contents whose text could not be read then. Only
+    /// while they are the ones at hand.
+    unread_pages: Vec<usize>,
     /// Tells it from the other open documents, also one with the same key.
     /// The writer forgets the document once the last of these is gone.
     id: Arc<DocId>,
@@ -129,10 +139,43 @@ impl Slot {
         &self.key
     }
 
-    /// Whether the state was found by the document's path under another
-    /// hash: the file was edited since the state was saved.
+    /// Whether the file was edited since the annotations were looked for in
+    /// it: their places are those in other contents, or may be.
     pub fn edited(&self) -> bool {
-        self.edited
+        self.anchored_in != self.key.hex() || !self.unread_pages.is_empty()
+    }
+
+    /// The annotations' places are now those in the file as it is; the next
+    /// save says so.
+    pub fn set_anchored(&mut self) {
+        self.set_searched(Vec::new());
+    }
+
+    /// The text was searched for the annotations, but for the pages `unread`:
+    /// with none, they are [anchored](Self::set_anchored). Otherwise the file
+    /// stays [`edited`](Self::edited), and the next start knows which pages
+    /// were missed. Whether that is something new to save.
+    pub fn set_searched(&mut self, unread: Vec<usize>) -> bool {
+        let hex = self.key.hex();
+        if self.anchored_in == hex && self.unread_pages == unread {
+            return false;
+        }
+        self.anchored_in = hex;
+        self.unread_pages = unread;
+        true
+    }
+
+    /// The pages that were missed when this very text was last searched for
+    /// the annotations; none also when it wasn't searched.
+    pub fn unread_pages(&self) -> &[usize] {
+        &self.unread_pages
+    }
+
+    /// Some of the annotations have places that weren't looked for in the
+    /// file as it is: they came back from before it changed.
+    pub fn set_unanchored(&mut self) {
+        self.anchored_in = NOWHERE.to_owned();
+        self.unread_pages.clear();
     }
 }
 
@@ -227,6 +270,7 @@ impl Work {
                 .map(|annotation| Annotation {
                     // Found out by noido, not made by the reader.
                     orphaned: false,
+                    old_place: false,
                     ..annotation
                 })
                 .collect(),
@@ -409,13 +453,14 @@ impl Store {
         let by_hash = self
             .read_for_document(&file)
             .map(|(entry, content)| (file, entry, content));
-        let edited = by_hash.is_none();
+        let by_path = by_hash.is_none();
         let Some((from, entry, content)) =
             by_hash.or_else(|| self.find_by_path(&key.path, |file| self.read_for_document(file)))
         else {
             let slot = Slot {
+                anchored_in: key.hex(),
+                unread_pages: Vec::new(),
                 key,
-                edited: false,
                 id,
                 unknown: Unknown::default(),
                 unread: Arc::default(),
@@ -429,9 +474,17 @@ impl Store {
             // By what was read: another document's save may have landed since.
             self.writer.own(&from, *id, content);
         }
-        let state = entry.state();
-        self.writer.landed(*id, Work::of(&state));
-        if edited {
+        // An entry from before the mark is for the contents that name it.
+        let mut anchored_in = entry
+            .mark()
+            .or(hash_of_name(&from))
+            .unwrap_or(NOWHERE)
+            .to_owned();
+        if by_path {
+            // Whatever it says, as in `marked_to_move`.
+            if anchored_in == key.hex() {
+                anchored_in = NOWHERE.to_owned();
+            }
             // Best effort: the state is returned even if re-filing fails.
             self.writer.push(Job::Rename {
                 from,
@@ -439,11 +492,29 @@ impl Store {
                 document: *id,
             });
         }
+        let hex = key.hex();
+        let state = entry.state_in(|mark| mark.unwrap_or(&anchored_in) == hex);
+        self.writer.landed(*id, Work::of(&state));
+        let mut unknown = entry.unknown();
+        unknown.anchored_in.clone_from(&anchored_in);
+        if entry.has_row_for_other_than(&anchored_in) {
+            // To be looked for, with all the others: saved without marks of
+            // their own, the entry's has to do for them.
+            anchored_in = NOWHERE.to_owned();
+        }
+        let mut unread_pages = Vec::new();
+        if anchored_in == key.hex() {
+            match entry.unread_pages() {
+                Some(pages) => unread_pages = pages,
+                None => anchored_in = NOWHERE.to_owned(),
+            }
+        }
         let slot = Slot {
             key,
-            edited,
+            anchored_in,
+            unread_pages,
             id,
-            unknown: entry.unknown(),
+            unknown,
             unread: Arc::new(Mutex::new(entry.unread())),
             wake: None,
         };
@@ -483,7 +554,13 @@ impl Store {
     /// [`take_failure`](Self::take_failure).
     pub fn save(&self, slot: &Slot, state: &DocState) -> io::Result<()> {
         let key = &slot.key;
-        let entry = Entry::new(&key.path, state);
+        let mut entry = Entry::new(&key.path, state);
+        entry.anchored_in = Some(slot.anchored_in.clone().into());
+        entry.mark_places(&state.annotations, &key.hex());
+        if !slot.unread_pages.is_empty() {
+            let pages = slot.unread_pages.iter().map(|&page| page as i64);
+            entry.unread_pages = Some(pages.collect::<Vec<_>>().into());
+        }
         let target = self.state_file(key);
         let mut unread = slot.unread.lock().unwrap_or_else(PoisonError::into_inner);
         // Only an entry a newer build wrote to goes through a table, which
@@ -602,10 +679,18 @@ impl Store {
     /// Moves the slot's state to `key`, the document's new hash. Best
     /// effort: without a file of its own that can be moved, the state is to
     /// be saved under `key`, as [`take_failure`](Self::take_failure) tells.
+    /// The document is [`edited`](Slot::edited) until it is said that its
+    /// annotations were looked for in the new contents, also when it had
+    /// those before.
     pub fn rekey(&self, slot: &mut Slot, key: DocKey) {
         if key.hash == slot.key.hash {
             slot.key = key;
             return;
+        }
+        slot.unread_pages.clear();
+        // Back in the contents of its mark: as in `marked_to_move`.
+        if slot.anchored_in == key.hex() {
+            slot.anchored_in = NOWHERE.to_owned();
         }
         self.writer.push(Job::Rename {
             from: self.state_file(&slot.key),
@@ -694,6 +779,8 @@ impl Store {
     /// before it is replaced, however well it reads by then. Nor does it
     /// stay one of a document that was closed, or it couldn't be moved.
     fn read_for_document(&self, file: &Path) -> Option<(Entry, blake3::Hash)> {
+        #[cfg(test)]
+        writer_tests::READS.set(writer_tests::READS.get() + 1);
         let entry = match fs::read_to_string(file) {
             Ok(text) => read_hashed(&text),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
@@ -784,6 +871,53 @@ fn read_text(text: &str) -> Option<Entry> {
 /// The entry `text` holds, as [`read_text`] reads it, and the text's hash.
 fn read_hashed(text: &str) -> Option<(Entry, blake3::Hash)> {
     read_text(text).map(|entry| (entry, blake3::hash(text.as_bytes())))
+}
+
+/// The document hash that names the entry `file`; `None` for another name.
+fn hash_of_name(file: &Path) -> Option<&str> {
+    let hex = file.file_name()?.to_str()?.strip_suffix(STATE_SUFFIX)?;
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+}
+
+/// The entry in `bytes`, which is to move from the file `from` to `to`, with
+/// a mark that says which contents its places are for: those `from` is named
+/// for, where it has none. Without one it would be taken for anchored in the
+/// contents that `to` is named for. So it would with the mark of those very
+/// contents, which is no proof that its places are for them: an older noido
+/// leaves the mark as it is when it moves the highlights. Such a mark becomes
+/// [`NOWHERE`]. Nothing else in it is touched, or where the mark can't be put
+/// in as a line, as next to a note with one like it, nothing but its form.
+/// `None` when it can stay as it is, or isn't an entry that this build reads.
+fn marked_to_move(from: &Path, to: &Path, bytes: &[u8]) -> Option<String> {
+    let old = hash_of_name(from)?;
+    let new = hash_of_name(to)?;
+    let text = std::str::from_utf8(bytes).ok()?;
+    let entry = read_text(text)?;
+    let mark = match entry.mark() {
+        None => old,
+        Some(mark) if mark == new => NOWHERE,
+        Some(_) => return None,
+    };
+    let line = format!("{MARK} = \"{mark}\"\n");
+    let is_mark = |line: &&str| {
+        line.split_once('=')
+            .is_some_and(|(key, _)| key.trim() == MARK)
+    };
+    let marked = match text.split_inclusive('\n').find(is_mark) {
+        Some(other) => text.replacen(other, &line, 1),
+        None => line + text,
+    };
+    // Not every entry that is read goes into a table: see `Entry::raw`.
+    let Ok(mut table) = toml::from_str::<toml::Table>(text) else {
+        return read_text(&marked)
+            .is_some_and(|entry| entry.mark() == Some(mark))
+            .then_some(marked);
+    };
+    table.insert(MARK.to_owned(), mark.into());
+    if toml::from_str::<toml::Table>(&marked).is_ok_and(|marked| marked == table) {
+        return Some(marked);
+    }
+    toml::to_string(&table).ok()
 }
 
 /// Why replacing a document's file that holds `bytes` with `new` may lose
@@ -948,6 +1082,18 @@ struct Entry {
     path: String,
     /// Seconds since the Unix epoch.
     saved: u64,
+    /// The hash of the contents that the annotations' places are for: not
+    /// the one in the file's name when the document changed and they haven't
+    /// been looked for since, and [`NOWHERE`] when it isn't known. Absent
+    /// from files written before it existed; anything but a text counts as
+    /// absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchored_in: Option<toml::Value>,
+    /// The pages of those contents whose text could not be read when it was
+    /// searched, from 0: what wasn't found may be on them. Absent when all
+    /// could.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unread_pages: Option<toml::Value>,
     #[serde(flatten)]
     place: StoredView,
     // Absent from files written before the sidebar existed.
@@ -1331,6 +1477,8 @@ impl Entry {
             saved: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
+            anchored_in: None,
+            unread_pages: None,
             place: StoredView::new(&doc.view, doc.anchor.as_ref()),
             sidebar_open: doc.sidebar.open,
             sidebar_width: doc.sidebar.width,
@@ -1374,13 +1522,67 @@ impl Entry {
         }
     }
 
+    /// The hash of the contents that its annotations' places are for, where
+    /// it says.
+    fn mark(&self) -> Option<&str> {
+        self.anchored_in.as_ref()?.as_str()
+    }
+
+    /// The pages that a search missed; `None` when it says so and not which.
+    fn unread_pages(&self) -> Option<Vec<usize>> {
+        let Some(pages) = &self.unread_pages else {
+            return Some(Vec::new());
+        };
+        pages.clone().try_into().ok()
+    }
+
+    /// Whether a highlight or note that this build reads has a place for
+    /// other contents than `anchored_in`, the entry's: one that a noido
+    /// didn't know wasn't looked for with the rest. One without a quote has
+    /// nothing to be looked for by, wherever its place is from.
+    fn has_row_for_other_than(&self, anchored_in: &str) -> bool {
+        let quoted = |quote: &Option<String>| quote.is_some();
+        let highlights = self
+            .highlights
+            .iter()
+            .filter(|h| h.is_known() && quoted(&h.quote));
+        let notes = self
+            .notes
+            .iter()
+            .filter(|note| note.is_known() && quoted(&note.quote));
+        highlights
+            .map(|highlight| &highlight.anchored_in)
+            .chain(notes.map(|note| &note.anchored_in))
+            .filter_map(|mark| mark.as_ref()?.as_str())
+            .any(|mark| mark != anchored_in)
+    }
+
+    /// Has the rows of `annotations`, which the entry was made of, say so
+    /// where one without a quote has its place in other contents than the
+    /// entry's mark tells: in those of the hash `contents`, or not in them.
+    fn mark_places(&mut self, annotations: &[Annotation], contents: &str) {
+        let anchored = self.mark() == Some(contents);
+        let mark = |annotation: &Annotation| {
+            let here = !annotation.old_place;
+            (annotation.quote.is_none() && here != anchored)
+                .then(|| if here { contents } else { NOWHERE }.into())
+        };
+        let (highlights, notes): (Vec<_>, Vec<_>) =
+            annotations.iter().partition(|a| a.is_highlight());
+        for (row, highlight) in self.highlights.iter_mut().zip(highlights) {
+            row.anchored_in = mark(highlight);
+        }
+        for (row, note) in self.notes.iter_mut().zip(notes) {
+            row.anchored_in = mark(note);
+        }
+    }
+
     /// Whether some of the entry's annotations are missing from its
     /// [`state`](Self::state). A note of a newer build's kind, or one or a
     /// highlight in its colour, isn't lost: the next save writes it back,
     /// unless there is no `raw` to take it from.
     fn loses_annotations(&self) -> bool {
-        let known = |h: &&StoredHighlight| h.colour.colour().is_some();
-        let highlights = self.highlights.iter().filter(known).count();
+        let highlights = self.highlights.iter().filter(|h| h.is_known()).count();
         let notes = self.notes.iter().filter(|note| note.is_known()).count();
         self.dropped || self.raw.is_none() || self.state().annotations.len() < highlights + notes
     }
@@ -1421,7 +1623,15 @@ impl Entry {
             .unwrap_or_default()
     }
 
+    /// What the entry says of the document, in the contents it is for.
     fn state(&self) -> DocState {
+        self.state_in(|_| true)
+    }
+
+    /// [`state`](Self::state) in the contents at hand, `here` saying of the
+    /// mark on a row whether its place is in those.
+    fn state_in(&self, here: impl Fn(Option<&str>) -> bool) -> DocState {
+        let here = |mark: &Option<toml::Value>| here(mark.as_ref().and_then(toml::Value::as_str));
         let states = |places: &[StoredPlace]| places.iter().map(StoredPlace::place).collect();
         let tab = match self.sidebar_tab.as_str() {
             "outline" => SidebarTab::Outline,
@@ -1442,8 +1652,12 @@ impl Entry {
             annotations: Annotations::from_items(
                 self.highlights
                     .iter()
-                    .filter_map(StoredHighlight::highlight)
-                    .chain(self.notes.iter().filter_map(StoredNote::annotation))
+                    .filter_map(|row| row.highlight(here(&row.anchored_in)))
+                    .chain(
+                        self.notes
+                            .iter()
+                            .filter_map(|row| row.annotation(here(&row.anchored_in))),
+                    )
                     .collect(),
             )
             .items()
@@ -1489,6 +1703,12 @@ struct StoredHighlight {
     end_part: usize,
     end_char: usize,
     colour: StoredColour,
+    /// Which contents its place is for, where that isn't what the entry's
+    /// own [`anchored_in`](Entry::anchored_in) says: on a row that the noido
+    /// before didn't know, and so didn't look for, and on one without a
+    /// quote, which can't be looked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchored_in: Option<toml::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quote: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1553,6 +1773,9 @@ struct StoredNote {
     char: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     colour: Option<StoredColour>,
+    /// As on a [`StoredHighlight`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchored_in: Option<toml::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quote: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1578,6 +1801,7 @@ impl StoredNote {
             part: at.part,
             char: at.char,
             colour: annotation.colour.as_ref().map(StoredColour::new),
+            anchored_in: None,
             quote: quote.map(|q| q.exact.clone()),
             prefix: quote.map(|q| q.prefix.clone()).filter(|p| !p.is_empty()),
             suffix: quote.map(|q| q.suffix.clone()).filter(|p| !p.is_empty()),
@@ -1593,8 +1817,9 @@ impl StoredNote {
     }
 
     /// The note this row holds; `None` for a kind or a colour this build
-    /// doesn't know, or a row without its text.
-    fn annotation(&self) -> Option<Annotation> {
+    /// doesn't know, or a row without its text. `here` is whether its place
+    /// is in the contents at hand.
+    fn annotation(&self, here: bool) -> Option<Annotation> {
         if !self.is_known() {
             return None;
         }
@@ -1610,6 +1835,7 @@ impl StoredNote {
                 suffix: self.suffix.clone().unwrap_or_default(),
             }),
             orphaned: self.orphaned,
+            old_place: self.quote.is_none() && !here,
             ..Annotation::spot(at, self.note.note()?)
         })
     }
@@ -1625,6 +1851,7 @@ impl StoredHighlight {
             end_part: end.part,
             end_char: end.char,
             colour: StoredColour::new(&highlight.colour.unwrap_or(HighlightColour::Yellow)),
+            anchored_in: None,
             quote: quote.map(|q| q.exact.clone()),
             prefix: quote.map(|q| q.prefix.clone()).filter(|p| !p.is_empty()),
             suffix: quote.map(|q| q.suffix.clone()).filter(|p| !p.is_empty()),
@@ -1633,9 +1860,15 @@ impl StoredHighlight {
         }
     }
 
+    /// Whether the row is in a colour that this build knows.
+    fn is_known(&self) -> bool {
+        self.colour.colour().is_some()
+    }
+
     /// The highlight this row holds; `None` for one in a colour that this
-    /// build doesn't know.
-    fn highlight(&self) -> Option<Annotation> {
+    /// build doesn't know. `here` is whether its place is in the contents at
+    /// hand.
+    fn highlight(&self, here: bool) -> Option<Annotation> {
         Some(Annotation {
             target: AnnotationTarget::Range {
                 start: Location {
@@ -1657,6 +1890,7 @@ impl StoredHighlight {
                 suffix: self.suffix.clone().unwrap_or_default(),
             }),
             orphaned: self.orphaned,
+            old_place: self.quote.is_none() && !here,
         })
     }
 }
@@ -1706,7 +1940,7 @@ impl StoredColour {
 
 #[cfg(test)]
 mod writer_tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::fs;
     use std::path::Path;
     use std::sync::Arc;
@@ -1722,6 +1956,32 @@ mod writer_tests {
         /// What the next load on this thread is to do between reading its
         /// entry and owning the file: what another thread may do then.
         static AFTER_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// The state files that loads on this thread have asked for.
+        pub(super) static READS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Looking for an entry by its path reads them all, and is for a
+    /// document that changed.
+    #[test]
+    fn an_unchanged_document_reads_one_state_file() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let key = |contents: &str, name: &str| {
+            DocKey::new(contents.as_bytes(), &Path::new("/papers").join(name))
+        };
+        for name in ["a", "b", "c", "d"] {
+            store
+                .save(&store.load(key(name, name)).0, &state(1))
+                .unwrap();
+        }
+        READS.set(0);
+        assert!(!store.load(key("a", "a")).0.edited());
+        assert_eq!(READS.get(), 1);
+        assert!(store.load(key("a, edited", "a")).0.edited());
+        assert_eq!(READS.get(), 1 + 5);
     }
 
     pub(super) fn after_read() {
@@ -2076,6 +2336,7 @@ mod writer_tests {
             note: Some(noido_core::Note::new(text)),
             quote: None,
             orphaned: false,
+            old_place: false,
         }
     }
 
@@ -2235,6 +2496,7 @@ mod writer_tests {
             note: None,
             quote,
             orphaned: false,
+            old_place: false,
         };
         let having = |annotations| changed(|s| s.annotations = annotations);
         let old = highlight(6, None);

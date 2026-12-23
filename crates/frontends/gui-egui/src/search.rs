@@ -332,13 +332,24 @@ impl Search {
         }
     }
 
-    /// Asks the text thread to find `highlights` again; the answer comes
-    /// through [`Search::take_anchored`]. `false` with no text thread.
-    pub fn anchor(&self, highlights: Vec<Annotation>, fill_missing: bool, relocate: bool) -> bool {
+    /// Asks the text thread to find `highlights` again, and to give a quote
+    /// to those that may take one; the answer comes through
+    /// [`Search::take_anchored`]. `false` with no text thread.
+    pub fn anchor(&self, highlights: Vec<Annotation>, relocate: bool) -> bool {
         let Some(searcher) = &self.searcher else {
             return false;
         };
-        searcher.anchor(highlights, fill_missing, relocate);
+        searcher.anchor(highlights, true, relocate);
+        true
+    }
+
+    /// [`anchor`](Self::anchor) for highlights that were looked for in this
+    /// very text when the pages `unread` could not be read.
+    pub fn anchor_after_unread(&self, highlights: Vec<Annotation>, unread: Vec<usize>) -> bool {
+        let Some(searcher) = &self.searcher else {
+            return false;
+        };
+        searcher.anchor_after_unread(highlights, unread);
         true
     }
 

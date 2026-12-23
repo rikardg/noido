@@ -788,6 +788,7 @@ fn highlight(
             suffix: suffix.into(),
         }),
         orphaned: false,
+        old_place: false,
     }
 }
 
@@ -869,16 +870,237 @@ fn moved_text_is_found_by_the_walk() {
     assert!(answer.relocated);
 }
 
+/// Its own page was read, and it isn't there: shown, it would be over other
+/// text. It may be on the page that wasn't.
 #[test]
-fn unreadable_page_moves_nothing() {
+fn a_highlight_that_may_be_on_an_unread_page_is_orphaned() {
     let mut engine = TextEngine::new(&["one", "two", "three"]);
     engine.failing = Some(1);
     let searcher = start(&engine);
-    let asked = vec![highlight((0, 0), (0, 4), Some(("gone", "", "")))];
+    let asked = vec![highlight((0, 0), (0, 3), Some(("gone", "", "")))];
+    searcher.anchor(asked.clone(), false, true);
+    let (_, answer) = until_anchored(&searcher);
+    let orphan = Annotation {
+        orphaned: true,
+        ..asked[0].clone()
+    };
+    assert_eq!(answer.items, [orphan]);
+    assert_eq!(answer.unread, [1]);
+}
+
+/// Its text may well be there still, wherever else the same words are.
+#[test]
+fn a_highlight_on_an_unread_page_keeps_its_place() {
+    let mut engine = numbered(50, Some("see xyzzy now"));
+    engine.failing = Some(5);
+    let searcher = start(&engine);
+    let asked = vec![highlight((5, 0), (5, 5), Some(("xyzzy", "", "")))];
     searcher.anchor(asked.clone(), false, true);
     let (_, answer) = until_anchored(&searcher);
     assert_eq!(answer.items, asked);
     assert!(!answer.relocated);
+    assert_eq!(answer.unread, [5]);
+}
+
+/// Its words are still there, and only its neighbours could not be read: the
+/// same words with the same neighbours elsewhere don't take it away.
+#[test]
+fn a_highlight_beside_an_unread_page_keeps_its_place() {
+    let mut engine = TextEngine::new(&["and see", "xyzzy now", "other", "and see", "xyzzy now"]);
+    engine.failing = Some(0);
+    let searcher = start(&engine);
+    let asked = vec![highlight(
+        (1, 0),
+        (1, 5),
+        Some(("xyzzy", "and see", " now")),
+    )];
+    searcher.anchor(asked.clone(), false, true);
+    let (_, answer) = until_anchored(&searcher);
+    assert_eq!(answer.items, asked);
+    assert_eq!(answer.unread, [0]);
+}
+
+/// The page may end within a word, which the quote has whole. The hyphen
+/// there is no other neighbour, unless the word went on to end otherwise.
+#[test]
+fn a_highlight_before_a_word_that_goes_on_on_an_unread_page_keeps_its_place() {
+    let cases = [
+        ("magis-", "trates", "magis-", true),
+        ("magis\u{ad}", "trates", "magis\u{ad}", true),
+        // The word's own hyphen, which the quote has too.
+        ("Anglo-", "Saxon", "Anglo-", true),
+        ("1990-", "2000", "1990-", true),
+        ("well. Then", "it ran", "well-", false),
+        ("magnets", "ran", "magis-", false),
+    ];
+    for (end, next, now, stays) in cases {
+        let line = |end: &str| format!("the cat sat by {end}");
+        let read = start(&TextEngine::new(&[&line(end), next]));
+        read.anchor(vec![highlight((0, 4), (0, 7), None)], true, false);
+        let asked = until_anchored(&read).1.items;
+        assert_eq!(asked[0].quote.as_ref().unwrap().exact, "cat");
+
+        let mut engine = TextEngine::new(&[&line(now), next]);
+        engine.failing = Some(1);
+        let searcher = start(&engine);
+        searcher.anchor(asked.clone(), false, true);
+        let (_, answer) = until_anchored(&searcher);
+        assert_eq!(!answer.items[0].orphaned, stays, "{end:?}, now {now:?}");
+        assert_eq!(answer.items[0].quote, asked[0].quote);
+        assert_eq!(answer.unread, [1]);
+    }
+}
+
+/// Both of its neighbours on its own page are others: the words that are
+/// there now are another place's.
+#[test]
+fn the_same_words_beside_an_unread_page_are_not_enough() {
+    let mut engine = TextEngine::new(&["see that one cat ran home", "gone"]);
+    engine.failing = Some(1);
+    let searcher = start(&engine);
+    let asked = vec![highlight(
+        (0, 13),
+        (0, 16),
+        Some(("cat", "first the ", " sat here")),
+    )];
+    searcher.anchor(asked, false, true);
+    let (_, answer) = until_anchored(&searcher);
+    assert!(answer.items[0].orphaned, "over other text");
+}
+
+#[test]
+fn a_highlight_beside_an_unread_page_gets_its_quote() {
+    let mut engine = TextEngine::new(&["one", "two", "three"]);
+    engine.failing = Some(0);
+    let searcher = start(&engine);
+    searcher.anchor(vec![highlight((1, 0), (1, 3), None)], true, false);
+    let (_, answer) = until_anchored(&searcher);
+    assert_eq!(answer.items[0].quote.as_ref().unwrap().exact, "two");
+}
+
+/// An orphan isn't where it was: it is looked for on the pages there are.
+#[test]
+fn an_orphan_whose_page_cannot_be_read_is_found_elsewhere() {
+    let mut engine = numbered(50, Some("see xyzzy now"));
+    engine.failing = Some(5);
+    let searcher = start(&engine);
+    let mut orphan = highlight((5, 0), (5, 5), Some(("xyzzy", "", "")));
+    orphan.orphaned = true;
+    searcher.anchor(vec![orphan], false, true);
+    let (_, answer) = until_anchored(&searcher);
+    assert_eq!(answer.items[0].span().0.part, 40);
+    assert!(!answer.items[0].orphaned);
+}
+
+/// The neighbours it had are what finds it again: none are taken from a page
+/// that wasn't read.
+#[test]
+fn a_highlight_found_beside_an_unread_page_keeps_its_quote() {
+    let mut engine = numbered(50, Some("see xyzzy now"));
+    engine.failing = Some(39);
+    let searcher = start(&engine);
+    let asked = vec![highlight((5, 0), (5, 5), Some(("xyzzy", "see ", " now")))];
+    searcher.anchor(asked.clone(), false, true);
+    let (_, answer) = until_anchored(&searcher);
+    let start = answer.items[0].span().0;
+    assert_eq!((start.part, start.char), (40, 4));
+    assert_eq!(answer.items[0].quote, asked[0].quote);
+    assert_eq!(answer.unread, [39]);
+}
+
+/// The same words with other neighbours on one side do for a highlight whose
+/// own place went. With a page that wasn't read, that place may be there.
+#[test]
+fn a_twin_does_not_take_a_highlight_that_may_be_on_an_unread_page() {
+    let quotes = [
+        ("xyzzy", "see ", " then"),
+        ("xyzzy", "saw ", " now"),
+        ("xyzzy", "see ", " now"),
+        ("xyzzy", "see ", ""),
+        ("xyzzy", "", " now"),
+    ];
+    for (broken, found) in [(true, [false, false, true, true, true]), (false, [true; 5])] {
+        let mut engine = numbered(50, Some("see xyzzy now"));
+        engine.failing = broken.then_some(20);
+        let searcher = start(&engine);
+        for (quote, found) in quotes.into_iter().zip(found) {
+            let asked = vec![highlight((5, 0), (5, 5), Some(quote))];
+            searcher.anchor(asked.clone(), false, true);
+            let (_, answer) = until_anchored(&searcher);
+            let item = &answer.items[0];
+            assert_eq!(!item.orphaned, found, "{quote:?}, broken: {broken}");
+            assert_eq!(item.span().0.part, if found { 40 } else { 5 });
+            if !found {
+                assert_eq!(item.quote, asked[0].quote);
+            }
+        }
+    }
+}
+
+/// A page that is broken for good doesn't have the rest read each time.
+#[test]
+fn a_search_is_not_made_again_while_the_same_pages_cannot_be_read() {
+    for broken in [true, false] {
+        let mut engine = numbered(50, Some("see xyzzy now"));
+        engine.failing = broken.then_some(40);
+        let searcher = start(&engine);
+        let mut orphan = highlight((5, 0), (5, 5), Some(("xyzzy", "", "")));
+        orphan.orphaned = true;
+        let asked = vec![orphan];
+        searcher.anchor_after_unread(asked.clone(), vec![40]);
+        let (_, answer) = until_anchored(&searcher);
+        if broken {
+            assert_eq!(answer.items, asked);
+            assert_eq!(answer.unread, [40]);
+            assert!(engine.calls() <= 4, "{} page reads", engine.calls());
+        } else {
+            assert_eq!(answer.items[0].span().0.part, 40);
+            assert!(answer.unread.is_empty());
+        }
+    }
+}
+
+/// What the text doesn't have it won't have later: only that is not looked
+/// for again. A place that another highlight has may be free by then, and a
+/// page that wasn't read may have it.
+#[test]
+fn what_is_nowhere_in_the_text_is_searched_for_once() {
+    let gone = highlight((5, 0), (5, 5), Some(("gone", "", "")));
+    let taken = highlight((5, 0), (5, 5), Some(("xyzzy", "", "")));
+    let holder = highlight((40, 4), (40, 9), Some(("xyzzy", "see ", " now")));
+    let mut engine = numbered(50, Some("see xyzzy now"));
+    let searcher = start(&engine);
+    let reads = |list: &[Annotation]| {
+        let before = engine.calls();
+        searcher.anchor(list.to_vec(), false, true);
+        let (_, answer) = until_anchored(&searcher);
+        (engine.calls() - before, answer.items)
+    };
+    let orphan = |h: &Annotation| Annotation {
+        orphaned: true,
+        ..h.clone()
+    };
+    let (read, items) = reads(&[gone.clone(), taken.clone(), holder.clone()]);
+    assert!(read >= 50, "{read} page reads");
+    assert_eq!(items, [orphan(&gone), orphan(&taken), holder.clone()]);
+    // Orphaned already, or as it was in an older list.
+    for list in [vec![gone.clone()], vec![orphan(&gone), holder]] {
+        let (read, items) = reads(&list);
+        assert!(read < 10, "{read} page reads");
+        assert_eq!(items[0], orphan(&gone));
+    }
+    let (_, items) = reads(&[gone.clone(), taken]);
+    assert_eq!(items[0], orphan(&gone));
+    assert_eq!(items[1].span().0.part, 40, "the place is free");
+
+    engine.failing = Some(30);
+    let searcher = start(&engine);
+    for _ in 0..2 {
+        let before = engine.calls();
+        searcher.anchor(vec![gone.clone()], false, true);
+        assert_eq!(until_anchored(&searcher).1.unread, [30]);
+        assert!(engine.calls() - before >= 49);
+    }
 }
 
 #[test]
@@ -953,14 +1175,15 @@ fn an_orphan_does_not_make_edits_walk() {
 }
 
 #[test]
-fn a_page_failing_mid_walk_moves_nothing() {
+fn a_page_failing_mid_walk_is_told_beside_what_was_found() {
     let mut engine = numbered(50, Some("see xyzzy now"));
     engine.failing = Some(30);
     let searcher = start(&engine);
-    let asked = vec![highlight((5, 0), (5, 5), Some(("xyzzy", "", "")))];
-    searcher.anchor(asked.clone(), false, true);
+    let asked = vec![highlight((5, 0), (5, 5), Some(("xyzzy", "see ", "")))];
+    searcher.anchor(asked, false, true);
     let (_, answer) = until_anchored(&searcher);
-    assert_eq!(answer.items, asked);
+    let start = answer.items[0].span().0;
+    assert_eq!((start.part, start.char), (40, 4));
     assert!(!answer.items[0].orphaned);
-    assert!(!answer.relocated);
+    assert_eq!(answer.unread, [30]);
 }
