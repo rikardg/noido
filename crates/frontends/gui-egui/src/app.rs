@@ -27669,22 +27669,50 @@ pub(crate) mod tests {
         })
     }
 
-    /// The controls in `h` that have no name, one no voice can say, such as
-    /// "×", or one with a menu's mark in it, which is there whether the
-    /// entry is on or off. All but the scroll bars: those are egui's own,
-    /// with a role that says what they are and no name.
-    fn unnamed(h: &mut Harness) -> Vec<String> {
-        let nodes = h.nodes();
-        let controls: Vec<&Node> = nodes
+    /// The controls among `nodes`. All but the scroll bars: those are
+    /// egui's own, with a role that says what they are and no name.
+    fn controls(nodes: &[(NodeId, Node)]) -> Vec<&Node> {
+        nodes
             .iter()
             .map(|(_, n)| n)
             .filter(|n| n.supports_action(Request::Click) || n.supports_action(Request::Focus))
             .filter(|n| n.role() != egui::Role::ScrollBar)
-            .collect();
-        assert!(!controls.is_empty(), "no controls at all");
-        controls
+            .collect()
+    }
+
+    /// The nodes a screen reader is given for a window without a document,
+    /// up long enough to say that one is opening: one that is, or one that
+    /// `failed` for a reason.
+    fn nodes_without_a_document(failed: Option<&str>) -> Vec<(NodeId, Node)> {
+        let ctx = egui::Context::default();
+        crate::theme::install_preset(&ctx, "adwaita");
+        ctx.enable_accesskit();
+        let name = "network analysis.pdf".to_owned();
+        let mut pane = crate::pane::Pane::opening(name, Default::default(), None, None);
+        if let Some(reason) = failed {
+            pane.fail(reason.to_owned());
+        }
+        let mut tree = None;
+        for time in [0.0, 1.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| pane.show(ui, None));
+            tree = output.platform_output.accesskit_update.take();
+            output.drop_without_applying_deltas();
+        }
+        tree.expect("no accessibility tree").nodes
+    }
+
+    /// The controls among `nodes` that have no name, one no voice can say,
+    /// such as "×", or one with a menu's mark in it, which is there whether
+    /// the entry is on or off.
+    fn unnamed(nodes: &[(NodeId, Node)]) -> Vec<String> {
+        controls(nodes)
             .into_iter()
-            .map(|n| (n, spoken(&nodes, n)))
+            .map(|n| (n, spoken(nodes, n)))
             .filter(|(_, name)| {
                 !name.chars().any(char::is_alphanumeric) || name.contains(crate::titlebar::MARK)
             })
@@ -27740,9 +27768,28 @@ pub(crate) mod tests {
         open_card(&mut h, index);
         states.push(("a note's card", h));
 
+        let mut windows: Vec<(&str, Vec<(NodeId, Node)>)> = states
+            .iter_mut()
+            .map(|(state, h)| (*state, h.nodes()))
+            .collect();
+        let opening = nodes_without_a_document(None);
+        assert!(
+            opening.iter().any(|(_, n)| n.value() == Some("Opening…")),
+            "not opening"
+        );
+        windows.push(("a document opening", opening));
+        let failed = nodes_without_a_document(Some("/books/x.pdf: no such file"));
+        windows.push(("a document that can't be opened", failed));
+
         let mut missing = Vec::new();
-        for (state, h) in &mut states {
-            missing.extend(unnamed(h).iter().map(|n| format!("{state}: {n}")));
+        for (state, nodes) in &windows {
+            // On macOS the system draws the only ones there are.
+            let bare = cfg!(target_os = "macos") && *state == "a document opening";
+            assert!(
+                bare || !controls(nodes).is_empty(),
+                "{state}: no controls at all"
+            );
+            missing.extend(unnamed(nodes).iter().map(|n| format!("{state}: {n}")));
         }
         assert!(missing.is_empty(), "no name:\n{}", missing.join("\n"));
     }
