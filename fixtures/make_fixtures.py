@@ -55,6 +55,16 @@ links.pdf (no text):
   page 1: 612x792 pt, no annotations
   page 2: 595x842 pt with /Rotate 90, no annotations
 
+cropped-links.pdf (no text), both pages 612x792 pt with
+  /CropBox [50 50 562 742], so 512x692 pt as shown:
+  page 0:
+    A  /Dest [page 1 /XYZ 72 600 null]              Rect 72 690 172 710
+    B  /Dest [page 0 /XYZ 72 600 null], over the crop box's left and top
+       edges                                        Rect 30 730 172 760
+    C  /Dest [page 0 /Fit], outside the crop box    Rect 72 750 172 770
+  page 1: /Rotate 90, 692x512 pt as shown
+    A  /Dest [page 0 /XYZ 72 600 null]              Rect 72 690 172 710
+
 properties.pdf (PDF 1.7, no text):
   info: /Title (Info Title), /Author "\u00c5sa Olson" in UTF-16BE,
         /Keywords "caf\u00e9 \u2014 menu" in PDFDocEncoding,
@@ -473,6 +483,32 @@ def links() -> bytes:
             b"<< /Kids [7 0 R] >>",
             b"<< /Limits [(a) (z)] /Names [(sec.1) [4 0 R /XYZ 90 700 null] (tree.name) [4 0 R /FitH 500]] >>",
             b"<< /Type /Annot /Subtype /Link /Rect [72 160 172 180] /Dest [3 0 R /XYZ 72 600 null] >>",
+        ]
+    )
+
+
+def cropped_links() -> bytes:
+    page = (
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]"
+        b" /CropBox [50 50 562 742]%s /Annots [%s] >>"
+    )
+    link = b"<< /Type /Annot /Subtype /Link /Rect [%s] /Dest [%s] >>"
+    return build_pdf(
+        [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            page
+            % (
+                b"",
+                b" ".join(
+                    [
+                        link % (b"72 690 172 710", b"4 0 R /XYZ 72 600 null"),
+                        link % (b"30 730 172 760", b"3 0 R /XYZ 72 600 null"),
+                        link % (b"72 750 172 770", b"3 0 R /Fit"),
+                    ]
+                ),
+            ),
+            page % (b" /Rotate 90", link % (b"72 690 172 710", b"3 0 R /XYZ 72 600 null")),
         ]
     )
 
@@ -1299,6 +1335,7 @@ if __name__ == "__main__":
     (here / "render-modes.pdf").write_bytes(render_modes())
     (here / "tj.pdf").write_bytes(tj())
     (here / "links.pdf").write_bytes(links())
+    (here / "cropped-links.pdf").write_bytes(cropped_links())
     (here / "properties.pdf").write_bytes(properties())
     (here / "black.pdf").write_bytes(black())
     (here / "mixed-sizes.pdf").write_bytes(mixed_sizes())

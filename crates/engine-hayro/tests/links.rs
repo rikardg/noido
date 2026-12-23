@@ -242,6 +242,35 @@ fn a_link_to_its_own_page_keeps_its_place() {
 }
 
 #[test]
+fn areas_and_targets_follow_the_crop_box() {
+    let document = open(&format!("{FIXTURES}/cropped-links.pdf"));
+    let links = document.links(0).unwrap();
+    // C is outside the crop box.
+    assert_eq!(links.len(), 2);
+    assert_rect(links[0].areas[0], rect(22.0, 32.0, 100.0, 20.0));
+    // On the rotated page PDF x goes down the page, y across it.
+    assert_internal(
+        &links[0],
+        Destination {
+            page: 1,
+            x: Some(550.0),
+            y: Some(22.0),
+        },
+    );
+    assert_rect(links[1].areas[0], rect(0.0, 0.0, 122.0, 12.0));
+    let back = Destination {
+        page: 0,
+        x: Some(22.0),
+        y: Some(142.0),
+    };
+    assert_internal(&links[1], back);
+    let links = document.links(1).unwrap();
+    assert_eq!(links.len(), 1);
+    assert_rect(links[0].areas[0], rect(640.0, 22.0, 20.0, 100.0));
+    assert_internal(&links[0], back);
+}
+
+#[test]
 fn name_tree_with_shared_kids_ends() {
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
