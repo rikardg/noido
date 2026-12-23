@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 noido-engine.workspace = true
+unicode-general-category.workspace = true
 unicode-normalization.workspace = true
 
 [features]

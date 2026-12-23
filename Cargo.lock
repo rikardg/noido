@@ -2997,6 +2997,7 @@ name = "noido-text"
 version = "0.1.0"
 dependencies = [
  "noido-engine",
+ "unicode-general-category",
  "unicode-normalization",
 ]
 

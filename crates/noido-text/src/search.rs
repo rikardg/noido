@@ -1,9 +1,11 @@
 //! Search on a page's text: case ignored, compatibility characters (such as
 //! ligatures) normalised, accents ignored unless the query has some, and
-//! words found across line breaks and line-end hyphens.
+//! words found across line breaks, line-end hyphens and the punctuation
+//! between them.
 
 use std::ops::Range;
 
+use unicode_general_category::{GeneralCategory, get_general_category};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
@@ -211,8 +213,101 @@ impl Forms {
     }
 }
 
+/// Matches a folded query on folded text. A space in the query stands for
+/// a gap: one or more characters of whitespace or punctuation.
+struct Matcher<'a> {
+    chars: &'a [char],
+    /// The query cut at its spaces, each piece with how far it has been
+    /// looked for.
+    pieces: Vec<(&'a [char], Looked)>,
+}
+
+/// Where a piece was last looked for in a gap: from `from` on, up to `to`,
+/// where it was `found` or the gap ended.
+#[derive(Clone, Copy, Default)]
+struct Looked {
+    from: usize,
+    to: usize,
+    found: bool,
+}
+
+impl<'a> Matcher<'a> {
+    fn new(chars: &'a [char], query: &'a [char]) -> Self {
+        let pieces = query
+            .split(|&c| c == ' ')
+            .map(|piece| (piece, Looked::default()))
+            .collect();
+        Matcher { chars, pieces }
+    }
+
+    /// Where a match that starts at `start` ends. Each piece is taken at
+    /// the first place after its gap: one that could be at two places in a
+    /// gap is punctuation only, so taking the first loses no match.
+    fn match_at(&mut self, start: usize) -> Option<usize> {
+        let first = self.pieces[0].0;
+        if !has_at(self.chars, first, start) {
+            return None;
+        }
+        let mut end = start + first.len();
+        for i in 1..self.pieces.len() {
+            end = self.after_gap(i, end)? + self.pieces[i].0.len();
+        }
+        Some(end)
+    }
+
+    /// The first place of piece `i` after a gap that starts at `gap`.
+    /// Starts come in order, so a gap is read once for each piece however
+    /// many matches start in it.
+    fn after_gap(&mut self, i: usize, gap: usize) -> Option<usize> {
+        let (piece, looked) = &mut self.pieces[i];
+        // At `looked.to` itself there is no gap before the piece.
+        let known = looked.from <= gap && gap < looked.to;
+        if !known {
+            let mut to = gap;
+            let mut found = false;
+            while !found && self.chars.get(to).is_some_and(|&c| is_gap(c)) {
+                to += 1;
+                found = has_at(self.chars, piece, to);
+            }
+            *looked = Looked {
+                from: gap,
+                to,
+                found,
+            };
+        }
+        looked.found.then_some(looked.to)
+    }
+}
+
+/// Whether `piece` is at `at` in `chars`.
+fn has_at(chars: &[char], piece: &[char], at: usize) -> bool {
+    #[cfg(test)]
+    LOOKS.set(LOOKS.get() + 1);
+    chars.get(at..).is_some_and(|rest| rest.starts_with(piece))
+}
+
+/// Whether a space in the query matches `c`, a folded character.
+fn is_gap(c: char) -> bool {
+    use GeneralCategory::{
+        ClosePunctuation, ConnectorPunctuation, DashPunctuation, FinalPunctuation,
+        InitialPunctuation, OpenPunctuation, OtherPunctuation,
+    };
+    c == ' '
+        || matches!(
+            get_general_category(c),
+            ClosePunctuation
+                | ConnectorPunctuation
+                | DashPunctuation
+                | FinalPunctuation
+                | InitialPunctuation
+                | OpenPunctuation
+                | OtherPunctuation
+        )
+}
+
 impl PageText {
-    /// The matches of `query`, in text order, not overlapping.
+    /// The matches of `query`, in text order, not overlapping. A space in it
+    /// matches any run of whitespace and punctuation.
     pub fn find(&self, query: &Query) -> Vec<TextHit> {
         // Built for this search and dropped with it: a page holds no forms.
         let forms = Forms::new(self.text(), self.marked_hyphens());
@@ -221,19 +316,19 @@ impl PageText {
         } else {
             &forms.plain
         };
-        let needle = &query.folded;
+        let mut matcher = Matcher::new(&folded.chars, &query.folded);
         let mut hits: Vec<TextHit> = Vec::new();
         let mut start = 0;
-        while start + needle.len() <= folded.chars.len() {
-            if folded.chars[start..start + needle.len()] == needle[..] {
+        while start + query.folded.len() <= folded.chars.len() {
+            if let Some(end) = matcher.match_at(start) {
                 let first = folded.source[start];
-                let last = folded.source[start + needle.len() - 1];
+                let last = folded.source[end - 1];
                 // Two matches inside one character ("f" twice in "ﬀ") are
                 // one hit.
                 if hits.last().is_none_or(|hit| first >= hit.range.end) {
                     hits.push(self.hit(&forms.chars, first..last + 1));
                 }
-                start += needle.len();
+                start = end;
             } else {
                 start += 1;
             }
@@ -311,6 +406,12 @@ fn context(chars: &[char], range: Range<usize>, marked: bool) -> Context {
         i = next;
     }
     Context { text, bold }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Places in the text `find` compared a piece of the query with.
+    static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -406,6 +507,122 @@ mod tests {
     fn whitespace_runs_match_one_space() {
         assert_eq!(found(&["a  b"], "a b"), ["a  b"]);
         assert_eq!(found(&["a b"], "a   b"), ["a b"]);
+    }
+
+    #[test]
+    fn a_space_matches_punctuation_between_words() {
+        for (text, query, hit) in [
+            (
+                "Divinity: Original Sin",
+                "divinity original",
+                "Divinity: Original",
+            ),
+            ("so word\u{2014}word it", "word word", "word\u{2014}word"),
+            ("a well-known b", "well known", "well-known"),
+            ("a foo/bar b", "foo bar", "foo/bar"),
+            (
+                "the \u{201c}cat\u{201d} sat",
+                "the cat sat",
+                "the \u{201c}cat\u{201d} sat",
+            ),
+            ("the (cat), sat", "the cat sat", "the (cat), sat"),
+            ("one . . . . 12", "one 12", "one . . . . 12"),
+            ("don't", "don t", "don't"),
+            ("caf\u{e9}, noir", "caf\u{e9} noir", "caf\u{e9}, noir"),
+            (
+                "\u{4f60}\u{597d}\u{ff0c}\u{4e16}\u{754c}",
+                "\u{4f60}\u{597d} \u{4e16}\u{754c}",
+                "\u{4f60}\u{597d}\u{ff0c}\u{4e16}\u{754c}",
+            ),
+        ] {
+            assert_eq!(found(&[text], query), [hit], "{query:?} in {text:?}");
+        }
+        assert_eq!(found(&["Anglo-", "Saxon"], "anglo saxon").len(), 1);
+    }
+
+    #[test]
+    fn a_space_does_not_match_a_symbol_or_nothing() {
+        for (text, query) in [
+            ("x + y", "x y"),
+            ("x = y", "x y"),
+            ("x | y", "x y"),
+            ("x \u{2212} y", "x y"),
+            ("a, \u{a9} b", "a b"),
+            ("don't", "dont"),
+            ("foobar", "foo bar"),
+            ("one, two, three", "one three"),
+            (
+                "\u{4f60}\u{597d}\u{ff0c}\u{4e16}\u{754c}",
+                "\u{4f60}\u{597d}\u{4e16}\u{754c}",
+            ),
+        ] {
+            assert!(found(&[text], query).is_empty(), "{query:?} in {text:?}");
+        }
+        assert!(found(&["inter-", "preter"], "inter preter").is_empty());
+    }
+
+    #[test]
+    fn punctuation_in_the_query_must_be_there() {
+        for (text, query, hits) in [
+            ("Divinity: Original", "divinity: original", 1),
+            ("Divinity: \u{201c}Original", "divinity: original", 1),
+            ("Divinity Original", "divinity: original", 0),
+            ("Divinity; Original", "divinity: original", 0),
+            ("Divinity: Original", "divinity : original", 0),
+            ("a - b", "a - b", 1),
+            ("a, -- b", "a - b", 1),
+            ("a-b", "a - b", 0),
+            ("a b", "a - b", 0),
+            ("a ... (b)", "a (b", 1),
+            ("a ... b", "a (b", 0),
+            ("a, 'b", ", 'b", 1),
+            ("a --b", "a -b", 1),
+        ] {
+            assert_eq!(found(&[text], query).len(), hits, "{query:?} in {text:?}");
+        }
+    }
+
+    #[test]
+    fn a_hit_takes_in_no_punctuation_outside_it() {
+        assert_eq!(
+            found(
+                &["(\u{201c}Divinity: Original\u{201d})"],
+                " divinity original "
+            ),
+            ["Divinity: Original"]
+        );
+    }
+
+    #[test]
+    fn a_hit_over_punctuation_and_a_line_end_is_highlighted_whole() {
+        let page = PageText::new(page(&["the black,", "(cat) sat"]));
+        let hits = page.find(&Query::new("black cat").unwrap());
+        assert_eq!(hits.len(), 1);
+        let rects = &hits[0].rects;
+        assert_eq!(rects.len(), 2);
+        // "black," is 6 characters of 5 pt, "(cat" 4.
+        assert!((rects[0].width - 30.0).abs() < 0.01, "{rects:?}");
+        assert!((rects[1].width - 20.0).abs() < 0.01, "{rects:?}");
+        assert_eq!(hits[0].context.text, "the black, (cat) sat");
+        assert_eq!(bold(&hits[0]), "black, (cat");
+    }
+
+    #[test]
+    fn a_long_gap_is_read_once() {
+        let looks = |n: usize, query: &str| {
+            let text = format!("a{}b", ".".repeat(n));
+            let page = PageText::new(page(&[&text]));
+            LOOKS.set(0);
+            assert_eq!(page.find(&Query::new(query).unwrap()).len(), 0);
+            LOOKS.get()
+        };
+        // Each dot starts a match that looks for the rest past the others.
+        for query in [". x", ". . x", ". -x", ". .x"] {
+            let n = 2000;
+            let count = looks(n, query);
+            assert!(count > n, "{query:?}: {count} is not counted");
+            assert!(count <= 10 * n, "{query:?}: {count} for {n}");
+        }
     }
 
     #[test]

@@ -67,7 +67,9 @@ impl<'a> Joined<'a> {
         (char <= text.char_count()).then(|| self.starts[p] + char)
     }
 
-    /// The matches of `query`, in text order, not overlapping.
+    /// The matches of `query`, in text order, not overlapping. A space in it
+    /// matches whitespace only, unlike in [`PageText::find`]: this finds a
+    /// quote again, and other punctuation makes it another text.
     pub fn find(&self, query: &Query) -> Vec<Span> {
         let (chars, source) = if query.accented {
             (&self.folds.accented, &self.folds.accented_source)
@@ -344,6 +346,15 @@ mod tests {
 
     fn q(s: &str) -> Query {
         Query::new(s).unwrap()
+    }
+
+    #[test]
+    fn a_quote_is_not_found_over_other_punctuation() {
+        let a = text(&["Divinity: Original", "Divinity Original"]);
+        let j = Joined::new(0, &[&a]);
+        let spans = j.find(&q("Divinity Original"));
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].start, (0, 19));
     }
 
     #[test]
