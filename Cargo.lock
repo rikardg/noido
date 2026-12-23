@@ -1986,8 +1986,7 @@ dependencies = [
 [[package]]
 name = "hayro-ccitt"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7386a71562102ab9cdf8c0d48b30112f0fcd44660539c6b671a1d48a91c58833"
+source = "git+https://github.com/rikardg/hayro?tag=noido-v0.10.0-1#fab30eb67865e1e619376cdc75763beae9e8f32b"
 
 [[package]]
 name = "hayro-cmap"
@@ -2036,8 +2035,7 @@ dependencies = [
 [[package]]
 name = "hayro-jbig2"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6401fb0161ebf988b07b23e5b65589f130b3aa4cc812d474af5792729f468af6"
+source = "git+https://github.com/rikardg/hayro?tag=noido-v0.10.0-1#fab30eb67865e1e619376cdc75763beae9e8f32b"
 dependencies = [
  "fearless_simd 1.2.0",
  "hayro-ccitt",
@@ -2046,8 +2044,7 @@ dependencies = [
 [[package]]
 name = "hayro-jpeg2000"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a290bb5f51468fc428edf8099674e85ce10fdf5257d9b3cc144a3b7eb94f1776"
+source = "git+https://github.com/rikardg/hayro?tag=noido-v0.10.0-1#fab30eb67865e1e619376cdc75763beae9e8f32b"
 dependencies = [
  "fearless_simd 1.2.0",
 ]
@@ -2061,8 +2058,7 @@ checksum = "bc2d80da85f31c3fdc0366431f44cfd645a9da1e242ed1f4a61f213d9765660f"
 [[package]]
 name = "hayro-syntax"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c55fe29b7de834c2dd0f248c06ac6f2d67e6943ddfecfc409bdba7d58fdc4f9e"
+source = "git+https://github.com/rikardg/hayro?tag=noido-v0.10.0-1#fab30eb67865e1e619376cdc75763beae9e8f32b"
 dependencies = [
  "hayro-ccitt",
  "hayro-jbig2",
