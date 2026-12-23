@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use noido_engine::{Destination, Location, LocationMap, Size};
+use noido_engine::{Destination, Location, LocationMap, PageStep, Size};
 
 use crate::layout::FIT_NOISE;
 use crate::{
@@ -1071,6 +1071,21 @@ impl View {
         }
     }
 
+    /// The page that `step` goes to from `page`: by spreads, so that both
+    /// pages of one lead to the same. `None` where there is none further.
+    pub fn page_after_step(&self, step: PageStep, page: usize) -> Option<usize> {
+        let layout = &self.layout;
+        let last = layout.page_count().checked_sub(1)?;
+        let spread = layout.spread_of(page.min(last));
+        let to = match step {
+            PageStep::First => return Some(0),
+            PageStep::Last => return Some(last),
+            PageStep::Next => spread + 1,
+            PageStep::Previous => spread.checked_sub(1)?,
+        };
+        layout.spread_pages(to).next()
+    }
+
     /// Goes to a link's `target` (the last page if past it) without
     /// changing zoom: in continuous mode its point is centred vertically,
     /// and horizontally only if it is out of view; without a height, the
@@ -1941,6 +1956,46 @@ mod tests {
         assert_eq!(view.scale(), MAX_ZOOM);
         view.set_viewport_size(10.0, 10.0);
         assert_eq!(view.scale(), MIN_ZOOM);
+    }
+
+    #[test]
+    fn a_page_button_steps_to_the_page_beside_or_to_an_end() {
+        use PageStep::{First, Last, Next, Previous};
+        let mut view = letter_view();
+        for paged in [false, true] {
+            assert_eq!(view.continuous(), !paged);
+            assert_eq!(view.page_after_step(Next, 0), Some(1));
+            assert_eq!(view.page_after_step(Previous, 9), Some(8));
+            assert_eq!(view.page_after_step(First, 2), Some(0));
+            assert_eq!(view.page_after_step(Last, 0), Some(9));
+            assert_eq!(view.page_after_step(Next, 9), None);
+            assert_eq!(view.page_after_step(Previous, 0), None);
+            view.apply(Action::ToggleContinuous);
+        }
+        let empty = View::new(Vec::new());
+        for step in [First, Last, Next, Previous] {
+            assert_eq!(empty.page_after_step(step, 0), None);
+        }
+    }
+
+    #[test]
+    fn a_page_button_steps_by_spreads_in_dual_mode() {
+        use PageStep::{Last, Next, Previous};
+        // 0 | 1 2 | 3 4 | 5
+        let mut view = View::new(vec![size(612.0, 792.0); 6]);
+        view.set_viewport_size(700.0, 800.0);
+        view.apply(Action::ToggleDual);
+        if view.odd_left() {
+            view.apply(Action::ToggleOddLeft);
+        }
+        assert_eq!(view.page_after_step(Next, 0), Some(1));
+        for page in [1, 2] {
+            assert_eq!(view.page_after_step(Next, page), Some(3));
+            assert_eq!(view.page_after_step(Previous, page), Some(0));
+        }
+        assert_eq!(view.page_after_step(Previous, 5), Some(3));
+        assert_eq!(view.page_after_step(Next, 5), None);
+        assert_eq!(view.page_after_step(Last, 1), Some(5));
     }
 
     #[test]

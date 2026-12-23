@@ -4,17 +4,9 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+pub use noido_engine::Target;
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use url::Url;
-
-/// Where in the document to arrive.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Target {
-    /// A page, from 0.
-    Page(usize),
-    /// A named destination.
-    Named(String),
-}
 
 /// A document to open, and where in it.
 #[derive(Debug, PartialEq)]
@@ -116,11 +108,17 @@ pub fn to_fragment(target: &Target) -> String {
 /// The `noido:` link to `page` (from 0) of the document at `canonical`;
 /// `None` for a relative path.
 pub fn page_link(canonical: &Path, page: usize) -> Option<String> {
-    let file = Url::from_file_path(canonical).ok()?;
+    place_link(canonical, &Target::Page(page))
+}
+
+/// The `noido:` link to `target` in the document at `path`; `None` for a
+/// relative path.
+pub fn place_link(path: &Path, target: &Target) -> Option<String> {
+    let file = Url::from_file_path(path).ok()?;
     // Encoded too, so the link survives as a Markdown link's target.
-    let file = file.as_str().replace('(', "%28").replace(')', "%29");
-    let rest = file.strip_prefix("file:")?;
-    Some(format!("noido:{rest}#{}", to_fragment(&Target::Page(page))))
+    let link = format!("{file}#{}", to_fragment(target));
+    let link = link.replace('(', "%28").replace(')', "%29");
+    Some(format!("noido:{}", link.strip_prefix("file:")?))
 }
 
 /// [`page_link`] as a Markdown link labelled with `name` (the file name)
@@ -288,6 +286,17 @@ mod tests {
             page_link(Path::new("/home/u/books/Some Book.pdf"), 50).as_deref(),
             Some("noido:///home/u/books/Some%20Book.pdf#page=51")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_goes_to_a_named_place_too() {
+        let path = "/b/Some Book.pdf";
+        for target in [Target::Page(0), Target::Named("chapter (1)#%2".into())] {
+            let link = place_link(Path::new(path), &target).unwrap();
+            assert!(!link.contains(['(', ')']), "{link}");
+            assert_eq!(parse(&link), Ok(opening(path, Some(target))), "{link}");
+        }
     }
 
     #[cfg(unix)]
