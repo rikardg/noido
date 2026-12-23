@@ -12,7 +12,7 @@ use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::fonts::{EMOJI, FaceId, Family, fonts, is_emoji};
 use crate::hang;
-use crate::house::{BODY, CODE_SCALE, FOLIO, HEADING, INDENT_EM, LEADING, MARKER_GAP, MEASURE};
+use crate::house::{CODE_SCALE, INDENT_EM, Style as House};
 use crate::images::{ImageId, fit};
 use crate::kp::{self, INFINITY, Item};
 use crate::paragraphs::{Notes, Para, Role};
@@ -79,19 +79,32 @@ const RAGGED_EM: f32 = 2.0;
 pub(crate) struct Shaper {
     font_cx: FontContext,
     layout_cx: LayoutContext<()>,
+    style: House,
 }
 
 impl Shaper {
+    /// Pocketbook's.
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with_style(House::pocketbook())
+    }
+
+    pub(crate) fn with_style(style: House) -> Self {
         Shaper {
             font_cx: fonts().context(),
             layout_cx: LayoutContext::new(),
+            style,
         }
+    }
+
+    /// The style it sets by.
+    pub(crate) fn style(&self) -> &House {
+        &self.style
     }
 
     /// The lines of a paragraph at the house measure.
     pub(crate) fn set(&mut self, para: &Para, notes: &Notes, lang: hypher::Lang) -> Vec<SetLine> {
-        self.set_inset(para, notes, lang, MEASURE)
+        self.set_inset(para, notes, lang, self.style.measure)
     }
 
     /// The lines of a paragraph in a measure `width` wide: at its inset,
@@ -119,7 +132,7 @@ impl Shaper {
     }
 
     /// A list item's markers, x from the left of the measure: each its
-    /// right edge MARKER_GAP before its inset, but not left of the margin;
+    /// right edge a marker gap before its inset, but not left of the margin;
     /// at a figure, its baseline where a line of text at the figure's top
     /// has it.
     pub(crate) fn markers(&mut self, para: &Para, lang: hypher::Lang) -> Vec<SetGlyph> {
@@ -130,7 +143,7 @@ impl Shaper {
             };
             let right = set.glyphs.last().map_or(0.0, |g| g.x + g.advance);
             let left = set.glyphs.first().map_or(0.0, |g| g.x);
-            let dx = (inset - MARKER_GAP - right).max(-left);
+            let dx = (inset - self.style.marker_gap() - right).max(-left);
             let rise = match para.role {
                 Role::Figure { height, .. } => height - set.ascent,
                 _ => 0.0,
@@ -182,7 +195,7 @@ impl Shaper {
     /// has such a place to break at.
     pub(crate) fn want(&mut self, para: &Para, notes: &Notes, _lang: hypher::Lang) -> Want {
         let shape = Shape::new(para, notes);
-        let layout = self.shape(&shape, para, Face::of(&para.role));
+        let layout = self.shape(&shape, para, Face::of(&para.role, &self.style));
         let atoms = atoms_of(&layout, &shape, &para.role);
         let (mut min, mut max, mut wraps) = (0.0f32, 0.0f32, false);
         for segment in segments(&atoms) {
@@ -237,7 +250,7 @@ impl Shaper {
             images: Vec::new(),
         };
         let notes = Notes(HashMap::new());
-        self.set_width(&para, &notes, lang, MEASURE)
+        self.set_width(&para, &notes, lang, self.style.measure)
             .into_iter()
             .next()
     }
@@ -269,14 +282,19 @@ impl Shaper {
         {
             return vec![figure_line(para, image, fig_width, fig_height, width)];
         }
-        let face = Face::of(&para.role);
+        let face = Face::of(&para.role, &self.style);
         let size = face.size;
         let shape = Shape::new(para, notes);
         let layout = self.shape(&shape, para, face);
         let extent = extent(&layout, face.family, &shape);
         let metrics = match para.role {
-            Role::Cell { size, .. } => Metrics::in_box(extent, size, spacing(size).leading),
-            _ => Metrics::of(extent, size),
+            Role::Cell { size, .. } => Metrics::in_box(
+                extent,
+                size,
+                spacing(&self.style, size).leading,
+                &self.style,
+            ),
+            _ => Metrics::of(extent, size, &self.style),
         };
         let mut atoms = atoms_of(&layout, &shape, &para.role);
         // An image in the line: one glyph at the text's height at most. The
@@ -1032,7 +1050,7 @@ struct Face {
 }
 
 impl Face {
-    fn of(role: &Role) -> Face {
+    fn of(role: &Role, style: &House) -> Face {
         let face = |family, size, bold, italic| Face {
             family,
             size,
@@ -1041,14 +1059,14 @@ impl Face {
         };
         match *role {
             Role::Body { .. } | Role::Caption { .. } | Role::Figure { .. } | Role::Table(_) => {
-                face(Family::Body, BODY, false, false)
+                face(Family::Body, style.body, false, false)
             }
             Role::Heading(level) => {
                 let level = usize::from(level.clamp(1, 6)) - 1;
-                face(Family::Heading, HEADING[level], true, false)
+                face(Family::Heading, style.heading[level], true, false)
             }
-            Role::Code => face(Family::Code, BODY * CODE_SCALE, false, false),
-            Role::Folio => face(Family::Body, FOLIO, false, false),
+            Role::Code => face(Family::Code, style.body * CODE_SCALE, false, false),
+            Role::Folio => face(Family::Body, style.folio, false, false),
             Role::Cell { header, size } => face(Family::Body, size, false, header),
         }
     }
@@ -1089,18 +1107,18 @@ struct Metrics {
 
 impl Metrics {
     /// The line box: a multiple of the leading, the text centred in it.
-    fn of((mut ascent, mut descent): (f32, f32), size: f32) -> Self {
+    fn of((mut ascent, mut descent): (f32, f32), size: f32, style: &House) -> Self {
         if ascent + descent == 0.0 {
             (ascent, descent) = (size * 0.8, size * 0.2);
         }
-        let height = LEADING * (size / LEADING).ceil().max(1.0);
+        let height = style.leading * (size / style.leading).ceil().max(1.0);
         Metrics::centred(height, ascent, descent)
     }
 
     /// The text centred in a line box `height` tall.
-    fn in_box(extent: (f32, f32), size: f32, height: f32) -> Self {
-        let Metrics { ascent, .. } = Metrics::of(extent, size);
-        let box_of = LEADING * (size / LEADING).ceil().max(1.0);
+    fn in_box(extent: (f32, f32), size: f32, height: f32, style: &House) -> Self {
+        let Metrics { ascent, .. } = Metrics::of(extent, size, style);
+        let box_of = style.leading * (size / style.leading).ceil().max(1.0);
         Metrics {
             height,
             ascent: ascent - (box_of - height) / 2.0,
@@ -1763,7 +1781,7 @@ impl Ctx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::house::{CODE_SCALE, MARKER_GAP, MEASURE};
+    use crate::house::{BODY, CODE_SCALE, MARKER_GAP, MEASURE};
     use crate::images::ImageId;
     use crate::paragraphs::{no_images, paragraphs};
     use hypher::Lang;
@@ -4075,7 +4093,7 @@ mod tests {
     /// has to be there.
     fn shapes(para: &Para, notes: &Notes) {
         let shape = Shape::new(para, notes);
-        let layout = Shaper::new().shape(&shape, para, Face::of(&para.role));
+        let layout = Shaper::new().shape(&shape, para, Face::of(&para.role, &House::pocketbook()));
         let atoms = atoms_of(&layout, &shape, &para.role);
         let mut at = 0;
         for atom in atoms {
@@ -4123,7 +4141,11 @@ mod tests {
         let md = format!("```\n{}\n```", format!("{sign}a").repeat(n));
         let (paras, notes) = paragraphs(&parse(&md), &mut no_images, &mut Shaper::new());
         let shape = Shape::new(&paras[0], &notes);
-        let layout = Shaper::new().shape(&shape, &paras[0], Face::of(&paras[0].role));
+        let layout = Shaper::new().shape(
+            &shape,
+            &paras[0],
+            Face::of(&paras[0].role, &House::pocketbook()),
+        );
         let run = layout.lines().next().and_then(|l| l.runs().next());
         let face = fonts().face_of(run.expect("a run").font().data.data());
         noido_fonts::faces()[usize::from(face.expect("a bundled face").0)].family

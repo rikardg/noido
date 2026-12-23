@@ -8,7 +8,6 @@ use std::ops::Range;
 
 use noido_blocks::{Align, Block, BlockKind, Cell, Segment, Style, Styled, Text, Tree};
 
-use crate::house::{LEADING, LINES, MARKER_GAP, MEASURE};
 use crate::images::{ImageId, fit};
 use crate::lines::Shaper;
 
@@ -344,19 +343,16 @@ impl Out<'_> {
             text.string[..range.start].trim().is_empty()
                 && text.string[range.end..].trim().is_empty()
         };
+        let style = *self.shaper.style();
         let (large, small): (Vec<_>, Vec<_>) = found
             .into_iter()
-            .partition(|(_, _, natural)| alone || natural.1 > 2.0 * LEADING);
+            .partition(|(_, _, natural)| alone || natural.1 > 2.0 * style.leading);
         let figures = large
             .into_iter()
             .map(|(at, image, natural)| Figure {
                 at,
                 image,
-                size: fit(
-                    natural,
-                    (MEASURE - self.inset, LINES as f32 * LEADING),
-                    false,
-                ),
+                size: fit(natural, (style.measure - self.inset, style.column()), false),
                 alone,
             })
             .collect();
@@ -435,10 +431,11 @@ impl Out<'_> {
                     })
                     .collect();
                 // The widest marker sits flush where the list starts, the
-                // text MARKER_GAP after it.
+                // text a marker gap after it.
                 let outer = self.inset;
                 let widest = self.widest(&markers);
-                self.inset = (outer + widest + MARKER_GAP).min(MEASURE / 2.0);
+                let style = self.shaper.style();
+                self.inset = (outer + widest + style.marker_gap()).min(style.measure / 2.0);
                 let from = self.paras.len();
                 self.blocks(lead);
                 self.unindent(from);
@@ -670,7 +667,7 @@ fn unquote(value: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::house::BODY;
+    use crate::house::{BODY, MARKER_GAP, MEASURE};
     use noido_blocks::Align;
     use noido_blocks::markdown::parse;
 

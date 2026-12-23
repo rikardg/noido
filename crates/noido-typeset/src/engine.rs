@@ -12,7 +12,7 @@ use noido_engine::{
 };
 
 use crate::book::{Book, typeset, typeset_epub, typeset_in};
-use crate::house::{LAYOUT_KEY, PAPER};
+use crate::house::LAYOUT_KEY;
 
 /// The largest source laid out: a bigger file takes seconds and gigabytes
 /// on the thread that opens it. To go once layout is lean and off that
@@ -144,7 +144,7 @@ impl Document for TypesetDocument {
 
     fn page_size(&self, page: usize) -> Result<Size, EngineError> {
         if page < self.0.page_count() {
-            Ok(PAPER)
+            Ok(self.0.style().paper)
         } else {
             Err(EngineError::PageOutOfRange {
                 page,
@@ -214,6 +214,7 @@ impl Document for TypesetDocument {
 mod tests {
     use super::*;
     use crate::book::typeset_markdown;
+    use crate::house::PAPER;
     use crate::images::Images;
 
     fn bytes(text: &str) -> PdfBytes {

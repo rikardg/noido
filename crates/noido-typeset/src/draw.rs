@@ -14,7 +14,7 @@ use tiny_skia::{
 
 use crate::book::{ASCENT, Book, DESCENT};
 use crate::fonts::{FaceId, fonts};
-use crate::house::{LEFT, turn};
+use crate::house::Style;
 use crate::images::ImageId;
 use crate::lines::{Decoration, SetGlyph, SetLine};
 
@@ -89,14 +89,14 @@ impl PageInk {
 
     /// A line whose top is at `top`; positions as the glyph quads of
     /// `Book::glyphs` have them.
-    pub(crate) fn add_line(&mut self, line: &SetLine, top: f32) {
+    pub(crate) fn add_line(&mut self, style: &Style, line: &SetLine, top: f32) {
         let baseline = top + line.ascent;
         // An image is not a glyph; it is drawn from its own rectangle.
         for g in &line.glyphs {
             if let Some((id, height)) = g.image {
                 self.images.push(ImageInk {
                     id,
-                    x: LEFT + g.x,
+                    x: style.left + g.x,
                     y: baseline - g.rise - height,
                     width: g.advance,
                     height,
@@ -109,7 +109,7 @@ impl PageInk {
                 face: g.face,
                 id: g.id,
                 size: g.size,
-                x: LEFT + g.x,
+                x: style.left + g.x,
                 y: baseline - g.rise,
                 turned: false,
             });
@@ -126,8 +126,8 @@ impl PageInk {
             }
             self.bars.push(Bar {
                 kind,
-                x0: LEFT + x0,
-                x1: LEFT + x1,
+                x0: style.left + x0,
+                x1: style.left + x1,
                 y: baseline,
                 em,
             });
@@ -136,9 +136,9 @@ impl PageInk {
 
     /// A rule across the measure from `x0` to `x1` (from the measure's
     /// left), its top at `y`.
-    pub(crate) fn add_rule(&mut self, x0: f32, x1: f32, y: f32, thick: f32) {
+    pub(crate) fn add_rule(&mut self, style: &Style, x0: f32, x1: f32, y: f32, thick: f32) {
         self.rules.push(RuleInk {
-            x: LEFT + x0,
+            x: style.left + x0,
             y,
             width: x1 - x0,
             height: thick,
@@ -146,8 +146,8 @@ impl PageInk {
     }
 
     /// A rule of a turned page's frame (as `add_rule` has it), turned.
-    pub(crate) fn add_rule_turned(&mut self, x0: f32, x1: f32, y: f32, thick: f32) {
-        let (x, top) = turn(LEFT + x1, y);
+    pub(crate) fn add_rule_turned(&mut self, style: &Style, x0: f32, x1: f32, y: f32, thick: f32) {
+        let (x, top) = style.turn(style.left + x1, y);
         self.rules.push(RuleInk {
             x,
             y: top,
@@ -159,12 +159,12 @@ impl PageInk {
     /// A line of a turned page's frame, its top at `top` in the frame:
     /// its glyphs running up the page, its images and decorations turned
     /// with it.
-    pub(crate) fn add_line_turned(&mut self, line: &SetLine, top: f32) {
+    pub(crate) fn add_line_turned(&mut self, style: &Style, line: &SetLine, top: f32) {
         let baseline = top + line.ascent;
         for g in &line.glyphs {
             let y = baseline - g.rise;
             if let Some((id, height)) = g.image {
-                let (x, top) = turn(LEFT + g.x + g.advance, y - height);
+                let (x, top) = style.turn(style.left + g.x + g.advance, y - height);
                 self.images.push(ImageInk {
                     id,
                     x,
@@ -175,7 +175,7 @@ impl PageInk {
                 });
                 continue;
             }
-            let (x, y) = turn(LEFT + g.x, y);
+            let (x, y) = style.turn(style.left + g.x, y);
             self.glyphs.push(Ink {
                 face: g.face,
                 id: g.id,
@@ -191,7 +191,7 @@ impl PageInk {
                 Decoration::Underline => baseline + UNDERLINE * em,
                 Decoration::Strike => baseline - STRIKE * em,
             };
-            self.add_rule_turned(x0, x1, y - HAIRLINE / 2.0, HAIRLINE);
+            self.add_rule_turned(style, x0, x1, y - HAIRLINE / 2.0, HAIRLINE);
         }
     }
 

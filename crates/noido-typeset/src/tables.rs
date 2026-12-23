@@ -1,6 +1,6 @@
 //! Tables: the arithmetic of their columns, sizes and spacing.
 //!
-//! Widths are measured at 11 pt (the body size) and scale with the size a
+//! Widths are measured at the text size and scale with the size a
 //! table is set at.
 
 use std::ops::Range;
@@ -8,21 +8,27 @@ use std::ops::Range;
 use hypher::Lang;
 use noido_blocks::Align;
 
+use crate::house::Style;
 use crate::lines::{SetLine, Shaper, shift};
 use crate::paragraphs::{Notes, Para, Role, TableSpec, clip};
 
-/// The sizes a table may be set at, largest first; the last is the floor.
-pub(crate) const SIZES: [f32; 4] = [11.0, 10.0, 9.0, 8.0];
-/// The book's table size is not lowered below this by one table.
-pub(crate) const BOOK_FLOOR: f32 = 9.0;
+/// The sizes a table may be set at with 11 pt text, largest first; the last
+/// is the floor.
+const SIZES: [f32; 4] = [11.0, 10.0, 9.0, 8.0];
+/// The book's table size is not lowered below this by one table, with 11 pt
+/// text.
+const BOOK_FLOOR: f32 = 9.0;
 /// A wrapping text column is not made narrower than this many ems.
 pub(crate) const READABLE_EM: f32 = 5.0;
 /// A cell is set this much wider than its column: a word measured at
-/// 11 pt and scaled can come out a hair wider set at its size, and a
-/// column at its narrowest would break it. The gap takes it.
+/// the text size and scaled can come out a hair wider set at its size, and a
+/// column at its narrowest would break it. The gap takes it. With 11 pt text.
 const SLACK: f32 = 0.5;
-/// The size widths are measured at.
-pub(crate) const MEASURED: f32 = 11.0;
+
+/// The sizes a table may be set at, largest first.
+fn sizes(style: &Style) -> [f32; 4] {
+    SIZES.map(|size| style.scaled(size))
+}
 
 /// A table's spacing at one size, in points: the mockup's at 11 pt,
 /// scaled.
@@ -46,10 +52,10 @@ pub(crate) struct Spacing {
     pub before_bottom: f32,
 }
 
-pub(crate) fn spacing(size: f32) -> Spacing {
-    let k = size / MEASURED;
+pub(crate) fn spacing(style: &Style, size: f32) -> Spacing {
+    let k = size / 11.0;
     Spacing {
-        leading: 14.0 * k,
+        leading: style.leading * (size / style.body),
         pad: 2.5 * k,
         gap: 12.0 * k,
         top_rule: 0.08 * size,
@@ -62,7 +68,7 @@ pub(crate) fn spacing(size: f32) -> Spacing {
     }
 }
 
-/// A column's wish, at 11 pt: its narrowest width (its longest word, or
+/// A column's wish, at the text size: its narrowest width (its longest word, or
 /// its widest number), its natural width (its cells unwrapped), and
 /// whether it wraps (holds text that can break).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,8 +79,8 @@ pub(crate) struct Want {
 }
 
 impl Want {
-    fn at(self, size: f32) -> Want {
-        let k = size / MEASURED;
+    fn at(self, style: &Style, size: f32) -> Want {
+        let k = size / style.body;
         Want {
             min: self.min * k,
             max: self.max * k,
@@ -93,16 +99,16 @@ impl Want {
     }
 }
 
-fn gaps(n: usize, size: f32) -> f32 {
-    spacing(size).gap * n.saturating_sub(1) as f32
+fn gaps(style: &Style, n: usize, size: f32) -> f32 {
+    spacing(style, size).gap * n.saturating_sub(1) as f32
 }
 
 /// Column widths at `size` in `avail` points (gaps included): the
 /// natural widths if they fit, else each its floor and a share of the
 /// rest by how much more it wants; `None` when the floors don't fit.
-pub(crate) fn columns(want: &[Want], size: f32, avail: f32) -> Option<Vec<f32>> {
-    let want: Vec<Want> = want.iter().map(|w| w.at(size)).collect();
-    let room = avail - gaps(want.len(), size);
+pub(crate) fn columns(style: &Style, want: &[Want], size: f32, avail: f32) -> Option<Vec<f32>> {
+    let want: Vec<Want> = want.iter().map(|w| w.at(style, size)).collect();
+    let room = avail - gaps(style, want.len(), size);
     if want.iter().map(|w| w.max).sum::<f32>() <= room {
         return Some(want.iter().map(|w| w.max).collect());
     }
@@ -134,8 +140,8 @@ pub(crate) fn columns(want: &[Want], size: f32, avail: f32) -> Option<Vec<f32>> 
 
 /// The last resort: widths in proportion to the natural ones, filling
 /// `avail`; words wider than their column break.
-pub(crate) fn squeezed(want: &[Want], size: f32, avail: f32) -> Vec<f32> {
-    let room = (avail - gaps(want.len(), size)).max(0.0);
+pub(crate) fn squeezed(style: &Style, want: &[Want], size: f32, avail: f32) -> Vec<f32> {
+    let room = (avail - gaps(style, want.len(), size)).max(0.0);
     let total: f32 = want.iter().map(|w| w.max).sum();
     want.iter()
         .map(|w| {
@@ -155,11 +161,11 @@ pub(crate) struct Fit {
     pub sideways: Option<f32>,
 }
 
-pub(crate) fn fit(want: &[Want], upright: f32, sideways: f32) -> Fit {
+pub(crate) fn fit(style: &Style, want: &[Want], upright: f32, sideways: f32) -> Fit {
     let largest = |avail: f32| {
-        SIZES
+        sizes(style)
             .into_iter()
-            .find(|&size| columns(want, size, avail).is_some())
+            .find(|&size| columns(style, want, size, avail).is_some())
     };
     Fit {
         upright: largest(upright),
@@ -178,20 +184,20 @@ pub(crate) enum Placement {
 
 /// The size every table of a book is set at: the smallest that the
 /// tables fitting upright at `BOOK_FLOOR` or larger need.
-pub(crate) fn book_size(fits: &[Fit]) -> f32 {
+pub(crate) fn book_size(style: &Style, fits: &[Fit]) -> f32 {
     fits.iter()
         .filter_map(|f| f.upright)
-        .filter(|&s| s >= BOOK_FLOOR)
-        .fold(SIZES[0], f32::min)
+        .filter(|&s| s >= style.scaled(BOOK_FLOOR))
+        .fold(sizes(style)[0], f32::min)
 }
 
 /// How one table is set in a book whose tables are `book` points.
-pub(crate) fn placement(fit: Fit, book: f32) -> Placement {
+pub(crate) fn placement(style: &Style, fit: Fit, book: f32) -> Placement {
     match (fit.upright, fit.sideways) {
         (Some(s), _) if s >= book => Placement::Upright(book),
         (Some(s), _) => Placement::Upright(s),
         (None, Some(s)) => Placement::Sideways(s.min(book)),
-        (None, None) => Placement::Squeezed(SIZES[SIZES.len() - 1]),
+        (None, None) => Placement::Squeezed(sizes(style)[SIZES.len() - 1]),
     }
 }
 
@@ -308,7 +314,7 @@ impl SetTable {
     /// What must fit under the headings that keep the table: its header
     /// (or its top rule) and its first row, or a few lines of it. An only
     /// row too short to split has the captions `under` it there too.
-    pub(crate) fn opening(&self, under: f32) -> f32 {
+    pub(crate) fn opening(&self, style: &Style, under: f32) -> f32 {
         let rows = &self.units[self.head_units..];
         let lines: usize = rows.iter().map(|u| u.lines.len()).sum();
         let height: f32 = rows.iter().map(|u| u.height).sum();
@@ -316,7 +322,7 @@ impl SetTable {
             height + under
         } else {
             let first = rows.first().map_or(0.0, |u| u.height);
-            first.min(few(&spacing(self.size)))
+            first.min(few(&spacing(style, self.size)))
         };
         self.units[0].height + row
     }
@@ -382,7 +388,7 @@ pub(crate) fn wants(shaper: &mut Shaper, table: &Para, notes: &Notes, lang: Lang
     for (r, row) in spec.rows.iter().enumerate() {
         let header = spec.head && r == 0;
         for (c, range) in row.iter().enumerate() {
-            let para = cell_para(table, range.clone(), header, MEASURED);
+            let para = cell_para(table, range.clone(), header, shaper.style().body);
             let mut w = shaper.want(&para, notes, lang);
             if numbers[c].is_some() && !header {
                 w = Want {
@@ -450,14 +456,15 @@ pub(crate) fn set_table(
         Placement::Upright(s) | Placement::Sideways(s) => (s, false),
         Placement::Squeezed(s) => (s, true),
     };
-    let s = spacing(size);
+    let style = *shaper.style();
+    let s = spacing(&style, size);
     let want = wants(shaper, table, notes, lang);
     let widths = if squeeze {
-        squeezed(&want, size, avail)
+        squeezed(&style, &want, size, avail)
     } else {
-        columns(&want, size, avail).unwrap_or_else(|| squeezed(&want, size, avail))
+        columns(&style, &want, size, avail).unwrap_or_else(|| squeezed(&style, &want, size, avail))
     };
-    let width = widths.iter().sum::<f32>() + gaps(widths.len(), size);
+    let width = widths.iter().sum::<f32>() + gaps(&style, widths.len(), size);
     let x = ((avail - width) / 2.0).max(0.0);
     let mut lefts = Vec::with_capacity(widths.len());
     let mut at = x;
@@ -476,7 +483,8 @@ pub(crate) fn set_table(
                 .enumerate()
                 .map(|(c, range)| {
                     let para = cell_para(table, range.clone(), spec.head && r == 0, size);
-                    let mut lines = shaper.set_cell(&para, notes, lang, widths[c] + SLACK);
+                    let mut lines =
+                        shaper.set_cell(&para, notes, lang, widths[c] + style.scaled(SLACK));
                     for line in &mut lines {
                         for g in &mut line.glyphs {
                             if let Some(d) = &mut g.drawn {
@@ -776,6 +784,29 @@ fn units_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The functions, in Pocketbook's style.
+    fn spacing(size: f32) -> Spacing {
+        super::spacing(&Style::pocketbook(), size)
+    }
+    fn gaps(n: usize, size: f32) -> f32 {
+        super::gaps(&Style::pocketbook(), n, size)
+    }
+    fn columns(want: &[Want], size: f32, avail: f32) -> Option<Vec<f32>> {
+        super::columns(&Style::pocketbook(), want, size, avail)
+    }
+    fn squeezed(want: &[Want], size: f32, avail: f32) -> Vec<f32> {
+        super::squeezed(&Style::pocketbook(), want, size, avail)
+    }
+    fn fit(want: &[Want], upright: f32, sideways: f32) -> Fit {
+        super::fit(&Style::pocketbook(), want, upright, sideways)
+    }
+    fn book_size(fits: &[Fit]) -> f32 {
+        super::book_size(&Style::pocketbook(), fits)
+    }
+    fn placement(fit: Fit, book: f32) -> Placement {
+        super::placement(&Style::pocketbook(), fit, book)
+    }
     use crate::lines::SetLine;
 
     fn near(a: f32, b: f32) {

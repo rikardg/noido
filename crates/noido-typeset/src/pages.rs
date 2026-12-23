@@ -108,8 +108,6 @@ pub(crate) struct Placed {
     pub repeat: bool,
 }
 
-use crate::house::LEADING;
-
 const EPS: f32 = 1e-3;
 
 #[cfg(test)]
@@ -170,11 +168,11 @@ fn take(
 
 /// Where the flow after `f` starts, `f` ending at `y` on a page whose text
 /// starts at `frame_top`.
-fn y_after(f: &Flow, y: f32, frame_top: f32) -> f32 {
+fn y_after(f: &Flow, y: f32, frame_top: f32, leading: f32) -> f32 {
     let y = y + f.after;
     if f.grid_after {
-        let lines = ((y + LEADING / 2.0 - frame_top) / LEADING - EPS).ceil();
-        frame_top + lines * LEADING
+        let lines = ((y + leading / 2.0 - frame_top) / leading - EPS).ceil();
+        frame_top + lines * leading
     } else {
         y
     }
@@ -186,8 +184,15 @@ fn y_after(f: &Flow, y: f32, frame_top: f32) -> f32 {
 /// One that is split but too short to give any lines up counts as one that
 /// is not. `led`: nothing but flows that keep is over them on the page,
 /// where a table may start with fewer rows.
-fn kept_fits(f: &Flow, rest: &[Flow], end: f32, (frame_top, limit): (f32, f32), led: bool) -> bool {
-    let mut end = y_after(f, end, frame_top);
+fn kept_fits(
+    f: &Flow,
+    rest: &[Flow],
+    end: f32,
+    (frame_top, limit): (f32, f32),
+    leading: f32,
+    led: bool,
+) -> bool {
+    let mut end = y_after(f, end, frame_top, leading);
     for next in rest.iter().filter(|n| !n.lines.is_empty()) {
         if next.new_page || next.turned != f.turned {
             return true;
@@ -207,7 +212,7 @@ fn kept_fits(f: &Flow, rest: &[Flow], end: f32, (frame_top, limit): (f32, f32), 
         if !next.keep || got < n || (next.split && gives) {
             return true;
         }
-        end = y_after(next, at + height_of(&next.lines), frame_top);
+        end = y_after(next, at + height_of(&next.lines), frame_top, leading);
     }
     true
 }
@@ -217,6 +222,7 @@ pub(crate) fn paginate(
     top: f32,
     height: f32,
     turned_height: f32,
+    leading: f32,
 ) -> (Vec<Placed>, usize) {
     let mut out = Vec::new();
     let mut page = 0;
@@ -276,8 +282,9 @@ pub(crate) fn paginate(
             if led_here && k < n.min(f.least()) {
                 k = 0;
             }
-            let fits =
-                |end: f32, led: bool| kept_fits(f, &flows[i + 1..], end, (frame_top, limit), led);
+            let fits = |end: f32, led: bool| {
+                kept_fits(f, &flows[i + 1..], end, (frame_top, limit), leading, led)
+            };
             // Where `f` opens the page, all on it keeps what follows.
             let led_after = fresh || led;
             // Keep only binds the flow's end: a flow broken over the page
@@ -334,7 +341,7 @@ pub(crate) fn paginate(
                 y = frame_top;
                 fresh = true;
             } else {
-                y = y_after(f, y, frame_top);
+                y = y_after(f, y, frame_top, leading);
             }
         }
     }
@@ -344,6 +351,11 @@ pub(crate) fn paginate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::house::LEADING;
+
+    fn paginate(flows: &[Flow], top: f32, height: f32, turned: f32) -> (Vec<Placed>, usize) {
+        super::paginate(flows, top, height, turned, LEADING)
+    }
 
     const L: f32 = 14.0;
 
