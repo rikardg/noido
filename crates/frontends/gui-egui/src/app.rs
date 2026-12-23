@@ -3817,14 +3817,12 @@ impl NoidoApp {
                         if !one_row {
                             ui.horizontal(|ui| buttons(ui));
                         }
-                        // A laid-out card is exactly its place, so it
-                        // overlaps no other: its text gets what is left.
-                        let room = if place.is_some() {
-                            let used = ui.cursor().min.y - top;
-                            (size.y - extra.y - used).max(0.0)
-                        } else {
-                            (size.y - extra.y - ui.min_rect().height()).max(40.0)
-                        };
+                        // The text gets what is left. A laid-out card is
+                        // exactly its place, so it overlaps no other; one
+                        // that stands alone may grow to show a few lines.
+                        let least = if place.is_some() { 0.0 } else { 40.0 };
+                        let used = ui.cursor().min.y - top;
+                        let room = (size.y - extra.y - used).max(least);
                         let text_area = egui::ScrollArea::vertical()
                             .max_height(room)
                             .min_scrolled_height(room.min(64.0))
@@ -25845,6 +25843,98 @@ pub(crate) mod tests {
         assert!(shown.width() < 800.0, "not held narrower: {shown:?}");
         press_the_grip(&mut h, 1);
         assert_eq!(card_of(&h, 1).unwrap().size, given);
+    }
+
+    /// How much of the text `text` shows, top to bottom, and how tall it is.
+    fn text_shown(h: &Harness, text: &str) -> (f32, f32) {
+        h.shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                    Some((rect.intersect(c.clip_rect).height(), rect.height()))
+                }
+                _ => None,
+            })
+            .expect("the text is not drawn")
+    }
+
+    /// Lines numbered from one, as many as `count`.
+    fn numbered(count: usize) -> String {
+        let lines: Vec<String> = (1..=count).map(|n| format!("line {n}")).collect();
+        lines.join("\n")
+    }
+
+    #[test]
+    fn a_sized_card_shows_all_the_text_it_has_room_for() {
+        for peek in [false, true] {
+            let (mut h, _) = selecting();
+            let text = numbered(10);
+            let index = add_spot(&mut h, 0, 7, &text);
+            let given = Some([330.0, 300.0]);
+            h.app.annotations.set_card(index, given, None);
+            if peek {
+                let at = icon_of(&h, index).center();
+                hover(&mut h, at);
+                h.frames(2, vec![]);
+                assert_eq!(h.app.cards.peek, Some(index));
+            } else {
+                open_card(&mut h, index);
+            }
+            let (shown, tall) = text_shown(&h, &text);
+            assert!(shown >= tall - 0.5, "peek {peek}: {shown} of {tall}");
+            let controls = controls_of(&h, index);
+            assert!(!controls.scrolls, "peek {peek}: it scrolls");
+            assert!(
+                (controls.card.size() - vec2(330.0, 300.0)).length() < 1.0,
+                "peek {peek}: {:?}",
+                controls.card
+            );
+        }
+    }
+
+    #[test]
+    fn a_sized_cards_long_text_scrolls_in_all_the_room_it_has() {
+        let (mut h, _) = selecting();
+        let text = numbered(60);
+        let index = add_spot(&mut h, 0, 7, &text);
+        let given = Some([330.0, 300.0]);
+        h.app.annotations.set_card(index, given, None);
+        open_card(&mut h, index);
+        let controls = controls_of(&h, index);
+        assert!(controls.scrolls);
+        assert!(
+            (controls.card.size() - vec2(330.0, 300.0)).length() < 1.0,
+            "{:?}",
+            controls.card
+        );
+        let (shown, _) = text_shown(&h, &text);
+        let room = controls.card.bottom() - controls.delete.bottom();
+        assert!(shown > room - 20.0, "{shown} of {room}");
+    }
+
+    #[test]
+    fn a_card_keeps_showing_its_text_while_its_grip_is_pressed() {
+        let (mut h, _) = selecting();
+        let text = numbered(5);
+        let index = add_spot(&mut h, 0, 7, &text);
+        open_card(&mut h, index);
+        let before = text_shown(&h, &text);
+        let card = controls_of(&h, index).card;
+        let at = controls_of(&h, index).grip.center();
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frames(1, vec![Event::PointerMoved(at)]);
+        h.frames(1, vec![button(true)]);
+        h.frames(2, vec![]);
+        assert!(h.app.cards.dragging.is_some(), "not pressed");
+        assert_eq!(text_shown(&h, &text), before);
+        assert_eq!(controls_of(&h, index).card, card);
+        h.frames(1, vec![button(false)]);
     }
 
     #[test]
