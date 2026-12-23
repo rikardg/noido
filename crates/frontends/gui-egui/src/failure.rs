@@ -1,5 +1,7 @@
-//! The window a launch that can't open its document shows: what it was
-//! asked to open, and why it couldn't.
+//! What says that a document can't be opened, and why: [`show`] draws it,
+//! for every window that does. [`report`] is the window of a launch that
+//! has no app to show it: its argument is a malformed link, or the app
+//! doesn't answer or can't be started.
 
 use eframe::egui;
 
@@ -13,8 +15,9 @@ const MARGIN: i8 = 16;
 pub(crate) const HEADING: &str = "Cannot open";
 
 /// Shows `message` in a window of its own, and returns once it is closed.
-/// A window that can't be made is noted on stderr and nothing else: the
-/// message itself is on its way there too.
+/// Only for a process that has made no event loop, and will make no other:
+/// winit has one per process. A window that can't be made is noted on
+/// stderr and nothing else: the message itself is on its way there too.
 pub fn report(message: &str) {
     let ctx = egui::Context::default();
     crate::configure(&ctx);

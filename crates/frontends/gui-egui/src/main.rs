@@ -135,8 +135,11 @@ fn is_finder_launch(args: &[OsString], exe: &Path) -> bool {
 /// Why a launch failed.
 #[derive(Debug, PartialEq)]
 enum LaunchError {
-    /// Nobody has been told yet.
+    /// Nobody has been told yet, and no event loop has been made.
     Untold(String),
+    /// noido can have no window, to say it in either: winit makes one event
+    /// loop per process, and it has been made, or can't be.
+    NoWindow(String),
     /// The reader has seen why: only the exit status is left to give.
     Told,
 }
@@ -145,6 +148,11 @@ impl From<String> for LaunchError {
     fn from(message: String) -> Self {
         LaunchError::Untold(message)
     }
+}
+
+/// noido's window, or the event loop it needs, couldn't be made.
+fn no_window(error: impl std::fmt::Display) -> LaunchError {
+    LaunchError::NoWindow(format!("cannot open window: {error}"))
 }
 
 fn main() -> ExitCode {
@@ -180,8 +188,10 @@ fn main() -> ExitCode {
     exit_code(result)
 }
 
-/// Opens what the launch names. A document it can't open is shown in a
-/// window as well as returned: from the desktop, stderr is nobody's to read.
+/// Opens what the launch names. If it doesn't come to a window of the
+/// app's (a malformed link, an app that doesn't answer or can't be started),
+/// the reason gets one of the launch's own as well as being returned: from
+/// the desktop, stderr is nobody's to read.
 fn launch(args: &Args) -> Result<(), LaunchError> {
     show_failure(open_launch(args), failure::report)
 }
@@ -201,7 +211,7 @@ fn open_launch(args: &Args) -> Result<(), LaunchError> {
 }
 
 /// `result`, with a launch's failure handed to `show` as well, unless it
-/// has been told: a window of noido's own, `exit_code`'s line on stderr,
+/// has been told or there can be no window: a window of noido's own, `exit_code`'s line on stderr,
 /// and the failure's exit status.
 fn show_failure(
     result: Result<(), LaunchError>,
@@ -218,7 +228,7 @@ fn exit_code(result: Result<(), LaunchError>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            if let LaunchError::Untold(message) = error {
+            if let LaunchError::Untold(message) | LaunchError::NoWindow(message) = error {
                 eprintln!("noido: {message}");
             }
             ExitCode::FAILURE
@@ -433,17 +443,22 @@ fn await_app(
     }
 }
 
-/// How the file a launch names fared in the app the launch became.
+/// How the app the launch became fared, and the file the launch names in it.
 #[cfg(target_os = "macos")]
 #[derive(Clone, Default)]
-struct Outcome(std::rc::Rc<std::cell::Cell<bool>>);
+struct Outcome {
+    /// The shell was made: the root window and its graphics are there.
+    up: std::rc::Rc<std::cell::Cell<bool>>,
+    /// The file couldn't be opened.
+    failed: std::rc::Rc<std::cell::Cell<bool>>,
+}
 
 #[cfg(target_os = "macos")]
 impl Outcome {
     /// Takes the shell's answer for the file: a failure is said on stderr
     /// at once, its window being up already.
     fn answerer(&self) -> shell::Answerer {
-        let failed = self.0.clone();
+        let failed = self.failed.clone();
         Box::new(move |answer| {
             if let instance::Answer::Failed(message) = answer {
                 eprintln!("noido: {message}");
@@ -452,9 +467,19 @@ impl Outcome {
         })
     }
 
+    fn came_up(&self) {
+        self.up.set(true);
+    }
+
     /// What the launch comes to when the app ends.
     fn result(&self) -> Result<(), LaunchError> {
-        if self.0.get() {
+        if !self.up.get() {
+            // eframe has the reason, and no way to ask for it when the
+            // event loop isn't its own.
+            Err(no_window(
+                "the app's first window or its graphics could not be set up",
+            ))
+        } else if self.failed.get() {
             Err(LaunchError::Told)
         } else {
             Ok(())
@@ -482,7 +507,7 @@ fn run_app(
         // noido's own menu bar takes its place.
         .with_default_menu(false)
         .build()
-        .map_err(|e| format!("cannot open window: {e}"))?;
+        .map_err(no_window)?;
     // Between building the event loop and running it, or the documents
     // Finder started the app with are lost. They wait in the queue until
     // the shell's first frame; later ones wake it. The menu goes in here
@@ -512,7 +537,7 @@ fn run_app(
     };
     noido_macos::install_menu(about, wake);
     let outcome = Outcome::default();
-    let named_outcome = outcome.clone();
+    let (named_outcome, up) = (outcome.clone(), outcome.clone());
     let create = move |ctx: &egui::Context| -> shell::Shell {
         let _ = woken.set(ctx.clone());
         let shared = Arc::new(document::Shared::load());
@@ -565,6 +590,7 @@ fn run_app(
         }
         let named = request.map(|r| (r.path, r.target, named_outcome.answerer()));
         shell.open_at_start(ctx, restored, named);
+        up.came_up();
         shell
     };
     let mut app = eframe::create_native(
@@ -573,9 +599,7 @@ fn run_app(
         Box::new(move |cc| Ok(Box::new(create(&cc.egui_ctx)))),
         &event_loop,
     );
-    event_loop
-        .run_app(&mut app)
-        .map_err(|e| format!("cannot open window: {e}"))?;
+    event_loop.run_app(&mut app).map_err(no_window)?;
     outcome.result()
 }
 
@@ -720,7 +744,7 @@ fn run(opening: Opening) -> Result<(), LaunchError> {
         Some(ctx),
         Box::new(|_cc| Ok(Box::new(single))),
     )
-    .map_err(|e| format!("cannot open window: {e}"))?;
+    .map_err(no_window)?;
     if failed.load(Ordering::SeqCst) {
         return Err(LaunchError::Told);
     }
@@ -1013,6 +1037,14 @@ mod tests {
         assert_eq!(exit_code(result), ExitCode::FAILURE);
     }
 
+    #[test]
+    fn a_noido_without_a_window_does_not_try_another() {
+        let no_window = || Err(no_window("no display"));
+        let result = show_failure(no_window(), |message| panic!("showed {message}"));
+        assert_eq!(result, no_window());
+        assert_eq!(exit_code(result), ExitCode::FAILURE);
+    }
+
     #[cfg(target_os = "macos")]
     fn handed(answer: Option<instance::Answer>) -> Result<(), LaunchError> {
         let request = instance::OpenRequest {
@@ -1059,9 +1091,24 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn an_app_that_never_came_up_had_no_window() {
+        // eframe ends its loop then, and keeps the reason to itself.
+        let outcome = Outcome::default();
+        let result = outcome.result();
+        assert!(
+            matches!(&result, Err(LaunchError::NoWindow(why)) if why.starts_with("cannot open window: ")),
+            "{result:?}"
+        );
+        outcome.clone().came_up();
+        assert_eq!(outcome.result(), Ok(()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn a_named_file_that_fails_fails_the_launch() {
         use instance::Answer;
         let outcome = Outcome::default();
+        outcome.came_up();
         outcome.answerer()(Answer::Opened { pid: None });
         assert_eq!(outcome.result(), Ok(()));
         outcome.answerer()(Answer::Quitting);
