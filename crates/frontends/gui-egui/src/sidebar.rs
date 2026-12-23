@@ -614,7 +614,7 @@ impl SidebarView {
             })
             .flatten();
         self.outline_shown = true;
-        let source = self.kinetic(ui, self.outline_id);
+        let source = self.kinetic(ui, self.outline_id, target.is_some());
         let mut area = ScrollArea::vertical()
             // Its own scroll position, not the thumbnails'.
             .id_salt("outline")
@@ -850,7 +850,7 @@ impl SidebarView {
             column.reveal(current, self.offset, height)
         });
         // Left drag scrolls, as on the pages.
-        let source = self.kinetic(ui, self.scroll_id);
+        let source = self.kinetic(ui, self.scroll_id, target.is_some());
         let mut area = ScrollArea::vertical()
             .auto_shrink(false)
             .scroll_source(source);
@@ -1183,9 +1183,10 @@ impl SidebarView {
     /// and as it is let go (it would fling then). A press on it while it
     /// glides, by any button, stops the glide; a primary one clicks
     /// nothing, as on the pages, unless the glide had slowed to a creep
-    /// (see [`crate::app::GLIDE_CUTOFF`]). `id` is the list's scroll area,
-    /// once shown.
-    fn kinetic(&mut self, ui: &mut egui::Ui, id: Option<egui::Id>) -> ScrollSource {
+    /// (see [`crate::app::GLIDE_CUTOFF`]). The glide also stops where noido
+    /// moves the list itself this frame (`moved`). `id` is the list's
+    /// scroll area, once shown.
+    fn kinetic(&mut self, ui: &mut egui::Ui, id: Option<egui::Id>, moved: bool) -> ScrollSource {
         let rect = ui.available_rect_before_wrap();
         let (moving, gliding) = crate::app::glide_of(ui.ctx(), id);
         let (pressed_at, primary, held, other_button) = ui.input(|i| {
@@ -1219,7 +1220,7 @@ impl SidebarView {
             self.clicks_after_glide =
                 self.press_stopped_glide || (clicks > 1 && self.clicks_after_glide);
         }
-        if pressed_here && moving {
+        if moved || (pressed_here && moving) {
             ui.spacing_mut().scroll.kinetic.decay_time = 0.0;
         }
         ScrollSource {
@@ -1278,7 +1279,7 @@ impl SidebarView {
             })
             .flatten();
         self.pins_shown = true;
-        let source = self.kinetic(ui, self.pins_id);
+        let source = self.kinetic(ui, self.pins_id, target.is_some());
         let mut area = ScrollArea::vertical()
             // Its own scroll position, not the thumbnails'.
             .id_salt("pins")
@@ -1361,7 +1362,7 @@ impl SidebarView {
                     None
                 }
             });
-        let source = self.kinetic(ui, self.results_id);
+        let source = self.kinetic(ui, self.results_id, target.is_some());
         let mut area = ScrollArea::vertical()
             // Its own scroll position, not the thumbnails'.
             .id_salt("results")

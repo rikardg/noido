@@ -17652,6 +17652,59 @@ pub(crate) mod tests {
         h.app.sidebar_view.outline_offset()
     }
 
+    /// A list's name, the window, the list's scroll offset, and a key.
+    type ListCase = (
+        &'static str,
+        Harness,
+        fn(&Harness) -> f32,
+        (egui::Key, Modifiers),
+    );
+
+    /// Each of the sidebar's lists, its current item scrolled
+    /// away from, with a key that makes one near its top current.
+    fn lists_scrolled_off() -> Vec<ListCase> {
+        let home = (egui::Key::Home, Modifiers::NONE);
+        let next = (egui::Key::G, Modifiers::COMMAND);
+        let mut matches = searching(&TextEngine::new(&[&["the cat sat"] as &[&str]; 60]));
+        search_for(&mut matches, "cat");
+        let outline = outline_ready(&long_outline(200));
+        let mut cases: Vec<ListCase> = vec![
+            (
+                "thumbnails",
+                sidebar_on(Arc::new(BlankEngine30)),
+                thumbnails_offset,
+                home,
+            ),
+            ("pins", all_pinned(), pins_list_offset, home),
+            ("outline", outline, outline_list_offset, home),
+            ("matches", matches, results_list_offset, next),
+        ];
+        for (name, h, offset, key) in &mut cases {
+            if *key == home {
+                h.press(egui::Key::End, Modifiers::NONE);
+                h.frames(3, vec![]);
+                wheel_sidebar(h, 1200.0);
+            } else {
+                wheel_sidebar(h, -1200.0);
+            }
+            assert!(offset(h) > 300.0, "{name}: {}", offset(h));
+        }
+        cases
+    }
+
+    #[test]
+    fn a_sidebar_glide_stops_where_the_list_follows() {
+        for (name, mut h, offset, (key, modifiers)) in lists_scrolled_off() {
+            fling_sidebar(&mut h, pos2(100.0, 500.0), offset);
+            let before = offset(&h);
+            h.press(key, modifiers);
+            let after = offset(&h);
+            assert!(after < before - 100.0, "{name} didn't follow: {after}");
+            h.frames(5, vec![]);
+            assert_eq!(offset(&h), after, "{name} glided on");
+        }
+    }
+
     #[test]
     fn only_the_primary_button_pans_the_sidebar() {
         let mut h = sidebar_on(Arc::new(BlankEngine30));
