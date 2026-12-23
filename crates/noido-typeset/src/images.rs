@@ -57,7 +57,16 @@ struct Cache {
 }
 
 /// A decode that one thread makes and the others wait for.
-type Decoding = OnceLock<Option<Arc<RgbaImage>>>;
+type Decoding = OnceLock<Pixels>;
+
+/// An image's pixels: `None` when what was read is no picture to draw,
+/// and an error when it could not be read.
+type Pixels = Result<Option<Arc<RgbaImage>>, Unread>;
+
+/// An image file could not be read in full. It may be the next time: a
+/// disk or a share can be away for a moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Unread;
 
 impl Default for Cache {
     fn default() -> Self {
@@ -119,6 +128,20 @@ enum Source {
     Folder(Folder),
 }
 
+/// A read of an image file that took this long to fail was waited for. A
+/// quicker one may be made again at the next draw.
+const SLOW_TO_FAIL: Duration = Duration::from_millis(100);
+
+/// How long a folder that was slow to fail is left alone, in times of what
+/// the failure took: drawing pages waits for a disk that is away a fifth
+/// of the time at most, whether it says no after a second or a minute.
+/// Not for longer than [`LEFT_ALONE_AT_MOST`].
+const LEFT_ALONE: u32 = 4;
+
+/// The longest a folder is left alone. A clock that counts the time the
+/// computer slept, as Windows' does, can say a failure took all night.
+const LEFT_ALONE_AT_MOST: Duration = Duration::from_secs(5 * 60);
+
 /// How long a window waits for image files in all, while their sizes are
 /// read: a disk that is gone or slow, or a network one that hangs, must
 /// not keep it from opening.
@@ -126,6 +149,9 @@ const PATIENCE: Duration = Duration::from_secs(5);
 
 /// Reads an image file's size.
 type ReadSize = Arc<dyn Fn(&Path) -> Option<(u32, u32)> + Send + Sync>;
+
+/// Reads the whole of an image file; `None` when it can't.
+type ReadData = Box<dyn Fn(&Path) -> Option<Vec<u8>> + Send + Sync>;
 
 /// The clock.
 type Now = Box<dyn Fn() -> Instant + Send + Sync>;
@@ -137,6 +163,10 @@ type Question = (PathBuf, SyncSender<Option<(u32, u32)>>);
 struct Folder {
     dir: PathBuf,
     read_size: ReadSize,
+    read_data: ReadData,
+    /// The folders whose files were slow to fail when a page was drawn, and
+    /// until when none there is read.
+    away: Mutex<HashMap<PathBuf, Instant>>,
     now: Now,
     /// What is left of the wait for all the files; none, and no more are
     /// asked.
@@ -151,6 +181,8 @@ impl Folder {
         Folder {
             dir,
             read_size,
+            read_data: Box::new(noido_image::file_data),
+            away: Mutex::default(),
             now,
             left: PATIENCE,
             reader: None,
@@ -185,6 +217,32 @@ impl Folder {
             // gets a new one.
             Err(RecvTimeoutError::Disconnected) => None,
         }
+    }
+}
+
+impl Folder {
+    /// The bytes of the image file at `path`. A page waits for them, so
+    /// after a read that was slow to fail no other is tried in that folder
+    /// for a while: a disk that is away fails for every file on it.
+    fn data(&self, path: &str) -> Result<Vec<u8>, Unread> {
+        let path = self.dir.join(path);
+        let folder = path.parent().unwrap_or(&path);
+        let asked = (self.now)();
+        let away = || self.away.lock().unwrap_or_else(|e| e.into_inner());
+        if away().get(folder).is_some_and(|&until| asked < until) {
+            return Err(Unread);
+        }
+        // Not under the lock: another thread's image may be elsewhere.
+        if let Some(data) = (self.read_data)(&path) {
+            return Ok(data);
+        }
+        let failed = (self.now)();
+        let took = failed.saturating_duration_since(asked);
+        if took >= SLOW_TO_FAIL {
+            let alone = took.saturating_mul(LEFT_ALONE).min(LEFT_ALONE_AT_MOST);
+            away().insert(folder.to_path_buf(), failed + alone);
+        }
+        Err(Unread)
     }
 }
 
@@ -314,25 +372,30 @@ impl Images {
 impl Images {
     /// The image drawn `width` x `height` pixels, premultiplied; `None`
     /// when it cannot be decoded, which is remembered. Decoded once,
-    /// from its full resolution, however many threads ask.
-    pub(crate) fn pixels(&self, id: ImageId, width: u32, height: u32) -> Option<Arc<RgbaImage>> {
+    /// from its full resolution, however many threads ask. One that could
+    /// not be read is read again each time it is asked for, unless its
+    /// folder was slow to fail: it is the caller that keeps a page from
+    /// asking more than once.
+    pub(crate) fn pixels(&self, id: ImageId, width: u32, height: u32) -> Pixels {
         let sized = Key::Sized(id, width, height);
         let whole = {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = cache.get(sized) {
-                return hit;
+                return Ok(hit);
             }
             match cache.get(Key::Decoded(id)) {
-                Some(held) => held,
+                Some(held) => Ok(held),
                 None => {
                     // One thread decodes, the others wait for it, and
                     // none holds the cache meanwhile.
                     let cell = cache.deciding.entry(id).or_default().clone();
                     drop(cache);
                     cell.get_or_init(|| {
-                        let made = self.decode(id).map(Arc::new);
+                        let made = self.decode(id).map(|image| image.map(Arc::new));
                         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                        cache.put(Key::Decoded(id), made.clone());
+                        if let Ok(made) = &made {
+                            cache.put(Key::Decoded(id), made.clone());
+                        }
                         cache.deciding.remove(&id);
                         made
                     })
@@ -340,8 +403,11 @@ impl Images {
                 }
             }
         }?;
+        let Some(whole) = whole else {
+            return Ok(None);
+        };
         if whole.dimensions() == (width, height) {
-            return Some(whole);
+            return Ok(Some(whole));
         }
         // Read from the held decode, not a copy of it: for the largest
         // images a copy would be another 128 MB, if briefly.
@@ -349,10 +415,10 @@ impl Images {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         // Another thread may have made it meanwhile; keep that one.
         if let Some(Some(made)) = cache.get(sized) {
-            return Some(made);
+            return Ok(Some(made));
         }
         cache.put(sized, Some(drawn.clone()));
-        Some(drawn)
+        Ok(Some(drawn))
     }
 
     /// `source` resized to `width` x `height`, read where it is.
@@ -365,26 +431,34 @@ impl Images {
         noido_image::resized_from(source, width, height)
     }
 
-    fn decode(&self, id: ImageId) -> Option<RgbaImage> {
+    fn decode(&self, id: ImageId) -> Result<Option<RgbaImage>, Unread> {
         #[cfg(test)]
         {
             self.decodes
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let decoder = self.decoder.lock().unwrap().clone();
             if let Some(decoder) = decoder {
-                return decoder(id);
+                return Ok(decoder(id));
             }
         }
-        let (path, size) = self.found.get(id.0 as usize)?;
-        let data = match &self.source {
-            Source::None => return None,
-            Source::Epub(bytes) => noido_epub::image_data(bytes, path)?,
-            Source::Folder(folder) => noido_image::file_data(&folder.dir.join(path))?,
+        let Some((path, size)) = self.found.get(id.0 as usize) else {
+            return Ok(None);
         };
-        let image = noido_image::decode(&data).ok()?;
+        let data = match &self.source {
+            Source::None => return Ok(None),
+            // The archive's bytes do not come back: once they break, the
+            // book is made anew from others (see `readable`).
+            Source::Epub(bytes) => match noido_epub::image_data(bytes, path) {
+                Some(data) => data,
+                None => return Ok(None),
+            },
+            Source::Folder(folder) => folder.data(path)?,
+        };
         // A file may have changed since the pages were laid out: one of
         // another size would be drawn out of shape.
-        (image.dimensions() == *size).then_some(image)
+        Ok(noido_image::decode(&data)
+            .ok()
+            .filter(|image| image.dimensions() == *size))
     }
 }
 
@@ -429,6 +503,8 @@ pub(crate) fn fit(size: (f32, f32), max: (f32, f32), enlarge: bool) -> (f32, f32
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::typeset_in;
+    use std::sync::atomic::AtomicU64;
 
     #[test]
     fn natural_is_three_quarters_of_a_pixel() {
@@ -601,6 +677,11 @@ mod tests {
         assert_eq!(folder.size("b.png"), Some((1, 2)));
     }
 
+    /// `id`'s pixels, for an image that can be read.
+    fn pixels(images: &Images, id: ImageId, width: u32, height: u32) -> Option<Arc<RgbaImage>> {
+        images.pixels(id, width, height).expect("read")
+    }
+
     fn side(n: u32) -> RgbaImage {
         RgbaImage::new(n, n)
     }
@@ -623,11 +704,11 @@ mod tests {
             Some(side(8))
         }));
         // Image 1 is held, whole and at a size.
-        assert!(images.pixels(ImageId(1), 8, 8).is_some());
-        assert!(images.pixels(ImageId(1), 4, 4).is_some());
+        assert!(pixels(&images, ImageId(1), 8, 8).is_some());
+        assert!(pixels(&images, ImageId(1), 4, 4).is_some());
         std::thread::scope(|s| {
             let slow: Vec<_> = (0..2)
-                .map(|_| s.spawn(|| images.pixels(ImageId(0), 8, 8)))
+                .map(|_| s.spawn(|| pixels(&images, ImageId(0), 8, 8)))
                 .collect();
             // A decode that never asked would hang the test rather than
             // fail it; the limit only stops a hang.
@@ -642,9 +723,9 @@ mod tests {
             let (answered, answer) = channel();
             let probe_images = &images;
             s.spawn(move || {
-                let hit = probe_images.pixels(ImageId(1), 4, 4).unwrap().dimensions();
-                let smaller = probe_images.pixels(ImageId(1), 2, 2).unwrap().dimensions();
-                let fresh = probe_images.pixels(ImageId(2), 8, 8).is_some();
+                let hit = pixels(probe_images, ImageId(1), 4, 4).unwrap().dimensions();
+                let smaller = pixels(probe_images, ImageId(1), 2, 2).unwrap().dimensions();
+                let fresh = pixels(probe_images, ImageId(2), 8, 8).is_some();
                 answered.send((hit, smaller, fresh)).unwrap();
             });
             let probe = answer.recv_timeout(Duration::from_secs(30));
@@ -672,8 +753,8 @@ mod tests {
     fn a_size_is_made_from_the_decode_without_copying_it() {
         let images = Images::none();
         *images.decoder.lock().unwrap() = Some(Arc::new(|_| Some(side(64))));
-        let whole = images.pixels(ImageId(0), 64, 64).unwrap();
-        let small = images.pixels(ImageId(0), 16, 16).unwrap();
+        let whole = pixels(&images, ImageId(0), 64, 64).unwrap();
+        let small = pixels(&images, ImageId(0), 16, 16).unwrap();
         assert_eq!(small.dimensions(), (16, 16));
         // The resize read the held decode's own pixels, not a copy.
         assert_eq!(
@@ -689,8 +770,147 @@ mod tests {
         use std::sync::atomic::Ordering;
         let images = Images::none();
         *images.decoder.lock().unwrap() = Some(Arc::new(|_| None));
-        assert!(images.pixels(ImageId(0), 8, 8).is_none());
-        assert!(images.pixels(ImageId(0), 4, 4).is_none());
+        assert!(pixels(&images, ImageId(0), 8, 8).is_none());
+        assert!(pixels(&images, ImageId(0), 4, 4).is_none());
         assert_eq!(images.decodes.load(Ordering::SeqCst), 1);
+    }
+
+    /// A folder with the image `a.png`, 40 x 20 and blue.
+    fn with_image() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        image::RgbImage::from_pixel(40, 20, image::Rgb([0, 0, 200]))
+            .save(&path)
+            .unwrap();
+        (dir, path)
+    }
+
+    /// Whether the first page shows blue, drawn at `scale`.
+    fn shows_blue(book: &crate::Book, scale: f32) -> bool {
+        let rect = noido_engine::PixelRect {
+            x: 0,
+            y: 0,
+            width: (365.0 * scale) as u32,
+            height: (561.0 * scale) as u32,
+        };
+        let page = book.render_tile(0, scale, rect).unwrap();
+        page.pixels().chunks(4).any(|px| px == [0, 0, 200, 255])
+    }
+
+    #[test]
+    fn a_file_that_was_away_is_drawn_once_it_is_back() {
+        use std::sync::atomic::Ordering;
+        let (dir, path) = with_image();
+        let away = dir.path().join("away");
+        // Three on the page, of one file.
+        let source = "![a](a.png) ![a](a.png) ![a](a.png)\n";
+        let mut book = typeset_in(source, dir.path());
+        // On a clock that stands still, no read is slow to fail.
+        if let Source::Folder(folder) = &mut book.images.source {
+            let now = Instant::now();
+            folder.now = Box::new(move || now);
+        }
+        let reads = || book.images.decodes.swap(0, Ordering::SeqCst);
+        std::fs::rename(&path, &away).unwrap();
+        assert!(!shows_blue(&book, 1.0));
+        // Asked for once by a page drawn, however often it shows it.
+        assert_eq!(reads(), 1);
+        assert!(!shows_blue(&book, 1.0));
+        assert_eq!(reads(), 1);
+        std::fs::rename(&away, &path).unwrap();
+        assert!(shows_blue(&book, 1.0), "the failed read was remembered");
+        assert_eq!(reads(), 1);
+        // Held from now on.
+        assert!(shows_blue(&book, 2.0));
+        assert_eq!(reads(), 0);
+    }
+
+    #[test]
+    fn a_file_read_in_full_that_is_no_picture_is_read_once() {
+        use std::sync::atomic::Ordering;
+        let (dir, path) = with_image();
+        let book = typeset_in("![a](a.png)\n", dir.path());
+        // Its header still tells its size, but the pixels are cut off.
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..60]).unwrap();
+        assert!(!shows_blue(&book, 1.0));
+        assert!(!shows_blue(&book, 2.0));
+        assert_eq!(book.images.decodes.load(Ordering::SeqCst), 1);
+    }
+
+    /// `a.png` and `b.png` in a folder and `c.png` in another, on a clock
+    /// that only a read moves, by `each`. The first `fails` reads fail,
+    /// those of `c.png` aside. The clock in milliseconds and the count of
+    /// the reads come with them.
+    fn files_slow_to_fail(
+        each: Duration,
+        fails: u64,
+    ) -> (Images, [ImageId; 3], Arc<AtomicU64>, Arc<AtomicU64>) {
+        use std::sync::atomic::Ordering;
+        let start = Instant::now();
+        let (clock, reads) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (moved, counted, now) = (clock.clone(), reads.clone(), clock.clone());
+        let mut folder = folder(|_| Some((8, 8)));
+        // Generous: the sizes are read at once.
+        folder.left = Duration::from_secs(30);
+        folder.now = Box::new(move || start + Duration::from_millis(now.load(Ordering::SeqCst)));
+        let mut png = std::io::Cursor::new(Vec::new());
+        side(8).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        folder.read_data = Box::new(move |path| {
+            moved.fetch_add(each.as_millis() as u64, Ordering::SeqCst);
+            let nth = counted.fetch_add(1, Ordering::SeqCst);
+            (nth >= fails || path.ends_with("c.png")).then(|| png.get_ref().clone())
+        });
+        let mut images = Images::of(Source::Folder(folder));
+        let ids = ["a.png", "b.png", "../e/c.png"].map(|path| images.size(path).unwrap().0);
+        (images, ids, clock, reads)
+    }
+
+    #[test]
+    fn a_folder_that_was_slow_to_fail_is_left_alone_for_a_while() {
+        use std::sync::atomic::Ordering;
+        let (images, [a, b, c], clock, reads) = files_slow_to_fail(Duration::from_secs(30), 1);
+        assert_eq!(images.pixels(a, 8, 8), Err(Unread));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        // Neither the same image nor another there, at any size.
+        for (id, side) in [(a, 8), (a, 4), (b, 8)] {
+            assert_eq!(images.pixels(id, side, side), Err(Unread));
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "a page waits again");
+        // Another folder may be on a disk that answers.
+        assert!(pixels(&images, c, 8, 8).is_some());
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        // Four times the 30 s it took, from when it failed.
+        clock.store(149_999, Ordering::SeqCst);
+        assert_eq!(images.pixels(a, 8, 8), Err(Unread));
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        clock.store(150_000, Ordering::SeqCst);
+        assert!(pixels(&images, a, 8, 8).is_some());
+        assert!(pixels(&images, b, 8, 8).is_some());
+        assert_eq!(reads.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn a_read_the_computer_slept_through_leaves_its_folder_alone_for_minutes() {
+        use std::sync::atomic::Ordering;
+        // Windows counts the time asleep as time.
+        let night = 8 * 60 * 60;
+        let (images, [a, ..], clock, reads) = files_slow_to_fail(Duration::from_secs(night), 1);
+        assert_eq!(images.pixels(a, 8, 8), Err(Unread));
+        clock.store((night + 5 * 60) * 1000 - 1, Ordering::SeqCst);
+        assert_eq!(images.pixels(a, 8, 8), Err(Unread));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        clock.store((night + 5 * 60) * 1000, Ordering::SeqCst);
+        assert!(pixels(&images, a, 8, 8).is_some(), "left alone for longer");
+    }
+
+    #[test]
+    fn a_file_that_fails_quickly_is_read_again_at_once() {
+        use std::sync::atomic::Ordering;
+        let (images, [a, ..], _, reads) = files_slow_to_fail(Duration::from_millis(99), 2);
+        assert_eq!(images.pixels(a, 8, 8), Err(Unread));
+        assert_eq!(images.pixels(a, 8, 8), Err(Unread));
+        assert!(pixels(&images, a, 8, 8).is_some());
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
     }
 }
