@@ -21,7 +21,15 @@ const KNOWN_KINDS: &[&str] = &["spot"];
 
 /// This build's own keys at the top of an entry that it leaves out when
 /// they are empty or off: there all the same, they are not unknown.
-const LEFT_OUT: &[&str] = &["scale_to_fit", "highlights", "notes", "pins", "pages"];
+/// `window` is one that older builds wrote, the name of a file that is gone.
+const LEFT_OUT: &[&str] = &[
+    "scale_to_fit",
+    "highlights",
+    "notes",
+    "pins",
+    "pages",
+    "window",
+];
 
 /// A row's place, by the values of its naming fields, then how many rows
 /// before it had the same place.
