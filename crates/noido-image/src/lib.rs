@@ -11,7 +11,7 @@ mod files;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 
-pub use files::{file_data, file_size, size_as_file};
+pub use files::{FileStamp, file_data, file_size, file_stamp, size_as_file};
 
 // libjpeg-turbo reports a refused JPEG by unwinding; under abort, every
 // broken comic page would end the process.
