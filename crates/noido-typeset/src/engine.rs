@@ -6,13 +6,15 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use noido_core::Typography;
 use noido_engine::{
     Destination, Document, EngineError, Glyph, Link, LocationMap, OutlineEntry, PdfBytes,
     PdfEngine, PixelRect, Properties, Rgba8Image, Size,
 };
 
-use crate::book::{Book, typeset, typeset_epub, typeset_in};
-use crate::house::LAYOUT_KEY;
+use crate::book::{Book, typeset_epub_styled, typeset_styled};
+use crate::house::Style;
+use crate::images::Images;
 
 /// The largest source laid out: a bigger file takes seconds and gigabytes
 /// on the thread that opens it. To go once layout is lean and off that
@@ -55,8 +57,8 @@ fn fingerprint(bytes: &[u8]) -> Fingerprint {
 /// bytes opened again show no image that changed since, unless a page drawn
 /// found it so, or an image file could not be read: then the next version
 /// of the document is laid out afresh, whatever its bytes.
-#[derive(Default)]
 pub struct TypesetEngine {
+    style: Style,
     /// Where the document is, if it is a file.
     folder: Option<PathBuf>,
     last: Mutex<Option<Last>>,
@@ -75,14 +77,24 @@ struct Last {
 }
 
 impl TypesetEngine {
-    /// An engine for a document in `folder`, which markdown finds its
-    /// images from. The default engine knows no folder, and shows them as
+    /// An engine that typesets by `typography`, for a document in `folder`,
+    /// which markdown finds its images from. Without one they are shown as
     /// their alt text.
-    pub fn in_folder(folder: PathBuf) -> Self {
+    pub fn new(folder: Option<PathBuf>, typography: &Typography) -> Self {
         Self {
-            folder: Some(folder),
-            ..Self::default()
+            style: typography.into(),
+            folder,
+            last: Mutex::default(),
+            #[cfg(test)]
+            parsed: Default::default(),
         }
+    }
+}
+
+/// No folder, and Pocketbook's pages.
+impl Default for TypesetEngine {
+    fn default() -> Self {
+        Self::new(None, &Typography::pocketbook())
     }
 }
 
@@ -116,14 +128,12 @@ impl PdfEngine for TypesetEngine {
                 noido_epub::EpubError::TooLarge(n) => EngineError::Open(too_large(n)),
                 other => EngineError::Open(other.to_string()),
             })?;
-            typeset_epub(&epub, bytes.clone())
+            typeset_epub_styled(&epub, bytes.clone(), &self.style)
         } else {
             let source = std::str::from_utf8(&bytes)
                 .map_err(|_| EngineError::Open("not a readable document".into()))?;
-            match &self.folder {
-                Some(folder) => typeset_in(source, folder),
-                None => typeset(source),
-            }
+            let images = (self.folder.clone()).map_or_else(Images::none, Images::in_folder);
+            typeset_styled(source, images, &self.style)
         };
         let book = Arc::new(book);
         *last = Some(Last {
@@ -203,9 +213,10 @@ impl Document for TypesetDocument {
     fn layout_key(&self) -> Option<String> {
         // The pages depend on the image files too, which change without the
         // document's bytes.
+        let key = self.0.style().key();
         Some(match self.0.images.files_mark() {
-            Some(mark) => format!("{LAYOUT_KEY} files {mark:x}"),
-            None => LAYOUT_KEY.into(),
+            Some(mark) => format!("{key} files {mark:x}"),
+            None => key,
         })
     }
 }
@@ -214,8 +225,7 @@ impl Document for TypesetDocument {
 mod tests {
     use super::*;
     use crate::book::typeset_markdown;
-    use crate::house::PAPER;
-    use crate::images::Images;
+    use crate::house::{LAYOUT_KEY, PAPER};
 
     fn bytes(text: &str) -> PdfBytes {
         PdfBytes::from(text.as_bytes().to_vec())
@@ -264,7 +274,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.png");
         image::RgbImage::new(40, 20).save(&path).unwrap();
-        let engine = TypesetEngine::in_folder(dir.path().to_path_buf());
+        let engine = TypesetEngine::new(Some(dir.path().to_path_buf()), &Typography::pocketbook());
         (dir, path, engine)
     }
 
@@ -412,6 +422,42 @@ mod tests {
                 "b-format 11/14 images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs"
             )
         );
+    }
+
+    #[test]
+    fn the_layout_key_follows_the_values() {
+        let key = |t: &Typography| {
+            let document = TypesetEngine::new(None, t).open(bytes("# Hi\n")).unwrap();
+            document.layout_key().unwrap()
+        };
+        assert_eq!(key(&Typography::pocketbook()), LAYOUT_KEY);
+        let a4 = Typography::a4();
+        assert_eq!(key(&a4), key(&a4.clone()));
+        let change = |change: &dyn Fn(&mut Typography)| {
+            let mut t = a4.clone();
+            change(&mut t);
+            key(&t)
+        };
+        let keys = [
+            key(&a4),
+            LAYOUT_KEY.to_owned(),
+            change(&|t| t.width += 1.0),
+            change(&|t| t.height += 1.0),
+            change(&|t| t.top += 1.0),
+            change(&|t| t.bottom += 1.0),
+            change(&|t| t.left += 1.0),
+            change(&|t| t.right += 1.0),
+            change(&|t| t.size += 0.5),
+            change(&|t| t.leading += 0.5),
+            change(&|t| t.text = "Libertinus Serif".into()),
+            change(&|t| t.headings = "Alegreya Sans".into()),
+        ];
+        for (i, key) in keys.iter().enumerate() {
+            assert!(!keys[..i].contains(key), "{i}: {key}");
+        }
+        // What the typesetter does is in every key, so that a change in it
+        // changes them all.
+        assert!(keys.iter().all(|k| k.ends_with(" headings-split jpegs")));
     }
 
     fn fixture(name: &str) -> PdfBytes {

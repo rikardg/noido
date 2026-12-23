@@ -46,6 +46,9 @@ pub(crate) struct Params {
     /// `\rightskip` (0 for justified text). Used only when the lines
     /// cannot be set within tolerance by their own spaces.
     pub(crate) right_stretch: f32,
+    /// Whether a line of justified text may be short where its neighbours
+    /// are too wide to share it, rather than one too long being taken.
+    pub(crate) short_lines: bool,
 }
 
 impl Default for Params {
@@ -56,6 +59,7 @@ impl Default for Params {
             flagged_demerits: 3000.0,
             fitness_demerits: 100.0,
             right_stretch: 0.0,
+            short_lines: false,
         }
     }
 }
@@ -67,8 +71,9 @@ impl Default for Params {
 /// A paragraph with no good breaks is still set: the tolerance is relaxed
 /// step by step, and the last pass accepts any line, overfull ones too,
 /// taking the least bad. Ragged text gets its lines' right stretch before
-/// that last pass, so that a line of one word is a short line and not an
-/// impossible one.
+/// that last pass. Justified text gets enough of one for any short line
+/// there, if `short_lines` says so: a line of one word is then a short line
+/// and not an impossible one.
 ///
 /// The ratios are of the lines' own spaces, the right stretch left out.
 /// A ratio is never below -1: a line that cannot shrink enough overflows
@@ -89,6 +94,13 @@ pub(crate) fn breaks(items: &[Item], line_width: f32, params: &Params) -> Vec<(u
     let passes = own
         .into_iter()
         .chain(ragged.into_iter().filter(|_| right > 0.0))
+        // Justified: a line may be short, as a word alone on it is when
+        // its neighbours are too wide to share it.
+        .chain(
+            [(20.0, line_width / 20.0)]
+                .into_iter()
+                .filter(|_| params.short_lines && right == 0.0),
+        )
         .chain([(f32::INFINITY, right)]);
     for (tolerance, right) in passes {
         if let Some(b) = try_breaks(items, line_width, params, tolerance, right) {
@@ -436,6 +448,19 @@ mod tests {
         assert_sane(&items, &got);
         // The wide box is on a line of its own.
         assert!(got.len() >= 2, "{got:?}");
+    }
+
+    #[test]
+    fn words_too_wide_to_share_a_line_have_one_each() {
+        for widths in [&[60.0, 60.0, 60.0][..], &[90.0, 30.0, 90.0, 90.0]] {
+            let items = words(widths);
+            let params = Params {
+                short_lines: true,
+                ..Params::default()
+            };
+            let got = breaks(&items, 100.0, &params);
+            assert_eq!(got.len(), widths.len(), "{got:?}");
+        }
     }
 
     #[test]

@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 noido-blocks.workspace = true
+noido-core.workspace = true
 noido-engine.workspace = true
 noido-epub.workspace = true
 noido-image.workspace = true
@@ -25,7 +26,7 @@ hypher.workspace = true
 skrifa.workspace = true
 tiny-skia.workspace = true
 flate2.workspace = true
-noido-fonts = { workspace = true, features = ["libron", "libertinus-serif", "libertinus-sans", "newcm", "monaspace-neon", "noto-emoji"] }
+noido-fonts = { workspace = true, features = ["libron", "libertinus-serif", "libertinus-sans", "alegreya-sans", "newcm", "monaspace-neon", "noto-emoji"] }
 
 [dev-dependencies]
 noido-engine = { workspace = true, features = ["test-util"] }

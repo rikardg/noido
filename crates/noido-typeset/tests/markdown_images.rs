@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use noido_core::Typography;
 use noido_engine::{Glyph, LinkTarget, PdfBytes, PdfEngine, PixelRect};
 use noido_image::test_util::jpeg_claiming;
 use noido_typeset::{Book, TypesetEngine, typeset, typeset_in};
@@ -225,7 +226,10 @@ fn the_engine_draws_the_images_of_its_folder() {
             .flat_map(|page| document.text(page).unwrap())
             .any(|g| g.text == "A plate")
     };
-    assert!(has_plate(TypesetEngine::in_folder(fixtures())));
+    assert!(has_plate(TypesetEngine::new(
+        Some(fixtures()),
+        &Typography::pocketbook()
+    )));
     assert!(!has_plate(TypesetEngine::default()));
 }
 
@@ -233,7 +237,7 @@ fn the_engine_draws_the_images_of_its_folder() {
 fn the_layout_key_follows_the_images_drawn() {
     let dir = tempfile::tempdir().unwrap();
     let key = |source: &str| {
-        TypesetEngine::in_folder(dir.path().to_path_buf())
+        TypesetEngine::new(Some(dir.path().to_path_buf()), &Typography::pocketbook())
             .open(PdfBytes::from(source.as_bytes().to_vec()))
             .unwrap()
             .layout_key()

@@ -43,9 +43,10 @@ impl AnyEngine {
     /// points.
     pub(crate) fn for_document(real: &Path) -> Self {
         Self {
-            typeset: real.parent().map_or_else(TypesetEngine::default, |dir| {
-                TypesetEngine::in_folder(dir.to_owned())
-            }),
+            typeset: TypesetEngine::new(
+                real.parent().map(Path::to_owned),
+                &noido_core::Typography::pocketbook(),
+            ),
         }
     }
 }

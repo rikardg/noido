@@ -5,9 +5,10 @@ use std::path::PathBuf;
 
 use noido_blocks::markdown::parse;
 use noido_blocks::{Block, BlockKind, Style, Text};
+use noido_core::Typography;
 use noido_engine::{LocationMap, Run};
 use noido_text::{PageText, on_page};
-use noido_typeset::{Book, typeset, typeset_in};
+use noido_typeset::{Book, typeset, typeset_in, typeset_with};
 use unicode_normalization::UnicodeNormalization;
 
 /// B-format, as the window sees it.
@@ -17,7 +18,12 @@ const LEFT: f32 = (365.67 - 270.0) / 2.0;
 
 /// A page's text as the window builds it: only the glyphs on the paper.
 fn window_text(glyphs: Vec<noido_engine::Glyph>) -> PageText {
-    PageText::new(on_page(glyphs, PAGE.0, PAGE.1))
+    text_on(PAGE, glyphs)
+}
+
+/// The same on a page of another size.
+fn text_on(page: (f32, f32), glyphs: Vec<noido_engine::Glyph>) -> PageText {
+    PageText::new(on_page(glyphs, page.0, page.1))
 }
 
 fn fixture(name: &str) -> PathBuf {
@@ -132,13 +138,23 @@ fn page_text_and_runs_agree_on(source: &str, at_least: usize) -> usize {
 
 /// `book` is `source` typeset.
 fn page_text_and_runs_agree_in(book: &Book, source: &str, at_least: usize) -> usize {
+    page_text_and_runs_agree_at(PAGE, book, source, at_least)
+}
+
+/// `book` has pages of the size `paper`.
+fn page_text_and_runs_agree_at(
+    paper: (f32, f32),
+    book: &Book,
+    source: &str,
+    at_least: usize,
+) -> usize {
     let map = book.locations();
     let tree = parse(source);
     let mut all = Vec::new();
     texts(&tree.blocks, &mut all);
     let mut checked = 0;
     for page in 0..book.page_count() {
-        let text = window_text(book.glyphs(page));
+        let text = text_on(paper, book.glyphs(page));
         let chars = text.char_count();
         let runs = placed_runs(&map, page, chars);
         assert!(
@@ -161,6 +177,18 @@ fn page_text_and_runs_agree_in(book: &Book, source: &str, at_least: usize) -> us
 #[test]
 fn page_text_and_runs_agree() {
     page_text_and_runs_agree_on(&sample(), 20);
+}
+
+#[test]
+fn the_locations_guarantee_holds_in_a4() {
+    let a4 = |source: &str| {
+        let book = typeset_with(source, &Typography::a4());
+        page_text_and_runs_agree_at((595.28, 841.89), &book, source, 20)
+    };
+    let pocketbook = page_text_and_runs_agree_on(&sample(), 20);
+    let a4_pages = a4(&sample());
+    assert!(a4_pages <= pocketbook, "{a4_pages} against {pocketbook}");
+    a4(&tables_source());
 }
 
 #[test]

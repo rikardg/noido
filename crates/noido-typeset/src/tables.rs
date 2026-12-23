@@ -138,10 +138,21 @@ pub(crate) fn columns(style: &Style, want: &[Want], size: f32, avail: f32) -> Op
     )
 }
 
+/// The space between `n` squeezed columns: less than the usual when that
+/// alone would push them off the page.
+fn squeezed_gap(style: &Style, n: usize, size: f32, avail: f32) -> f32 {
+    if style.is_pocketbook() {
+        return spacing(style, size).gap;
+    }
+    let most = 0.9 * avail.max(0.0) / n.saturating_sub(1).max(1) as f32;
+    spacing(style, size).gap.min(most)
+}
+
 /// The last resort: widths in proportion to the natural ones, filling
 /// `avail`; words wider than their column break.
 pub(crate) fn squeezed(style: &Style, want: &[Want], size: f32, avail: f32) -> Vec<f32> {
-    let room = (avail - gaps(style, want.len(), size)).max(0.0);
+    let gaps = squeezed_gap(style, want.len(), size, avail) * want.len().saturating_sub(1) as f32;
+    let room = (avail - gaps).max(0.0);
     let total: f32 = want.iter().map(|w| w.max).sum();
     want.iter()
         .map(|w| {
@@ -173,13 +184,13 @@ pub(crate) fn fit(style: &Style, want: &[Want], upright: f32, sideways: f32) -> 
     }
 }
 
-/// How a table is set: upright or sideways at a size, or sideways at the
-/// floor with squeezed columns.
+/// How a table is set: upright or sideways at a size, or at the floor
+/// with squeezed columns, `turned` if the page has more room that way.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Placement {
     Upright(f32),
     Sideways(f32),
-    Squeezed(f32),
+    Squeezed { size: f32, turned: bool },
 }
 
 /// The size every table of a book is set at: the smallest that the
@@ -197,7 +208,10 @@ pub(crate) fn placement(style: &Style, fit: Fit, book: f32) -> Placement {
         (Some(s), _) if s >= book => Placement::Upright(book),
         (Some(s), _) => Placement::Upright(s),
         (None, Some(s)) => Placement::Sideways(s.min(book)),
-        (None, None) => Placement::Squeezed(sizes(style)[SIZES.len() - 1]),
+        (None, None) => Placement::Squeezed {
+            size: sizes(style)[SIZES.len() - 1],
+            turned: style.measure < style.column(),
+        },
     }
 }
 
@@ -454,17 +468,19 @@ pub(crate) fn set_table(
     let spec = spec_of(table);
     let (size, squeeze) = match placement {
         Placement::Upright(s) | Placement::Sideways(s) => (s, false),
-        Placement::Squeezed(s) => (s, true),
+        Placement::Squeezed { size, .. } => (size, true),
     };
     let style = *shaper.style();
-    let s = spacing(&style, size);
+    let mut s = spacing(&style, size);
     let want = wants(shaper, table, notes, lang);
-    let widths = if squeeze {
-        squeezed(&style, &want, size, avail)
-    } else {
-        columns(&style, &want, size, avail).unwrap_or_else(|| squeezed(&style, &want, size, avail))
-    };
-    let width = widths.iter().sum::<f32>() + gaps(&style, widths.len(), size);
+    let widths = (!squeeze)
+        .then(|| columns(&style, &want, size, avail))
+        .flatten()
+        .unwrap_or_else(|| {
+            s.gap = squeezed_gap(&style, want.len(), size, avail);
+            squeezed(&style, &want, size, avail)
+        });
+    let width = widths.iter().sum::<f32>() + s.gap * widths.len().saturating_sub(1) as f32;
     let x = ((avail - width) / 2.0).max(0.0);
     let mut lefts = Vec::with_capacity(widths.len());
     let mut at = x;
@@ -1305,7 +1321,21 @@ mod tests {
             placement(fit(None, Some(9.0)), 10.0),
             Placement::Sideways(9.0)
         );
-        assert_eq!(placement(fit(None, None), 10.0), Placement::Squeezed(8.0));
+        assert_eq!(
+            placement(fit(None, None), 10.0),
+            Placement::Squeezed {
+                size: 8.0,
+                turned: true
+            }
+        );
+        // The way it has more room: upright on a page wider than tall.
+        let mut wide = noido_core::Typography::a4();
+        wide.set_paper(297.0, 210.0);
+        let wide = Style::from(&wide);
+        assert!(matches!(
+            super::placement(&wide, fit(None, None), 10.0),
+            Placement::Squeezed { turned: false, .. }
+        ));
     }
 
     #[test]

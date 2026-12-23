@@ -36,6 +36,13 @@ pub(crate) fn add(ink: &mut PageInk, number: usize, shaper: &mut Shaper) {
     // A point of white on every side, so the number never crowds what is
     // already there.
     const CLEARANCE: f32 = 1.0;
+    // A narrow margin has no room for it on any page, short ones too.
+    let margin = style.paper.height - style.top - style.column();
+    if baseline + below + CLEARANCE > style.paper.height
+        || style.folio_bottom + above + CLEARANCE > margin
+    {
+        return;
+    }
     if ink.free_between(baseline - above - CLEARANCE, baseline + below + CLEARANCE) {
         ink.add_line(style, &set, top);
     }
@@ -44,6 +51,7 @@ pub(crate) fn add(ink: &mut PageInk, number: usize, shaper: &mut Shaper) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::house::Style;
     use crate::house::{FOLIO, FOLIO_BOTTOM, MEASURE, PAPER};
 
     fn set(number: usize) -> (SetLine, f32) {
@@ -106,5 +114,18 @@ mod tests {
     fn the_baseline_sits_folio_bottom_above_the_trim() {
         let (number, top) = set(42);
         near(top + number.ascent, PAPER.height - FOLIO_BOTTOM);
+    }
+
+    #[test]
+    fn a_margin_without_room_for_the_number_has_none() {
+        for (bottom, drawn) in [(35.0, true), (10.0, true), (5.0, false), (0.0, false)] {
+            let mut t = noido_core::Typography::a4();
+            t.bottom = bottom;
+            // Lines that end where the margin starts.
+            t.top = t.height - bottom - 40.0 * t.leading / noido_core::POINTS_PER_MM;
+            let mut ink = PageInk::default();
+            add(&mut ink, 7, &mut Shaper::with_style(Style::from(&t)));
+            assert_eq!(!ink.free_between(0.0, 1e6), drawn, "{bottom} mm");
+        }
     }
 }

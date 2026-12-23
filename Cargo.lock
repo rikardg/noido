@@ -3012,6 +3012,7 @@ dependencies = [
  "icu_properties",
  "image",
  "noido-blocks",
+ "noido-core",
  "noido-engine",
  "noido-epub",
  "noido-fonts",

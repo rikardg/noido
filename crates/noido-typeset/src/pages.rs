@@ -110,6 +110,12 @@ pub(crate) struct Placed {
 
 const EPS: f32 = 1e-3;
 
+/// How far past the page's end its lines may come to be from adding up their
+/// heights: more on a page of more lines.
+fn slack(height: f32, leading: f32) -> f32 {
+    EPS.max(height / leading * height * f32::EPSILON / 2.0)
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many line heights were read, to bound the work in tests.
@@ -139,7 +145,7 @@ fn take(
     let mut y = start;
     let mut fit = 0;
     for h in lines {
-        if y + h > limit + EPS {
+        if y + h > limit {
             break;
         }
         y += h;
@@ -224,10 +230,11 @@ pub(crate) fn paginate(
     turned_height: f32,
     leading: f32,
 ) -> (Vec<Placed>, usize) {
+    let end_of = |top: f32, height: f32| top + height + slack(height, leading);
     let mut out = Vec::new();
     let mut page = 0;
     let mut turned = false;
-    let (mut frame_top, mut limit) = (top, top + height);
+    let (mut frame_top, mut limit) = (top, end_of(top, height));
     let mut y = top;
     let mut fresh = true;
     // The page holds only flows that keep what comes after them.
@@ -246,9 +253,9 @@ pub(crate) fn paginate(
             }
             turned = f.turned;
             (frame_top, limit) = if turned {
-                (0.0, turned_height)
+                (0.0, end_of(0.0, turned_height))
             } else {
-                (top, top + height)
+                (top, end_of(top, height))
             };
             y = frame_top;
         }
@@ -276,7 +283,7 @@ pub(crate) fn paginate(
             let start = y + before;
             let rest = &f.lines[done..];
             let min_start = if done == 0 { f.min_start } else { 2 };
-            let led_here = led && !fresh && f.is_table() && start + rest[0] <= limit + EPS;
+            let led_here = led && !fresh && f.is_table() && start + rest[0] <= limit;
             let opens = fresh || led_here;
             let mut k = take(rest, start, limit, f.split, opens, min_start);
             if led_here && k < n.min(f.least()) {
@@ -409,6 +416,19 @@ mod tests {
             .filter(|p| p.flow == flow && !p.repeat)
             .map(|p| p.page)
             .collect()
+    }
+
+    #[test]
+    fn a_tall_page_is_filled_whatever_its_lines_are() {
+        for n in 0..400 {
+            let leading = 7.2 + n as f32 * 0.09;
+            let lines = (1417.0 / leading).floor();
+            let height = lines * leading;
+            let flows = [Flow::plain(vec![leading; 300], true, false, false)];
+            let (placed, _) = super::paginate(&flows, 56.7, height, 400.0, leading);
+            let first = placed.iter().filter(|p| p.page == 0).count();
+            assert_eq!(first, lines as usize, "{leading}");
+        }
     }
 
     #[test]
