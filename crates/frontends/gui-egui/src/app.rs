@@ -1117,40 +1117,60 @@ impl NoidoApp {
     }
 
     /// The hit next (`forward`) or previous would go to: from the current
-    /// hit if the view is still where it put it, else from the view.
+    /// hit if the view is still where it put it, or still shows it, else
+    /// from the view.
     fn hit_target(&self, forward: bool) -> Option<usize> {
         let hits = &self.search_state.hits;
-        if self.search_state.at_hit && hits.current().is_some() {
-            if forward {
+        let current = hits.current().and_then(|index| hits.get(index));
+        if current.is_some_and(|hit| self.search_state.at_hit || self.hit_in_view(hit)) {
+            return if forward {
                 hits.next()
             } else {
                 hits.previous()
-            }
-        } else {
-            // Each hit's top in content points; in paged mode, pages before
-            // the shown spread lie above the view and pages after it below.
-            let layout = self.view.layout();
-            let shown = self
-                .view
-                .current_spread()
-                .map(|spread| layout.spread_pages(spread));
-            let top_of = |hit: &noido_core::Hit| match layout.page_rect(hit.page) {
-                Some(page) => {
-                    let y = hit.text.rects.first().map_or(0.0, |r| r.y);
-                    page.y + y * layout.scale()
-                }
-                None if shown.as_ref().is_some_and(|s| hit.page < s.start) => f32::NEG_INFINITY,
-                None => f32::INFINITY,
             };
-            let (_, y) = self.view.offset();
-            let (_, height) = self.view.viewport_size();
-            if forward {
-                hits.first_where(|hit| top_of(hit) >= y)
-            } else {
-                hits.last_where(|hit| top_of(hit) < y + height)
+        }
+        // Each hit's top in content points; in paged mode, pages before
+        // the shown spread lie above the view and pages after it below.
+        let layout = self.view.layout();
+        let shown = self
+            .view
+            .current_spread()
+            .map(|spread| layout.spread_pages(spread));
+        let top_of = |hit: &noido_core::Hit| match layout.page_rect(hit.page) {
+            Some(page) => {
+                let y = hit.text.rects.first().map_or(0.0, |r| r.y);
+                page.y + y * layout.scale()
             }
+            None if shown.as_ref().is_some_and(|s| hit.page < s.start) => f32::NEG_INFINITY,
+            None => f32::INFINITY,
+        };
+        let (_, y) = self.view.offset();
+        let (_, height) = self.view.viewport_size();
+        if forward {
+            hits.first_where(|hit| top_of(hit) >= y)
+        } else {
+            hits.last_where(|hit| top_of(hit) < y + height)
         }
     }
+
+    /// Whether some of `hit`'s first line is in view.
+    fn hit_in_view(&self, hit: &noido_core::Hit) -> bool {
+        let layout = self.view.layout();
+        let (Some(page), Some(rect)) = (layout.page_rect(hit.page), hit.text.rects.first()) else {
+            return false;
+        };
+        let (left, top) = self.view.offset();
+        let (width, height) = self.view.viewport_size();
+        let (x, y) = (
+            page.x + rect.x * layout.scale(),
+            page.y + rect.y * layout.scale(),
+        );
+        x < left + width
+            && left < x + rect.width * layout.scale()
+            && y < top + height
+            && top < y + rect.height * layout.scale()
+    }
+
     /// Makes hit `index` current and brings it into view.
     fn go_to_hit(&mut self, index: usize) {
         self.search_state.hit_picked();
@@ -17994,6 +18014,8 @@ pub(crate) mod tests {
     #[derive(Clone)]
     struct TextEngine {
         pages: Arc<Vec<Vec<String>>>,
+        /// Where each line starts, by its index, when not down the page.
+        place: Option<fn(usize) -> (f32, f32)>,
         /// Pages whose text can't be read.
         unreadable: Vec<usize>,
         calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -18030,6 +18052,7 @@ pub(crate) mod tests {
                         .map(|lines| lines.iter().map(|&l| l.to_owned()).collect())
                         .collect(),
                 ),
+                place: None,
                 unreadable: Vec::new(),
                 calls: Arc::default(),
                 gate: None,
@@ -18043,6 +18066,12 @@ pub(crate) mod tests {
                 outline: Arc::default(),
                 sizes: Arc::default(),
             }
+        }
+
+        /// With line `i` of each page starting at `place(i)`.
+        fn placed(mut self, place: fn(usize) -> (f32, f32)) -> TextEngine {
+            self.place = Some(place);
+            self
         }
 
         fn unreadable(mut self, pages: &[usize]) -> TextEngine {
@@ -18176,9 +18205,10 @@ pub(crate) mod tests {
             }
             let mut glyphs = Vec::new();
             for (line, text) in self.pages[page].iter().enumerate() {
-                let y = 100.0 + line as f32 * 20.0;
+                let down = (72.0, 100.0 + line as f32 * 20.0);
+                let (left, y) = self.place.map_or(down, |place| place(line));
                 for (i, c) in text.chars().enumerate() {
-                    let x = 72.0 + i as f32 * 6.0;
+                    let x = left + i as f32 * 6.0;
                     let p = |x, y| Point { x, y };
                     glyphs.push(Glyph {
                         text: c.to_string(),
@@ -19636,28 +19666,214 @@ pub(crate) mod tests {
         }
     }
 
+    /// The lines of a column in [`two_columns`].
+    const COLUMN: usize = 30;
+
+    /// Four pages of two columns, 30 lines from y = 90 to 690 each. Page 1
+    /// has a hit near the head and the foot of each column, pages 0 and 3
+    /// one at the head of the left. In text order their tops are:
+    /// 90 | 130, 630, 150, 650 | 90.
+    fn two_columns() -> TextEngine {
+        let mut lines = vec![vec!["words of a dog"; 2 * COLUMN]; 4];
+        lines[0][0] = "cat";
+        lines[1][2] = "cat";
+        lines[1][27] = "cat";
+        lines[1][COLUMN + 3] = "cat";
+        lines[1][COLUMN + 28] = "cat";
+        lines[3][0] = "cat";
+        let pages: Vec<&[&str]> = lines.iter().map(|page| &page[..]).collect();
+        TextEngine::new(&pages).placed(|line| {
+            let (column, line) = (line / COLUMN, line % COLUMN);
+            (72.0 + column as f32 * 240.0, 100.0 + line as f32 * 20.0)
+        })
+    }
+
+    /// [`two_columns`] in a low window, "cat" searched, hit `at` current.
+    fn at_hit_in_columns(at: usize) -> Harness {
+        let mut h = searching(&two_columns());
+        h.size = vec2(900.0, 500.0);
+        search_for(&mut h, "cat");
+        assert_eq!(h.app.search_state.hits.len(), 6);
+        for _ in 0..at {
+            h.press(egui::Key::G, Modifiers::COMMAND);
+        }
+        h.frames(2, vec![]);
+        assert_eq!(current(&h), Some(at));
+        h
+    }
+
+    /// Scrolls the pages by `by` points, the pointer over them.
+    fn scroll_pages(h: &mut Harness, by: f32) {
+        let pages = h.app.last_scroll.expect("the pages are drawn").inner;
+        let (unit, source) = (
+            egui::MouseWheelUnit::Point,
+            egui::MouseWheelSource::Trackpad,
+        );
+        let events = vec![
+            Event::PointerMoved(pages.center()),
+            wheel(unit, -by, source),
+        ];
+        h.frames(1, events);
+        h.frames(30, vec![]);
+    }
+
+    /// Scrolls until `page`'s height `y` is `down` of the way down the view.
+    fn look_at(h: &mut Harness, page: usize, y: f32, down: f32) {
+        let point = noido_core::DocPoint { page, x: 0.0, y };
+        let (_, to) = h.app.view.layout().content_point(point).unwrap();
+        let (_, height) = h.app.view.viewport_size();
+        scroll_pages(h, to - down * height - h.app.view.offset().1);
+        let (_, now) = h.app.view.offset();
+        assert!((now + down * height - to).abs() < 1.0, "{now}, not {to}");
+        assert!(!h.app.search_state.at_hit);
+    }
+
+    fn next(h: &mut Harness) -> Option<usize> {
+        h.press(egui::Key::G, Modifiers::COMMAND);
+        h.frames(2, vec![]);
+        current(h)
+    }
+
+    fn previous(h: &mut Harness) -> Option<usize> {
+        h.press(egui::Key::G, Modifiers::COMMAND | Modifiers::SHIFT);
+        h.frames(2, vec![]);
+        current(h)
+    }
+
+    /// Scrolls a little from hit `at`, which stays in view.
+    fn nudge(h: &mut Harness, at: usize) {
+        scroll_pages(h, 30.0);
+        assert!(!h.app.search_state.at_hit);
+        assert_eq!(current(h), Some(at));
+        let hit = h.app.search_state.hits.get(at).unwrap();
+        assert!(h.app.hit_in_view(hit), "hit {at}");
+    }
+
+    /// Also from the foot of the left column to the head of the right one,
+    /// and back.
+    #[test]
+    fn steps_go_on_from_the_current_hit_while_it_is_in_view() {
+        for at in 1..5 {
+            let mut h = at_hit_in_columns(at);
+            nudge(&mut h, at);
+            assert_eq!(next(&mut h), Some(at + 1));
+            let mut h = at_hit_in_columns(at);
+            nudge(&mut h, at);
+            assert_eq!(previous(&mut h), Some(at - 1));
+        }
+    }
+
+    /// From the foot of the left page to the head of the right one, and
+    /// back.
+    #[test]
+    fn steps_go_on_from_the_current_hit_with_pages_side_by_side() {
+        let mut lines = vec![vec!["words of a dog"; COLUMN]; 6];
+        for (page, line) in [(0, 0), (2, 27), (3, 3), (5, 0)] {
+            lines[page][line] = "cat";
+        }
+        let pages: Vec<&[&str]> = lines.iter().map(|page| &page[..]).collect();
+        for (at, step, to) in [
+            (1, next as fn(&mut Harness) -> _, 2),
+            (2, next, 3),
+            (2, previous, 1),
+            (1, previous, 0),
+        ] {
+            let mut h = searching(&TextEngine::new(&pages));
+            h.size = vec2(900.0, 500.0);
+            h.press(egui::Key::D, Modifiers::NONE);
+            let layout = h.app.view.layout();
+            assert_eq!(layout.spread_of(2), layout.spread_of(3));
+            search_for(&mut h, "cat");
+            for _ in 0..at {
+                next(&mut h);
+            }
+            nudge(&mut h, at);
+            assert_eq!(step(&mut h), Some(to), "from hit {at}");
+        }
+    }
+
+    /// Whatever the column: the hits at 130 and 150 are above the view, or
+    /// those at 630 and 650 below it.
+    #[test]
+    fn steps_go_by_height_when_the_current_hit_is_out_of_view() {
+        for at in [0, 1, 3] {
+            let mut h = at_hit_in_columns(at);
+            look_at(&mut h, 1, 640.0, 0.0);
+            assert_eq!(next(&mut h), Some(4), "from hit {at}");
+        }
+        for at in [0, 2, 4] {
+            let mut h = at_hit_in_columns(at);
+            look_at(&mut h, 1, 140.0, 1.0);
+            assert_eq!(previous(&mut h), Some(1), "from hit {at}");
+        }
+    }
+
+    /// A header in the corner is the last hit of each page's text, a footer
+    /// there the first: scrolled past, neither is gone to again.
+    #[test]
+    fn steps_pass_over_a_header_drawn_last_and_a_footer_drawn_first() {
+        let mut lines = vec!["words of a dog"; COLUMN];
+        lines.push("cat");
+        let header = TextEngine::new(&[&lines[..]; 4]).placed(|line| match line {
+            COLUMN => (400.0, 60.0),
+            line => (72.0, 100.0 + line as f32 * 20.0),
+        });
+        lines.rotate_right(1);
+        let footer = TextEngine::new(&[&lines[..]; 4]).placed(|line| match line {
+            0 => (400.0, 730.0),
+            line => (72.0, 80.0 + line as f32 * 20.0),
+        });
+        for (engine, step, down, to) in [
+            (header, next as fn(&mut Harness) -> _, 0.0, 3),
+            (footer, previous, 1.0, 1),
+        ] {
+            let mut h = searching(&engine);
+            h.size = vec2(900.0, 500.0);
+            search_for(&mut h, "cat");
+            next(&mut h);
+            assert_eq!(next(&mut h), Some(2));
+            look_at(&mut h, 2, 400.0, down);
+            // The page's text has come: its order could be gone by.
+            h.until(|h| matches!(h.app.texts.get(2), PageTextState::Known(_)));
+            assert_eq!(step(&mut h), Some(to));
+        }
+    }
+
     #[test]
     fn previous_in_dual_mode_finds_visible_right_page_hit() {
-        let mut pages: Vec<&[&str]> = vec![&["a dog"]; 10];
-        pages[5] = &["cat"];
-        pages[9] = &["cat"];
+        let mut pages: Vec<&[&str]> = vec![&["a dog"]; 12];
+        for page in [1, 5, 9] {
+            pages[page] = &["cat"];
+        }
         let mut h = searching(&TextEngine::new(&pages));
         h.press(egui::Key::C, Modifiers::NONE);
         h.press(egui::Key::D, Modifiers::NONE);
         search_for(&mut h, "cat");
-        let spread = h.app.view.current_spread();
-        let shown = h.app.view.layout().spread_pages(spread.unwrap());
-        assert!(shown.contains(&5), "{shown:?}");
         h.click(pos2(600.0, 500.0));
-        // A reader move that keeps the spread: next/previous go from the view.
-        h.press(egui::Key::Minus, Modifiers::COMMAND);
-        assert_eq!(h.app.view.current_spread(), spread);
-        h.press(egui::Key::F3, Modifiers::SHIFT);
-        assert_eq!(current(&h), Some(0), "the visible hit on page 5");
-        h.press(egui::Key::Equals, Modifiers::COMMAND);
-        assert_eq!(h.app.view.current_spread(), spread);
-        h.press(egui::Key::F3, Modifiers::NONE);
-        assert_eq!(current(&h), Some(0), "the visible hit on page 5");
+        for (from, key) in [(0, Modifiers::NONE), (2, Modifiers::SHIFT)] {
+            while current(&h) != Some(from) {
+                h.press(egui::Key::F3, Modifiers::NONE);
+            }
+            // A reader move to the spread: next/previous go from the view.
+            let turn = if from == 0 {
+                egui::Key::PageDown
+            } else {
+                egui::Key::PageUp
+            };
+            let shown = |h: &Harness| {
+                let spread = h.app.view.current_spread().unwrap();
+                h.app.view.layout().spread_pages(spread)
+            };
+            for _ in 0..20 {
+                if !shown(&h).contains(&5) {
+                    h.press(turn, Modifiers::NONE);
+                }
+            }
+            assert!(shown(&h).contains(&5), "{:?}", shown(&h));
+            assert_eq!(current(&h), Some(from));
+            h.press(egui::Key::F3, key);
+            assert_eq!(current(&h), Some(1), "the visible hit on page 5");
+        }
     }
 
     #[test]
