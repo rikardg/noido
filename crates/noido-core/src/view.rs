@@ -1,10 +1,12 @@
+use std::collections::HashMap;
 use std::ops::Range;
 
 use noido_engine::{Destination, Location, LocationMap, Size};
 
 use crate::layout::FIT_NOISE;
 use crate::{
-    Action, Centre, Defaults, DocPoint, Layout, LayoutMode, Place, StartZoom, Stop, scroll_target,
+    Action, Centre, Defaults, DocPoint, Layout, LayoutMode, Place, StartZoom, Stop, scroll_bars,
+    scroll_target,
 };
 
 /// Smallest and largest zoom, in UI points per PDF point.
@@ -224,6 +226,19 @@ impl View {
         let mut layout = self.layout.clone();
         layout.arrange(scale, width, height);
         (layout.content_width(), layout.content_height())
+    }
+
+    /// The scales the spreads are shown at in an `outer` (width, height)
+    /// area, where a scroll bar takes `bar` of the room, or none with `None`.
+    pub fn spread_scales(&self, outer: (f32, f32), bar: Option<f32>) -> SpreadScales<'_> {
+        SpreadScales {
+            view: self,
+            outer,
+            bar,
+            layout: None,
+            widths: Vec::new(),
+            known: HashMap::new(),
+        }
     }
 
     /// Resizes the viewport, refitting in fit modes and keeping the document
@@ -1234,6 +1249,63 @@ impl View {
     }
 }
 
+/// The scale of any spread as it will be when it is shown, for rendering its
+/// pages ahead: see [`View::spread_scales`]. Each is worked out once.
+pub struct SpreadScales<'a> {
+    view: &'a View,
+    outer: (f32, f32),
+    bar: Option<f32>,
+    /// The view's layout, to lay other spreads out in.
+    layout: Option<Layout>,
+    /// The scale that fits the width of each room met: one for all spreads,
+    /// and a pass over every page to find.
+    widths: Vec<((f32, f32), f32)>,
+    known: HashMap<usize, f32>,
+}
+
+impl SpreadScales<'_> {
+    /// `spread`'s scale: a fit's in paged mode, else the view's own.
+    pub fn of(&mut self, spread: usize) -> f32 {
+        let view = self.view;
+        if view.continuous() || view.mode == ZoomMode::Custom {
+            return view.scale();
+        }
+        if let Some(&scale) = self.known.get(&spread) {
+            return scale;
+        }
+        let widths = &mut self.widths;
+        let mut fit = |room: (f32, f32)| {
+            let known = widths.iter().find(|(met, _)| *met == room);
+            if let Some(&(_, scale)) = known {
+                return scale;
+            }
+            let scale = view.fit_scale_in(view.mode, spread, room);
+            if view.mode == ZoomMode::FitWidth {
+                widths.push((room, scale));
+            }
+            scale
+        };
+        let room = match self.bar {
+            None => self.outer,
+            Some(bar) => {
+                let layout = self.layout.get_or_insert_with(|| view.layout.clone());
+                layout.set_mode(LayoutMode {
+                    paged: Some(spread),
+                    ..layout.mode()
+                });
+                let bars = scroll_bars(self.outer, bar, |room| {
+                    layout.arrange(fit(room), room.0, room.1);
+                    (layout.content_width(), layout.content_height())
+                });
+                bars.inner(self.outer, bar)
+            }
+        };
+        let scale = fit(room);
+        self.known.insert(spread, scale);
+        scale
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1481,6 +1553,82 @@ mod tests {
         let after = view.place().unwrap();
         assert_eq!(after.page, 1);
         assert_near((after.x, after.y), (want.x, want.y), 0.5);
+    }
+
+    /// Shows `spread` in an `outer` area with solid bars `bar` thick, or
+    /// with none that take room: what the window does in a frame.
+    fn show_in(view: &mut View, spread: usize, outer: (f32, f32), bar: Option<f32>) {
+        let page = view.layout().spread_pages(spread).start;
+        view.go_to_page(page);
+        let room = bar.map_or(outer, |bar| {
+            let bars = crate::scroll_bars(outer, bar, |(w, h)| view.content_size_at(w, h));
+            bars.inner(outer, bar)
+        });
+        view.set_viewport_size(room.0, room.1);
+    }
+
+    #[test]
+    fn a_spreads_scale_is_known_before_it_is_shown() {
+        let sizes = vec![
+            size(612.0, 792.0),
+            size(842.0, 595.0),
+            size(300.0, 2000.0),
+            size(300.0, 200.0),
+            size(1200.0, 900.0),
+            size(612.0, 792.0),
+            // A turned page: its size as shown.
+            size(792.0, 612.0),
+        ];
+        for mode in [ZoomMode::FitPage, ZoomMode::FitWidth, ZoomMode::Custom] {
+            for (dual, odd_left) in [(false, true), (true, true), (true, false)] {
+                for (outer, bar) in [
+                    ((900.0, 700.0), None),
+                    ((900.0, 700.0), Some(17.0)),
+                    ((420.0, 900.0), Some(17.0)),
+                ] {
+                    let case = format!("{mode:?} {dual} {odd_left} {outer:?} {bar:?}");
+                    let mut view = View::new(sizes.clone());
+                    view.set_viewport_size(outer.0, outer.1);
+                    view.switch_mode(dual, odd_left, false, false);
+                    match mode {
+                        ZoomMode::FitPage => view.apply(Action::FitPage),
+                        ZoomMode::FitWidth => view.apply(Action::FitWidth),
+                        ZoomMode::Custom => view.zoom_by(0.7, None),
+                    }
+                    let count = view.layout().spread_count();
+                    let shown: Vec<f32> = (0..count)
+                        .map(|spread| {
+                            show_in(&mut view, spread, outer, bar);
+                            view.scale()
+                        })
+                        .collect();
+                    for from in 0..count {
+                        show_in(&mut view, from, outer, bar);
+                        let mut scales = view.spread_scales(outer, bar);
+                        let ahead: Vec<f32> = (0..count).map(|to| scales.of(to)).collect();
+                        assert_eq!(ahead, shown, "{case}, from {from}");
+                    }
+                    // The cases differ as they should; the narrow window
+                    // has room for every spread at fit width.
+                    let bars = bar.is_some() && outer.0 > outer.1;
+                    let varies = mode == ZoomMode::FitPage || (mode == ZoomMode::FitWidth && bars);
+                    let one = shown.iter().all(|&scale| scale == shown[0]);
+                    assert_eq!(one, !varies, "{case}: {shown:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn in_continuous_mode_every_spread_has_the_views_scale() {
+        let mut view = mixed_view();
+        view.apply(Action::FitPage);
+        assert!(view.continuous());
+        let scale = view.scale();
+        let mut scales = view.spread_scales((636.0, 800.0), Some(17.0));
+        for spread in 0..5 {
+            assert_eq!(scales.of(spread), scale);
+        }
     }
 
     fn mixed_view() -> View {
