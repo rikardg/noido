@@ -74,6 +74,11 @@ impl Typesetting {
         self.presets.latest().1
     }
 
+    /// The presets where they are changed.
+    pub fn feed(&self) -> &PresetsFeed {
+        &self.presets
+    }
+
     /// The engine for the preset as it is now.
     pub fn engine(&self) -> Arc<dyn PdfEngine> {
         self.wanted.engine.clone()

@@ -34,6 +34,7 @@ mod single;
 mod texts;
 mod theme;
 mod titlebar;
+mod typesetting;
 mod watch;
 mod windows;
 
