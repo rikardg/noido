@@ -399,6 +399,10 @@ pub struct NoidoApp {
     /// Where the title bar's parts were drawn last frame, and the search
     /// field also in the sidebar.
     bar: titlebar::Rects,
+    /// The search field, if the cursor was in it last frame.
+    search_focused: Option<egui::Id>,
+    /// Whether the window was fullscreen last frame.
+    was_fullscreen: bool,
     /// Esc is down, by noido's count; see `fresh_escape`.
     escape_down: bool,
     /// Whether the window was fullscreen when `escape_down` was last
@@ -671,6 +675,8 @@ impl NoidoApp {
             bar: titlebar::Rects::default(),
             escape_down: false,
             escape_fullscreen: None,
+            search_focused: None,
+            was_fullscreen: false,
             window_focused: true,
             watcher: None,
             theme_live: None,
@@ -2733,6 +2739,7 @@ impl NoidoApp {
     /// Acts on what the reader did in the search field, wherever it is
     /// drawn.
     fn search_field_used(&mut self, ctx: &egui::Context, output: search_field::Output) {
+        self.search_focused = output.focused;
         if let Some(forward) = output.step {
             self.step_hit(forward, ctx.input(|i| i.time));
         }
@@ -6201,9 +6208,31 @@ impl NoidoApp {
         }
     }
 
+    /// Lets go of the search field and the menus when the window enters or
+    /// leaves fullscreen, which macOS does without noido's action: the
+    /// field moves between the bar and the sidebar, and the menu goes with
+    /// the bar. Left behind, either would keep the next Esc for itself.
+    fn fullscreen_changed(&mut self, ctx: &egui::Context) {
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        if fullscreen == std::mem::replace(&mut self.was_fullscreen, fullscreen) {
+            return;
+        }
+        egui::Popup::close_all(ctx);
+        if let Some(field) = self.search_focused.take() {
+            ctx.memory_mut(|m| m.surrender_focus(field));
+            self.select.widget_focused = false;
+        }
+        // As when the reader leaves the field: the sidebar is theirs now,
+        // unless an open page is what took them out of it.
+        if !self.page_open() {
+            self.sidebar_opened_by_search = false;
+        }
+    }
+
     /// One frame of the viewer.
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, parent: Option<&eframe::Frame>) {
         let ctx = ui.ctx().clone();
+        self.fullscreen_changed(&ctx);
         // Before any popup is shown, while last frame's menus still count
         // as open: one that sees a tap closes in the same frame.
         if ctx.input(|i| i.pointer.primary_pressed()) {
@@ -6280,6 +6309,7 @@ impl NoidoApp {
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if fullscreen {
             self.bar = titlebar::Rects::default();
+            self.search_focused = None;
         } else {
             self.title_bar(ui, parent);
         }

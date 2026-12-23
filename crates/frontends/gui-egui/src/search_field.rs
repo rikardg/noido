@@ -20,6 +20,8 @@ pub struct Output {
     pub cancelled: bool,
     /// The field lost focus some other way, e.g. a click elsewhere.
     pub left: bool,
+    /// The field's id, while the cursor is in it.
+    pub focused: Option<egui::Id>,
     pub rect: Rect,
 }
 
@@ -29,6 +31,7 @@ impl Default for Output {
             step: None,
             cancelled: false,
             left: false,
+            focused: None,
             rect: Rect::NOTHING,
         }
     }
@@ -81,5 +84,6 @@ pub fn show(ui: &mut egui::Ui, search: &mut String, width: f32, focus: bool) -> 
         state.cursor.set_char_range(Some(all));
         state.store(ui.ctx(), field.id);
     }
+    output.focused = field.has_focus().then_some(field.id);
     output
 }
