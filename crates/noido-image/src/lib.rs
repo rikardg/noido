@@ -8,6 +8,8 @@ use std::sync::{Arc, LazyLock};
 use image::ImageDecoder;
 
 mod files;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_util;
 
 pub use files::{file_data, file_size};
 
@@ -351,6 +353,7 @@ pub fn premultiply(image: &mut image::RgbaImage) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{exif_orientation, jpeg_claiming};
     use std::io::Cursor;
 
     fn png_1x1(pixel: [u8; 4]) -> Vec<u8> {
@@ -417,19 +420,6 @@ mod tests {
             matches!(result, Err(DecodeError::TooManyPixels(64_000_000))),
             "{result:?}"
         );
-    }
-
-    /// A raw EXIF chunk (big-endian TIFF) holding only `Orientation`.
-    fn exif_orientation(value: u16) -> Vec<u8> {
-        let mut exif = b"MM\x00\x2a\x00\x00\x00\x08".to_vec();
-        exif.extend_from_slice(&1u16.to_be_bytes()); // one entry
-        exif.extend_from_slice(&0x0112u16.to_be_bytes()); // Orientation
-        exif.extend_from_slice(&3u16.to_be_bytes()); // SHORT
-        exif.extend_from_slice(&1u32.to_be_bytes()); // one value
-        exif.extend_from_slice(&value.to_be_bytes());
-        exif.extend_from_slice(&[0, 0]); // padding to four bytes
-        exif.extend_from_slice(&0u32.to_be_bytes()); // no next IFD
-        exif
     }
 
     /// A 16x8 JPEG, red on the left half and blue on the right, with the
@@ -705,23 +695,9 @@ mod tests {
         assert_eq!(result, decode_whole(cut));
     }
 
-    /// An 8x8 JPEG whose header claims `width` x `height`: the decoder makes
-    /// up the pixels missing.
-    fn jpeg_claiming(width: u16, height: u16) -> Vec<u8> {
-        let mut data = jpeg(8, 8, ORANGE);
-        // The baseline frame header: FFC0, length, precision, height, width.
-        let sof = data
-            .windows(2)
-            .position(|bytes| bytes == [0xff, 0xc0])
-            .expect("a baseline frame");
-        data[sof + 5..sof + 7].copy_from_slice(&height.to_be_bytes());
-        data[sof + 7..sof + 9].copy_from_slice(&width.to_be_bytes());
-        data
-    }
-
     #[test]
     fn a_jpeg_over_the_pixel_cap_decodes_under_it() {
-        let data = jpeg_claiming(8000, 8000);
+        let data = jpeg_claiming(8000, 8000, None);
         let small = decode_at_least(&data, 900, 900).unwrap();
         assert_eq!(small.dimensions(), (1000, 1000));
         // Six eighths would be 36 megapixels.
@@ -755,7 +731,7 @@ mod tests {
     /// Its size is not what is wrong with it.
     #[test]
     fn a_damaged_jpeg_over_the_pixel_cap_is_not_called_too_large() {
-        let mut data = jpeg_claiming(8000, 8000);
+        let mut data = jpeg_claiming(8000, 8000, None);
         // The scan names a table that isn't there.
         let scan = data.windows(2).position(|b| b == [0xff, 0xda]).unwrap();
         data[scan + 6] = 0x33;
@@ -765,7 +741,7 @@ mod tests {
 
     #[test]
     fn a_jpeg_far_over_the_pixel_cap_is_refused() {
-        let result = decode_at_least(&jpeg_claiming(12_000, 12_000), 8, 8);
+        let result = decode_at_least(&jpeg_claiming(12_000, 12_000, None), 8, 8);
         assert!(
             matches!(result, Err(DecodeError::TooManyPixels(144_000_000))),
             "{result:?}"
