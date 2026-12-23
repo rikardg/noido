@@ -431,31 +431,41 @@ impl Annotations {
     }
 }
 
-/// Gives each note in `into` the card size and place of the note on the
-/// same target in `from`: undo and redo step through edits, and leave the
-/// cards where the reader put them. A highlight resized between the two
-/// has a new target: then the one in its place, when the lists are as
-/// long and it carries the same note.
+/// Gives each note in `into` the card size and place it has in `from`: undo
+/// and redo step through edits, and leave the cards where the reader put
+/// them. The two lists are one change apart, and what it left alone is in
+/// the same order in both: the n-th is the n-th when they are as long, and
+/// otherwise counted from the start up to the one that came or went, and
+/// from the end after it. Not matched by target: two notes may have one.
 fn keep_cards(from: &[Annotation], into: &mut [Annotation]) {
-    let as_long = from.len() == into.len();
+    let alike = |a: &Annotation, b: &Annotation| {
+        let same_text = match (&a.note, &b.note) {
+            (Some(a), Some(b)) => a.text == b.text,
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        a.target == b.target && a.colour == b.colour && same_text
+    };
+    let (olds, news) = (from.len(), into.len());
+    let before = if olds == news {
+        news
+    } else {
+        from.iter()
+            .zip(into.iter())
+            .take_while(|(a, b)| alike(a, b))
+            .count()
+    };
     for (index, item) in into.iter_mut().enumerate() {
-        let Some(note) = item.note.as_mut() else {
-            continue;
+        let old = if index < before {
+            Some(index)
+        } else {
+            (index + olds)
+                .checked_sub(news)
+                .filter(|&old| old >= before)
         };
-        let in_place = || {
-            from.get(index)
-                .filter(|_| as_long)
-                .and_then(|a| a.note.as_ref())
-                .filter(|n| n.text == note.text)
-        };
-        let same = from
-            .iter()
-            .find(|a| a.target == item.target)
-            .and_then(|a| a.note.as_ref())
-            .or_else(in_place);
-        if let Some(same) = same {
-            note.size = same.size;
-            note.offset = same.offset;
+        let card = old.and_then(|old| from[old].note.as_ref());
+        if let (Some(note), Some(card)) = (item.note.as_mut(), card) {
+            note.size = card.size;
+            note.offset = card.offset;
         }
     }
 }
@@ -863,6 +873,60 @@ mod tests {
         assert!(list.redo());
         let note = list.items()[0].note.clone().unwrap();
         assert_eq!(note.offset, Some([10.0, 20.0]));
+    }
+
+    /// Two highlights on the same text, each with a note: every card stays
+    /// with its own, whatever is undone.
+    #[test]
+    fn undo_keeps_the_cards_of_two_notes_on_one_text_apart() {
+        let noted = |text: &str| Annotation {
+            note: Some(Note::new(text)),
+            ..highlight((0, 0), (0, 7), HighlightColour::Yellow)
+        };
+        type Change = fn(&mut Annotations);
+        let changes: [(&str, Change); 6] = [
+            ("a colour", |list| {
+                list.set_colour(1, HighlightColour::Pink);
+            }),
+            ("a text", |list| {
+                list.set_note_text(0, "changed");
+            }),
+            ("the first removed", |list| {
+                list.remove(0);
+            }),
+            ("the second removed", |list| {
+                list.remove(1);
+            }),
+            ("another removed", |list| {
+                list.remove(2);
+            }),
+            ("one added", |list| {
+                list.add(spot(0, 4, "new"));
+            }),
+        ];
+        for (what, change) in changes {
+            let mut list = Annotations::from_items(vec![noted("a"), noted("b"), spot(0, 2, "c")]);
+            for i in 0..3 {
+                list.set_card(i, None, Some([10.0 * i as f32, 0.0]));
+            }
+            change(&mut list);
+            // Moved after the change too: undo leaves them there.
+            for i in 0..list.items().len() {
+                let note = list.items()[i].note.clone().unwrap();
+                let [x, _] = note.offset.unwrap_or([90.0, 0.0]);
+                list.set_card(i, None, Some([x, 5.0]));
+            }
+            let across = |list: &Annotations| -> Vec<f32> {
+                let offset = |a: &Annotation| a.note.as_ref().unwrap().offset.unwrap();
+                list.items().iter().map(|a| offset(a)[0]).collect()
+            };
+            let changed = across(&list);
+            assert!(list.undo(), "{what}");
+            assert_eq!(across(&list), [0.0, 10.0, 20.0], "{what}: undone");
+            assert!(list.redo(), "{what}");
+            // One added is new again after a redo.
+            assert_eq!(across(&list), changed, "{what}: redone");
+        }
     }
 
     #[test]
