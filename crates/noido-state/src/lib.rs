@@ -545,27 +545,61 @@ impl Store {
 
     /// The size of the most recently written frame that has one, with no
     /// place: a document with no frame of its own opens as big as the last.
+    /// It waits for no write, as [`frame_for`](Self::frame_for).
     pub fn last_frame(&self) -> Option<Frame> {
-        self.flush();
-        names::all(&self.docs).into_iter().find_map(|found| {
-            let entry = read_entry(&found.file)?;
-            let frame = entry.frame?;
-            frame
-                .has_size()
-                .then_some(Frame::sized(frame.width, frame.height))
-        })
+        self.last_size(&self.queued_entries())
     }
 
     /// The frame a document at `path`, its canonical path, opens with
     /// before its content is known: the one saved for the path, else the
     /// last window's size. Only a lookup: no document is given what is
     /// read, so every file keeps its owner, also one that can't be read.
+    /// It is for a UI thread, so it doesn't wait for the writes, which a
+    /// disk that doesn't answer never ends: it looks among them too.
     pub fn frame_for(&self, path: &Path) -> Option<Frame> {
-        self.flush();
-        let read = |found: &Found| read_hashed(&fs::read_to_string(&found.file).ok()?);
-        self.find_by_path(path, read)
-            .and_then(|(_, entry, _)| entry.state().frame)
-            .or_else(|| self.last_frame())
+        // Before the files: a write that lands in between is seen twice,
+        // not missed.
+        let queued = self.queued_entries();
+        let name = path.to_string_lossy();
+        let saved = match queued.iter().find(|(_, entry)| entry.path == name) {
+            Some((_, entry)) => entry.state().frame,
+            None => self
+                .find_by_path(path, |found| {
+                    if is_queued(&queued, found) {
+                        return None;
+                    }
+                    read_hashed(&fs::read_to_string(&found.file).ok()?)
+                })
+                .and_then(|(_, entry, _)| entry.state().frame),
+        };
+        saved.or_else(|| self.last_size(&queued))
+    }
+
+    /// What the writes still to land leave in the documents' files, with
+    /// the ids of those, the newest first.
+    fn queued_entries(&self) -> Vec<(PathBuf, Entry)> {
+        self.writer
+            .queued_documents()
+            .into_iter()
+            .filter_map(|(id, text)| Some((id, read_text(&text)?)))
+            .collect()
+    }
+
+    /// [`last_frame`](Self::last_frame), with `queued` still to be written.
+    fn last_size(&self, queued: &[(PathBuf, Entry)]) -> Option<Frame> {
+        let size = |entry: &Entry| {
+            let frame = entry.frame.filter(Frame::has_size)?;
+            Some(Frame::sized(frame.width, frame.height))
+        };
+        queued
+            .iter()
+            .find_map(|(_, entry)| size(entry))
+            .or_else(|| {
+                names::all(&self.docs)
+                    .into_iter()
+                    .filter(|found| !is_queued(queued, found))
+                    .find_map(|found| size(&read_entry(&found.file)?))
+            })
     }
 
     /// Queues the document's state for writing; the file is replaced
@@ -842,6 +876,11 @@ impl Store {
                 a.cmp(&(b.new, b_entry.saved, b.modified, &b.id))
             })
     }
+}
+
+/// Whether one of the `queued` writes is to replace the file `found`.
+fn is_queued(queued: &[(PathBuf, Entry)], found: &Found) -> bool {
+    queued.iter().any(|(id, _)| *id == found.id)
 }
 
 /// Whether a file name is a window or frame file an older noido wrote.
@@ -1958,7 +1997,7 @@ impl StoredColour {
 mod writer_tests {
     use std::cell::{Cell, RefCell};
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -1967,7 +2006,7 @@ mod writer_tests {
     use tempfile::TempDir;
 
     use super::writer::tests::AT_ONCE;
-    use super::{DocKey, DocState, Entry, Slot, Store, at_risk};
+    use super::{DocKey, DocState, Entry, Frame, Slot, Store, at_risk};
 
     thread_local! {
         /// What the next load on this thread is to do between reading its
@@ -2086,6 +2125,87 @@ mod writer_tests {
         store.flush();
         assert_eq!(store.finished(), 1);
         assert_eq!(store.load(key("a")).1, Some(state(3)));
+    }
+
+    /// The window that opens is waiting for it: a disk that doesn't answer
+    /// must not hold it up.
+    #[test]
+    fn a_frame_is_given_without_waiting_for_the_writes() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let at = |name: &str| PathBuf::from(format!("/papers/{name}.pdf"));
+        let save = |name: &str, width: f32| {
+            let (slot, _) = store.load(DocKey::new(name.as_bytes(), &at(name)));
+            let framed = DocState {
+                frame: Some(Frame::sized(width, 800.0)),
+                ..state(1)
+            };
+            (slot, framed)
+        };
+        let (a, old) = save("a", 500.0);
+        let (_, new) = save("a", 600.0);
+        let (b, other) = save("b", 700.0);
+        store.save(&a, &old).unwrap();
+        store.flush();
+        store.hold();
+        store.save(&a, &new).unwrap();
+        store.save(&b, &other).unwrap();
+        let (told, frames) = std::sync::mpsc::channel();
+        let asked = store.clone();
+        let asks = std::thread::spawn(move || {
+            let frames = ["a", "b", "unknown"].map(|name| asked.frame_for(&at(name)));
+            told.send(frames).unwrap();
+        });
+        let frames = frames.recv_timeout(Duration::from_secs(30));
+        assert_eq!(store.finished(), 1, "written meanwhile");
+        store.release();
+        asks.join().unwrap();
+        let sized = |width| Some(Frame::sized(width, 800.0));
+        assert_eq!(
+            frames.expect("waits for the writes"),
+            [sized(600.0), sized(700.0), sized(700.0)]
+        );
+        store.flush();
+        assert_eq!(store.frame_for(Path::new("/papers/a.pdf")), sized(600.0));
+    }
+
+    /// `state(1)` in a window as wide as `width`.
+    fn in_window(width: f32) -> DocState {
+        DocState {
+            frame: Some(Frame::sized(width, 800.0)),
+            ..state(1)
+        }
+    }
+
+    /// The file is another document's once the write lands: one of the same
+    /// contents, say a copy, whose window it then tells of.
+    #[test]
+    fn a_frame_that_a_queued_write_replaces_is_not_given() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let open = |path: &str| store.load(DocKey::new(b"a", Path::new(path))).0;
+        store
+            .save(&open("/papers/a.pdf"), &in_window(500.0))
+            .unwrap();
+        let copy = open("/papers/copy.pdf");
+        store.hold();
+        store.save(&copy, &in_window(600.0)).unwrap();
+        // Only the last window's size, for want of a frame of its own.
+        let frame = store.frame_for(Path::new("/papers/a.pdf"));
+        assert_eq!(frame, Some(Frame::sized(600.0, 800.0)));
+    }
+
+    #[test]
+    fn a_size_that_a_queued_write_takes_away_is_not_given() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (slot, _) = store.load(key("a"));
+        store.save(&slot, &in_window(500.0)).unwrap();
+        store.flush();
+        assert!(store.last_frame().is_some());
+        store.hold();
+        store.save(&slot, &state(1)).unwrap();
+        assert_eq!(store.last_frame(), None);
     }
 
     #[test]
@@ -2655,18 +2775,56 @@ mod writer_tests {
         end.unwrap().write_all(&[b'\n'; 1 << 20]).unwrap();
     }
 
-    /// A pipe is where the document's file belongs: the write waits for
-    /// somebody at its other end. noido must be able to end all the same.
+    /// Puts a pipe where the file of `slot` belongs: a write waits for
+    /// somebody at its other end, until [`let_go`].
+    #[cfg(unix)]
+    fn put_pipe(store: &Store, slot: &Slot) -> PathBuf {
+        let pipe = store.state_path(slot);
+        fs::create_dir_all(pipe.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        pipe
+    }
+
+    /// The write that hangs is no longer in the queue.
+    #[cfg(unix)]
+    #[test]
+    fn a_frame_is_given_while_its_write_is_under_way() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (slot, _) = store.load(key("a"));
+        let pipe = put_pipe(&store, &slot);
+        store.save(&slot, &in_window(600.0)).unwrap();
+        let start = std::time::Instant::now();
+        while !store.writer.is_under_way() {
+            assert!(start.elapsed() < Duration::from_secs(30), "never taken");
+            std::thread::yield_now();
+        }
+        let (told, frames) = std::sync::mpsc::channel();
+        let asked = store.clone();
+        let asks = std::thread::spawn(move || {
+            let frames = ["a", "unknown"]
+                .map(|name| asked.frame_for(&Path::new("/papers").join(format!("{name}.pdf"))));
+            told.send(frames).unwrap();
+        });
+        let frames = frames.recv_timeout(Duration::from_secs(30));
+        let under_way = store.writer.is_under_way();
+        let_go(&pipe);
+        assert!(under_way, "written meanwhile");
+        // Before the join: one that waits at the pipe may do so for good.
+        let frames = frames.expect("waits for the write");
+        asks.join().unwrap();
+        assert_eq!(frames, [Some(Frame::sized(600.0, 800.0)); 2]);
+    }
+
+    /// noido must be able to end while a write waits.
     #[cfg(unix)]
     #[test]
     fn a_write_that_never_ends_can_be_given_up() {
         let dir = TempDir::new().unwrap();
         let store = Store::at(dir.path());
         let (slot, _) = store.load(key("a"));
-        let pipe = store.state_path(&slot);
-        fs::create_dir_all(pipe.parent().unwrap()).unwrap();
-        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
-        assert!(made.unwrap().success());
+        let pipe = put_pipe(&store, &slot);
         store.save(&slot, &state(1)).unwrap();
         assert!(!store.flush_within(Duration::ZERO));
         store.give_up();
