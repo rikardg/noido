@@ -2560,9 +2560,7 @@ mod tests {
         let lets_go = std::thread::spawn(move || {
             // By now a quit that doesn't wait is long over.
             std::thread::sleep(Duration::from_millis(300));
-            let end = std::fs::OpenOptions::new().write(true).open(&hanging);
-            std::fs::remove_file(&hanging).unwrap();
-            drop(end.unwrap());
+            crate::app::tests::let_go(&hanging);
         });
         shell.handle(&ctx, Request::QuitAnyway);
         assert!(shell.left_unsaved.load(Ordering::SeqCst));
@@ -2915,10 +2913,7 @@ mod tests {
         assert!(shell.left_unsaved.load(Ordering::SeqCst));
         eframe::App::on_exit(&mut shell);
         drop(shell);
-        // Lets the writer go, as below.
-        let end = std::fs::OpenOptions::new().write(true).open(&pipe);
-        std::fs::remove_file(&pipe).unwrap();
-        drop(end.unwrap());
+        crate::app::tests::let_go(&pipe);
     }
 
     /// A pipe is where the document's file belongs: the write waits for
@@ -2941,11 +2936,7 @@ mod tests {
         let id = id_at(&shell, 0);
         shell.handle(&ctx, Request::Closed(id));
         assert!(shell.open_paths().is_empty(), "waits for the disk");
-        // Lets the writer go: it reads an empty file, gone when it looks
-        // again.
-        let end = std::fs::OpenOptions::new().write(true).open(&pipe);
-        std::fs::remove_file(&pipe).unwrap();
-        drop(end.unwrap());
+        crate::app::tests::let_go(&pipe);
         store.flush();
     }
 
