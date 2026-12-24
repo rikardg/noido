@@ -332,7 +332,7 @@ fn is_cover(node: Node) -> bool {
 }
 
 /// HTML's named entities, which XML doesn't know, as numeric references;
-/// for chapters and nav documents.
+/// for chapters, nav documents and package files that need it.
 pub fn replace_entities(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut rest = source;

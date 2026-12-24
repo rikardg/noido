@@ -629,3 +629,85 @@ fn a_chapter_with_a_bare_ampersand_and_an_undeclared_prefix_is_read() {
         other => panic!("{}", kind(other)),
     }
 }
+
+/// A one-chapter book whose package file has `metadata`.
+fn with_metadata(metadata: &str) -> Vec<u8> {
+    let opf = opf_with(false, false).replace("<metadata/>", metadata);
+    zip_of(&[
+        ("META-INF/container.xml", CONTAINER),
+        ("p.opf", &opf),
+        ("a.xhtml", A),
+    ])
+}
+
+#[test]
+fn a_package_with_a_bare_ampersand_and_an_undeclared_prefix_is_read() {
+    let bytes = with_metadata(
+        r#"<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Tom & Jerry</dc:title><dc:creator opf:role="aut">Ann &amp; Bo</dc:creator></metadata>"#,
+    );
+    let book = open(&bytes, 8 << 20).ok().unwrap();
+    assert_eq!(book.meta.title.as_deref(), Some("Tom & Jerry"));
+    assert_eq!(book.meta.creators, ["Ann & Bo"]);
+    assert_eq!(kind(&book.parts[0].kind), "Text");
+}
+
+#[test]
+fn a_package_with_an_html_entity_is_read() {
+    let bytes = with_metadata("<metadata><title>Caf&eacute;</title></metadata>");
+    let book = open(&bytes, 8 << 20).ok().unwrap();
+    assert_eq!(book.meta.title.as_deref(), Some("Café"));
+}
+
+#[test]
+fn a_well_formed_packages_own_entity_is_kept() {
+    // Its own meaning, not HTML's.
+    let opf = format!(
+        "<!DOCTYPE package [<!ENTITY eacute \"e-acute\">]>{}",
+        opf_with(false, false).replace(
+            "<metadata/>",
+            "<metadata><title>&eacute;</title></metadata>"
+        )
+    );
+    let bytes = zip_of(&[
+        ("META-INF/container.xml", CONTAINER),
+        ("p.opf", &opf),
+        ("a.xhtml", A),
+    ]);
+    let book = open(&bytes, 8 << 20).ok().unwrap();
+    assert_eq!(book.meta.title.as_deref(), Some("e-acute"));
+}
+
+#[test]
+fn a_container_with_a_bare_ampersand_and_an_undeclared_prefix_is_read() {
+    let container = CONTAINER
+        .replace("p.opf", "Tom & Jerry.opf")
+        .replace("<rootfile ", r#"<rootfile x:by="someone" "#);
+    let bytes = zip_of(&[
+        ("META-INF/container.xml", &container),
+        ("Tom & Jerry.opf", &opf_with(false, false)),
+        ("a.xhtml", A),
+    ]);
+    assert_eq!(open(&bytes, 8 << 20).ok().unwrap().parts.len(), 1);
+}
+
+#[test]
+fn a_package_past_putting_right_is_refused() {
+    let whole = opf_with(false, false);
+    for opf in [
+        "",
+        "Tom & Jerry",
+        &whole[..whole.len() - 12],
+        "<html>Tom & Jerry</html>",
+    ] {
+        let bytes = zip_of(&[
+            ("META-INF/container.xml", CONTAINER),
+            ("p.opf", opf),
+            ("a.xhtml", A),
+        ]);
+        assert_eq!(
+            open(&bytes, 8 << 20).err(),
+            Some(EpubError::NoPackage),
+            "{opf}"
+        );
+    }
+}
