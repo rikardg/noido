@@ -20,6 +20,7 @@ mod pins;
 mod place;
 mod presets;
 mod preview;
+mod quote;
 #[cfg(test)]
 mod reflow_tests;
 mod selection;
@@ -52,6 +53,7 @@ pub use pins::*;
 pub use place::*;
 pub use presets::*;
 pub use preview::*;
+pub use quote::*;
 pub use selection::*;
 pub use sidebar::*;
 pub use target::*;

@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use noido_core::{Annotation, AnnotationTarget, HighlightColour, Location, Quote, anchor};
 use noido_engine::{
-    Document, EngineError, Glyph, PdfBytes, PdfEngine, PixelRect, Point, Quad, Rgba8Image, Size,
+    Document, EngineError, Glyph, LocationMap, PdfBytes, PdfEngine, PixelRect, Point, Quad,
+    Rgba8Image, Run, Size,
 };
 use noido_render::{Counted, MAX_HITS, SearchUpdate, TextSearcher};
 use noido_text::PageText;
@@ -24,6 +25,8 @@ struct TextEngine {
     calls: Arc<AtomicUsize>,
     /// A text read that waits until the gate opens.
     gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+    /// The pages are one text that reflows.
+    flows: bool,
 }
 
 impl TextEngine {
@@ -34,6 +37,7 @@ impl TextEngine {
             panicking: None,
             calls: Arc::new(AtomicUsize::new(0)),
             gate: None,
+            flows: false,
         }
     }
 
@@ -63,6 +67,25 @@ impl PdfEngine for TextEngine {
 impl Document for TextEngine {
     fn page_count(&self) -> usize {
         self.pages.len()
+    }
+
+    fn locations(&self) -> LocationMap {
+        if !self.flows {
+            return LocationMap::identity();
+        }
+        let mut char = 0;
+        let run = |page: &String| {
+            let start = Location { part: 0, char };
+            let chars = page.chars().count();
+            char += chars;
+            vec![Run {
+                start,
+                chars,
+                top: 92.0,
+                bottom: 102.0,
+            }]
+        };
+        LocationMap::from_lines(self.pages.iter().map(run).collect())
     }
 
     fn page_size(&self, page: usize) -> Result<Size, EngineError> {
@@ -853,6 +876,57 @@ fn anchor_answers_with_quotes_filled() {
     assert_eq!(got, asked);
     assert_eq!(answer.items[0].quote.as_ref().unwrap().exact, "the cat");
     assert!(!answer.relocated);
+}
+
+/// Twenty pages of 18 characters each, as one text that reflows.
+fn flowing() -> TextEngine {
+    let pages: Vec<String> = (10..30).map(|i| format!("words of page {i}, ")).collect();
+    let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
+    TextEngine {
+        flows: true,
+        ..TextEngine::new(&pages)
+    }
+}
+
+/// On the characters `from..to` of a text that reflows.
+fn in_flow(from: usize, to: usize, quote: Option<(&str, &str, &str)>) -> Annotation {
+    highlight((0, from), (0, to), quote)
+}
+
+#[test]
+fn highlights_in_text_that_reflows_take_a_quote_from_the_pages_around_them() {
+    let engine = flowing();
+    let searcher = start(&engine);
+    // On page 10; and one whose words aren't there, which stays.
+    let elsewhere = in_flow(0, 5, Some(("other", "", "")));
+    let old = Annotation {
+        old_place: true,
+        ..in_flow(40, 45, None)
+    };
+    let asked = vec![elsewhere, old, in_flow(180, 185, None)];
+    searcher.anchor(asked.clone(), true, true);
+    let (_, answer) = until_anchored(&searcher);
+    assert!(!answer.relocated);
+    assert_eq!(answer.items[..2], asked[..2]);
+    let quote = answer.items[2].quote.as_ref().unwrap();
+    assert_eq!(quote.exact, "words");
+    assert_eq!(quote.prefix, "s of page 18, words of page 19, ");
+    assert_eq!(quote.suffix, " of page 20, words of page 21, w");
+    assert!(engine.calls() <= 5, "{} page reads", engine.calls());
+}
+
+#[test]
+fn no_quote_is_taken_beside_a_page_that_cannot_be_read() {
+    let engine = TextEngine {
+        failing: Some(9),
+        ..flowing()
+    };
+    let searcher = start(&engine);
+    let asked = vec![in_flow(180, 185, None), in_flow(270, 275, None)];
+    searcher.anchor(asked, true, false);
+    let (_, answer) = until_anchored(&searcher);
+    assert_eq!(answer.items[0].quote, None);
+    assert!(answer.items[1].quote.is_some());
 }
 
 #[test]

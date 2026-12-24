@@ -128,6 +128,14 @@ impl LocationMap {
         })
     }
 
+    /// The runs on `page`, each with how many of the page's characters come
+    /// before it: a character in none of them has no source. None for the
+    /// identity, where every character is its own.
+    pub fn runs_on(&self, page: usize) -> impl Iterator<Item = (usize, Run)> + '_ {
+        let lines = self.pages.get(page).cloned().unwrap_or_default();
+        self.lines[lines].iter().map(|l| (l.offset, l.run))
+    }
+
     /// The page and character there that `at` is on: a location where
     /// one line ends and the next starts is on the later one.
     pub fn page_char(&self, at: Location) -> Option<(usize, usize)> {
@@ -371,6 +379,14 @@ mod tests {
     fn a_placed_run_keeps_its_offset() {
         assert_eq!(with_gap().location(0, 4), Some(at(0, 13)));
         assert_eq!(with_gap().page_char(at(0, 13)), Some((0, 4)));
+    }
+
+    #[test]
+    fn the_runs_on_a_page_have_their_offsets() {
+        let runs: Vec<_> = with_gap().runs_on(0).collect();
+        assert_eq!(runs, [(0, run(0, 10, 2, 36.0)), (3, run(0, 12, 2, 50.0))]);
+        assert_eq!(with_gap().runs_on(1).count(), 0);
+        assert_eq!(LocationMap::identity().runs_on(0).count(), 0);
     }
 
     #[test]

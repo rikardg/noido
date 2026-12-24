@@ -8,8 +8,8 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
 use noido_core::{
-    AnchorCheck, Anchored, Annotation, AnnotationTarget, PageTransform, Quote, Walk, check,
-    requote, stands,
+    AnchorCheck, Anchored, Annotation, AnnotationTarget, LocationMap, PageTransform, Quote, Walk,
+    check, quote_in_flow, requote, stands,
 };
 use noido_engine::{Document, PdfBytes, PdfEngine};
 
@@ -171,7 +171,8 @@ impl TextSearcher {
     /// [`SearchUpdate::Anchored`]. With `fill_missing`, highlights without
     /// a quote take one from the text where they are, unless that is an old
     /// place. Only with `relocate` are those that moved searched for in the
-    /// whole document.
+    /// whole document; in text that reflows none are, and those with a quote
+    /// are left as they are.
     pub fn anchor(&self, highlights: Vec<Annotation>, fill_missing: bool, relocate: bool) {
         let _ = self.commands.send(Command::Anchor {
             highlights,
@@ -255,6 +256,8 @@ struct AnchorJob {
     items: Vec<Annotation>,
     fill_missing: bool,
     relocate: bool,
+    /// Where the pages' characters are, in text that reflows.
+    flow: Option<LocationMap>,
     /// The pages that could not be read in the last walk.
     retry: Vec<usize>,
     /// The pages that it needed and that could not be read.
@@ -416,6 +419,7 @@ impl<'a> Worker<'a> {
                     asked: highlights,
                     fill_missing,
                     relocate,
+                    flow: self.reflows.then(|| self.document.locations()),
                     retry: unread,
                     unread: BTreeSet::new(),
                     held: BTreeMap::new(),
@@ -550,6 +554,9 @@ impl<'a> Worker<'a> {
         let Some(mut job) = self.anchoring.take() else {
             return true;
         };
+        if let Some(map) = job.flow.take() {
+            return self.quote_step(job, map);
+        }
         let n = self.texts.len();
         loop {
             match &mut job.phase {
@@ -709,6 +716,37 @@ impl<'a> Worker<'a> {
         }
         self.anchoring = Some(job);
         true
+    }
+
+    /// One step of an anchoring in text that reflows, laid out as `map` says,
+    /// reading at most one page: those without a quote take one. Its pages
+    /// aren't its parts, so nothing is looked for by [`check`] or a walk.
+    fn quote_step(&mut self, mut job: AnchorJob, map: LocationMap) -> bool {
+        let n = self.texts.len();
+        while let Phase::Check { next, .. } = &mut job.phase
+            && let Some(h) = job.asked.get(*next)
+        {
+            if job.fill_missing && h.quote.is_none() && !h.old_place {
+                let held = |page: usize| job.held.get(&page).map(|text| &**text);
+                match quote_in_flow(h, &map, n, held) {
+                    Ok(quote) => job.items[*next].quote = quote,
+                    // None without all of its neighbours.
+                    Err(page) if job.unread.contains(&page) => {}
+                    Err(page) => {
+                        self.read_into(&mut job, page);
+                        if job.unread.contains(&page) {
+                            job.held.remove(&page);
+                        }
+                        job.flow = Some(map);
+                        self.anchoring = Some(job);
+                        return true;
+                    }
+                }
+            }
+            *next += 1;
+            self.release_before(&mut job, usize::MAX);
+        }
+        self.answer(job)
     }
 
     /// Whether an earlier walk found that `h` is not in the text.

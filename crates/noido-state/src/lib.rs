@@ -115,6 +115,8 @@ pub struct Slot {
     /// The pages of those contents whose text could not be read then. Only
     /// while they are the ones at hand.
     unread_pages: Vec<usize>,
+    /// The entry had no mark, so `anchored_in` goes by the file's name.
+    by_name: bool,
     /// Tells it from the other open documents, also one with the same key.
     /// The writer forgets the document once the last of these is gone.
     id: Arc<DocId>,
@@ -183,6 +185,21 @@ impl Slot {
     pub fn set_unanchored(&mut self) {
         self.anchored_in = NOWHERE.to_owned();
         self.unread_pages.clear();
+    }
+
+    /// For a document whose highlights an older noido didn't look for when
+    /// its text was edited, as one whose text reflows: the file's name is no
+    /// proof then of which contents their places are in, as that noido named
+    /// it anew all the same. Where nothing else says so, it isn't known from
+    /// here on, also in the next save. Whether that is so: those without a
+    /// quote have an [`old_place`](noido_core::Annotation::old_place) then.
+    pub fn distrust_name(&mut self) -> bool {
+        let by_name = std::mem::take(&mut self.by_name);
+        if by_name {
+            self.set_unanchored();
+            self.unknown.anchored_in = NOWHERE.to_owned();
+        }
+        by_name
     }
 }
 
@@ -474,6 +491,7 @@ impl Store {
             let slot = Slot {
                 anchored_in: key.hex(),
                 unread_pages: Vec::new(),
+                by_name: false,
                 key,
                 id,
                 unknown: Unknown::default(),
@@ -517,6 +535,7 @@ impl Store {
         } else {
             Job::Name { id: own, named }
         });
+        let by_name = entry.mark().is_none();
         let mut unknown = entry.unknown();
         unknown.anchored_in.clone_from(&anchored_in);
         if entry.has_row_for_other_than(&anchored_in) {
@@ -535,6 +554,7 @@ impl Store {
             key,
             anchored_in,
             unread_pages,
+            by_name,
             id,
             unknown,
             unread: Arc::new(Mutex::new(entry.unread())),
@@ -924,6 +944,20 @@ fn hash_of_name(file: &Path) -> Option<&str> {
 fn is_marked(bytes: &[u8]) -> bool {
     let entry = std::str::from_utf8(bytes).ok().and_then(read_text);
     entry.is_some_and(|entry| entry.mark().is_some())
+}
+
+/// Whether nothing but its file's name says which contents the entry in
+/// `bytes` has places for, and there is a highlight or note without a quote:
+/// where nobody looked for it when the document was edited, the name is no
+/// proof, and what doesn't trust it has to see that there is no mark. See
+/// [`Slot::distrust_name`].
+fn goes_by_name(bytes: &[u8]) -> bool {
+    let entry = std::str::from_utf8(bytes).ok().and_then(read_text);
+    entry.is_some_and(|entry| {
+        entry.mark().is_none()
+            && (entry.highlights.iter().any(|row| row.quote.is_none())
+                || entry.notes.iter().any(|row| row.quote.is_none()))
+    })
 }
 
 /// The entry in `bytes`, whose file is `from`, with a mark that says which
