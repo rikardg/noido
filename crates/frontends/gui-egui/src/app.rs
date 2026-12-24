@@ -1255,7 +1255,7 @@ impl NoidoApp {
         self
     }
 
-    /// Takes settings saved in another window.
+    /// Takes settings saved in another window, or as they are in the file.
     pub fn set_settings(&mut self, settings: Settings) {
         // Shift+N in another window: here too, every card shown or none.
         if settings.show_notes != self.settings.show_notes {
@@ -2410,8 +2410,7 @@ impl NoidoApp {
                 if let Some(file) = &self.settings_file {
                     match file.load() {
                         Ok(settings) => {
-                            self.settings = settings;
-                            self.settings_unsaved = false;
+                            self.set_settings(settings);
                         }
                         Err(error @ LoadError::Version(_)) => {
                             page.blocked = true;
@@ -5093,7 +5092,7 @@ impl NoidoApp {
         let Some(Ok(settings)) = self.settings_file.as_ref().map(SettingsFile::load) else {
             return;
         };
-        self.settings = settings;
+        self.set_settings(settings);
         // The file reads as this version's now: a page blocked from
         // saving over another version's is free to save again.
         if let Some(page) = &mut self.settings_page
@@ -29926,6 +29925,40 @@ pub(crate) mod tests {
         hover(&mut h, at);
         h.frames(30, vec![]);
         assert!(cards_drawn(&h).is_empty(), "{:?}", cards_drawn(&h));
+    }
+
+    /// Off macOS another window's change comes by way of the file.
+    #[test]
+    fn show_notes_reread_from_the_file_starts_the_cards_afresh() {
+        fn comes_back(h: &mut Harness) {
+            h.focus(false);
+            h.focus(true);
+        }
+        fn opens_settings(h: &mut Harness) {
+            open_settings(h);
+            h.press(egui::Key::Escape, Modifiers::NONE);
+        }
+        for reread in [comes_back, opens_settings] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let file = SettingsFile::at(dir.path());
+            let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+            h.focus(true);
+            h.app.settings_file = Some(file.clone());
+            showing(&mut h);
+            h.click(controls_of(&h, 2).close.center());
+            h.frames(1, vec![]);
+            assert!(h.app.cards.hidden.contains(&2));
+            let shown = h.app.settings;
+            let mut none = shown;
+            none.show_notes = false;
+            file.save(&none).unwrap();
+            reread(&mut h);
+            assert!(!h.app.settings.show_notes, "not reread");
+            file.save(&shown).unwrap();
+            reread(&mut h);
+            h.frames(2, vec![]);
+            assert_eq!(cards_drawn(&h).len(), 3, "one stayed hidden");
+        }
     }
 
     #[test]
