@@ -2562,6 +2562,21 @@ mod writer_tests {
         assert!(store.state_path(&slot).exists());
     }
 
+    /// Lets go of whoever reads the pipe at `path`, or is about to, and takes
+    /// it away: they find a file with nothing in it, gone when they look again.
+    ///
+    /// The text is more than a pipe holds, so a part of it has been read before
+    /// this end closes. On macOS a reader whose `open` still waits doesn't
+    /// notice an end that opened and closed again, and waits on.
+    #[cfg(unix)]
+    fn let_go(path: &Path) {
+        use std::io::Write;
+
+        let end = fs::OpenOptions::new().write(true).open(path);
+        fs::remove_file(path).unwrap();
+        end.unwrap().write_all(&[b'\n'; 1 << 20]).unwrap();
+    }
+
     /// A pipe is where the document's file belongs: the write waits for
     /// somebody at its other end. noido must be able to end all the same.
     #[cfg(unix)]
@@ -2585,11 +2600,7 @@ mod writer_tests {
             done.send(()).unwrap();
         });
         let gone = gone.recv_timeout(Duration::from_secs(30));
-        // Lets the writer go: it reads an empty file, gone when it looks
-        // again.
-        let end = fs::OpenOptions::new().write(true).open(&pipe);
-        fs::remove_file(&pipe).unwrap();
-        drop(end.unwrap());
+        let_go(&pipe);
         assert!(gone.is_ok(), "waits for the write");
     }
 

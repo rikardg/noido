@@ -6302,6 +6302,21 @@ pub(crate) mod tests {
         assert!(!app.pins.toggle(0, &app.locations), "not pinned");
     }
 
+    /// Lets go of whoever reads the pipe at `path`, or is about to, and takes
+    /// it away: they find a file with nothing in it, gone when they look again.
+    ///
+    /// The text is more than a pipe holds, so a part of it has been read before
+    /// this end closes. On macOS a reader whose `open` still waits doesn't
+    /// notice an end that opened and closed again, and waits on.
+    #[cfg(unix)]
+    pub(crate) fn let_go(path: &std::path::Path) {
+        use std::io::Write;
+
+        let end = std::fs::OpenOptions::new().write(true).open(path);
+        std::fs::remove_file(path).unwrap();
+        end.unwrap().write_all(&[b'\n'; 1 << 20]).unwrap();
+    }
+
     /// Answers the question `app` asks by going ahead, for tests outside
     /// this module.
     pub(crate) fn go_anyway(app: &mut NoidoApp) {

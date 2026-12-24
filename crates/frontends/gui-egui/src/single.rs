@@ -468,11 +468,7 @@ mod tests {
         crate::app::tests::go_anyway(held.single.pane.app().unwrap());
         held.single.close();
         drop(held);
-        // Lets the writer go: it reads an empty file, gone when it looks
-        // again.
-        let end = std::fs::OpenOptions::new().write(true).open(&pipe);
-        std::fs::remove_file(&pipe).unwrap();
-        drop(end.unwrap());
+        crate::app::tests::let_go(&pipe);
     }
 
     #[test]
