@@ -3759,14 +3759,17 @@ impl NoidoApp {
         let Some(file) = &self.settings_file else {
             return;
         };
-        // Another window may have saved since: keep what it saved.
+        // Another window may have saved since: keep what it saved. But a
+        // change of this window's that failed to save goes along now.
         let mut saved = match file.load() {
-            Ok(settings) => settings,
+            Ok(settings) if !self.settings_unsaved => settings,
+            Ok(_) => self.settings,
             Err(LoadError::Version(_)) => return,
             Err(LoadError::Io(_) | LoadError::Syntax(_)) => self.settings,
         };
         saved.show_notes = on;
-        if file.save(&saved).is_ok()
+        self.settings_unsaved = file.save(&saved).is_err();
+        if !self.settings_unsaved
             && let Some(requests) = &self.requests
         {
             requests.send(crate::shell::Request::SettingsSaved(saved));
@@ -11056,6 +11059,47 @@ pub(crate) mod tests {
         save_paper_elsewhere(&blocker.join("noido"), noido_core::Paper::Sepia);
         h.focus(true);
         assert_eq!(h.app.settings.paper, noido_core::Paper::Sepia);
+    }
+
+    #[test]
+    fn coming_back_keeps_show_notes_that_failed_to_save() {
+        let dir = tempfile::TempDir::new().unwrap();
+        save_paper_elsewhere(dir.path(), noido_core::Paper::White);
+        let mut h = settings_in(dir.path());
+        {
+            let _read_only = ReadOnly::new(dir.path());
+            h.press(egui::Key::N, Modifiers::SHIFT);
+            h.frames(2, vec![]);
+        }
+        assert!(!h.app.settings.show_notes);
+        let file = SettingsFile::at(dir.path());
+        assert!(file.load().unwrap().show_notes, "the save did not fail");
+        switch_away_and_back(&mut h);
+        assert!(!h.app.settings.show_notes, "the unsaved change was undone");
+        // Switched again, it is saved, and the file is reread as before.
+        h.press(egui::Key::N, Modifiers::SHIFT);
+        h.press(egui::Key::N, Modifiers::SHIFT);
+        h.frames(2, vec![]);
+        assert!(!file.load().unwrap().show_notes);
+        h.focus(false);
+        save_paper_elsewhere(dir.path(), noido_core::Paper::Sepia);
+        h.focus(true);
+        assert_eq!(h.app.settings.paper, noido_core::Paper::Sepia);
+    }
+
+    #[test]
+    fn switching_show_notes_saves_the_change_that_failed_to() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = failed_save_in(dir.path());
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(2, vec![]);
+        h.press(egui::Key::N, Modifiers::SHIFT);
+        h.frames(2, vec![]);
+        let saved = SettingsFile::at(dir.path()).load().unwrap();
+        assert!(!saved.show_notes);
+        assert!(saved.new_documents.dual, "still not saved");
+        switch_away_and_back(&mut h);
+        assert!(h.app.settings.new_documents.dual, "undone");
     }
 
     #[test]
