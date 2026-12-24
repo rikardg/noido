@@ -1157,6 +1157,61 @@ fn the_thread_agrees_with_anchoring_in_memory() {
     assert!(expected.items[4].orphaned);
 }
 
+/// A rebuild with a page more: the page number before the highlight's heading
+/// and the sentence after it changed, and its text is there once.
+#[test]
+fn a_quote_found_once_is_found_again_after_a_rebuild() {
+    const QUOTE: &str = "The pilots were right and the tables were wrong.";
+    let before = TextEngine::new(&[
+        "One. 1",
+        "by its usual delay. 2",
+        &format!("4. Conclusion {QUOTE} A correction that lives only in a head."),
+    ]);
+    let line = format!("4. Conclusion {QUOTE} Nobody asked. A correction that lives on.");
+    let mut pages = ["One. 1", "New. 2", "by its usual delay. 3", &line, "end"];
+    let read = start(&before);
+    read.anchor(vec![highlight((2, 14), (2, 62), None)], true, false);
+    let asked = until_anchored(&read).1.items;
+    assert_eq!(asked[0].quote.as_ref().unwrap().exact, QUOTE);
+    let anchored = |engine: &TextEngine, asked: &[Annotation]| {
+        let searcher = start(engine);
+        searcher.anchor(asked.to_vec(), false, true);
+        until_anchored(&searcher).1
+    };
+
+    let mut engine = TextEngine::new(&pages);
+    let answer = anchored(&engine, &asked);
+    assert!(!answer.items[0].orphaned);
+    let (start_at, end) = answer.items[0].span();
+    assert_eq!((start_at.part, start_at.char), (3, 14));
+    assert_eq!((end.part, end.char), (3, 62));
+    let texts: Vec<PageText> = (0..pages.len())
+        .map(|p| PageText::new(engine.text(p).unwrap()))
+        .collect();
+    let refs: Vec<&PageText> = texts.iter().collect();
+    assert_eq!(answer, anchor(&asked, &refs, false, true));
+
+    // Another may be on a page that wasn't read, or is on one that was.
+    engine.failing = Some(4);
+    let answer = anchored(&engine, &asked);
+    assert!(answer.items[0].orphaned);
+    assert_eq!(answer.items[0].quote, asked[0].quote);
+    pages[4] = QUOTE;
+    assert!(anchored(&TextEngine::new(&pages), &asked).items[0].orphaned);
+
+    // While another highlight has the place it is not taken to be nowhere.
+    pages[4] = "end";
+    let engine = TextEngine::new(&pages);
+    let searcher = start(&engine);
+    let holder = highlight((3, 0), (3, 70), None);
+    searcher.anchor(vec![asked[0].clone(), holder], false, true);
+    let items = until_anchored(&searcher).1.items;
+    assert!(items[0].orphaned);
+    searcher.anchor(vec![items[0].clone()], false, true);
+    let items = until_anchored(&searcher).1.items;
+    assert!(!items[0].orphaned, "the place is free");
+}
+
 #[test]
 fn an_orphan_does_not_make_edits_walk() {
     let engine = numbered(50, None);
