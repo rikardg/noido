@@ -124,9 +124,21 @@ pub fn is_epub(bytes: &[u8]) -> bool {
 pub fn open(bytes: &[u8], limit: usize) -> Result<Epub, EpubError> {
     let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(|_| EpubError::NotZip)?;
     let container = read_text(&mut zip, CONTAINER).ok_or(EpubError::NoContainer)?;
-    let package_path = package_path(&container).ok_or(EpubError::NoPackage)?;
+    let package_path = package_path(container).ok_or(EpubError::NoPackage)?;
     let package = read_text(&mut zip, &package_path).ok_or(EpubError::NoPackage)?;
-    let doc = parse_xml(&package).map_err(|_| EpubError::NoPackage)?;
+    read_xml(package, |doc| {
+        read_package(&doc, &package_path, &mut zip, limit)
+    })
+    .ok_or(EpubError::NoPackage)?
+}
+
+/// The book whose package file, at `package_path`, is `doc`.
+fn read_package(
+    doc: &Document,
+    package_path: &str,
+    zip: &mut ZipArchive<Cursor<&[u8]>>,
+    limit: usize,
+) -> Result<Epub, EpubError> {
     let root = doc.root_element();
     if root.tag_name().name() != "package" {
         return Err(EpubError::NoPackage);
@@ -155,7 +167,7 @@ pub fn open(bytes: &[u8], limit: usize) -> Result<Epub, EpubError> {
         return Err(EpubError::EmptySpine);
     }
 
-    if let Some(encryption) = read_text(&mut zip, "META-INF/encryption.xml")
+    if let Some(encryption) = read_text(zip, "META-INF/encryption.xml")
         && let Ok(doc) = parse_xml(&encryption)
     {
         for reference in doc
@@ -277,11 +289,11 @@ pub fn open(bytes: &[u8], limit: usize) -> Result<Epub, EpubError> {
     let mut toc = manifest
         .iter()
         .find(|i| i.nav)
-        .and_then(|nav| read_text(&mut zip, &nav.path).map(|t| toc::from_nav(&t, &nav.path)))
+        .and_then(|nav| read_text(zip, &nav.path).map(|t| toc::from_nav(&t, &nav.path)))
         .unwrap_or_default();
     if toc.is_empty()
         && let Some(ncx) = ncx
-        && let Some(text) = read_text(&mut zip, &ncx.path)
+        && let Some(text) = read_text(zip, &ncx.path)
     {
         toc = toc::from_ncx(&text, &ncx.path);
     }
@@ -358,12 +370,23 @@ fn parse_xml(text: &str) -> Result<Document<'_>, roxmltree::Error> {
     Document::parse_with_options(text, options)
 }
 
-fn package_path(container: &str) -> Option<String> {
-    let doc = parse_xml(container).ok()?;
-    descendants(doc.root_element(), "rootfile")
-        .find(|r| r.attribute("media-type") == Some("application/oebps-package+xml"))
-        .and_then(|r| r.attribute("full-path"))
-        .map(|p| in_dir("", p))
+/// Hands `text`, an XML file of the container, to `f`: as it is when it
+/// is well-formed, else read as leniently as a chapter. `None` when it
+/// can't be read that way either.
+fn read_xml<R>(text: String, f: impl for<'input> FnOnce(Document<'input>) -> R) -> Option<R> {
+    if let Ok(doc) = parse_xml(&text) {
+        return Some(f(doc));
+    }
+    xhtml::read_leniently(xhtml::replace_entities(&text), f)
+}
+
+fn package_path(container: String) -> Option<String> {
+    read_xml(container, |doc| {
+        descendants(doc.root_element(), "rootfile")
+            .find(|r| r.attribute("media-type") == Some("application/oebps-package+xml"))
+            .and_then(|r| r.attribute("full-path"))
+            .map(|p| in_dir("", p))
+    })?
 }
 
 fn descendants<'a, 'i>(
