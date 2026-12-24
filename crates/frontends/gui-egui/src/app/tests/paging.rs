@@ -716,6 +716,222 @@ fn the_gap_between_rows_follows_the_zoom() {
     assert!((drawn - wanted).abs() < 0.01, "{drawn} for {wanted}");
 }
 
+/// Thirty pages in fullscreen, in one column.
+fn continuous_fullscreen() -> Harness {
+    let mut h = Harness::build_with(Arc::new(BlankEngine30), |app| app);
+    h.fullscreen = true;
+    h.frames(3, vec![]);
+    assert!(h.app.view.continuous());
+    h
+}
+
+#[test]
+fn a_page_turn_in_fullscreen_shows_the_page_number_for_a_while() {
+    let mut h = paged_fullscreen();
+    assert_eq!(floating_number(&h), None, "before any turn");
+    h.press(egui::Key::PageDown, Modifiers::NONE);
+    assert_eq!(floating_number(&h).as_deref(), Some("2 / 30"));
+    // Low in the middle of the pages, clear of the edge.
+    let (at, pages) = (
+        h.text_rect("2 / 30").unwrap(),
+        h.app.last_scroll.unwrap().inner,
+    );
+    assert!((at.center().x - pages.center().x).abs() < 1.0, "{at:?}");
+    assert!(at.bottom() < pages.bottom() - 10.0, "{at:?} in {pages:?}");
+    assert!(at.top() > pages.bottom() - 100.0, "{at:?} in {pages:?}");
+    // Read from a distance, so larger than the window's own text.
+    let body = egui::TextStyle::Body.resolve(&h.ctx.global_style());
+    let row = h.ctx.fonts_mut(|f| f.row_height(&body));
+    assert!(at.height() > 1.4 * row, "{at:?}, body row {row}");
+    h.frames(50, vec![]);
+    assert_eq!(floating_number(&h).as_deref(), Some("2 / 30"));
+    // Nothing else moves by now: it asks for the frame its end starts
+    // with, and for none before.
+    let left = Duration::from_millis(100)..Duration::from_millis(200);
+    assert!(left.contains(&h.repaint_delay), "{:?}", h.repaint_delay);
+    h.frames(40, vec![]);
+    assert_eq!(floating_number(&h), None, "it stayed");
+    assert!(h.repaint_delay > Duration::from_secs(1), "it keeps drawing");
+}
+
+#[test]
+fn another_page_turn_keeps_the_page_number_up() {
+    let mut h = paged_fullscreen();
+    h.press(egui::Key::PageDown, Modifiers::NONE);
+    h.frames(50, vec![]);
+    h.press(egui::Key::PageDown, Modifiers::NONE);
+    h.frames(50, vec![]);
+    assert_eq!(floating_number(&h).as_deref(), Some("3 / 30"));
+}
+
+#[test]
+fn the_page_number_fades_out() {
+    let mut h = paged_fullscreen();
+    h.press(egui::Key::PageDown, Modifiers::NONE);
+    // The text's and the pill's, which is the last thing under it.
+    let alphas = |h: &Harness| {
+        let text = h.text_color("2 / 30")?.a();
+        let at = h.text_rect("2 / 30")?;
+        let pill = h.shapes.iter().rev().find_map(|c| match &c.shape {
+            egui::Shape::Rect(r) if r.rect.contains_rect(at) => Some(r.fill.a()),
+            _ => None,
+        })?;
+        Some((text, pill))
+    };
+    let (text, pill) = alphas(&h).unwrap();
+    assert_eq!(text, 255);
+    assert!((100..220).contains(&pill), "the page shows through: {pill}");
+    h.frames(67, vec![]);
+    let faded = alphas(&h).expect("gone without a fade");
+    assert!(0 < faded.0 && faded.0 < text, "{faded:?}");
+    assert!(0 < faded.1 && faded.1 < pill, "{faded:?}");
+    assert_eq!(h.repaint_delay, Duration::ZERO, "nothing drives the fade");
+}
+
+#[test]
+fn the_page_number_goes_at_once_with_reduced_motion() {
+    let mut h = paged_fullscreen().reduced_motion();
+    h.press(egui::Key::PageDown, Modifiers::NONE);
+    assert!(floating_number(&h).is_some());
+    h.frames(67, vec![]);
+    assert_eq!(floating_number(&h), None);
+}
+
+#[test]
+fn arrows_and_the_wheel_flipping_pages_show_the_page_number() {
+    let mut h = paged_fullscreen();
+    h.press(egui::Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(floating_number(&h).as_deref(), Some("2 / 30"));
+    let mut h = paged_fullscreen();
+    let step = wheel(
+        egui::MouseWheelUnit::Line,
+        -1.0,
+        egui::MouseWheelSource::Wheel,
+    );
+    h.frames(1, vec![step]);
+    assert_eq!(floating_number(&h).as_deref(), Some("2 / 30"));
+}
+
+#[test]
+fn jumps_show_the_page_number_in_a_column_too() {
+    let mut h = continuous_fullscreen();
+    h.press(egui::Key::End, Modifiers::NONE);
+    assert_eq!(floating_number(&h).as_deref(), Some("30 / 30"));
+    h.frames(120, vec![]);
+    assert_eq!(floating_number(&h), None);
+    h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+    assert_eq!(floating_number(&h).as_deref(), Some("1 / 30"));
+}
+
+#[test]
+fn page_down_to_another_page_of_a_column_shows_the_page_number() {
+    let mut h = continuous_fullscreen();
+    for _ in 0..4 {
+        h.press(egui::Key::PageDown, Modifiers::NONE);
+    }
+    let page = h.app.view.centre_page().unwrap();
+    assert!(page > 0);
+    assert_eq!(floating_number(&h), Some(format!("{} / 30", page + 1)));
+}
+
+#[test]
+fn scrolling_does_not_show_the_page_number() {
+    let mut h = continuous_fullscreen();
+    for _ in 0..60 {
+        h.press(egui::Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(floating_number(&h), None);
+    }
+    let by_keys = h.app.view.centre_page().unwrap();
+    assert!(by_keys > 0, "the arrows reached no other page");
+    let centre = h.app.last_scroll.unwrap().inner.center();
+    h.frames(1, vec![Event::PointerMoved(centre)]);
+    for _ in 0..60 {
+        let step = wheel(
+            egui::MouseWheelUnit::Point,
+            -60.0,
+            egui::MouseWheelSource::Trackpad,
+        );
+        h.frames(1, vec![step]);
+        assert_eq!(floating_number(&h), None);
+    }
+    let by_wheel = h.app.view.centre_page().unwrap();
+    assert!(by_wheel > by_keys, "the wheel reached no other page");
+}
+
+#[test]
+fn zoom_and_layout_do_not_show_the_page_number() {
+    let mut h = continuous_fullscreen();
+    h.press(egui::Key::End, Modifiers::NONE);
+    h.frames(120, vec![]);
+    for key in [egui::Key::W, egui::Key::D, egui::Key::C, egui::Key::F] {
+        h.press(key, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert_eq!(floating_number(&h), None, "{key:?}");
+    }
+}
+
+/// Page Down in a zoomed page goes down the page first.
+#[test]
+fn a_move_within_the_page_does_not_show_the_page_number() {
+    let mut h = paged_fullscreen();
+    for _ in 0..5 {
+        h.press(egui::Key::Equals, Modifiers::COMMAND);
+    }
+    let before = h.app.view.offset();
+    h.press(egui::Key::PageDown, Modifiers::NONE);
+    assert_ne!(h.app.view.offset(), before, "nothing moved");
+    assert_eq!(h.app.view.centre_page(), Some(0));
+    assert_eq!(floating_number(&h), None);
+}
+
+/// The other page of the spread comes to the centre, but none is turned.
+#[test]
+fn arrows_across_a_zoomed_spread_do_not_show_the_page_number() {
+    let mut h = paged_fullscreen();
+    h.press(egui::Key::D, Modifiers::NONE);
+    for _ in 0..4 {
+        h.press(egui::Key::Equals, Modifiers::COMMAND);
+    }
+    for _ in 0..40 {
+        h.press(egui::Key::ArrowLeft, Modifiers::NONE);
+    }
+    assert_eq!(h.app.view.centre_page(), Some(0));
+    for _ in 0..40 {
+        h.press(egui::Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(floating_number(&h), None);
+    }
+    assert_eq!(h.app.view.centre_page(), Some(1));
+    assert_eq!(h.app.view.current_spread(), Some(0));
+}
+
+/// While it is up it says where the reader is, also as they scroll on.
+#[test]
+fn the_page_number_follows_a_scroll_while_it_is_up() {
+    let mut h = continuous_fullscreen();
+    h.press(egui::Key::End, Modifiers::NONE);
+    for _ in 0..30 {
+        h.press(egui::Key::ArrowUp, Modifiers::NONE);
+    }
+    let page = h.app.view.centre_page().unwrap();
+    assert!(page < 29, "the arrows reached no other page");
+    assert_eq!(floating_number(&h), Some(format!("{} / 30", page + 1)));
+}
+
+#[test]
+fn the_page_number_floats_only_in_fullscreen() {
+    let mut h = paged_fullscreen();
+    h.press(egui::Key::PageDown, Modifiers::NONE);
+    h.fullscreen = false;
+    h.frames(2, vec![]);
+    assert_eq!(floating_number(&h), None, "left up in the window");
+    h.press(egui::Key::PageDown, Modifiers::NONE);
+    assert_eq!(floating_number(&h), None, "the title bar has it");
+    // Nor does a turn made in the window show it on the way in.
+    h.fullscreen = true;
+    h.frames(2, vec![]);
+    assert_eq!(floating_number(&h), None);
+}
+
 #[test]
 fn wheel_step_flips_fitting_page() {
     let mut h = fitted_paged();
