@@ -4292,6 +4292,9 @@ impl NoidoApp {
             self.annotations.set_note(index, None);
             if self.annotations.items().len() < before {
                 self.cards.removed(index);
+                // For the selection to forget too, and the cards still to
+                // come to wait for the next frame.
+                self.cards.gone.push(index);
             } else {
                 self.cards.close(index, &mut self.annotations);
             }
@@ -27730,6 +27733,37 @@ pub(crate) mod tests {
         h.frames(1, vec![]);
         assert!(h.app.annotations.items().is_empty());
         assert!(h.app.cards.open.is_empty());
+    }
+
+    #[test]
+    fn deleting_an_earlier_spot_keeps_the_highlight_being_edited() {
+        let (mut h, _) = selecting();
+        let spot = add_spot(&mut h, 0, 18, "going");
+        let caret = |char| Caret { page: 0, char };
+        for (start, end) in [(0, 3), (8, 11)] {
+            h.app.annotations.add(Annotation::new(
+                caret(start),
+                caret(end),
+                HighlightColour::Yellow,
+            ));
+        }
+        let the = h.app.annotations.items()[1].clone();
+        let sat = h.app.annotations.items()[2].clone();
+        open_card(&mut h, spot);
+        past_double_click(&mut h);
+        let at = screen_pos(&h, 0, 81.0, 95.0);
+        h.click(at);
+        h.frames(1, vec![]);
+        assert_eq!(h.app.select.editing, Some(1));
+        assert!(h.app.select.bar_rect.is_some(), "the bar is open");
+        let at = controls_of(&h, spot).delete.center();
+        h.click(at);
+        h.frames(1, vec![]);
+        assert_eq!(h.app.annotations.items(), [the, sat.clone()]);
+        assert_eq!(selected_on(&h, 0), Some(0..3));
+        h.press(egui::Key::Backspace, Modifiers::NONE);
+        h.frames(1, vec![]);
+        assert_eq!(h.app.annotations.items(), [sat]);
     }
 
     #[test]
