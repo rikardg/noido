@@ -3800,6 +3800,62 @@ fn an_entry_without_a_mark_goes_by_its_name() {
     }
 }
 
+/// An older noido gave the file the name of the contents it found, also when
+/// they weren't those that the highlights were made in. Where nobody looked
+/// for them then, the name is no proof of their places, now or later.
+#[test]
+fn a_name_that_is_not_to_be_trusted_says_nothing_of_the_places() {
+    let old_places =
+        |state: &DocState| -> Vec<bool> { state.annotations.iter().map(|a| a.old_place).collect() };
+    let dir = TempDir::new().unwrap();
+    let key = DocKey::new(b"a text", key_path());
+    let quoteless = DocState {
+        annotations: vec![
+            highlight((1, 3), (1, 9), HighlightColour::Yellow),
+            spot(2, 4, "old"),
+        ],
+        ..state(3)
+    };
+    plant(&dir, &key, &quoteless);
+    unmark(&file_of(&dir, &key));
+    let old = with_old_name(&dir, &key);
+    // The first opening saves nothing.
+    for opening in 1..=2 {
+        let store = Store::at(dir.path());
+        let (mut slot, _) = store.load(key.clone());
+        assert!(!slot.edited(), "{opening}");
+        assert!(slot.distrust_name(), "{opening}");
+        assert!(slot.edited(), "{opening}");
+        assert!(!slot.distrust_name(), "told twice, {opening}");
+        store.flush();
+        assert!(old.exists(), "the name says more than the new one would");
+    }
+
+    // Saved, with one that is made now, it has a mark, which is none of these
+    // contents, and needs its old name no more.
+    let store = Store::at(dir.path());
+    let (mut slot, state) = store.load(key.clone());
+    slot.distrust_name();
+    let mut state = state.unwrap();
+    for annotation in &mut state.annotations {
+        annotation.old_place = true;
+    }
+    state
+        .annotations
+        .push(highlight((7, 3), (7, 9), HighlightColour::Yellow));
+    store.save(&slot, &state).unwrap();
+    store.flush();
+    assert!(!old.exists());
+    let (mut slot, loaded) = store.load(key.clone());
+    assert!(!slot.distrust_name(), "there is a mark");
+    let mut places = old_places(&loaded.unwrap());
+    places.sort_unstable();
+    assert_eq!(places, [false, true, true]);
+    // One that is new has nothing from before.
+    let new = DocKey::new(b"new", Path::new("/papers/new.md"));
+    assert!(!store.load(new).0.distrust_name());
+}
+
 /// The move itself says what the places are for: noido may end, or the disk
 /// be full, before the save after it. Whatever else is in the file stays.
 #[test]

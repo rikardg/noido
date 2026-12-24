@@ -825,6 +825,8 @@ impl NoidoApp {
             self.pending_pagelet = text.page(&self.locations);
             self.pagelet_text = self.pending_pagelet.map(|page| (page, text));
         }
+        // What was asked of the old pages' text thread went with it.
+        self.anchor(false);
         self.settle_version(ctx);
     }
 
@@ -1128,10 +1130,8 @@ impl NoidoApp {
     /// [`anchor`](Self::anchor), where the pages `unread` could not be read
     /// when all of the highlights were last looked for in this very text.
     fn anchor_with(&mut self, relocate: bool, unread: Vec<usize>) {
-        // The text thread reads parts as pages: highlights in text that
-        // reflows are left as they are until it reads them as parts
-        // (with the first reflowable engine).
         if self.locations.reflows() {
+            self.quote_in_flow();
             return;
         }
         if self.annotations.items().is_empty() {
@@ -1160,23 +1160,42 @@ impl NoidoApp {
         }
     }
 
+    /// Asks for a quote for the highlights without one, in text that reflows.
+    /// Nothing is looked for there yet, as the text thread reads parts as
+    /// pages for that: after the text was edited they all stay where they
+    /// were, and the file is not said to be searched.
+    fn quote_in_flow(&mut self) {
+        self.quote_at_hand();
+        let items = self.annotations.items();
+        if items.iter().all(|h| h.quote.is_some() || h.old_place) {
+            return;
+        }
+        let items = items.to_vec();
+        if self.search_state.anchor(items.clone(), false) {
+            self.anchoring = Anchoring {
+                sent: Some(items),
+                ..Anchoring::default()
+            };
+        }
+    }
+
     /// Gives the highlights without a quote one from the pages' text, where
     /// the window has it: they are found by it should the document change
     /// before the text thread gets to them.
     fn quote_at_hand(&mut self) {
-        // The pages of text that reflows aren't its parts: see `anchor_with`.
-        if self.locations.reflows() {
-            return;
-        }
         let page_count = self.view.layout().page_count();
-        let texts = &self.texts;
+        let (texts, locations) = (&self.texts, &self.locations);
+        let known = |page| match texts.get(page) {
+            PageTextState::Known(text) => Some(text),
+            PageTextState::Unknown => None,
+        };
         self.annotations.fill_quotes(|highlight| {
+            if locations.reflows() {
+                let quote = noido_core::quote_in_flow(highlight, locations, page_count, known);
+                return quote.ok().flatten();
+            }
             let pages = highlight.window(page_count)?;
             let first = *pages.start();
-            let known = |page| match texts.get(page) {
-                PageTextState::Known(text) => Some(text),
-                PageTextState::Unknown => None,
-            };
             let pages: Option<Vec<_>> = pages.map(known).collect();
             highlight.quote_in(&noido_text::Joined::new(first, &pages?))
         });
@@ -2027,7 +2046,7 @@ impl NoidoApp {
     pub fn with_persistence(
         mut self,
         store: Store,
-        slot: Slot,
+        mut slot: Slot,
         restored: Option<DocState>,
     ) -> Self {
         if let Some(state) = &restored {
@@ -2046,6 +2065,10 @@ impl NoidoApp {
             self.sidebar = state.sidebar;
             self.history = state.history.clone();
             self.annotations = Annotations::from_items(state.annotations.clone());
+            // Older noidos never looked for highlights in text that reflows.
+            if self.locations.reflows() && slot.distrust_name() {
+                self.annotations.contents_changed();
+            }
             self.pins = state.pins.clone();
             self.pagelet = state.pagelet.map(|pagelet| Pagelet {
                 page: None,
@@ -6386,13 +6409,23 @@ pub(crate) mod tests {
                 Box::new(|| {}),
             ))
         });
-        h.app.annotations.add(Annotation::new(
-            Caret { page: 0, char: 0 },
-            Caret { page: 0, char: 5 },
-            HighlightColour::Yellow,
-        ));
+        // Its quote isn't in the text, so it would be looked for.
+        let highlight = Annotation {
+            quote: Some(noido_core::Quote {
+                exact: "words".into(),
+                prefix: "other ".into(),
+                suffix: " here".into(),
+            }),
+            ..Annotation::new(
+                Caret { page: 0, char: 0 },
+                Caret { page: 0, char: 5 },
+                HighlightColour::Yellow,
+            )
+        };
+        h.app.annotations.add(highlight.clone());
         h.app.anchor(true);
         assert_eq!(h.app.anchoring.sent, None);
+        assert_eq!(h.app.annotations.items(), [highlight]);
     }
 
     /// A view of [`FlowEngine`]'s document saved centred on a page it no
@@ -24373,11 +24406,16 @@ pub(crate) mod tests {
     /// one `AnyEngine` for the renderer and the text thread, with the
     /// state in the store at `dir` restored if there is any.
     fn markdown_harness(bytes: &PdfBytes, dir: &std::path::Path) -> Harness {
+        markdown_harness_for(bytes, dir, test_key())
+    }
+
+    /// [`markdown_harness`] for the document `key`.
+    fn markdown_harness_for(bytes: &PdfBytes, dir: &std::path::Path, key: DocKey) -> Harness {
         let engine = Arc::new(crate::document::AnyEngine::new());
         let searcher = engine.clone();
         let text = bytes.clone();
         let store = Store::at(dir);
-        let (slot, restored) = store.load(test_key());
+        let (slot, restored) = store.load(key);
         let mut h = Harness::build_over(
             engine,
             bytes.clone(),
@@ -24647,6 +24685,8 @@ pub(crate) mod tests {
         let highlight =
             Annotation::from_carets(at(40), at(60), HighlightColour::Pink, &h.app.locations);
         h.app.annotations.add(highlight.unwrap());
+        h.app.anchor(false);
+        h.until(|h| h.app.annotations.items()[0].quote.is_some());
         let covered = words(&h);
         assert!(covered.contains("much at all"), "{covered}");
         h.app.save_now();
@@ -25919,6 +25959,196 @@ pub(crate) mod tests {
         };
         assert_eq!(selected(&made[0]), "heading");
         assert_eq!(selected(&restored[0]), "heading");
+    }
+
+    // Quotes in text that reflows.
+
+    /// A highlight on `words` of the one-paragraph markdown `source`, which
+    /// is in ASCII, with no quote yet.
+    fn highlight_on(source: &PdfBytes, words: &str) -> Annotation {
+        let source = std::str::from_utf8(source.as_ref()).unwrap();
+        let char = source.find(words).unwrap();
+        let at = |char| noido_engine::Location { part: 0, char };
+        Annotation::range(at(char), at(char + words.len()), HighlightColour::Yellow)
+    }
+
+    /// What "number400 says" of `numbered_markdown` gets, from the paragraph
+    /// before it too.
+    fn quote_of_400() -> Option<noido_core::Quote> {
+        Some(noido_core::Quote {
+            prefix: "t nothing much at all. Sentence ".into(),
+            exact: "number400 says".into(),
+            suffix: " a little about nothing much at ".into(),
+        })
+    }
+
+    #[test]
+    fn a_highlight_in_text_that_reflows_gets_a_quote() {
+        let bytes = numbered_markdown(500);
+        for preset in [PresetId::pocketbook(), PresetId::a4()] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (mut h, _) = typeset_harness(&bytes, &feed(), preset, dir.path());
+            // Its page isn't in view, so its text isn't at hand.
+            h.app
+                .annotations
+                .add(highlight_on(&bytes, "number400 says"));
+            h.app.anchor(false);
+            h.until(|h| h.app.annotations.items()[0].quote.is_some());
+            assert_eq!(h.app.annotations.items()[0].quote, quote_of_400());
+        }
+    }
+
+    #[test]
+    fn a_highlight_on_pages_at_hand_has_its_quote_at_once() {
+        let bytes = numbered_markdown(100);
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = markdown_harness(&bytes, dir.path());
+        h.app.annotations.add(highlight_on(&bytes, "number2 says"));
+        h.app.anchor(false);
+        assert_eq!(quotes(&h), [Some("number2 says".into())]);
+        assert_eq!(h.app.anchoring.sent, None);
+    }
+
+    #[test]
+    fn a_quote_asked_for_before_the_pages_changed_still_comes() {
+        let bytes = numbered_markdown(500);
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, _) = typeset_harness(&bytes, &feed(), PresetId::pocketbook(), dir.path());
+        // As if the answer from the old pages' thread was still to come.
+        h.app
+            .annotations
+            .add(highlight_on(&bytes, "number400 says"));
+        h.app.choose_preset(PresetId::a4());
+        h.until(is_a4);
+        h.until(|h| h.app.annotations.items()[0].quote.is_some());
+        assert_eq!(h.app.annotations.items()[0].quote, quote_of_400());
+    }
+
+    /// The state saved in `dir` for `bytes` as they are, with a highlight
+    /// from before quotes were kept.
+    fn save_without_quote(dir: &std::path::Path, bytes: &PdfBytes) {
+        let h = markdown_harness(bytes, dir);
+        let mut state = h.app.doc_state().unwrap();
+        state.annotations = vec![highlight_on(bytes, "number400 says")];
+        let store = Store::at(dir);
+        store.save(&test_slot(dir), &state).unwrap();
+        store.flush();
+    }
+
+    #[test]
+    fn a_saved_highlight_in_text_that_reflows_gets_a_quote_once() {
+        let bytes = numbered_markdown(500);
+        let dir = tempfile::TempDir::new().unwrap();
+        save_without_quote(dir.path(), &bytes);
+        let mut h = markdown_harness(&bytes, dir.path());
+        h.until(|h| h.app.annotations.items()[0].quote.is_some());
+        assert_eq!(h.app.annotations.items()[0].quote, quote_of_400());
+        h.app.save_now();
+        h.app.flush_saves();
+        drop(h);
+        // From now on there is nothing to ask for, nor to save.
+        let h = markdown_harness(&bytes, dir.path());
+        assert_eq!(h.app.annotations.items()[0].quote, quote_of_400());
+        assert_eq!(h.app.anchoring.sent, None);
+        let saved = &h.app.persistence.as_ref().unwrap().saved;
+        assert_eq!(*saved, h.app.doc_state());
+    }
+
+    #[test]
+    fn a_highlight_in_text_that_was_edited_takes_no_quote() {
+        let bytes = numbered_markdown(500);
+        let edited = markdown_bytes(&format!(
+            "New. {}",
+            std::str::from_utf8(bytes.as_ref()).unwrap()
+        ));
+        let made = highlight_on(&bytes, "number400 says");
+        // While noido was closed.
+        let dir = tempfile::TempDir::new().unwrap();
+        save_without_quote(dir.path(), &bytes);
+        let store = Store::at(dir.path());
+        let (_, restored) = store.load(recompiled_key());
+        assert!(restored.unwrap().annotations[0].old_place);
+        store.flush();
+        let mut h = markdown_harness_for(&edited, dir.path(), recompiled_key());
+        h.app.anchor(true);
+        h.app.quote_at_hand();
+        assert_eq!(h.app.anchoring.sent, None);
+        let old = &h.app.annotations.items()[0];
+        assert_eq!((old.span(), &old.quote), (made.span(), &None));
+        assert!(!old.orphaned);
+        // One made in the text as it is now gets one.
+        h.app
+            .annotations
+            .add(highlight_on(&edited, "number400 says"));
+        h.app.anchor(false);
+        h.until(|h| h.app.annotations.items()[1].quote.is_some());
+        assert_eq!(h.app.annotations.items()[1].quote, quote_of_400());
+        assert_eq!(h.app.annotations.items()[0].quote, None);
+    }
+
+    /// An older noido named the file anew when the text was edited, and left
+    /// no word of it: its highlights can be over other text by now.
+    #[test]
+    fn a_highlight_that_an_older_noido_left_takes_no_quote() {
+        let bytes = numbered_markdown(500);
+        let dir = tempfile::TempDir::new().unwrap();
+        save_without_quote(dir.path(), &bytes);
+        let docs = dir.path().join("docs");
+        let file = docs.join(test_key().file_name());
+        let text = fs::read_to_string(&file).unwrap();
+        let bare: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.starts_with("anchored_in"))
+            .collect();
+        fs::remove_file(&file).unwrap();
+        let old = docs.join(format!("{}.toml", test_key().hex()));
+        fs::write(&old, bare.join("\n")).unwrap();
+        // The first opening saves nothing, the second does.
+        for opening in 1..=3 {
+            let mut h = markdown_harness(&bytes, dir.path());
+            h.app.quote_at_hand();
+            assert_eq!(h.app.anchoring.sent, None, "{opening}");
+            assert_eq!(quotes(&h)[0], None, "{opening}");
+            assert!(h.app.annotations.items()[0].old_place, "{opening}");
+            if opening == 2 {
+                // One made in the text as it is now gets one.
+                h.app
+                    .annotations
+                    .add(highlight_on(&bytes, "number410 says"));
+                h.app.anchor(false);
+                h.until(|h| h.app.annotations.items()[1].quote.is_some());
+                h.app.save_now();
+                h.app.flush_saves();
+            }
+            if opening == 3 {
+                assert_eq!(quotes(&h)[1], Some("number410 says".into()));
+            }
+            h.app.persistence = None;
+        }
+    }
+
+    /// Finding it again is another step: until then it stays at its place,
+    /// with the quote it had there.
+    #[test]
+    fn a_quoted_highlight_in_text_that_was_edited_stays_where_it_was() {
+        let bytes = numbered_markdown(500);
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = markdown_harness(&bytes, dir.path());
+        let made = highlight_on(&bytes, "number400 says");
+        h.app.annotations.add(made.clone());
+        h.app.anchor(false);
+        h.until(|h| h.app.annotations.items()[0].quote.is_some());
+        // The harness's new version has other text: "new version".
+        h.reload(
+            Arc::new(crate::document::AnyEngine::new()),
+            recompiled_key(),
+        );
+        assert_eq!(h.app.anchoring.sent, None);
+        let kept = &h.app.annotations.items()[0];
+        assert_eq!((kept.span(), &kept.quote), (made.span(), &quote_of_400()));
+        assert!(!kept.orphaned && !kept.old_place);
+        let persistence = h.app.persistence.as_ref().unwrap();
+        assert!(persistence.slot.edited(), "taken for looked for");
     }
 
     fn the_cat() -> Annotation {

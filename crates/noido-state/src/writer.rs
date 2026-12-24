@@ -98,7 +98,8 @@ pub(crate) enum Job {
     /// Has the file of `id` called `named`; best effort. An entry with an
     /// old name that doesn't say which contents its places are for is made
     /// to first, as by a [`Job::Rename`]; one that can't be read keeps its
-    /// name. Nothing of the document's work hangs on it, so none is told.
+    /// name, and so does one that [goes by it](crate::goes_by_name). Nothing
+    /// of the document's work hangs on it, so none is told.
     Name { id: PathBuf, named: PathBuf },
     /// Panics: for the tests of a job that goes wrong.
     #[cfg(test)]
@@ -206,6 +207,10 @@ impl Job {
                 // other file is renamed without a read.
                 if crate::hash_of_name(&file).is_some() {
                     let bytes = fs::read(&file)?;
+                    // Its first save names it.
+                    if crate::goes_by_name(&bytes) {
+                        return Ok(Done::Moved);
+                    }
                     if let Some(marked) = crate::marked_to_move(&file, None, &bytes) {
                         // Looked for again: writing it takes a while.
                         if !shared.mark(id, &file, &bytes, &marked)?

@@ -5,7 +5,7 @@ use crate::search::{Folds, fold, is_hyphen};
 use crate::{PageText, Query, copy_text};
 
 /// Characters of a quote's prefix and suffix.
-const QUOTE_CONTEXT: usize = 32;
+pub const QUOTE_CONTEXT: usize = 32;
 
 /// A range of text over pages, as (document page, char): `end` is one past
 /// the last character, on that character's page.
