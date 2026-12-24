@@ -71,34 +71,47 @@ impl<'a> Joined<'a> {
     /// matches whitespace only, unlike in [`PageText::find`]: this finds a
     /// quote again, and other punctuation makes it another text.
     pub fn find(&self, query: &Query) -> Vec<Span> {
+        self.find_all(query)
+            .into_iter()
+            .filter_map(|(span, overlaps)| (!overlaps).then_some(span))
+            .collect()
+    }
+
+    /// The matches [`Self::find`] gives, and between them those it leaves
+    /// out as they overlap one of them, which are marked `true`: "ha ha" is
+    /// twice in "ha ha ha".
+    pub fn find_all(&self, query: &Query) -> Vec<(Span, bool)> {
         let (chars, source) = if query.accented {
             (&self.folds.accented, &self.folds.accented_source)
         } else {
             (&self.folds.plain, &self.folds.plain_source)
         };
         let needle = &query.folded;
-        let mut spans: Vec<Span> = Vec::new();
-        let mut last_end = 0;
-        let mut start = 0;
-        while start + needle.len() <= chars.len() {
-            if chars[start..start + needle.len()] == needle[..] {
-                let first = source[start];
-                let last = source[start + needle.len() - 1];
-                // Two matches inside one character are one hit.
-                if spans.is_empty() || first >= last_end {
-                    let end = self.locate(last);
-                    spans.push(Span {
-                        start: self.locate(first),
-                        end: (end.0, end.1 + 1),
-                    });
-                    last_end = last + 1;
-                }
-                start += needle.len();
-            } else {
-                start += 1;
+        let mut found = Vec::new();
+        // Where the last match that overlaps none ends: in the text, where
+        // two inside one character are one hit, and in its folded form.
+        let (mut last_end, mut folded_end) = (0, 0);
+        for start in 0..(chars.len() + 1).saturating_sub(needle.len()) {
+            if chars[start..start + needle.len()] != needle[..] {
+                continue;
             }
+            let first = source[start];
+            let last = source[start + needle.len() - 1];
+            let overlaps = start < folded_end || first < last_end;
+            if start >= folded_end {
+                folded_end = start + needle.len();
+            }
+            if !overlaps {
+                last_end = last + 1;
+            }
+            let end = self.locate(last);
+            let span = Span {
+                start: self.locate(first),
+                end: (end.0, end.1 + 1),
+            };
+            found.push((span, overlaps));
         }
-        spans
+        found
     }
 
     /// How many folded characters before the match agree with the folded
@@ -379,6 +392,22 @@ mod tests {
         let spans = j.find(&q("and limits"));
         assert_eq!(spans[0].start, (7, 11));
         assert_eq!(spans[0].end, (8, 6));
+    }
+
+    #[test]
+    fn finds_matches_that_overlap_on_their_own() {
+        let pages = [text(&["so ha ha ha ha"]), text(&["ha ha"])];
+        let joined = Joined::new(3, &pages.iter().collect::<Vec<_>>());
+        let at = |start, end| Span { start, end };
+        let all = [
+            (at((3, 3), (3, 8)), false),
+            (at((3, 6), (3, 11)), true),
+            (at((3, 9), (3, 14)), false),
+            (at((3, 12), (4, 2)), true),
+            (at((4, 0), (4, 5)), false),
+        ];
+        assert_eq!(joined.find_all(&q("ha ha")), all);
+        assert_eq!(joined.find(&q("ha ha")), [all[0].0, all[2].0, all[4].0]);
     }
 
     #[test]
