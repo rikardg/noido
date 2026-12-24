@@ -20,6 +20,7 @@ mod links;
 mod load;
 mod notes;
 mod open;
+mod page_number;
 mod pane;
 mod presets;
 mod relayout;

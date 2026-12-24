@@ -1174,6 +1174,18 @@ fn the_fullscreen_search_field_does_not_answer_behind_the_page() {
 }
 
 #[test]
+fn a_flip_behind_the_page_in_fullscreen_shows_the_page_number() {
+    let mut h = paged_fullscreen();
+    h.app.typesetting = Some(pdf_typesetting());
+    h.app.queued.push(Action::EditPresets);
+    h.frames(4, vec![]);
+    assert!(h.app.typesetting_page.is_some());
+    let corner = h.app.last_scroll.unwrap().inner.left_bottom() + vec2(30.0, -30.0);
+    wheel_at(&mut h, corner);
+    assert_eq!(floating_number(&h).as_deref(), Some("2 / 30"));
+}
+
+#[test]
 fn the_wheel_flips_pages_behind_the_page() {
     let dir = tempfile::TempDir::new().unwrap();
     let bytes = numbered_markdown(300);

@@ -27,6 +27,7 @@ use crate::leave::{Question, Unsaved};
 use crate::links::{FLASH_SECONDS, Links, Named};
 use crate::notes;
 use crate::open;
+use crate::page_number::PageNumber;
 use crate::relayout::Typesetting;
 use crate::search::{self, Search};
 use crate::search_field;
@@ -403,6 +404,8 @@ pub struct NoidoApp {
     search_focused: Option<egui::Id>,
     /// Whether the window was fullscreen last frame.
     was_fullscreen: bool,
+    /// The page number floating over the pages in fullscreen.
+    page_number: PageNumber,
     /// Esc is down, by noido's count; see `fresh_escape`.
     escape_down: bool,
     /// Whether the window was fullscreen when `escape_down` was last
@@ -677,6 +680,7 @@ impl NoidoApp {
             escape_fullscreen: None,
             search_focused: None,
             was_fullscreen: false,
+            page_number: PageNumber::default(),
             window_focused: true,
             watcher: None,
             theme_live: None,
@@ -1054,6 +1058,7 @@ impl NoidoApp {
         if !self.view.moves(|view| go(view, locations)) {
             return None;
         }
+        self.page_number.turned();
         self.drop_flashes();
         from
     }
@@ -1112,6 +1117,7 @@ impl NoidoApp {
             self.history.forward(here, go)
         };
         if moved {
+            self.page_number.turned();
             self.drop_flashes();
             self.reader_moved();
         }
@@ -2672,6 +2678,7 @@ impl NoidoApp {
             self.wheel_flip(step);
         }
         if self.view.current_spread() != spread {
+            self.page_number.turned();
             self.reader_moved();
         }
     }
@@ -2992,6 +2999,18 @@ impl NoidoApp {
                 }
                 // An arrow at an edge moves nothing; the place stays.
                 if place(&self.view) != before {
+                    // Arrows scroll, but turn pages that fit the window.
+                    let turns = match action {
+                        Action::ScrollScreenUp | Action::ScrollScreenDown => true,
+                        Action::ScrollUp
+                        | Action::ScrollDown
+                        | Action::ScrollLeft
+                        | Action::ScrollRight => self.view.current_spread() != before.1,
+                        _ => false,
+                    };
+                    if turns {
+                        self.page_number.turned();
+                    }
                     self.reader_moved();
                 }
             }
@@ -6652,6 +6671,15 @@ impl NoidoApp {
                 outer: area,
                 offset: output.state.clamped_offset(),
             });
+            let count = self.view.layout().page_count();
+            let numbers = &self.links.numbers;
+            self.page_number.show(
+                ui,
+                output.inner_rect,
+                fullscreen,
+                self.view.centre_page(),
+                |page| numbers.title_bar(page, count),
+            );
         });
         self.pagelet(&ctx);
         self.selection_bar(&ctx, parent);

@@ -1130,6 +1130,21 @@ fn fitted_paged() -> Harness {
     h
 }
 
+/// Thirty pages in fullscreen, one at a time, each fitting the window.
+fn paged_fullscreen() -> Harness {
+    let mut h = Harness::build_with(Arc::new(BlankEngine30), |app| app);
+    h.press(egui::Key::C, Modifiers::NONE);
+    h.press(egui::Key::F, Modifiers::NONE);
+    h.fullscreen = true;
+    h.frames(3, vec![]);
+    h
+}
+
+/// The floating page number, if the last frame drew one.
+fn floating_number(h: &Harness) -> Option<String> {
+    h.texts().into_iter().find(|text| text.ends_with(" / 30"))
+}
+
 fn test_key() -> DocKey {
     DocKey::new(b"test document", std::path::Path::new("/test.pdf"))
 }
