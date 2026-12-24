@@ -125,8 +125,8 @@ pub struct Cards {
     pub resize_from: Vec2,
     /// The card whose field takes focus once it is drawn.
     pub focus: Option<usize>,
-    /// Annotations a commit took away (an emptied spot), in order, for
-    /// the rest of the window to forget.
+    /// Annotations a commit (an emptied spot) or a card's Delete took
+    /// away, in order, for the rest of the window to forget.
     pub gone: Vec<usize>,
     /// A commit made a new note: it is to be anchored.
     pub added: bool,
