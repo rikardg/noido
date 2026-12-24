@@ -6,6 +6,7 @@
 //! Fonts are never read; an image is read on request, by `image_size`
 //! and `image_data`.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::io::{Cursor, Read};
 
@@ -167,21 +168,11 @@ fn read_package(
         return Err(EpubError::EmptySpine);
     }
 
-    if let Some(encryption) = read_text(zip, "META-INF/encryption.xml")
-        && let Ok(doc) = parse_xml(&encryption)
-    {
-        for reference in doc
-            .descendants()
-            .filter(|n| n.tag_name().name() == "CipherReference")
-        {
-            let Some(uri) = reference.attribute("URI") else {
-                continue;
-            };
-            let path = in_dir("", uri);
-            if spine.iter().flatten().any(|i| i.path == path) {
-                return Err(EpubError::Drm);
-            }
-        }
+    let encrypted = read_text(zip, "META-INF/encryption.xml")
+        .and_then(|encryption| read_xml(encryption, |doc| encrypted_paths(&doc)))
+        .unwrap_or_default();
+    if spine.iter().flatten().any(|i| encrypted.contains(&i.path)) {
+        return Err(EpubError::Drm);
     }
 
     // The declared sizes first, so nothing is inflated for a book that is
@@ -387,6 +378,14 @@ fn package_path(container: String) -> Option<String> {
             .and_then(|r| r.attribute("full-path"))
             .map(|p| in_dir("", p))
     })?
+}
+
+/// The paths of the files that `doc`, the encryption file, names.
+fn encrypted_paths(doc: &Document) -> HashSet<String> {
+    descendants(doc.root_element(), "CipherReference")
+        .filter_map(|r| r.attribute("URI"))
+        .map(|uri| in_dir("", uri))
+        .collect()
 }
 
 fn descendants<'a, 'i>(

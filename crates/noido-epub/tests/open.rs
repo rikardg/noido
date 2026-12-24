@@ -78,6 +78,29 @@ fn drm_is_refused() {
 }
 
 #[test]
+fn drm_is_refused_when_the_encryption_file_is_slightly_malformed() {
+    let opf = opf_with(false, false);
+    let with = |encryption: &str| {
+        let bytes = zip_of(&[
+            ("META-INF/container.xml", CONTAINER),
+            ("META-INF/encryption.xml", encryption),
+            ("p.opf", &opf),
+            ("a.xhtml", A),
+        ]);
+        open(&bytes, 8 << 20).err()
+    };
+    // `enc` undeclared, and a bare `&`.
+    let encryption = |path: &str| {
+        format!(
+            r#"<encryption><enc:EncryptedData><KeyName>Tom & Jerry</KeyName><enc:CipherData><enc:CipherReference URI="{path}"/></enc:CipherData></enc:EncryptedData></encryption>"#
+        )
+    };
+    assert_eq!(with(&encryption("a.xhtml")), Some(EpubError::Drm));
+    // A font's is no DRM, however it is written.
+    assert_eq!(with(&encryption("font.otf")), None);
+}
+
+#[test]
 fn obfuscated_fonts_open() {
     assert!(open(&fixture("obfuscated.epub"), 8 << 20).is_ok());
 }
