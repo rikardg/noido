@@ -488,6 +488,26 @@ impl Writer {
             })
     }
 
+    /// The documents' files that are still to be written, each with the
+    /// content its newest write gives it, the newest write first.
+    pub(crate) fn queued_documents(&self) -> Vec<(PathBuf, String)> {
+        let queue = self.shared.lock();
+        let mut documents: Vec<(PathBuf, String)> = vec![];
+        for job in queue.jobs.iter().rev().chain(queue.current.iter()) {
+            if let Job::Write {
+                target,
+                text,
+                document: Some(_),
+                ..
+            } = job
+                && documents.iter().all(|(known, _)| known != target)
+            {
+                documents.push((target.clone(), text.clone()));
+            }
+        }
+        documents
+    }
+
     /// Whether a job that touches `path` is queued or under way.
     pub(crate) fn pending(&self, path: &Path) -> bool {
         let queue = self.shared.lock();
@@ -537,6 +557,12 @@ impl Writer {
     pub(crate) fn hold(&self, held: bool) {
         self.shared.lock().held = held;
         self.shared.changed.notify_all();
+    }
+
+    /// Whether a job was taken from the queue and isn't done.
+    #[cfg(all(test, unix))]
+    pub(crate) fn is_under_way(&self) -> bool {
+        self.shared.lock().current.is_some()
     }
 
     #[cfg(test)]
