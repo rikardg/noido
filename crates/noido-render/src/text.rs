@@ -99,6 +99,8 @@ enum Command {
 pub struct TextSearcher {
     commands: Sender<Command>,
     results: Receiver<SearchUpdate>,
+    /// The thread has ended, and all it sent has been received.
+    gone: Cell<bool>,
     generation: u64,
 }
 
@@ -125,12 +127,18 @@ impl TextSearcher {
                     Ok(document) => {
                         Worker::new(&document, &result_tx, &*waker).run(first, &command_rx)
                     }
-                    Err(e) => eprintln!("noido: text: {e}"),
+                    Err(e) => {
+                        eprintln!("noido: text: {e}");
+                        // Whoever waits for an answer sees that none comes.
+                        drop(result_tx);
+                        waker();
+                    }
                 }
             });
         TextSearcher {
             commands,
             results,
+            gone: Cell::new(false),
             generation: 0,
         }
     }
@@ -203,7 +211,16 @@ impl TextSearcher {
     }
 
     pub fn try_recv(&self) -> Option<SearchUpdate> {
-        self.results.try_recv().ok()
+        let update = self.results.try_recv();
+        let gone = matches!(update, Err(TryRecvError::Disconnected));
+        self.gone.set(gone);
+        update.ok()
+    }
+
+    /// Whether nothing more is answered, as [`try_recv`](Self::try_recv)
+    /// found out: the document couldn't be opened.
+    pub fn is_gone(&self) -> bool {
+        self.gone.get()
     }
 }
 
