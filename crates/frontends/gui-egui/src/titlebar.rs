@@ -82,7 +82,7 @@ pub struct Bar<'a> {
 /// What `Typeset as` offers.
 pub struct TypesetAs {
     pub presets: Arc<Presets>,
-    /// The preset the document names, which may be gone.
+    /// The preset the document is typeset by.
     pub current: PresetId,
 }
 

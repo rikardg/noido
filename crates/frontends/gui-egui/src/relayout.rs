@@ -74,6 +74,13 @@ impl Typesetting {
         self.presets.latest().1
     }
 
+    /// The preset the document is typeset by: the default for its kind if
+    /// the one it names is gone.
+    pub fn in_use(&self) -> PresetId {
+        let presets = self.presets();
+        presets.resolve(self.kind, Some(&self.preset)).id.clone()
+    }
+
     /// The presets where they are changed.
     pub fn feed(&self) -> &PresetsFeed {
         &self.presets
