@@ -7,6 +7,7 @@ mod desktop;
 mod desktop_recents;
 mod document;
 mod failure;
+mod feed;
 mod frame;
 mod icon;
 mod icons;
@@ -573,6 +574,7 @@ fn run_app(
         let _ = woken.set(ctx.clone());
         let shared = Arc::new(document::Shared::load());
         let open_list = shared.store.clone();
+        let feeds = shared.feeds();
         configure(ctx);
         let theme_live = theme::Live::start(ctx);
         let open_doc: shell::OpenDoc = {
@@ -583,6 +585,7 @@ fn run_app(
         };
         let mut shell = shell::Shell::new(ctx, open_doc, std::sync::mpsc::channel())
             .with_theme(theme_live)
+            .with_feeds(feeds)
             .with_incoming(app::Incoming {
                 take: Box::new(noido_macos::take_opened),
             })
@@ -719,6 +722,7 @@ fn run(opening: Opening) -> Result<(), LaunchError> {
     // This process shows a window: the scan can start.
     theme::warm_up_fonts();
     let shared = Arc::new(document::Shared::load());
+    let feeds = shared.feeds();
 
     configure(&ctx);
     let theme_live = theme::Live::start(&ctx);
@@ -767,8 +771,9 @@ fn run(opening: Opening) -> Result<(), LaunchError> {
     };
     let finish = Box::new(move |app: app::NoidoApp| app.with_theme(theme_live));
     let spawn = shell::on_a_thread();
-    let single =
-        single::Single::open(&ctx, path, target, pane, open_doc, spawn, finish).with_ending(ending);
+    let single = single::Single::open(&ctx, path, target, pane, open_doc, spawn, finish)
+        .with_ending(ending)
+        .with_feeds(feeds);
     let failed = single.failed();
     eframe::run_native_ext(
         "noido",

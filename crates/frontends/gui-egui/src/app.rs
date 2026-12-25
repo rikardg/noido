@@ -17,6 +17,7 @@ use noido_settings::{LoadError, SaveError, Settings, SettingsFile};
 use noido_state::{DocState, Frame, Pagelet, Slot, Store};
 
 use crate::failure::Notice;
+use crate::feed::LastChange;
 use crate::frame;
 use crate::image::{FAILED_PAGE, Fades, PageImage, UNREADABLE_PAGE, paint_failure, paint_page};
 use crate::info;
@@ -67,7 +68,8 @@ const TRACKPAD_FLIP_DISTANCE: f32 = 125.0;
 const SAVE_DELAY: f64 = 2.0;
 
 /// How long a quit waits for the second try of a save that failed. The
-/// first is waited for as long as it takes.
+/// first is waited for as long as it takes. Settings and presets are waited
+/// for no longer than this in all, so nothing of theirs keeps noido open.
 pub const RETRY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 2 });
 /// The outline around the link under the pointer, in points.
 const LINK_OUTLINE_WIDTH: f32 = 1.5;
@@ -416,6 +418,8 @@ pub struct NoidoApp {
     /// The settings page, while it is open.
     settings_page: Option<settings::Page>,
     typesetting_page: Option<typesetting::Page>,
+    /// The last change made on the Typesetting page.
+    preset_change: LastChange,
     /// The document's file, for the info page; `None` in tests without one.
     source: Option<info::Source>,
     /// The document info page, while it is open.
@@ -664,6 +668,7 @@ impl NoidoApp {
             settings_file: None,
             settings_page: None,
             typesetting_page: None,
+            preset_change: LastChange::default(),
             source: None,
             info_page: None,
             queued: Vec::new(),
@@ -1651,9 +1656,7 @@ impl NoidoApp {
         if self.settings_page.as_ref().is_some_and(|page| page.unsaved) {
             self.save_settings(false);
         }
-        if let Some(why) = self.save_typed_preset() {
-            eprintln!("noido: {why}");
-        }
+        self.save_typed_preset();
         if let Some(persistence) = &mut self.persistence
             && persistence.store.take_failure(&persistence.slot)
         {
@@ -2849,6 +2852,7 @@ impl NoidoApp {
                 self.placing_note = false;
                 // So Esc closes the page, not the search behind it.
                 ctx.memory_mut(|m| m.stop_text_input());
+                self.preset_change.page_opens();
                 self.typesetting_page = Some(typesetting::Page::open(preset));
             }
             Action::OpenSettings => {
@@ -6049,6 +6053,11 @@ impl NoidoApp {
         self.settings_page(&ctx);
         self.info_page(&ctx);
         self.typesetting_page(&ctx);
+        if let Some(typesetting) = &self.typesetting
+            && let Some(why) = self.preset_change.failed_since(typesetting.feed())
+        {
+            self.notice = Some(Notice::new(unsaved_presets(why)));
+        }
         // Last, so they are over the pages.
         let why = {
             let mut unopened = self.unopened.lock().unwrap_or_else(|e| e.into_inner());
@@ -6171,50 +6180,49 @@ impl NoidoApp {
             return;
         };
         let presets = typesetting.presets();
-        let trouble = typesetting.feed().trouble();
+        let feed = typesetting.feed();
+        // What the page says of the changes made so far.
+        let trouble = feed.trouble();
+        page.error = self.preset_change.page_says(feed).map(unsaved_presets);
         let document = typeset.then_some(&typesetting.preset);
         let output = typesetting::show(page, ctx, &presets, document, trouble.as_deref());
-        let saving = !output.changes.is_empty();
         for change in output.changes {
-            // While the file can't be used the page says that already.
-            let error = typesetting.feed().change(change).err();
-            page.error = error.filter(|_| trouble.is_none()).map(unsaved_presets);
+            self.preset_change.made(feed.change(change));
             ctx.request_repaint();
         }
         if output.replace_file {
-            let error = typesetting.feed().replace_file().err();
-            page.error = error.map(unsaved_presets);
+            feed.replace_file();
         }
         if let Some(preset) = output.use_for_document {
             typesetting.preset = preset;
             ctx.request_repaint();
         }
         if output.close {
-            let page = self.typesetting_page.take();
-            // What it couldn't save just now, it can't say any more.
-            if let Some(why) = page.and_then(|page| page.error).filter(|_| saving) {
-                self.notice = Some(Notice::new(why));
-            }
+            self.preset_change.page_closes(typesetting.feed());
+            self.typesetting_page = None;
         }
     }
 
     /// Closes the Typesetting page, saving what is still being typed there;
     /// whether it was open.
     fn close_typesetting_page(&mut self) -> bool {
-        if let Some(why) = self.save_typed_preset() {
-            self.notice = Some(Notice::new(why));
+        self.save_typed_preset();
+        let was_open = self.typesetting_page.take().is_some();
+        if was_open && let Some(typesetting) = &self.typesetting {
+            self.preset_change.page_closes(typesetting.feed());
         }
-        self.typesetting_page.take().is_some()
+        was_open
     }
 
-    /// Saves what is still being typed on the Typesetting page. Gives why it
-    /// couldn't be, unless the page says already that nothing is saved.
-    fn save_typed_preset(&mut self) -> Option<String> {
-        let (page, typesetting) = (self.typesetting_page.as_ref()?, self.typesetting.as_ref()?);
-        let change = page.pending(&typesetting.presets())?;
-        let said = typesetting.feed().trouble().is_some();
-        let error = typesetting.feed().change(change).err()?;
-        (!said).then(|| unsaved_presets(error))
+    /// Has what is still being typed on the Typesetting page saved, if
+    /// anything is.
+    fn save_typed_preset(&mut self) {
+        if let (Some(page), Some(typesetting)) = (&self.typesetting_page, &self.typesetting)
+            && let Some(change) = page.pending(&typesetting.presets())
+        {
+            let number = typesetting.feed().change(change);
+            self.preset_change.made(number);
+        }
     }
 
     /// Saves the changes made on the open page, and tells the other windows;
@@ -7275,8 +7283,11 @@ pub(crate) mod tests {
             self.frames(1, vec![Event::WindowFocused(focused)]);
         }
 
+        /// Takes what the feeds have read and written before each frame and
+        /// after the last, but for one on hold.
         fn frames(&mut self, count: usize, mut events: Vec<Event>) {
             for _ in 0..count {
+                self.settle();
                 if self.modifiers != self.sent_modifiers {
                     self.sent_modifiers = self.modifiers;
                     events.insert(0, Event::ModifiersChanged(self.modifiers));
@@ -7344,6 +7355,14 @@ pub(crate) mod tests {
                 }
                 self.tree = output.platform_output.accesskit_update.clone();
                 output.drop_without_applying_deltas();
+            }
+            self.settle();
+        }
+
+        /// Waits for the thread that has the presets.
+        fn settle(&self) {
+            if let Some(typesetting) = &self.app.typesetting {
+                typesetting.feed().settle();
             }
         }
 
@@ -25179,7 +25198,7 @@ pub(crate) mod tests {
     fn the_last_of_two_quick_choices_wins() {
         let dir = tempfile::TempDir::new().unwrap();
         let feed = feed();
-        let _ = feed.change(noido_settings::Change::Add(my_preset(20.0)));
+        feed.change(noido_settings::Change::Add(my_preset(20.0)));
         let bytes = numbered_markdown(300);
         let (mut h, engines) = typeset_harness(&bytes, &feed, PresetId::pocketbook(), dir.path());
         engines.shut(true);
@@ -25282,13 +25301,13 @@ pub(crate) mod tests {
         let dirs = [(); 2].map(|()| tempfile::TempDir::new().unwrap());
         let feed = feed();
         let mine = my_preset(12.0);
-        let _ = feed.change(noido_settings::Change::Add(mine.clone()));
+        feed.change(noido_settings::Change::Add(mine.clone()));
         let bytes = numbered_markdown(300);
         let (mut h, engines) = typeset_harness(&bytes, &feed, mine.id.clone(), dirs[0].path());
         let (mut other, others) = typeset_harness(&bytes, &feed, PresetId::a4(), dirs[1].path());
         let pages = h.app.view.layout().page_count();
         let larger = my_preset(20.0);
-        let _ = feed.change(noido_settings::Change::Edit {
+        feed.change(noido_settings::Change::Edit {
             old: mine,
             new: larger.clone(),
         });
@@ -25300,12 +25319,12 @@ pub(crate) mod tests {
             name: "Ours".into(),
             ..larger.clone()
         };
-        let _ = feed.change(noido_settings::Change::Edit {
+        feed.change(noido_settings::Change::Edit {
             old: larger.clone(),
             new: named,
         });
         let kind = noido_core::TextKind::Markdown;
-        let _ = feed.change(noido_settings::Change::Default(kind, larger.id));
+        feed.change(noido_settings::Change::Default(kind, larger.id));
         h.frames(5, vec![]);
         other.frames(5, vec![]);
         assert_eq!((engines.count(), others.count()), (2, 1));
@@ -25317,11 +25336,11 @@ pub(crate) mod tests {
         let feed = feed();
         let mut mine = my_preset(12.0);
         mine.typography.set_paper(148.0, 210.0);
-        let _ = feed.change(noido_settings::Change::Add(mine.clone()));
+        feed.change(noido_settings::Change::Add(mine.clone()));
         let bytes = numbered_markdown(100);
         let (mut h, _) = typeset_harness(&bytes, &feed, mine.id.clone(), dir.path());
         assert!(!is_a4(&h));
-        let _ = feed.change(noido_settings::Change::Delete(mine.id.clone()));
+        feed.change(noido_settings::Change::Delete(mine.id.clone()));
         h.until(is_a4);
         assert_eq!(h.app.doc_state().unwrap().preset, Some(mine.id));
     }
@@ -25624,7 +25643,7 @@ pub(crate) mod tests {
     fn the_page_menu_offers_the_presets_of_a_markdown_file() {
         let dir = tempfile::TempDir::new().unwrap();
         let feed = feed();
-        let _ = feed.change(noido_settings::Change::Add(my_preset(12.0)));
+        feed.change(noido_settings::Change::Add(my_preset(12.0)));
         let bytes = numbered_markdown(100);
         let (mut h, _) = typeset_harness(&bytes, &feed, PresetId::a4(), dir.path());
         for menu in [open_typeset_page_menu, open_menu] {
@@ -25698,7 +25717,7 @@ pub(crate) mod tests {
                 name: format!("Number {n}"),
                 ..my_preset(12.0)
             };
-            let _ = feed.change(noido_settings::Change::Add(preset));
+            feed.change(noido_settings::Change::Add(preset));
         }
         let bytes = numbered_markdown(100);
         let (mut h, _) = typeset_harness(&bytes, &feed, PresetId::pocketbook(), dir.path());
@@ -25750,7 +25769,7 @@ pub(crate) mod tests {
         let file = noido_settings::PresetsFile::at(dir);
         let feed = crate::presets::PresetsFeed::load(Some(file));
         if let Some(mine) = mine {
-            feed.change(noido_settings::Change::Add(mine)).unwrap();
+            feed.change(noido_settings::Change::Add(mine));
         }
         let bytes = numbered_markdown(300);
         let (mut h, engines) = typeset_harness(&bytes, &feed, preset, dir);
@@ -25822,7 +25841,9 @@ pub(crate) mod tests {
 
     fn saved_presets(dir: &std::path::Path) -> Arc<noido_core::Presets> {
         let file = noido_settings::PresetsFile::at(dir);
-        crate::presets::PresetsFeed::load(Some(file)).latest().1
+        let feed = crate::presets::PresetsFeed::load(Some(file));
+        feed.settle();
+        feed.latest().1
     }
 
     #[test]
@@ -26458,6 +26479,29 @@ pub(crate) mod tests {
         std::fs::set_permissions(dir.path(), mode(0o755)).unwrap();
         assert!(h.app.typesetting_page.is_none());
         assert!(h.app.notice.is_none());
+    }
+
+    /// The disk answers when the page is long closed.
+    #[cfg(unix)]
+    #[test]
+    fn a_preset_that_fails_to_save_after_the_page_closed_is_said() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, _, feed) = typesetting_page(dir.path(), PresetId::a4(), None);
+        feed.hold(true);
+        click_button(&mut h, "New");
+        assert_eq!(feed.latest().1.all().count(), 3, "waits for the disk");
+        h.press(egui::Key::Enter, Modifiers::NONE);
+        h.click_text("Close");
+        h.frames(3, vec![]);
+        assert!(h.app.typesetting_page.is_none());
+        assert!(h.app.notice.is_none());
+        {
+            let _read_only = ReadOnly::new(dir.path());
+            feed.hold(false);
+            h.frames(3, vec![]);
+        }
+        let said = h.texts().join("\n");
+        assert!(said.contains("Couldn't save presets"), "{said}");
     }
 
     #[test]

@@ -9,15 +9,17 @@ const WIDTH: f32 = 380.0;
 /// How many documents it names.
 const NAMED: usize = 5;
 
-/// A document whose latest changes aren't on disk.
+/// What has changes that aren't on disk: a document, the settings or the
+/// presets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unsaved {
-    /// The file's name.
+    /// The document's file name, or "the settings" or "the presets".
     pub name: String,
     /// Why, in words that end a sentence without its full stop.
     pub why: String,
     /// Whether notes, highlights, pins or page turns would be lost, and not
-    /// just the reading place or how the document is shown.
+    /// just the reading place, how the document is shown, or what is quickly
+    /// chosen again.
     pub lost: bool,
 }
 

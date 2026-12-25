@@ -4,11 +4,13 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+use std::time::Instant;
 
 use eframe::egui::{self, ViewportCommand, ViewportId};
 use noido_core::Target;
 
 use crate::app::{NoidoApp, come_forward};
+use crate::feed::Feeds;
 use crate::leave::{Leaving, Question};
 use crate::pane::Pane;
 use crate::shell::{GIVEN_UP, OpenDoc, Spawn, load_guarded};
@@ -39,6 +41,8 @@ pub struct Single {
     /// has nothing to lose.
     anyway: Arc<AtomicBool>,
     retry_wait: std::time::Duration,
+    /// Where the settings and presets are saved.
+    feeds: Feeds,
 }
 
 impl Single {
@@ -64,6 +68,7 @@ impl Single {
             ending: Arc::default(),
             anyway: Arc::default(),
             retry_wait: crate::app::RETRY_WAIT,
+            feeds: Feeds::default(),
         };
         single.load(ctx, target);
         single
@@ -72,6 +77,13 @@ impl Single {
     /// Closes without a question once `ending` is set.
     pub fn with_ending(mut self, ending: Arc<AtomicBool>) -> Self {
         self.ending = ending;
+        self
+    }
+
+    /// Has the end of the process wait for what `feeds` are writing.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn with_feeds(mut self, feeds: Feeds) -> Self {
+        self.feeds = feeds;
         self
     }
 
@@ -181,6 +193,14 @@ impl Single {
                 eprintln!("noido: {unsaved}");
                 app.give_up_saving();
             }
+        }
+        // The document's save has handed over what was still being typed.
+        let unsaved = self.feeds.save_by(Instant::now() + self.retry_wait);
+        for unsaved in &unsaved {
+            eprintln!("noido: {unsaved}");
+        }
+        if !unsaved.is_empty() {
+            self.feeds.give_up();
         }
     }
 }
@@ -515,6 +535,17 @@ mod tests {
                 .close_requested()
                 .contains(&ViewportCommand::CancelClose)
         );
+    }
+
+    #[test]
+    fn closing_waits_for_settings_and_presets() {
+        let (feeds, failing) = crate::feed::tests::Failing::feeds();
+        let mut held = Held::new(opens(Arc::default()));
+        held.work();
+        held.pass();
+        held.single.feeds = feeds;
+        held.single.close();
+        assert_eq!(failing.asked(), ["flush", "retry", "unsaved", "give up"]);
     }
 
     #[test]

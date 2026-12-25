@@ -14,6 +14,7 @@ use noido_state::{DocKey, DocState, Slot, Store};
 use noido_typeset::TypesetEngine;
 
 use crate::app::NoidoApp;
+use crate::feed::{Feeds, READ_WAIT};
 use crate::info;
 use crate::load::load_document;
 use crate::presets::PresetsFeed;
@@ -122,6 +123,11 @@ impl Shared {
         }
     }
 
+    /// What quitting waits for.
+    pub fn feeds(&self) -> Feeds {
+        Feeds(vec![self.presets.clone()])
+    }
+
     /// The settings as last saved, for a document opening now: a window
     /// may have saved them since the start. The ones read at the start if
     /// the file can't be read now.
@@ -184,7 +190,7 @@ pub fn open(
     );
 
     // Another noido may have saved presets since the start.
-    shared.presets.refresh();
+    shared.presets.refresh_within(READ_WAIT);
     let (_, presets) = shared.presets.latest();
     let kind = text_kind(&bytes);
     let restored = (session.as_ref()).and_then(|(_, _, restored)| restored.as_ref());
@@ -453,7 +459,7 @@ mod tests {
     fn a_new_document_opens_in_the_readers_default() {
         let dir = tempfile::tempdir().unwrap();
         let shared = shared(&dir);
-        let _ = (shared.presets).change(Change::Default(TextKind::Epub, PresetId::a4()));
+        (shared.presets).change(Change::Default(TextKind::Epub, PresetId::a4()));
         near(opened("book.epub", &shared).1, A4);
     }
 
