@@ -1921,6 +1921,12 @@ impl NoidoApp {
             // the page, is a point on the page as it was.
             self.select.remap(page, |p| remap(page, p));
         }
+        // So is the point an open menu is about.
+        if let Some(p) = &mut self.menu_point
+            && changed.contains(&p.page)
+        {
+            *p = remap(p.page, *p);
+        }
         let page_count = self.view.layout().page_count();
         // Every page is asked for anew: a fit's scale may have changed.
         self.tracker = RenderTracker::new(page_count);
@@ -2118,6 +2124,11 @@ impl NoidoApp {
     /// new ones.
     fn settle_version(&mut self, ctx: &egui::Context) {
         self.select.clear();
+        // What a page's menu was opened on is elsewhere now, or gone: the
+        // menu closes.
+        self.menu_page = None;
+        self.menu_point = None;
+        self.sidebar_view.close_menu(ctx);
         let from = self.view.centre_page().unwrap_or(0);
         if self.search_state.rerun(from) {
             // Text typed during the delay: a new query, or a cleared one,
@@ -35135,6 +35146,85 @@ pub(crate) mod tests {
         let cat = noido_core::Location { part: 0, char: 7 };
         assert_eq!(draft.target, crate::notes::DraftTarget::NewSpot(cat));
         assert!(focused_on(&h, crate::notes::NEW));
+    }
+
+    /// The menu was opened on text that is elsewhere now, or gone.
+    #[test]
+    fn a_reload_closes_the_page_menu() {
+        let (mut h, _) = selecting();
+        h.right_click(screen_pos(&h, 0, 112.0, 95.0));
+        let entry = h.text_rect("Add note here").expect("the menu offers it");
+        let new = TextEngine::new(&[&["a new first line", "the cat sat"], &["a dog"]]);
+        h.reload(Arc::new(new), recompiled_key());
+        h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+        h.click(entry.center());
+        h.frames(1, vec![]);
+        assert_eq!(h.app.cards.draft, None);
+        assert!(h.text_rect("Add note here").is_none(), "still open");
+        // It opens again on the new pages.
+        h.right_click(screen_pos(&h, 0, 112.0, 95.0));
+        h.click_text("Add note here");
+        h.frames(1, vec![]);
+        assert!(h.app.cards.draft.is_some());
+    }
+
+    #[test]
+    fn a_new_layout_closes_the_page_menu() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bytes = numbered_markdown(300);
+        let (mut h, _) = typeset_harness(&bytes, &feed(), PresetId::pocketbook(), dir.path());
+        open_typeset_page_menu(&mut h);
+        let entry = h.text_rect("Add note here").expect("the menu offers it");
+        h.app.choose_preset(PresetId::a4());
+        h.until(is_a4);
+        let page = h.centre().page;
+        h.until(|h| matches!(h.app.texts.get(page), PageTextState::Known(_)));
+        h.click(entry.center());
+        h.frames(1, vec![]);
+        assert_eq!(h.app.cards.draft, None);
+        assert!(h.text_rect("Add note here").is_none(), "still open");
+    }
+
+    /// A card's menu is about its page, which has other text now.
+    #[test]
+    fn a_reload_closes_a_thumbnails_menu() {
+        let mut h = sidebar_on(Arc::new(BlankEngine));
+        h.right_click(drawn_card(&h, 2).center());
+        assert!(h.text_rect("Copy link to page").is_some());
+        h.reload(Arc::new(SizedEngine::letter(10)), recompiled_key());
+        h.frames(2, vec![]);
+        assert!(h.text_rect("Copy link to page").is_none(), "still open");
+        h.right_click(drawn_card(&h, 2).center());
+        assert!(h.text_rect("Copy link to page").is_some(), "never again");
+    }
+
+    /// The title bar's menu is about the document.
+    #[test]
+    fn a_reload_leaves_the_title_bars_menu_open() {
+        let mut h = Harness::new();
+        open_menu(&mut h);
+        h.reload(Arc::new(SizedEngine::letter(10)), recompiled_key());
+        h.frames(2, vec![]);
+        assert!(egui::Popup::is_any_open(&h.ctx), "closed");
+    }
+
+    /// The native menu can scale the pages while this one is open.
+    #[test]
+    fn add_note_here_follows_a_page_that_is_scaled() {
+        let mut h = fitting(&trio_engine(page_of(1190.0, 1684.0)));
+        h.app.arrival = Some((Target::Page(2), false));
+        h.frames(4, vec![]);
+        h.until(|h| matches!(h.app.texts.get(2), PageTextState::Known(_)));
+        // The cat, 11 characters of 6 points from 72.
+        h.right_click(screen_pos(&h, 2, 112.0, 95.0));
+        toggle_scale_to_fit(&mut h);
+        h.until(|h| matches!(h.app.texts.get(2), PageTextState::Known(_)));
+        h.frames(1, vec![]);
+        h.click_text("Add note here");
+        h.frames(1, vec![]);
+        let draft = h.app.cards.draft.clone().expect("a draft");
+        let cat = noido_core::Location { part: 2, char: 7 };
+        assert_eq!(draft.target, crate::notes::DraftTarget::NewSpot(cat));
     }
 
     #[test]

@@ -218,6 +218,8 @@ pub struct SidebarView {
     heights: (f32, f32),
     /// The thumbnails' scroll area's id, once shown.
     scroll_id: Option<egui::Id>,
+    /// The right-click menu last open on a card.
+    menu: Option<egui::Id>,
     /// Whether the thumbnails were shown last frame: not while the sidebar
     /// is closed or another tab shows.
     shown: bool,
@@ -294,6 +296,7 @@ impl SidebarView {
             width: 0.0,
             heights: (0.0, 0.0),
             scroll_id: None,
+            menu: None,
             shown: false,
             highlighted: 0..0,
             result_rows: Vec::new(),
@@ -423,6 +426,14 @@ impl SidebarView {
             new.get(page)
                 .is_some_and(|size| old.get(page) == Some(size))
         });
+    }
+
+    /// Closes the menu open on a card, if one is: its page has other
+    /// contents now.
+    pub fn close_menu(&mut self, ctx: &egui::Context) {
+        if let Some(menu) = self.menu.take() {
+            egui::Popup::close_id(ctx, menu);
+        }
     }
 
     /// The thumbnails are out of sight on another tab: they count as not
@@ -1022,7 +1033,11 @@ impl SidebarView {
                 note_here: None,
                 typeset_as: None,
             };
-            match crate::rotation_menu::on(&thumb, state, input.keymap) {
+            let chosen = crate::rotation_menu::on(&thumb, state, input.keymap);
+            if chosen.is_some() {
+                self.menu = Some(egui::Popup::default_response_id(&thumb));
+            }
+            match chosen {
                 Some(Some(crate::rotation_menu::Choice::Rotation(rotation))) => {
                     rotate = Some((page, rotation));
                 }
