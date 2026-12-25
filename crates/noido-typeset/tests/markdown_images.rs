@@ -372,3 +372,69 @@ fn a_heading_with_images_has_the_anchor_of_its_text() {
         assert_eq!(page(&source, "logo-2"), Some(0), "{image}");
     }
 }
+
+/// The number "1" of the note on `book`'s first page: the last full-size
+/// "1" there, the reference being smaller. The page's own is not among its
+/// glyphs.
+fn note_number(book: &Book, source: &str) -> Glyph {
+    let found = book.glyphs(0).into_iter().filter(|g| g.text == "1");
+    let numbers: Vec<_> = found.filter(|g| g.size > 9.0).collect();
+    assert_eq!(numbers.len(), 1, "{source}");
+    numbers[0].clone()
+}
+
+#[test]
+fn a_note_that_begins_with_an_image_has_its_number_beside_it() {
+    let dir = small_and_big();
+    // As wide as the page, and wider.
+    png(&dir.path().join("wide.png"), 1200, 300, [0; 3]);
+    let number_of_text = {
+        let source = "Text[^a].\n\n[^a]: Words.\n";
+        rect(&note_number(&typeset(source), source)).0
+    };
+    for image in ["small", "big", "wide"] {
+        for after in ["", " and words", "\n\n    More words."] {
+            let source = format!("Text[^a].\n\n[^a]: ![Plate]({image}.png){after}\n");
+            // A small one in a line of text is in it, after the number.
+            let book = typeset_in(&source, dir.path());
+            let number = note_number(&book, &source);
+            let plate = glyphs(&book, "Plate").remove(0);
+            assert_eq!(plate.0, 0, "{source}");
+            let (x, y, w, _) = rect(&plate.1);
+            let (left, _, width, _) = rect(&number);
+            assert!((left - number_of_text).abs() < 0.01, "{source}: {left}");
+            assert!(left + width < x, "{source}: {left} + {width}, {x}");
+            // Inside the right margin.
+            assert!(x + w < 365.67 - 30.0, "{source}: {x} + {w}");
+            if image != "small" {
+                // As the first line of a text there has it.
+                let below = number.origin.y - y;
+                assert!((5.0..14.0).contains(&below), "{source}: {below}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_note_that_begins_with_a_table_has_its_number_beside_it() {
+    let source = "Text[^a].\n\n[^a]:\n    | Alpha | Beta |\n    |---|---|\n    | c | d |\n";
+    let book = typeset(source);
+    let number = note_number(&book, source);
+    let glyphs = book.glyphs(0);
+    let cell = glyphs.iter().find(|g| g.text == "A").unwrap();
+    assert!((number.origin.y - cell.origin.y).abs() < 0.01);
+    assert!(rect(&number).0 + rect(&number).2 < rect(cell).0);
+}
+
+#[test]
+fn a_note_that_begins_with_a_list_of_images_has_its_number_after_the_bullet() {
+    let dir = small_and_big();
+    let source = "Text[^a].\n\n[^a]: - ![Plate](big.png)\n";
+    let book = typeset_in(source, dir.path());
+    let (_, bullet) = glyphs(&book, "\u{2022}").remove(0);
+    let (_, plate) = glyphs(&book, "Plate").remove(0);
+    let number = rect(&note_number(&book, source));
+    let bullet = rect(&bullet);
+    assert!(bullet.0 + bullet.2 < number.0);
+    assert!(number.0 + number.2 < rect(&plate).0);
+}

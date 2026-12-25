@@ -71,9 +71,11 @@ pub(crate) struct Para {
     pub prefix: Option<String>,
     /// A list item's "•" or "3.", hung before its first line, each with
     /// the inset its right edge is set against: more than one when an
-    /// item opens with a list of its own.
+    /// item opens with a list of its own. The number of a note that opens
+    /// with a figure or a table too.
     pub markers: Vec<(String, f32)>,
-    /// Points from the left of the measure: a list item's.
+    /// Points from the left of the measure: a list item's, or a figure's
+    /// or table's beside its note's number.
     pub inset: f32,
     /// A level-1 heading starts a page.
     pub new_page: bool,
@@ -439,12 +441,27 @@ impl Out<'_> {
             .fold(0.0, f32::max)
     }
 
-    /// The blocks of a container, the first paragraph carrying `prefix`.
-    fn with_prefix(&mut self, blocks: &[Block], prefix: String) {
+    /// The blocks of a note, its number before the text of the first
+    /// paragraph; beside a figure or a table, hung as a list item's marker.
+    fn numbered(&mut self, blocks: &[Block], number: usize) {
         let from = self.paras.len();
         self.blocks(blocks);
-        if let Some(first) = self.paras.get_mut(from) {
-            first.prefix = Some(prefix);
+        let Some(first) = self.paras.get_mut(from) else {
+            return;
+        };
+        if !matches!(first.role, Role::Figure { .. } | Role::Table(_)) {
+            first.prefix = Some(format!("{number} "));
+            return;
+        }
+        // After the markers of a list the note opens with.
+        let number = number.to_string();
+        let gap = self.shaper.style().marker_gap();
+        first.inset += self.shaper.marker_width(&number) + gap;
+        first.markers.push((number, first.inset));
+        if let Role::Figure { width, height, .. } = &mut first.role {
+            let style = self.shaper.style();
+            let room = (style.measure - first.inset, style.column());
+            (*width, *height) = fit((*width, *height), room, false);
         }
     }
 
@@ -542,8 +559,8 @@ impl Out<'_> {
             BlockKind::Footnote { label, blocks } => {
                 self.indent = false;
                 let from = self.paras.len();
-                match self.notes.0.get(label).map(|n| format!("{n} ")) {
-                    Some(prefix) => self.with_prefix(blocks, prefix),
+                match self.notes.0.get(label) {
+                    Some(&number) => self.numbered(blocks, number),
                     None => self.blocks(blocks),
                 }
                 if let Some(first) = self.paras.get_mut(from) {

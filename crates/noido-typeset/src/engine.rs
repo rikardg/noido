@@ -419,7 +419,7 @@ mod tests {
         assert_eq!(
             document.layout_key().as_deref(),
             Some(
-                "b-format 11/14 images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs"
+                "b-format 11/14 images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs note-numbers"
             )
         );
     }
@@ -457,7 +457,10 @@ mod tests {
         }
         // What the typesetter does is in every key, so that a change in it
         // changes them all.
-        assert!(keys.iter().all(|k| k.ends_with(" headings-split jpegs")));
+        assert!(
+            keys.iter()
+                .all(|k| k.ends_with(" headings-split jpegs note-numbers"))
+        );
     }
 
     fn fixture(name: &str) -> PdfBytes {
