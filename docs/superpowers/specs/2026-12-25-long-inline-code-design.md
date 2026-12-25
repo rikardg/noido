@@ -77,9 +77,11 @@ ligatures of them.
 breaks inside long words have already: a soft hyphen of no width that
 nothing is drawn for, which copying, search and quotes drop. A line of
 inline code that ends after its own `-` gets it too: after `x1-` a space
-was copied. The mark has no place in the source, so highlights and links
-are as over any other line's end. Lines are broken in the order of the
-text, so right-to-left text needs nothing of its own.
+was copied. A line that ends before a no-break space has no mark: it would
+be copied, as the next line starts with a space. The mark has no place in
+the source, so highlights and links are as over any other line's end. Lines
+are broken in the order of the text, so right-to-left text needs nothing of
+its own.
 
 ## What stays
 

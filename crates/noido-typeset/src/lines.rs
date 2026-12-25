@@ -1520,6 +1520,11 @@ impl Ctx<'_> {
         }
     }
 
+    /// Whether an atom is a space of any kind, a no-break one too.
+    fn starts_with_space(&self, atom: &Atom) -> bool {
+        self.shape.text[atom.range.start..].starts_with(char::is_whitespace)
+    }
+
     /// The atoms (by index) that continue a word wider than the measure:
     /// the places an emergency break may go. A word also ends before the
     /// atoms that `parts` names, where it may break after a dash or a sign
@@ -1757,6 +1762,9 @@ impl Ctx<'_> {
             if n > 0 && atoms[n - 1].kind != Kind::Space && atom.kind != Kind::Space {
                 let previous = &atoms[n - 1];
                 let start = atom.range.start;
+                // A mark before a no-break space would be kept as text.
+                let before_space = self.starts_with_space(atom);
+                let mark = (!before_space).then_some(LineEnd::Mark(n - 1));
                 if self.soft.contains(&start) {
                     let key = (
                         previous.face.0,
@@ -1778,7 +1786,7 @@ impl Ctx<'_> {
                     }
                     if again && emergency.contains(&n) {
                         // There may be no room for the hyphen.
-                        push(anywhere, Some(LineEnd::Mark(n - 1)));
+                        push(anywhere, mark);
                     }
                 } else if after_dash(n) {
                     // In code, a line that ends after its own dash is joined
@@ -1790,7 +1798,7 @@ impl Ctx<'_> {
                             penalty: 0,
                             flagged: false,
                         },
-                        in_code.then_some(LineEnd::Sign(n - 1)),
+                        (in_code && !before_space).then_some(LineEnd::Sign(n - 1)),
                     );
                 } else if let Some(penalty) = sign(n) {
                     push(
@@ -1804,7 +1812,7 @@ impl Ctx<'_> {
                 } else if emergency.contains(&n) {
                     // Inside a word wider than the measure: break at any
                     // cluster, at a price no ordinary break comes near.
-                    push(anywhere, Some(LineEnd::Mark(n - 1)));
+                    push(anywhere, mark);
                 }
                 if overlong.contains(&n) {
                     // Slack for the breaker to judge such a line by; it is
@@ -2047,7 +2055,7 @@ impl Ctx<'_> {
             if x > 0.0 && x + atom.advance > self.width + 0.01 {
                 // Copy joins the line to the next, unless the next starts
                 // with a space (a mark there would be kept as text).
-                if atom.kind != Kind::Space {
+                if !self.starts_with_space(atom) {
                     glyphs.extend(break_mark(&atoms[n - 1], x));
                 }
                 lines.push(SetLine {
