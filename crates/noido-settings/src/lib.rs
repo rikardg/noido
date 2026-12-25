@@ -13,6 +13,7 @@ use noido_core::{Defaults, Paper, StartZoom};
 use serde::Serialize;
 
 mod presets;
+mod text;
 
 pub use presets::{Change, PresetsFile, SaveError, fresh_id};
 
@@ -169,50 +170,59 @@ impl SettingsFile {
     /// mended silently. A file that isn't settings, or is another version's,
     /// is a [`LoadError`], and is left alone.
     pub fn load(&self) -> Result<Settings, LoadError> {
+        let read = self.read()?;
+        Ok(read.map_or_else(Settings::default, |(settings, ..)| settings))
+    }
+
+    /// The settings, with the text and the table they are in; `None` without
+    /// a file.
+    fn read(&self) -> Result<Option<(Settings, String, toml::Table)>, LoadError> {
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(LoadError::Io(e)),
         };
         let mut mended = Vec::new();
-        let settings = read(&text, &mut mended)?;
+        let (settings, table) = read(&text, &mut mended)?;
         for note in mended {
             eprintln!("noido: settings {}: {note}", self.path.display());
         }
-        Ok(settings)
+        Ok(Some((settings, text, table)))
     }
 
     /// Writes those of `settings` that differ from `base`, which is what they
     /// were before the reader changed them here, to the file as it is now:
     /// another noido may have saved others since. Gives all that the file
-    /// holds after. Where there is no file, or none that can be read, all of
+    /// holds after. What else is in it stays as it is written: keys and values
+    /// that noido doesn't know, comments, the order. A setting it lacks is
+    /// added. Where there is no file, or none that can be read, all of
     /// `settings` is written; another version's is left alone.
     pub fn save_changes(
         &self,
         base: &Settings,
         settings: &Settings,
     ) -> Result<Settings, SaveError> {
-        let now = match self.load() {
+        let (now, text) = match self.read() {
             // The defaults of a missing file are nobody's choice.
-            Ok(_) if !self.path.exists() => *settings,
-            Ok(now) => now.with_changes(base, settings),
+            Ok(None) | Err(LoadError::Io(_) | LoadError::Syntax(_)) => {
+                (*settings, File::from(settings).text())
+            }
+            Ok(Some((now, text, table))) => {
+                let now = now.with_changes(base, settings);
+                let change = (&File::from(base), &File::from(settings));
+                (now, File::from(&now).text_in(&text, &table, change))
+            }
             Err(error @ LoadError::Version(_)) => return Err(SaveError::Load(error)),
-            Err(LoadError::Io(_) | LoadError::Syntax(_)) => *settings,
         };
-        self.save(&now).map_err(SaveError::Write)?;
+        text.and_then(|text| write_atomically(&self.path, &text))
+            .map_err(SaveError::Write)?;
         Ok(now)
     }
 
-    /// Writes the settings; the file is replaced atomically.
+    /// Writes the settings over whatever is in the file, which is replaced
+    /// atomically.
     pub fn save(&self, settings: &Settings) -> io::Result<()> {
-        let file = File {
-            version: VERSION,
-            new_documents: NewDocuments::from(&settings.new_documents),
-            paper: paper_name(settings.paper).to_owned(),
-            show_notes: settings.show_notes,
-        };
-        let text = toml::to_string(&file).map_err(io::Error::other)?;
-        write_atomically(&self.path, &text)
+        write_atomically(&self.path, &File::from(settings).text()?)
     }
 }
 
@@ -250,9 +260,9 @@ fn linked(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_owned())
 }
 
-/// The settings `contents` holds. A key whose value can't be used takes its
+/// The settings `contents` holds, and all that it holds. A key whose value can't be used takes its
 /// default and is noted in `mended`; syntax and another version are errors.
-fn read(contents: &str, mended: &mut Vec<String>) -> Result<Settings, LoadError> {
+fn read(contents: &str, mended: &mut Vec<String>) -> Result<(Settings, toml::Table), LoadError> {
     let table: toml::Table =
         toml::from_str(contents).map_err(|e| LoadError::Syntax(e.to_string()))?;
     let version = match table.get("version") {
@@ -282,11 +292,12 @@ fn read(contents: &str, mended: &mut Vec<String>) -> Result<Settings, LoadError>
         .map(paper_from_name)
         .unwrap_or_default();
     let show_notes = boolean(&table, mended, "show_notes", true);
-    Ok(Settings {
+    let settings = Settings {
         new_documents,
         paper,
         show_notes,
-    })
+    };
+    Ok((settings, table))
 }
 
 /// [`Defaults`] from the `[new_documents]` table: loose where a hand edit may
@@ -384,6 +395,59 @@ struct File {
     new_documents: NewDocuments,
     paper: String,
     show_notes: bool,
+}
+
+impl From<&Settings> for File {
+    fn from(settings: &Settings) -> Self {
+        Self {
+            version: VERSION,
+            new_documents: NewDocuments::from(&settings.new_documents),
+            paper: paper_name(settings.paper).to_owned(),
+            show_notes: settings.show_notes,
+        }
+    }
+}
+
+impl File {
+    fn text(&self) -> io::Result<String> {
+        toml::to_string(self).map_err(io::Error::other)
+    }
+
+    fn table(&self) -> io::Result<toml::Table> {
+        toml::Table::try_from(self).map_err(io::Error::other)
+    }
+
+    /// `text`, which holds `table`, with those of these settings in it that
+    /// differ between `from` and `to`, or that it lacks.
+    fn text_in(
+        &self,
+        text: &str,
+        table: &toml::Table,
+        (from, to): (&Self, &Self),
+    ) -> io::Result<String> {
+        let mut now = table.clone();
+        put(&mut now, self.table()?, &from.table()?, &to.table()?);
+        text::carry(text, table, &now).map_err(io::Error::other)
+    }
+}
+
+/// Puts those of `own` in `now` that differ between `from` and `to`, or that
+/// it lacks.
+fn put(now: &mut toml::Table, own: toml::Table, from: &toml::Table, to: &toml::Table) {
+    use toml::Value::Table;
+    for (key, value) in own {
+        let (was, is) = (from.get(&key), to.get(&key));
+        match (now.get_mut(&key), value, was, is) {
+            // Beside what else is there.
+            (Some(Table(now)), Table(own), Some(Table(from)), Some(Table(to))) => {
+                put(now, own, from, to);
+            }
+            (Some(_), ..) if was == is => {}
+            (_, value, ..) => {
+                now.insert(key, value);
+            }
+        }
+    }
 }
 
 fn paper_name(paper: Paper) -> &'static str {
@@ -559,6 +623,135 @@ mod tests {
             assert_eq!(saved, all_changed(), "{text:?}");
             assert_eq!(file(&dir).load().unwrap(), all_changed(), "{text:?}");
         }
+    }
+
+    /// The file after Gapless mode was switched on, where it held `text`.
+    fn with_gapless_on(text: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, text);
+        let base = file(&dir).load().unwrap();
+        let mut settings = base;
+        settings.new_documents.gapless = true;
+        let saved = file(&dir).save_changes(&base, &settings).unwrap();
+        assert_eq!(saved, settings);
+        assert_eq!(file(&dir).load().unwrap(), settings);
+        fs::read_to_string(file(&dir).path()).unwrap()
+    }
+
+    #[test]
+    fn a_change_leaves_the_rest_of_the_file_as_it_was() {
+        let text = |gapless| {
+            format!(
+                "# Mine.\n\
+                 show_notes = false # not now\n\
+                 later = {{ a = 1, b = [2, 3] }}\n\
+                 version = 1\n\
+                 paper = 'sepia'\n\
+                 \n\
+                 [new_documents]\n\
+                 # As a book.\n\
+                 dual = true\n\
+                 zoom_percent = 1_50   # wide\n\
+                 zoom = \"fixed\"\n\
+                 gapless = {gapless} # no gaps\n\
+                 from_a_newer_noido = 1979-05-27\n\
+                 continuous = true\n\
+                 odd_left = true\n\
+                 sidebar = false\n\
+                 \n\
+                 [another.table]\n\
+                 x = 1.50\n\
+                 # The end.\n"
+            )
+        };
+        assert_eq!(with_gapless_on(&text(false)), text(true));
+    }
+
+    /// It may be a newer noido's, which knows a paper that this one doesn't.
+    #[test]
+    fn a_value_that_cannot_be_used_stays_until_it_is_changed() {
+        let text = "version = 1\n\
+                    paper = \"mint\" # my paper\n\
+                    show_notes = \"some\" # a few\n\n\
+                    [new_documents]\n\
+                    zoom_percent = 9999 # large\n\
+                    zoom = \"huge\"\n";
+        let after = with_gapless_on(text);
+        for line in text.lines() {
+            assert!(after.lines().any(|l| l == line), "{line}: {after}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, &after);
+        let base = file(&dir).load().unwrap();
+        let mut settings = base;
+        settings.paper = Paper::Grey;
+        settings.new_documents.zoom_percent = 150;
+        let saved = file(&dir).save_changes(&base, &settings).unwrap();
+        assert_eq!(saved, settings);
+        assert_eq!(file(&dir).load().unwrap(), settings);
+        let after = fs::read_to_string(file(&dir).path()).unwrap();
+        for line in [
+            "paper = \"grey\" # my paper",
+            "zoom_percent = 150 # large",
+            "zoom = \"huge\"",
+            "show_notes = \"some\" # a few",
+        ] {
+            assert!(after.lines().any(|l| l == line), "{line}: {after}");
+        }
+    }
+
+    /// What is added for a setting that the file lacks is what it reads as.
+    #[test]
+    fn a_missing_setting_is_added_as_it_was_read() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "[new_documents]\nzoom = \"fixed\"\n");
+        let base = Settings {
+            show_notes: true,
+            ..all_changed()
+        };
+        let saved = file(&dir).save_changes(&base, &all_changed()).unwrap();
+        let mut expected = Settings {
+            show_notes: false,
+            ..Settings::default()
+        };
+        expected.new_documents.zoom = StartZoom::Fixed;
+        assert_eq!(saved, expected);
+        assert_eq!(file(&dir).load().unwrap(), expected);
+        let text = fs::read_to_string(file(&dir).path()).unwrap();
+        assert!(text.contains("dual = false") && text.contains("version = 1"));
+    }
+
+    #[test]
+    fn the_settings_are_saved_however_new_documents_is_written() {
+        for text in [
+            "later = 1\n",
+            "later = 1\nnew_documents = { dual = true, later = 2 }\n",
+            "later = 1\nnew_documents.dual = true\nnew_documents.later = 2\n",
+            "later = 1\nnew_documents = \"x\" # what\npaper = \"sepia\"\n",
+            "later = 1\r\n[new_documents]\r\ndual = true # two\r\n",
+        ] {
+            let after = with_gapless_on(text);
+            let table: toml::Table = toml::from_str(&after).unwrap();
+            assert_eq!(table["later"].as_integer(), Some(1), "{after}");
+            if text.contains("later = 2") {
+                let kept = &table["new_documents"]["later"];
+                assert_eq!(kept.as_integer(), Some(2), "{after}");
+            }
+            for comment in ["# what", "# two"] {
+                assert_eq!(after.contains(comment), text.contains(comment), "{after}");
+            }
+        }
+    }
+
+    /// Replace is for another version's file: nothing of it is known.
+    #[test]
+    fn a_file_saved_over_keeps_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "version = 2\nlater = 1 # mine\n");
+        file(&dir).save(&all_changed()).unwrap();
+        let text = fs::read_to_string(file(&dir).path()).unwrap();
+        assert!(!text.contains("later") && !text.contains('#'), "{text}");
+        assert_eq!(file(&dir).load().unwrap(), all_changed());
     }
 
     #[test]
@@ -738,7 +931,7 @@ mod tests {
     #[test]
     fn a_wrong_typed_show_notes_is_on_and_noted() {
         let mut mended = Vec::new();
-        let settings = read("version = 1\nshow_notes = \"x\"\n", &mut mended).unwrap();
+        let (settings, _) = read("version = 1\nshow_notes = \"x\"\n", &mut mended).unwrap();
         assert!(settings.show_notes);
         assert!(
             mended.iter().any(|note| note.contains("show_notes")),
@@ -774,7 +967,7 @@ mod tests {
     #[test]
     fn an_ignored_key_is_noted_with_the_value_used() {
         let mut mended = Vec::new();
-        let settings = read(
+        let (settings, _) = read(
             "version = 1\n[new_documents]\nzoom = 3\nzoom_percent = 150.0\n",
             &mut mended,
         )
