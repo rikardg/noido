@@ -68,10 +68,14 @@ card cut off by then was scrolled there by the reader.
   one that isn't held turns out to be gone, no card would show it again: it is
   written then, and hidden as above.
 
-**Undo.** Undo writes the draft, steps, and closes the cards, as now. While it
-waits for the answer (EPUB and markdown), the card is held if its field has
-the focus. A press that waits when a new note is begun is dropped, as one is
-by any later change.
+**Undo** writes the draft, steps, and closes the cards, as now. If it has to
+wait for the answer (EPUB and markdown), the field lets go of the focus at
+once. A note begun after the press drops it, as any later change does, also
+with nothing typed yet.
+
+One case is left as it is: Undo brought a highlight back, a note is begun
+before that is looked for, and its text turns out to be gone. The step is put
+back, and the cards close, with what was typed kept.
 
 **Nothing to do**: a file that is missing or can't be read for a moment gives
 no new version, so the old text and the card stay.
