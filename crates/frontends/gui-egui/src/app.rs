@@ -4359,6 +4359,8 @@ impl NoidoApp {
             // Before its draft is there: from here on the one written until
             // now is laid out as the others are, and may make room.
             self.cards.pin(index);
+            // One asked for that isn't drawn yet has lost its turn.
+            self.cards.focus = None;
         }
         // The layout places every card shown, or with only some shown,
         // those beside a margin; the rest are drawn by their icons.
@@ -36275,6 +36277,36 @@ pub(crate) mod tests {
                 assert!(cards_drawn(&h).is_empty(), "{shown}, {page}");
             }
         }
+    }
+
+    /// A note asked for out of view waits for the keys until it is drawn.
+    #[test]
+    fn a_card_that_comes_into_view_takes_no_keys_from_another() {
+        let (mut h, _) = selecting();
+        h.size = vec2(700.0, 1200.0);
+        h.press(egui::Key::W, Modifiers::NONE);
+        h.until(|h| matches!(h.app.texts.get(1), PageTextState::Known(_)));
+        let above = add_spot(&mut h, 0, 4, "above");
+        let below = add_spot(&mut h, 1, 2, "below");
+        h.app.anchor(false);
+        answered(&mut h);
+        open_card(&mut h, below);
+        let scroll = |h: &mut Harness, by: f32| {
+            hover(h, pos2(680.0, 600.0));
+            let (unit, source) = (egui::MouseWheelUnit::Point, MouseWheelSource::Wheel);
+            h.frames(30, vec![wheel(unit, by, source)]);
+        };
+        let shown = |h: &Harness, note| cards_drawn(h).iter().any(|(i, _)| *i == note);
+        scroll(&mut h, -200.0);
+        let app = &mut h.app;
+        app.cards.write(above, &mut app.annotations);
+        app.cards.focus = Some(above);
+        h.frames(2, vec![]);
+        assert!(!shown(&h, above));
+        type_in(&mut h, below, "x");
+        scroll(&mut h, 200.0);
+        assert!(shown(&h, above));
+        assert!(focused_on(&h, below));
     }
 
     /// Fitted, each page has its own scale, and one that is wider than the
