@@ -1945,17 +1945,7 @@ impl NoidoApp {
             self.search_state.rerun_keeping(from);
         }
         self.links.forget_pages();
-        // The pagelet on a changed page opens again in the page's new
-        // shape, at its place and width.
-        if let Some(page) = self
-            .pin_preview
-            .as_ref()
-            .map(|preview| preview.page)
-            .filter(|page| changed.contains(page))
-        {
-            self.close_pagelet();
-            self.pending_pagelet = Some(page);
-        }
+        self.reshape_pagelet(|page| changed.contains(&page));
     }
 
     /// Shows `reload`, a new version of the document, at the same place.
@@ -2033,6 +2023,9 @@ impl NoidoApp {
         }
         if let Some((page, text)) = pagelet {
             self.move_pagelet(page, text);
+        } else {
+            let sizes = self.view.layout().page_sizes().to_vec();
+            self.reshape_pagelet(|page| sizes.get(page) != old_sizes.get(page));
         }
         self.old_steps = true;
         // Also under the same key: a sampled one doesn't see every change.
@@ -5052,6 +5045,16 @@ impl NoidoApp {
         let now = text.page(&self.locations);
         self.pending_pagelet = now.or(Some(page));
         self.pagelet_text = now.map(|page| (page, text));
+    }
+
+    /// Opens the pagelet again in its page's new shape, at its place and
+    /// width, if `changed` says that the page has one.
+    fn reshape_pagelet(&mut self, changed: impl Fn(usize) -> bool) {
+        let shown = self.pin_preview.as_ref().map(|preview| preview.page);
+        if let Some(page) = shown.filter(|&page| changed(page)) {
+            self.close_pagelet();
+            self.pending_pagelet = Some(page);
+        }
     }
 
     /// Closes the pagelet, remembering where it was for the next one.
@@ -17730,6 +17733,43 @@ pub(crate) mod tests {
                 Some(page),
                 "into {key}"
             );
+        }
+    }
+
+    /// Its page has another shape in the new version.
+    #[test]
+    fn a_reload_reshapes_the_pagelet_with_its_page() {
+        let letter = Size {
+            width: 612.0,
+            height: 792.0,
+        };
+        for size in [
+            page_of(595.0, 842.0),
+            page_of(1684.0, 1190.0),
+            page_of(300.0, 900.0),
+        ] {
+            let mut h = Harness::build_with(Arc::new(SizedEngine(10, letter)), |app| app);
+            h.press(egui::Key::F9, Modifiers::NONE);
+            h.frames(2, vec![]);
+            open_pagelet(&mut h, 2);
+            let before = h.app.pagelet_page_rect().unwrap();
+            h.reload(Arc::new(SizedEngine(10, size)), recompiled_key());
+            h.frames(3, vec![]);
+            assert!(pagelet_on(&h, 2));
+            let page = h.app.pagelet_page_rect().unwrap();
+            assert!(
+                (page.width() / page.height() - size.width / size.height).abs() < 0.01,
+                "{page:?} for {size:?}"
+            );
+            assert!(
+                (page.min - before.min).length() < 1.0,
+                "{page:?} {before:?}"
+            );
+            assert!((page.width() - before.width()).abs() < 1.0, "{page:?}");
+            // No blank strip beside the page or below it.
+            let panel = h.app.pin_preview.as_ref().unwrap().rect.size();
+            let around = page.size() + Vec2::splat(2.0 * PAGELET_PADDING);
+            assert!((panel - around).abs().max_elem() < 3.0, "{panel} {around}");
         }
     }
 
