@@ -247,6 +247,7 @@ impl Shaper {
             inset: 0.0,
             new_page: false,
             note: None,
+            heading: None,
             images: Vec::new(),
         };
         let notes = Notes(HashMap::new());
@@ -791,11 +792,13 @@ pub(crate) const IMAGE_TEXT: &str = "[image]";
 /// What an image that is not drawn stands for: its alt text, or
 /// [`IMAGE_TEXT`] when it has none worth reading.
 fn stand_in(src: &str, alt: &str) -> String {
-    if alt.is_empty() || is_file_stem(alt, src) {
-        IMAGE_TEXT.to_string()
-    } else {
-        alt.to_string()
-    }
+    readable_alt(src, alt).unwrap_or(IMAGE_TEXT).to_string()
+}
+
+/// The alt text of an image, if it has one worth reading: not only the
+/// file's name.
+pub(crate) fn readable_alt<'a>(src: &str, alt: &'a str) -> Option<&'a str> {
+    (!alt.is_empty() && !is_file_stem(alt, src)).then_some(alt)
 }
 
 /// The line of a figure: one glyph, the image's rectangle, centred on
@@ -2113,6 +2116,7 @@ mod tests {
             inset: 0.0,
             new_page: false,
             note: None,
+            heading: None,
             images: Vec::new(),
         };
         let notes = Notes(std::collections::HashMap::new());
@@ -2506,6 +2510,7 @@ mod tests {
             inset: 0.0,
             new_page: false,
             note: None,
+            heading: None,
             images: Vec::new(),
         };
         let notes = Notes(std::collections::HashMap::new());
@@ -2535,6 +2540,7 @@ mod tests {
             inset: 0.0,
             new_page: false,
             note: None,
+            heading: None,
             images: Vec::new(),
         };
         let notes = Notes(std::collections::HashMap::new());
@@ -2785,6 +2791,7 @@ mod tests {
             inset: 0.0,
             new_page: false,
             note: None,
+            heading: None,
             images: Vec::new(),
         }
     }

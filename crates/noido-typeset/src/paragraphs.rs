@@ -9,7 +9,7 @@ use std::ops::Range;
 use noido_blocks::{Align, Block, BlockKind, Cell, Segment, Style, Styled, Text, Tree};
 
 use crate::images::{ImageId, fit};
-use crate::lines::Shaper;
+use crate::lines::{Shaper, readable_alt};
 
 /// How a paragraph is set.
 #[derive(Clone, Debug, PartialEq)]
@@ -79,9 +79,72 @@ pub(crate) struct Para {
     pub new_page: bool,
     /// The label of the footnote this paragraph begins.
     pub note: Option<String>,
+    /// The heading this paragraph begins.
+    pub heading: Option<Title>,
     /// The images drawn in its lines: the range of the drawn text, the
     /// image and its natural size in points.
     pub images: Vec<(Range<usize>, ImageId, (f32, f32))>,
+}
+
+/// A heading as the outline and the links have it. One with images may be
+/// set as several paragraphs, so it is made from the block.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Title {
+    pub level: u8,
+    /// Its text without the images in it; that of one with nothing else,
+    /// their alt texts. Empty when there is nothing to call it by.
+    pub shown: String,
+    /// What its anchor is made from: its text, an image nothing in it, but
+    /// the spaces beside one kept, as GitHub has it. None for one that is
+    /// only images.
+    pub anchor: Option<String>,
+}
+
+impl Title {
+    fn of(level: u8, text: &Text) -> Self {
+        let mut images: Vec<_> = text
+            .styles
+            .iter()
+            .filter_map(|s| match &s.style {
+                Style::Image { src, alt, .. } => Some((s.drawn.clone(), src, alt)),
+                _ => None,
+            })
+            .filter(|(at, ..)| text.string.get(at.clone()) == Some("\u{fffc}"))
+            .collect();
+        if images.is_empty() {
+            let text = text.string.trim().to_string();
+            return Title {
+                level,
+                shown: text.clone(),
+                anchor: Some(text),
+            };
+        }
+        images.sort_by_key(|(at, ..)| at.start);
+        let mut rest = String::new();
+        let mut from = 0;
+        for (at, ..) in &images {
+            rest.push_str(&text.string[from..at.start]);
+            from = at.end;
+        }
+        rest.push_str(&text.string[from..]);
+        let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !rest.trim().is_empty() {
+            return Title {
+                level,
+                shown: words(&rest),
+                anchor: Some(rest),
+            };
+        }
+        let alts: Vec<_> = images
+            .iter()
+            .filter_map(|(_, src, alt)| readable_alt(src, alt))
+            .collect();
+        Title {
+            level,
+            shown: words(&alts.join(" ")),
+            anchor: None,
+        }
+    }
 }
 
 /// An image drawn as a block of its own.
@@ -257,6 +320,7 @@ impl Out<'_> {
                 inset: self.inset,
                 new_page,
                 note: None,
+                heading: None,
                 images: inline,
             });
             self.indent = heading.is_none();
@@ -311,6 +375,7 @@ impl Out<'_> {
                 inset: self.inset,
                 new_page: new_page && self.paras.len() == first,
                 note: None,
+                heading: None,
                 images,
             });
         }
@@ -395,7 +460,11 @@ impl Out<'_> {
     fn block(&mut self, block: &Block) {
         match &block.kind {
             BlockKind::Heading { level, text } => {
+                let from = self.paras.len();
                 self.text_blocks(Role::Heading(*level), text, *level == 1);
+                if let Some(first) = self.paras.get_mut(from) {
+                    first.heading = Some(Title::of(*level, text));
+                }
             }
             BlockKind::Paragraph(text) => self.body(text),
             BlockKind::Caption(text) => {
@@ -413,6 +482,7 @@ impl Out<'_> {
                     inset: self.inset,
                     new_page: false,
                     note: None,
+                    heading: None,
                     images: Vec::new(),
                 });
                 self.indent = false;
@@ -541,6 +611,7 @@ fn table(align: &[Align], head: &[Cell], rows: &[Vec<Cell>], inset: f32) -> Para
         inset,
         new_page: false,
         note: None,
+        heading: None,
         images: Vec::new(),
     }
 }

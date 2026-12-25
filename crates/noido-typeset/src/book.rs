@@ -231,6 +231,7 @@ pub(crate) fn drawn(role: Role, string: &str) -> Para {
         inset: 0.0,
         new_page: false,
         note: None,
+        heading: None,
         images: Vec::new(),
     }
 }
@@ -2909,6 +2910,7 @@ mod tests {
             inset: 0.0,
             new_page: false,
             note: None,
+            heading: None,
             images: Vec::new(),
         };
         let book = set_parts(
