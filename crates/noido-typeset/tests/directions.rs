@@ -1,6 +1,9 @@
 //! Text with right-to-left letters is on the page in the source's order.
 
-use noido_core::{Annotation, HighlightColour, Location, LocationMap, Typography, quote_in_flow};
+use noido_core::{
+    Annotation, FlowCheck, HighlightColour, Location, LocationMap, Typography, check_in_flow,
+    quote_in_flow,
+};
 use noido_engine::{PdfBytes, PdfEngine};
 use noido_text::{PageText, Query, copy_text, on_page};
 use noido_typeset::TypesetEngine;
@@ -186,6 +189,38 @@ fn highlights_in_right_to_left_text_have_the_same_quote_in_every_layout() {
                     assert_eq!(other.quote(run.start, run.chars), quote, "{source:?}");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn a_highlight_in_hebrew_is_there_while_its_words_are() {
+    let source = "Some words, שלום עולם 12 (ספר) אב, and more of them.";
+    let start = source.chars().position(|c| c == 'ש').unwrap();
+    let at = |char| Location { part: 0, char };
+    let highlight = Annotation::range(at(start), at(start + 9), HighlightColour::Yellow);
+    let check = |highlight: &Annotation, laid_out: &LaidOut| {
+        let text = |page: usize| laid_out.texts.get(page);
+        let pages = laid_out.texts.len();
+        check_in_flow(highlight, &laid_out.map, pages, text, |_| false).unwrap()
+    };
+    let [first, others @ ..] = presets().map(|t| LaidOut::new(source, &t));
+    let text = |page: usize| first.texts.get(page);
+    let quote = quote_in_flow(&highlight, &first.map, first.texts.len(), text).unwrap();
+    assert_eq!(quote.as_ref().unwrap().exact, "שלום עולם");
+    let highlight = Annotation { quote, ..highlight };
+    for other in &others {
+        let stands = FlowCheck::Stands(highlight.quote.clone());
+        assert_eq!(check(&highlight, other), stands);
+    }
+    for changed in [
+        source.replace("שלום", "ספר"),
+        "Some.".into(),
+        "אב 12 ג".into(),
+    ] {
+        for typography in &presets() {
+            let laid_out = LaidOut::new(&changed, typography);
+            assert_eq!(check(&highlight, &laid_out), FlowCheck::Gone, "{changed}");
         }
     }
 }
