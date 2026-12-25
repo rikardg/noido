@@ -424,6 +424,15 @@ impl Cards {
         })
     }
 
+    /// Has the layout keep `index`'s card where it was drawn, if it placed it.
+    pub fn pin(&mut self, index: usize) {
+        if let Some((_, c)) = self.controls.iter().find(|(i, _)| *i == index)
+            && c.stand.place.is_some()
+        {
+            self.pinned = Some((index, c.card.min - c.stand.icon.min));
+        }
+    }
+
     /// Whether the pages are laid out in another way than when this was last
     /// asked. Solid bars take room from the view as the page in the middle
     /// needs them, sometimes frames later: that is another way too, but not
@@ -605,6 +614,13 @@ impl Cards {
         self.focus = self
             .focus
             .and_then(|i| if i == NEW { Some(NEW) } else { shift(i) });
+        self.controls = std::mem::take(&mut self.controls)
+            .into_iter()
+            .filter_map(|(i, c)| {
+                let i = if i == NEW { Some(NEW) } else { shift(i) };
+                i.map(|i| (i, c))
+            })
+            .collect();
         self.keys = self
             .keys
             .iter()
