@@ -509,6 +509,9 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
         temp.as_file()
             .set_permissions(fs::Permissions::from_mode(mode))?;
     }
+    // Else a crash could record the rename before the text, and leave the
+    // list empty.
+    temp.as_file().sync_all()?;
     temp.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
