@@ -287,16 +287,28 @@ fn may_have_changed(before: Option<FileStamp>, after: Option<FileStamp>) -> bool
     before != after || just_written
 }
 
-/// Watches the document's file; dropping it stops watching.
+/// Takes the events of a watched folder.
+type OnEvent = Box<dyn Fn(notify::Result<Event>) + Send>;
+
+/// Watches `folder`, not what is in its folders, telling `on_event`.
+fn watch_folder(folder: &Path, on_event: OnEvent) -> notify::Result<RecommendedWatcher> {
+    let mut watcher = notify::recommended_watcher(on_event)?;
+    notify::Watcher::watch(&mut watcher, folder, RecursiveMode::NonRecursive)?;
+    Ok(watcher)
+}
+
+/// Watches the document's file; dropping it stops watching, and waits for
+/// nothing.
 pub struct Watcher {
-    /// `None` for a fake.
-    _watcher: Option<RecommendedWatcher>,
+    /// Where the watched folder's events go: the thread ends, and takes the
+    /// watch down, when this is gone. `None` for a fake.
+    _events: Option<Arc<mpsc::Sender<notify::Result<Event>>>>,
     newest: Newest,
     /// What new versions are opened with.
     engine: Arc<Mutex<Arc<dyn PdfEngine>>>,
-    /// Whether the file was to be read when watching started.
+    /// Whether the file was to be read when watching started, once it has.
     #[cfg(test)]
-    changed: bool,
+    changed: Receiver<bool>,
     /// The folder watched.
     #[cfg(test)]
     pub dir: std::path::PathBuf,
@@ -306,6 +318,8 @@ impl Watcher {
     /// Watches `path`, a real path, whose shown version is `current`, read from the file
     /// as stamped `before`. New versions are opened with `engine`, shown
     /// with the reader's `transforms`; `waker` is called when one is ready.
+    /// This asks nothing of the file system: the watch is set up on a thread,
+    /// which says so if that fails.
     pub fn start(
         path: &Path,
         current: DocKey,
@@ -315,6 +329,31 @@ impl Watcher {
         transforms: Transforms,
         waker: Waker,
     ) -> Result<Watcher, String> {
+        Self::start_with(
+            path,
+            current,
+            shown,
+            before,
+            engine,
+            transforms,
+            waker,
+            watch_folder,
+        )
+    }
+
+    /// [`start`](Self::start), with `set_up` watching the folder it is given
+    /// and handing the events on for as long as what it returns is there.
+    #[allow(clippy::too_many_arguments)]
+    fn start_with<W>(
+        path: &Path,
+        current: DocKey,
+        shown: PdfBytes,
+        before: Option<FileStamp>,
+        engine: Arc<dyn PdfEngine>,
+        transforms: Transforms,
+        waker: Waker,
+        set_up: impl FnOnce(&Path, OnEvent) -> notify::Result<W> + Send + 'static,
+    ) -> Result<Watcher, String> {
         let engine = Arc::new(Mutex::new(engine));
         let opened_with = engine.clone();
         let path = path.to_owned();
@@ -323,20 +362,40 @@ impl Watcher {
             _ => return Err("not a file".into()),
         };
         let (events_tx, events) = mpsc::channel();
-        let mut watcher = notify::recommended_watcher(events_tx).map_err(|e| e.to_string())?;
-        // The directory, since many tools replace the file by renaming a new
-        // one over it.
-        notify::Watcher::watch(&mut watcher, &dir, RecursiveMode::NonRecursive)
-            .map_err(|e| e.to_string())?;
-        // Watched from here on: a write since the read either shows in the
-        // stamp now or gives an event.
-        let changed = may_have_changed(before, FileStamp::of(&path));
+        // The watcher has it, so that the thread ends when that goes, though
+        // the watch is the thread's.
+        let events_tx = Arc::new(events_tx);
+        let to_thread = Arc::downgrade(&events_tx);
+        let on_event: OnEvent = Box::new(move |event| {
+            if let Some(events) = to_thread.upgrade() {
+                let _ = events.send(event);
+            }
+        });
+        #[cfg(test)]
+        let (changed_tx, changed_rx) = mpsc::channel();
+        #[cfg(test)]
+        let folder = dir.clone();
         let newest = Newest::default();
         let shared = Arc::downgrade(&newest.0);
         let concerns = move |event: &Event| concerns(event, &name);
         thread::Builder::new()
             .name("noido-watch".into())
             .spawn(move || {
+                // Here, since a share can take its time over it. The
+                // directory, since many tools replace the file by renaming
+                // a new one over it.
+                let _watch = match set_up(&dir, on_event) {
+                    Ok(watch) => watch,
+                    Err(e) => {
+                        eprintln!("noido: cannot watch {}: {e}", path.display());
+                        return;
+                    }
+                };
+                // Watched from here on: a write since the read either shows
+                // in the stamp now or gives an event.
+                let changed = may_have_changed(before, FileStamp::of(&path));
+                #[cfg(test)]
+                let _ = changed_tx.send(changed);
                 let open = |current: &DocKey, force| {
                     // Not locked while it opens, which can take long.
                     let engine = lock(&opened_with).clone();
@@ -350,13 +409,13 @@ impl Watcher {
             })
             .map_err(|e| e.to_string())?;
         Ok(Watcher {
-            _watcher: Some(watcher),
+            _events: Some(events_tx),
             newest,
             engine,
             #[cfg(test)]
-            changed,
+            changed: changed_rx,
             #[cfg(test)]
-            dir,
+            dir: folder,
         })
     }
 
@@ -371,6 +430,13 @@ impl Watcher {
         lock(&self.engine).clone()
     }
 
+    /// Whether the file was to be read when watching started: asked once.
+    #[cfg(test)]
+    fn changed(&self) -> bool {
+        let changed = self.changed.recv_timeout(Duration::from_secs(30));
+        changed.expect("not watching")
+    }
+
     pub fn try_recv(&self) -> Option<Reload> {
         self.newest.take()
     }
@@ -380,10 +446,10 @@ impl Watcher {
     pub fn fake() -> (Newest, Watcher) {
         let newest = Newest::default();
         let watcher = Watcher {
-            _watcher: None,
+            _events: None,
             newest: newest.clone(),
             engine: Arc::new(Mutex::new(Arc::new(crate::document::AnyEngine::new()))),
-            changed: false,
+            changed: mpsc::channel().1,
             dir: std::path::PathBuf::new(),
         };
         (newest, watcher)
@@ -1357,7 +1423,7 @@ mod tests {
             no_waker(),
         )
         .unwrap();
-        assert!(!watcher.changed);
+        assert!(!watcher.changed());
     }
 
     /// A write after the document was read but before the watcher started
@@ -1383,6 +1449,95 @@ mod tests {
         .unwrap();
         let reload = next_reload(&watcher, Duration::from_secs(30)).expect("missed change");
         assert_eq!(reload.version.info.page_sizes.len(), 4);
+    }
+
+    /// A watch that can't be set up until the test says so, as on a share
+    /// that doesn't answer, and which gives no events.
+    struct Hung {
+        begun: mpsc::Receiver<()>,
+        go_on: mpsc::Sender<()>,
+        taken_down: mpsc::Receiver<()>,
+    }
+
+    /// Tells that the watch is taken down. Until then it has what it tells of
+    /// events, as a real one does.
+    struct Watch(mpsc::Sender<()>, #[expect(dead_code)] OnEvent);
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    const GUARD: Duration = Duration::from_secs(30);
+
+    /// A watcher of `path`, whose shown version is "one", as stamped
+    /// `before`, with its watch still being set up.
+    fn hung_watcher(path: &Path, before: FileStamp) -> (Watcher, Hung) {
+        let (begun_tx, begun) = mpsc::channel();
+        let (go_on, went_on) = mpsc::channel();
+        let (down_tx, taken_down) = mpsc::channel();
+        let watcher = Watcher::start_with(
+            path,
+            DocKey::new(b"one", path),
+            PdfBytes::from(b"one".to_vec()),
+            Some(before),
+            engine(),
+            Transforms::default(),
+            no_waker(),
+            move |_, on_event| {
+                let _ = begun_tx.send(());
+                went_on.recv_timeout(GUARD).expect("waited for the watch");
+                Ok(Watch(down_tx, on_event))
+            },
+        );
+        let hung = Hung {
+            begun,
+            go_on,
+            taken_down,
+        };
+        (watcher.unwrap(), hung)
+    }
+
+    /// The document shows without the watch, and what is written until that
+    /// is there gives no event, but is not missed.
+    #[test]
+    fn a_change_made_while_the_watch_is_set_up_is_reloaded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.pdf");
+        fs::write(&path, b"one").unwrap();
+        let (watcher, hung) = hung_watcher(&path, aged(&path));
+        hung.begun.recv_timeout(GUARD).unwrap();
+        fs::write(&path, b"two!").unwrap();
+        aged(&path);
+        assert!(watcher.try_recv().is_none());
+        hung.go_on.send(()).unwrap();
+        assert!(watcher.changed(), "left to the poll");
+        let reload = next_reload(&watcher, GUARD).expect("missed change");
+        assert_eq!(reload.version.info.page_sizes.len(), 4);
+    }
+
+    #[test]
+    fn a_window_closes_without_its_watch_which_is_taken_down_later() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.pdf");
+        fs::write(&path, b"one").unwrap();
+        for hangs in [true, false] {
+            let (watcher, hung) = hung_watcher(&path, aged(&path));
+            hung.begun.recv_timeout(GUARD).unwrap();
+            if hangs {
+                drop(watcher);
+                // Nobody would take this if the drop had waited in vain.
+                hung.go_on.send(()).expect("waited for the watch");
+            } else {
+                hung.go_on.send(()).unwrap();
+                assert!(!watcher.changed());
+                assert!(hung.taken_down.try_recv().is_err());
+                drop(watcher);
+            }
+            let down = hung.taken_down.recv_timeout(GUARD);
+            down.expect("still watched, though closed");
+        }
     }
 
     /// The next reload from `watcher` within `limit`.
@@ -1420,7 +1575,7 @@ mod tests {
         )
         .unwrap();
         // The unchanged file is not read when watching starts.
-        assert!(!watcher.changed);
+        assert!(!watcher.changed());
 
         write_by_rename(&path, b"two!");
         let reload = next_reload(&watcher, Duration::from_secs(30)).expect("rename over");
