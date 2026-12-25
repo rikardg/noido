@@ -967,7 +967,8 @@ impl NoidoApp {
     }
 
     /// Puts a link to the page the title bar shows on the clipboard: bare,
-    /// or as a Markdown link labelled with the document's name.
+    /// or as a Markdown link labelled with the document's name and the page,
+    /// or in text that reflows the heading.
     fn copy_link(&self, ctx: &egui::Context, markdown: bool) {
         if let Some(page) = self.view.centre_page() {
             self.copy_page_link(ctx, page, markdown);
@@ -979,14 +980,34 @@ impl NoidoApp {
         let Some(path) = &self.link_path else {
             return;
         };
+        // In text that reflows the page is another in another preset: the
+        // link has the first character on it too, if it has any.
+        let first = self.locations.runs_on(page).next().map(|(_, run)| run);
+        let target = match first {
+            Some(run) => Target::Text {
+                page,
+                at: run.start,
+            },
+            None => Target::Page(page),
+        };
         let link = if markdown {
-            noido_core::markdown_page_link(path, &self.name, page)
+            let heading = first.and_then(|run| self.heading_over(page, run.top));
+            noido_core::markdown_link(path, &self.name, &target, heading)
         } else {
-            noido_core::page_link(path, page)
+            noido_core::place_link(path, &target)
         };
         if let Some(link) = link {
             ctx.copy_text(link);
         }
+    }
+
+    /// The title of the outline's last entry at or before `y` on `page`, the
+    /// innermost of several there; `None` before the first, and while the
+    /// outline of these pages is still to come.
+    fn heading_over(&self, page: usize, y: f32) -> Option<&str> {
+        let tree = self.links.current_outline()?;
+        let entry = tree.current(noido_core::DocPoint { page, x: 0.0, y })?;
+        Some(tree.title(entry))
     }
 
     /// Moves the view with `go`, which is given where the characters are. If
@@ -25404,26 +25425,51 @@ pub(crate) mod tests {
         for paged in [false, true] {
             let dir = tempfile::TempDir::new().unwrap();
             let bytes = numbered_markdown(600);
-            let (mut h, engines) =
-                typeset_harness(&bytes, &feed(), PresetId::pocketbook(), dir.path());
+            let (mut h, engines) = typeset_harness(&bytes, &feed(), PresetId::a4(), dir.path());
             if paged {
                 h.press(egui::Key::C, Modifiers::NONE);
+                h.app.view.apply(Action::FitPage);
+                h.frames(2, vec![]);
                 assert!(!h.app.view.continuous());
             }
-            // The last line of a page: not what the page starts with.
-            let (_, run) = h.app.locations.runs_on(12).last().unwrap();
+            // The last line of a page: not what the page starts with, and on
+            // a page of its own on the smaller paper.
+            let (_, run) = h.app.locations.runs_on(5).last().unwrap();
             engines.shut(true);
-            h.app.choose_preset(PresetId::a4());
+            h.app.choose_preset(PresetId::pocketbook());
             h.frames(2, vec![]);
             let at = run.start;
             h.app.arrive_at(Some(Target::Text { page: 3, at }));
             h.frames(2, vec![]);
-            assert!(is_pocketbook(&h) && shows(&h, at), "paged {paged}");
+            assert!(is_a4(&h) && shows(&h, at), "paged {paged}");
             engines.shut(false);
-            h.until(is_a4);
+            h.until(is_pocketbook);
             h.frames(3, vec![]);
             assert!(shows(&h, at), "paged {paged}");
         }
+    }
+
+    #[test]
+    fn a_heading_gone_to_after_a_link_is_where_a_new_preset_ends() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bytes = numbered_markdown(600);
+        let (mut h, _) = typeset_harness(&bytes, &feed(), PresetId::a4(), dir.path());
+        h.press(egui::Key::C, Modifiers::NONE);
+        h.app.view.apply(Action::FitPage);
+        h.frames(2, vec![]);
+        let (_, run) = h.app.locations.runs_on(5).last().unwrap();
+        let at = run.start;
+        h.app.arrive_at(Some(Target::Text { page: 5, at }));
+        h.frames(2, vec![]);
+        // The page's start, which the window shows already.
+        let start = h.app.locations.page_start(5).unwrap();
+        assert!(shows(&h, at) && shows(&h, start));
+        h.app.jump_to_page(5);
+        h.frames(2, vec![]);
+        h.app.choose_preset(PresetId::pocketbook());
+        h.until(is_pocketbook);
+        h.frames(3, vec![]);
+        assert!(shows(&h, start) && !shows(&h, at));
     }
 
     #[test]
@@ -31524,6 +31570,163 @@ pub(crate) mod tests {
             );
             assert!(mark.max.x < angle.min.x, "{mark:?} not left of {angle:?}");
         }
+    }
+
+    /// Markdown in chapters, three headings to each: "Chapter n", then
+    /// "Part n.1" right below it, and "Part n.2" after twenty paragraphs.
+    fn chapters(count: usize) -> PdfBytes {
+        let filler = "Some words that say nothing much about anything at all.\n\n".repeat(20);
+        let text: String = (1..=count)
+            .map(|n| format!("# Chapter {n}\n\n## Part {n}.1\n\n{filler}## Part {n}.2\n\n{filler}"))
+            .collect();
+        markdown_bytes(&text)
+    }
+
+    /// A [`typeset_harness`] on `bytes` as "Some Book.md", with a linker.
+    fn linked_text(bytes: &PdfBytes, preset: PresetId, dir: &std::path::Path) -> Harness {
+        let (mut h, _) = typeset_harness(bytes, &feed(), preset, dir);
+        h.app.name = "Some Book.md".into();
+        h.app.link_path = Some("/b/Some Book.md".into());
+        let linker = noido_render::Linker::start(
+            h.app.source_engine().unwrap(),
+            bytes.clone(),
+            h.app.transforms.clone(),
+            Box::new(|| {}),
+        );
+        let pages = h.app.view.layout().page_count();
+        h.app.links.set_linker(linker, pages);
+        h.until(|h| h.app.links.outline_replies() > 0);
+        h
+    }
+
+    /// What copying gives for `page`: the link and the Markdown link.
+    fn copied_from(h: &mut Harness, page: usize) -> [String; 2] {
+        h.copied.clear();
+        let app = &mut h.app;
+        let _ = h.ctx.run_ui(RawInput::default(), |ui| {
+            app.copy_page_link(ui.ctx(), page, false);
+            app.copy_page_link(ui.ctx(), page, true);
+            ui.ctx().output(|o| {
+                for command in &o.commands {
+                    if let egui::OutputCommand::CopyText(text) = command {
+                        h.copied.push(text.clone());
+                    }
+                }
+            });
+        });
+        std::mem::take(&mut h.copied).try_into().unwrap()
+    }
+
+    #[test]
+    fn a_link_copied_from_text_that_reflows_has_its_place() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = linked_text(&chapters(4), PresetId::pocketbook(), dir.path());
+        let mut headings = std::collections::BTreeSet::new();
+        for page in 0..h.app.view.layout().page_count() {
+            let at = h.app.locations.page_start(page).unwrap();
+            let [plain, markdown] = copied_from(&mut h, page);
+            let link = format!(
+                "noido:///b/Some%20Book.md#page={}&at={}.{}",
+                page + 1,
+                at.part,
+                at.char
+            );
+            assert_eq!(plain, link);
+            // The last heading at or above the page's first line.
+            let tree = h.app.links.outline.as_ref().unwrap();
+            let first = h.app.locations.runs_on(page).next().unwrap().1;
+            let heading = (0..12)
+                .rfind(|&entry| match tree.target(entry) {
+                    Some(noido_engine::LinkTarget::Internal(to)) => {
+                        (to.page, to.y.unwrap()) <= (page, first.top)
+                    }
+                    other => panic!("{other:?}"),
+                })
+                .map(|entry| tree.title(entry).to_owned())
+                .unwrap();
+            assert_eq!(markdown, format!("[Some Book, {heading}]({link})"));
+            headings.insert(heading);
+        }
+        assert!(headings.len() > 4, "{headings:?}");
+    }
+
+    /// A copied link opens at what the page it was copied from showed: that
+    /// page in the same preset, and its first line in another.
+    #[test]
+    fn a_copied_link_opens_at_the_text_it_was_copied_from() {
+        let dirs = [(); 3].map(|()| tempfile::TempDir::new().unwrap());
+        let bytes = numbered_markdown(600);
+        let mut from = linked_text(&bytes, PresetId::pocketbook(), dirs[0].path());
+        let mut same = linked_text(&bytes, PresetId::pocketbook(), dirs[1].path());
+        let mut other = linked_text(&bytes, PresetId::a4(), dirs[2].path());
+        for page in [1, 5, 9] {
+            let [link, _] = copied_from(&mut from, page);
+            let target = noido_core::parse_argument(link.as_ref()).unwrap().target;
+            same.app.arrive_at(target.clone());
+            same.frames(2, vec![]);
+            assert_eq!(same.app.current_page(), Some(page));
+            let at = from.app.locations.page_start(page).unwrap();
+            assert_eq!(
+                same.app.view.first_in_view(&same.app.locations).unwrap().0,
+                at
+            );
+            other.app.arrive_at(target);
+            other.frames(2, vec![]);
+            assert_eq!(other.app.current_page(), Some(page_with(&other, at)));
+            assert!(shows(&other, at));
+        }
+    }
+
+    /// Pictures and covers have a place too, and every link from an EPUB
+    /// comes back to its page.
+    #[test]
+    fn links_from_an_epub_come_back_to_their_pages() {
+        for file in ["book.epub", "book2.epub", "images.epub"] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+            let bytes = std::fs::read(path.join("../../../fixtures").join(file)).unwrap();
+            let mut h = linked_text(&PdfBytes::from(bytes), PresetId::pocketbook(), dir.path());
+            for page in (0..h.app.view.layout().page_count()).rev() {
+                let [link, markdown] = copied_from(&mut h, page);
+                assert!(link.contains("&at="), "{file}: {link}");
+                assert!(markdown.ends_with(&format!("]({link})")), "{markdown}");
+                let target = noido_core::parse_argument(link.as_ref()).unwrap().target;
+                h.app.arrive_at(target);
+                h.frames(2, vec![]);
+                assert_eq!(h.app.current_page(), Some(page), "{file}: {link}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_of_text_with_no_heading_before_it_is_copied_with_the_title() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = linked_text(&numbered_markdown(100), PresetId::a4(), dir.path());
+        let [_, markdown] = copied_from(&mut h, 1);
+        assert!(markdown.starts_with("[Some Book](noido:///"), "{markdown}");
+    }
+
+    /// The outline of the old layout has the headings on its pages.
+    #[test]
+    fn a_link_copied_before_the_outline_is_read_has_only_the_title() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bytes = chapters(4);
+        let mut h = linked_text(&bytes, PresetId::pocketbook(), dir.path());
+        let [_, markdown] = copied_from(&mut h, 3);
+        assert!(markdown.starts_with("[Some Book, "), "{markdown}");
+        let linker = noido_render::Linker::start(
+            h.app.source_engine().unwrap(),
+            bytes,
+            h.app.transforms.clone(),
+            Box::new(|| {}),
+        );
+        let pages = h.app.view.layout().page_count();
+        h.app.links.set_linker(linker, pages);
+        let [_, markdown] = copied_from(&mut h, 3);
+        assert!(markdown.starts_with("[Some Book](noido:///"), "{markdown}");
+        h.until(|h| h.app.links.outline_replies() > 0);
+        let [_, markdown] = copied_from(&mut h, 3);
+        assert!(markdown.starts_with("[Some Book, "), "{markdown}");
     }
 
     #[test]

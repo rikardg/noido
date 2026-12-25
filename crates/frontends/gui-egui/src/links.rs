@@ -40,6 +40,9 @@ pub struct Links {
     pub numbers: PageNumbers,
     /// The outline, `None` until the first reply.
     pub outline: Option<OutlineTree>,
+    /// Whether the outline is of the pages as they are now, and not of an
+    /// earlier version, layout or turn of them.
+    outline_current: bool,
     /// A new outline replaced a different one since it was last asked.
     outline_changed: bool,
     /// The outline replies taken in since the linker was set.
@@ -61,6 +64,7 @@ impl Links {
             named: None,
             numbers: PageNumbers::default(),
             outline: None,
+            outline_current: false,
             outline_changed: false,
             outline_replies: 0,
             #[cfg(test)]
@@ -72,6 +76,11 @@ impl Links {
     /// last call: marks made on the old one no longer mean anything.
     pub fn take_outline_changed(&mut self) -> bool {
         std::mem::take(&mut self.outline_changed)
+    }
+
+    /// The outline, unless it is still that of other pages.
+    pub fn current_outline(&self) -> Option<&OutlineTree> {
+        self.outline.as_ref().filter(|_| self.outline_current)
     }
 
     /// How many outline replies came since the linker was set.
@@ -181,6 +190,7 @@ impl Links {
         for state in &mut self.pages {
             *state = PageLinks::Unasked;
         }
+        self.outline_current = false;
         if let Some(linker) = &self.linker {
             linker.request_outline();
         }
@@ -238,6 +248,7 @@ impl Links {
                 LinkReply::Outline(Err(_)) => self.outline_replies += 1,
                 LinkReply::Outline(Ok(entries)) => {
                     self.outline_replies += 1;
+                    self.outline_current = true;
                     let entries = self.followable(entries);
                     match &mut self.outline {
                         Some(tree) => self.outline_changed |= !tree.replace(entries),
