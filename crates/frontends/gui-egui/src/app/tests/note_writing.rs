@@ -1210,7 +1210,7 @@ fn a_card_written_in_goes_to_its_page_when_the_margin_goes() {
 /// card is moved to `offset`.
 fn long_note(
     (size, points): (Vec2, f32),
-    (page, y): (usize, f32),
+    (page, char, y): (usize, usize, f32),
     text: &str,
     offset: Option<[f32; 2]>,
 ) -> (Harness, usize) {
@@ -1223,7 +1223,7 @@ fn long_note(
     h.press(egui::Key::W, Modifiers::NONE);
     go_to(&mut h, page);
     h.until(|h| matches!(h.app.texts.get(page), PageTextState::Known(_)));
-    let index = add_spot(&mut h, page, 20, text);
+    let index = add_spot(&mut h, page, char, text);
     h.app.annotations.set_card(index, None, offset);
     h.app.anchor(false);
     answered(&mut h);
@@ -1265,7 +1265,7 @@ fn a_card_written_in_isnt_cut_off_by_the_top_when_all_are_shown() {
         for offset in [[-199.0, -117.0], [20.0, -117.0], [-199.0, -40.0]] {
             let window = (vec2(891.0, 748.0), points);
             let text = vec!["line"; 30].join("\n");
-            let (mut h, index) = long_note(window, (0, 4.0), &text, Some(offset));
+            let (mut h, index) = long_note(window, (0, 20, 4.0), &text, Some(offset));
             open_card(&mut h, index);
             write_at_the_top(&mut h, index);
             h.app.queue(Action::ToggleNotes);
@@ -1299,7 +1299,7 @@ fn a_card_written_in_isnt_cut_off_by_the_top_without_its_icon() {
         for offset in [[0.0, 30.0], [-100.0, 40.0]] {
             let window = (vec2(700.0, 1000.0), points);
             let text = vec!["line"; 30].join("\n");
-            let (mut h, index) = long_note(window, (1, 120.0), &text, Some(offset));
+            let (mut h, index) = long_note(window, (1, 20, 120.0), &text, Some(offset));
             showing(&mut h);
             write_at_the_top(&mut h, index);
             h.size.y = 580.0;
@@ -1320,6 +1320,92 @@ fn a_card_written_in_isnt_cut_off_by_the_top_without_its_icon() {
             scroll_from_the_corner(&mut h, 20.0);
             let by = card_rect_of(&h, index).min - card.min;
             assert!((by - vec2(0.0, -20.0)).length() < 1.0, "{name}: {by:?}");
+        }
+    }
+}
+
+/// Says that none of the buttons and colours of `card` is on its icon, and
+/// that the line being written shows.
+#[track_caller]
+fn written_off_its_icon(h: &Harness, card: usize, name: &str) {
+    let view = h.app.last_scroll.unwrap().inner;
+    let (at, icon) = (card_rect_of(h, card), icon_of(h, card));
+    for part in buttons_of(h, card) {
+        assert!(!part.intersects(icon), "{name}: {at:?} on {icon:?}");
+    }
+    let line = h.text_cursor.expect("no cursor");
+    let shows = at.intersect(view).expand(1.0).contains_rect(line);
+    assert!(shows, "{name}: {line:?} in {at:?}, {view:?}");
+}
+
+/// The edge of the view would push it over the icon.
+#[test]
+fn a_card_written_in_stays_off_its_icon_when_the_sidebar_opens() {
+    let mut pushed = 0;
+    for points in [11.0, 14.67, 20.0] {
+        for char in (0..80).step_by(4) {
+            for offset in [[62.0, -9.0], [30.0, -60.0], [30.0, 5.0]] {
+                let window = (vec2(1279.0, 735.0), points);
+                let at = (1, char, 300.0);
+                let (mut h, index) = long_note(window, at, "one\ntwo", Some(offset));
+                showing(&mut h);
+                let name = format!("{points}, {char}, {offset:?}");
+                let from_icon = |h: &Harness| card_rect_of(h, index).min - icon_of(h, index).min;
+                if (from_icon(&h) - Vec2::from(offset)).length() > 1.0
+                    || !h
+                        .app
+                        .last_scroll
+                        .unwrap()
+                        .inner
+                        .contains_rect(card_rect_of(&h, index))
+                {
+                    continue;
+                }
+                type_in(&mut h, index, "x");
+                h.app.queue(Action::ToggleSidebar);
+                keep_typing(&mut h, index, 3);
+                h.frames(30, vec![]);
+                written_off_its_icon(&h, index, &name);
+                pushed += ((from_icon(&h) - Vec2::from(offset)).length() > 1.0) as usize;
+                h.app.queue(Action::ToggleNotes);
+                keep_typing(&mut h, index, 2);
+                written_off_its_icon(&h, index, &name);
+            }
+        }
+    }
+    assert!(pushed > 0, "none was moved");
+}
+
+/// On the first page, with another card in the place below.
+#[test]
+fn a_card_written_in_is_off_its_icon_when_the_margin_goes() {
+    let line = "x".repeat(80);
+    let page: &[&str] = &[&line];
+    let places: [fn(usize) -> (f32, f32); 3] =
+        [|_| (72.0, 40.0), |_| (72.0, 80.0), |_| (72.0, 360.0)];
+    for points in [11.0, 14.67, 20.0] {
+        for (place, height) in places.into_iter().zip([900.0, 600.0, 600.0]) {
+            for (char, lines) in [(10, 1), (30, 4), (52, 12), (60, 1), (78, 10)] {
+                let engine = TextEngine::new(&[page, page, page]).placed(place);
+                let mut h = searching(&engine);
+                text_size(&mut h, points);
+                h.size = vec2(1600.0, height);
+                h.press(egui::Key::F, Modifiers::NONE);
+                h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+                add_spot(&mut h, 0, char - 7, "other\nnote\nhere");
+                let index = add_spot(&mut h, 0, char, &vec!["line"; lines].join("\n"));
+                h.app.anchor(false);
+                answered(&mut h);
+                showing(&mut h);
+                write_at_the_top(&mut h, index);
+                let name = format!("{points}, {height}, {char}, {lines}");
+                assert!(controls_of(&h, index).stand.in_margin, "{name}");
+                h.size.x = 703.0;
+                keep_typing(&mut h, index, 3);
+                h.frames(10, vec![]);
+                assert!(!controls_of(&h, index).stand.in_margin, "{name}");
+                written_off_its_icon(&h, index, &name);
+            }
         }
     }
 }
