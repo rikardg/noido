@@ -9,16 +9,17 @@ use engine_hayro::HayroEngine;
 use noido_core::{Target, TextKind, Typography, preset_of};
 use noido_engine::{Document, EngineError, PdfBytes, PdfEngine};
 use noido_render::{Linker, Renderer, TextSearcher, Thumbnailer};
-use noido_settings::{PresetsFile, Settings, SettingsFile};
+use noido_settings::{PresetsFile, SettingsFile};
 use noido_state::{DocKey, DocState, Slot, Store};
 use noido_typeset::TypesetEngine;
 
 use crate::app::NoidoApp;
-use crate::feed::{Feeds, READ_WAIT};
+use crate::feed::{Feeds, READ_WAIT, read_both};
 use crate::info;
 use crate::load::load_document;
 use crate::presets::PresetsFeed;
 use crate::relayout::Typesetting;
+use crate::settings::{Choices, SettingsFeed};
 use crate::watch::{self, Watcher};
 
 /// Documents whose state is kept; older ones are forgotten unless they
@@ -91,8 +92,7 @@ impl PdfEngine for AnyEngine {
 
 /// What every document window shares: the settings and the store.
 pub struct Shared {
-    pub settings_file: Option<SettingsFile>,
-    pub settings: Settings,
+    pub settings: Arc<SettingsFeed>,
     pub store: Option<Store>,
     pub presets: Arc<PresetsFeed>,
 }
@@ -103,20 +103,10 @@ impl Shared {
         if let Some(store) = &store {
             store.prune(REMEMBERED_DOCUMENTS);
         }
-        let settings_file = SettingsFile::open_default();
-        let settings = settings_file
-            .as_ref()
-            .map_or_else(Settings::default, |file| {
-                file.load().unwrap_or_else(|e| {
-                    let path = file.path().display();
-                    eprintln!("noido: cannot read settings ({path}): {e}; using the defaults");
-                    Settings::default()
-                })
-            });
+        let settings = SettingsFeed::load(SettingsFile::open_default());
         let presets = PresetsFeed::load(PresetsFile::open_default());
         presets.watch();
         Self {
-            settings_file,
             settings,
             store,
             presets,
@@ -125,17 +115,7 @@ impl Shared {
 
     /// What quitting waits for.
     pub fn feeds(&self) -> Feeds {
-        Feeds(vec![self.presets.clone()])
-    }
-
-    /// The settings as last saved, for a document opening now: a window
-    /// may have saved them since the start. The ones read at the start if
-    /// the file can't be read now.
-    pub fn current_settings(&self) -> Settings {
-        match self.settings_file.as_ref().map(SettingsFile::load) {
-            Some(Ok(settings)) => settings,
-            _ => self.settings,
-        }
+        Feeds(vec![self.settings.clone(), self.presets.clone()])
     }
 }
 
@@ -189,8 +169,8 @@ pub fn open(
             .unwrap_or_default(),
     );
 
-    // Another noido may have saved presets since the start.
-    shared.presets.refresh_within(READ_WAIT);
+    // Another noido may have saved some since the start.
+    read_both(&shared.settings, &shared.presets, READ_WAIT);
     let (_, presets) = shared.presets.latest();
     let kind = text_kind(&bytes);
     let restored = (session.as_ref()).and_then(|(_, _, restored)| restored.as_ref());
@@ -276,7 +256,8 @@ pub fn open(
         Some(watcher) => app.with_watcher(watcher),
         None => app,
     };
-    let app = app.with_settings(shared.settings_file.clone(), shared.current_settings());
+    let waker = shared_waker(ctx, viewport);
+    let app = app.with_settings(Choices::new(shared.settings.clone(), waker));
     let app = match session {
         Some((store, slot, restored)) => app.with_persistence(store, slot, restored),
         None => app,
@@ -288,7 +269,7 @@ pub fn open(
 mod tests {
     use eframe::egui::{self, ViewportId};
     use noido_core::PresetId;
-    use noido_settings::Change;
+    use noido_settings::{Change, Settings};
 
     use super::*;
 
@@ -426,8 +407,7 @@ mod tests {
 
     fn shared(state: &tempfile::TempDir) -> Shared {
         Shared {
-            settings_file: None,
-            settings: Settings::default(),
+            settings: SettingsFeed::load(None),
             presets: PresetsFeed::load(None),
             store: Some(Store::at(state.path())),
         }
@@ -513,8 +493,7 @@ mod tests {
         let state = tempfile::TempDir::new().unwrap();
         let store = Store::at(state.path());
         let shared = Shared {
-            settings_file: None,
-            settings: Settings::default(),
+            settings: SettingsFeed::load(None),
             presets: PresetsFeed::load(None),
             store: Some(store.clone()),
         };
@@ -538,8 +517,7 @@ mod tests {
     fn a_comic_opens_in_a_window() {
         let ctx = egui::Context::default();
         let shared = Shared {
-            settings_file: None,
-            settings: Settings::default(),
+            settings: SettingsFeed::load(None),
             presets: PresetsFeed::load(None),
             store: None,
         };
@@ -553,8 +531,7 @@ mod tests {
         // a window, and the reason names the path as the others do.
         let ctx = egui::Context::default();
         let shared = Shared {
-            settings_file: None,
-            settings: Settings::default(),
+            settings: SettingsFeed::load(None),
             presets: PresetsFeed::load(None),
             store: None,
         };
@@ -576,8 +553,7 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         let missing = dir.path().join("missing.pdf");
         let shared = Shared {
-            settings_file: None,
-            settings: Settings::default(),
+            settings: SettingsFeed::load(None),
             presets: PresetsFeed::load(None),
             store: None,
         };
@@ -598,8 +574,7 @@ mod tests {
     fn a_window_gives_every_thread_the_same_engine() {
         let ctx = egui::Context::default();
         let shared = Shared {
-            settings_file: None,
-            settings: Settings::default(),
+            settings: SettingsFeed::load(None),
             presets: PresetsFeed::load(None),
             store: None,
         };
@@ -618,8 +593,7 @@ mod tests {
     fn draws_the_plate(path: &Path) -> bool {
         let ctx = egui::Context::default();
         let shared = Shared {
-            settings_file: None,
-            settings: Settings::default(),
+            settings: SettingsFeed::load(None),
             presets: PresetsFeed::load(None),
             store: None,
         };
@@ -652,8 +626,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let file = SettingsFile::at(dir.path());
         let shared = Shared {
-            settings_file: Some(file.clone()),
-            settings: Settings::default(),
+            settings: SettingsFeed::load(Some(file.clone())),
             presets: PresetsFeed::load(None),
             store: None,
         };

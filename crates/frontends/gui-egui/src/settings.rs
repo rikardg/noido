@@ -1,11 +1,17 @@
 //! The settings page: the paper colour, and what a document noido hasn't
 //! seen opens with.
 
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+
 use eframe::egui;
 use noido_core::{Defaults, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, Paper, StartZoom};
-use noido_settings::{LoadError, Settings};
+use noido_settings::{LoadError, SaveError, Settings, SettingsFile};
 
+use crate::feed::{Feed, Kept, LastChange};
 use crate::image::paper_colour;
+use crate::watch::Waker;
 
 /// The side of a paper colour square.
 const SWATCH: f32 = 20.0;
@@ -14,6 +20,166 @@ const SCRIM_ALPHA: f32 = 100.0;
 /// How long the scrim takes to clear or come back, and the paper colour to
 /// change.
 pub(crate) const FADE: f32 = 0.15;
+
+/// The settings as every window of the process has them, and their file.
+pub type SettingsFeed = Feed<SettingsFile>;
+
+/// What the reader changed: those of the settings that differ between the
+/// two.
+#[derive(Clone, Copy, Debug)]
+pub struct Change {
+    pub from: Settings,
+    pub to: Settings,
+}
+
+impl Kept for SettingsFile {
+    type Value = Settings;
+    type Change = Change;
+
+    const NAME: &'static str = "the settings";
+
+    fn path(&self) -> &Path {
+        self.path()
+    }
+
+    fn load(&self) -> Result<Settings, LoadError> {
+        self.load()
+    }
+
+    fn save(&self, change: &Change, all: &Settings) -> Result<Settings, SaveError> {
+        // Where there is no file to make the change in, all are written, and
+        // not as they were when it was made.
+        let from = all.with_changes(&change.to, &change.from);
+        self.save_changes(&from, &from.with_changes(&change.from, &change.to))
+    }
+
+    fn replace(&self, settings: &Settings) -> io::Result<()> {
+        self.save(settings)
+    }
+
+    fn apply(change: &Change, settings: &mut Settings) {
+        *settings = settings.with_changes(&change.from, &change.to);
+    }
+
+    /// Only another version's file is left alone. One that can't be read is
+    /// written afresh when a setting changes.
+    fn trouble(&self, error: &LoadError) -> Option<String> {
+        matches!(error, LoadError::Version(_)).then(|| error.to_string())
+    }
+
+    /// Show notes isn't on the page.
+    fn outlives_page(change: &Change) -> Option<Change> {
+        let Change { from, to } = change;
+        let to = Settings {
+            show_notes: to.show_notes,
+            ..*from
+        };
+        (to != *from).then_some(Change { from: *from, to })
+    }
+}
+
+/// A window's end of the settings.
+pub struct Choices {
+    feed: Arc<SettingsFeed>,
+    /// The version of them that the window has.
+    seen: Option<u64>,
+    /// The settings before a change not handed over yet: the fixed zoom
+    /// while it is dragged or typed.
+    typed_from: Option<Settings>,
+    /// The last change made on the page.
+    last_change: LastChange,
+    /// Woken by the feed for as long as it is here.
+    _waker: Waker,
+}
+
+impl Choices {
+    /// `waker` wakes the window when there is something new.
+    pub fn new(feed: Arc<SettingsFeed>, waker: Waker) -> Self {
+        feed.wake(&waker);
+        Self {
+            feed,
+            seen: None,
+            typed_from: None,
+            last_change: LastChange::default(),
+            _waker: waker,
+        }
+    }
+
+    /// The defaults, for a window that is given none.
+    pub fn none() -> Self {
+        let mut choices = Self::new(SettingsFeed::load(None), Arc::new(|| {}));
+        choices.take(&Settings::default());
+        choices
+    }
+
+    pub fn feed(&self) -> &SettingsFeed {
+        &self.feed
+    }
+
+    /// The settings to show, where the window's are `shown` and there are
+    /// newer ones: those, but for what is being typed.
+    pub fn take(&mut self, shown: &Settings) -> Option<Settings> {
+        let (version, latest) = self.feed.latest();
+        if self.seen == Some(version) {
+            return None;
+        }
+        self.seen = Some(version);
+        let Some(from) = &self.typed_from else {
+            return Some(*latest);
+        };
+        let settings = latest.with_changes(from, shown);
+        self.typed_from = (settings != *latest).then_some(*latest);
+        Some(settings)
+    }
+
+    /// The reader changed the settings, from `from` to `to`.
+    pub fn change(&mut self, from: Settings, to: Settings) {
+        self.feed.change(Change { from, to });
+    }
+
+    /// The reader began to change something on the page, from `from`:
+    /// [`hand_over`](Self::hand_over) follows when they are done.
+    pub fn typed(&mut self, from: Settings) {
+        self.typed_from.get_or_insert(from);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_typing(&self) -> bool {
+        self.typed_from.is_some()
+    }
+
+    /// Has what was changed on the page saved, the settings now being
+    /// `shown`; whether there was anything.
+    pub fn hand_over(&mut self, shown: &Settings) -> bool {
+        let Some(from) = self.typed_from.take() else {
+            return false;
+        };
+        let change = Change { from, to: *shown };
+        self.last_change.made(self.feed.change(change));
+        true
+    }
+
+    /// The page opens: it shows what is in the file, which is read for it.
+    pub fn page_opens(&mut self) {
+        self.last_change.page_rereads(&self.feed);
+    }
+
+    /// The page closes, the settings being `shown`.
+    pub fn page_closes(&mut self, shown: &Settings) {
+        self.hand_over(shown);
+        self.last_change.page_closes(&self.feed);
+    }
+
+    /// Why a change made on the page couldn't be saved, if that came out
+    /// after it had closed; told once.
+    pub fn failed_since(&mut self) -> Option<String> {
+        self.last_change.failed_since(&self.feed).map(unsaved)
+    }
+}
+
+fn unsaved(why: String) -> String {
+    format!("Couldn't save settings: {why}")
+}
 
 /// The open settings page.
 #[derive(Default)]
@@ -29,9 +195,6 @@ pub struct Page {
     /// The paper whose square the pointer was over last frame: the document
     /// is shown on it, not yet chosen.
     preview: Option<Paper>,
-    /// A change not yet saved: the fixed zoom while it is dragged or typed,
-    /// saved when let go, on leaving the field, or on closing.
-    pub unsaved: bool,
 }
 
 impl Page {
@@ -40,13 +203,17 @@ impl Page {
         self.preview
     }
 
-    /// The file is another version's, as `error` says.
-    pub fn block(&mut self, error: &LoadError) {
-        self.blocked = true;
-        self.error = Some(format!(
-            "{error}. Its values are not used, and a change here does \
-             not save over it unless you press Replace."
-        ));
+    /// Has the page say how the file is.
+    pub fn follow(&mut self, choices: &mut Choices) {
+        let error = choices.last_change.page_says(&choices.feed);
+        let trouble = choices.feed.trouble();
+        self.blocked = trouble.is_some();
+        self.error = error.map(unsaved).or(trouble.map(|trouble| {
+            format!(
+                "{trouble}. Its values are not used, and a change here does \
+                 not save over it unless you press Replace."
+            )
+        }));
     }
 }
 
@@ -227,5 +394,45 @@ fn zoom_name(zoom: StartZoom) -> &'static str {
         StartZoom::FitWidth => "fit width",
         StartZoom::FitPage => "fit page",
         StartZoom::Fixed => "fixed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `all` has a change made after this one, and what another noido saved
+    /// before either.
+    #[test]
+    fn a_change_is_saved_alone_and_with_all_where_there_is_no_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = SettingsFile::at(dir.path());
+        let from = Settings::default();
+        let to = Settings {
+            show_notes: false,
+            ..from
+        };
+        let change = Change { from, to };
+        let mut all = Settings {
+            paper: Paper::Sepia,
+            ..to
+        };
+        all.new_documents.dual = true;
+        let saved = Kept::save(&file, &change, &all).unwrap();
+        assert_eq!(saved, all);
+        assert_eq!(file.load().unwrap(), all);
+        // Changed by another noido since: only the change is written.
+        file.replace(&Settings {
+            paper: Paper::Grey,
+            ..from
+        })
+        .unwrap();
+        let saved = Kept::save(&file, &change, &all).unwrap();
+        let expected = Settings {
+            paper: Paper::Grey,
+            ..to
+        };
+        assert_eq!(saved, expected);
+        assert_eq!(file.load().unwrap(), expected);
     }
 }

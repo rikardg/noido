@@ -48,6 +48,12 @@ pub trait Kept: Send + Sync + 'static {
     /// What the page says of a file that can't be used, for the reason
     /// `error`, and isn't written over unasked; `None` if it is.
     fn trouble(&self, error: &LoadError) -> Option<String>;
+
+    /// What is left of a `change` that failed to save, once the page is
+    /// opened anew.
+    fn outlives_page(change: &Self::Change) -> Option<Self::Change> {
+        Some(change.clone())
+    }
 }
 
 /// What the windows have, and the thread that has the file.
@@ -69,16 +75,26 @@ struct Shared<K: Kept> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Job {
-    Read,
+    Read(Read),
     /// Saves all that isn't saved, for the change with this number.
     Save(u64),
     /// Writes all that the windows have over the file.
     Replace,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Read {
+    /// A file that can't be used is said.
+    Said,
+    /// It is not: things stay as they are then.
+    Quiet,
+    /// The page opened, when `tried` and `failures` were as in [`State`].
+    ForPage { tried: u64, failures: u64 },
+}
+
 impl Job {
     fn writes(self) -> bool {
-        !matches!(self, Job::Read)
+        !matches!(self, Job::Read(_))
     }
 }
 
@@ -88,7 +104,7 @@ struct State<K: Kept> {
     value: Arc<K::Value>,
     /// Why the file isn't used.
     trouble: Option<String>,
-    /// Why the last write failed, until one lands.
+    /// Why the last write failed, until one lands or the page is opened.
     error: Option<String>,
     /// How many writes failed.
     failures: u64,
@@ -110,6 +126,9 @@ struct State<K: Kept> {
     given_up: bool,
     #[cfg(test)]
     held: bool,
+    /// How many writes landed.
+    #[cfg(test)]
+    saves: usize,
 }
 
 /// How a change went.
@@ -164,6 +183,21 @@ impl<K: Kept> State<K> {
             Outcome::OnItsWay
         }
     }
+
+    /// See [`Feed::failed`].
+    fn failed(&self, change: &mut Option<u64>) -> Option<String> {
+        match self.outcome((*change)?) {
+            Outcome::OnItsWay => None,
+            Outcome::Saved => {
+                *change = None;
+                None
+            }
+            Outcome::Failed(why) => {
+                *change = None;
+                Some(why)
+            }
+        }
+    }
 }
 
 impl<K: Kept> Shared<K> {
@@ -208,7 +242,7 @@ impl<K: Kept> Shared<K> {
 
     fn run(&self, file: &K, job: Job) {
         match job {
-            Job::Read => self.read(file),
+            Job::Read(how) => self.read(file, how),
             Job::Save(change) => self.save(file, change),
             Job::Replace => {
                 let (value, last) = {
@@ -220,6 +254,7 @@ impl<K: Kept> Shared<K> {
                     Ok(()) => {
                         state.unsaved.retain(|(number, _)| *number > last);
                         (state.trouble, state.error) = (None, None);
+                        state.landed();
                     }
                     Err(e) => state.fail(last, e.to_string()),
                 });
@@ -227,20 +262,44 @@ impl<K: Kept> Shared<K> {
         }
     }
 
-    fn read(&self, file: &K) {
+    fn read(&self, file: &K, how: Read) {
         let read = file.load();
-        self.update(|state| match read {
-            Ok(value) => {
-                state.said = None;
-                state.take(value);
+        if read.is_err() && how == Read::Quiet {
+            return;
+        }
+        self.update(|state| {
+            // What failed after the page opened, it is to tell.
+            if let Read::ForPage { failures, .. } = how
+                && failures == state.failures
+            {
+                state.error = None;
             }
-            Err(e) => {
-                state.trouble = file.trouble(&e);
-                let said = Some(e.to_string());
-                if state.said != said {
-                    let path = file.path().display();
-                    eprintln!("noido: cannot read {} ({path}): {e}", K::NAME);
-                    state.said = said;
+            match read {
+                Ok(value) => {
+                    if let Read::ForPage { tried, .. } = how {
+                        state.unsaved = std::mem::take(&mut state.unsaved)
+                            .into_iter()
+                            .filter_map(|(number, change)| {
+                                let left = if number <= tried {
+                                    K::outlives_page(&change)
+                                } else {
+                                    Some(change)
+                                };
+                                Some((number, left?))
+                            })
+                            .collect();
+                    }
+                    state.said = None;
+                    state.take(value);
+                }
+                Err(e) => {
+                    state.trouble = file.trouble(&e);
+                    let said = Some(e.to_string());
+                    if state.said != said {
+                        let path = file.path().display();
+                        eprintln!("noido: cannot read {} ({path}): {e}", K::NAME);
+                        state.said = said;
+                    }
                 }
             }
         });
@@ -265,6 +324,7 @@ impl<K: Kept> Shared<K> {
                     state.unsaved.remove(0);
                     state.take(value);
                     state.error = None;
+                    state.landed();
                 }
                 Err(e) => {
                     let trouble = match &e {
@@ -332,6 +392,14 @@ impl<K: Kept> State<K> {
     fn is_held(&self) -> bool {
         self.held && !self.closing
     }
+
+    /// A write landed, which the tests count.
+    fn landed(&mut self) {
+        #[cfg(test)]
+        {
+            self.saves += 1;
+        }
+    }
 }
 
 impl<K: Kept> Feed<K> {
@@ -362,6 +430,8 @@ impl<K: Kept> Feed<K> {
             given_up: false,
             #[cfg(test)]
             held: false,
+            #[cfg(test)]
+            saves: 0,
         };
         Arc::new(Self {
             shared: Arc::new(Shared {
@@ -422,17 +492,7 @@ impl<K: Kept> Feed<K> {
     /// Why the `change` isn't in the file, once it has failed. Then, or once
     /// it is saved, `change` is `None`: it is told once.
     pub fn failed(&self, change: &mut Option<u64>) -> Option<String> {
-        match self.shared.lock().outcome((*change)?) {
-            Outcome::OnItsWay => None,
-            Outcome::Saved => {
-                *change = None;
-                None
-            }
-            Outcome::Failed(why) => {
-                *change = None;
-                Some(why)
-            }
-        }
+        self.shared.lock().failed(change)
     }
 
     pub fn is_on_its_way(&self, change: u64) -> bool {
@@ -444,15 +504,35 @@ impl<K: Kept> Feed<K> {
         self.ask(Job::Replace);
     }
 
-    /// Reads the file again, which another noido may have written.
-    pub fn refresh(&self) {
-        self.ask(Job::Read);
+    /// Reads the file again as the page opens: that shows what is in the
+    /// file. Of the changes that have failed to save, only those are kept
+    /// that [aren't on it](Kept::outlives_page).
+    /// One still on its way is not dropped, whether it fails or not.
+    ///
+    /// Gives why the change `left` has failed, as [`failed`](Self::failed)
+    /// does: it can't be asked once that is dropped.
+    pub fn page_opens(&self, left: &mut Option<u64>) -> Option<String> {
+        let (failed, read) = {
+            let state = self.shared.lock();
+            let read = Read::ForPage {
+                tried: state.tried,
+                failures: state.failures,
+            };
+            (state.failed(left), read)
+        };
+        self.ask(Job::Read(read));
+        failed
     }
 
-    /// [`refresh`](Self::refresh), waited for no longer than `limit`.
-    pub fn refresh_within(&self, limit: Duration) {
-        self.refresh();
-        self.wait(Some(limit), State::is_idle);
+    /// [`refresh`](Self::refresh), but if the file can't be used, all stays
+    /// as it is, and nothing is said.
+    pub fn look_again(&self) {
+        self.ask(Job::Read(Read::Quiet));
+    }
+
+    /// Reads the file again, which another noido may have written.
+    pub fn refresh(&self) {
+        self.ask(Job::Read(Read::Said));
     }
 
     /// Queues `job`, unless it would do nothing more than the last one.
@@ -530,6 +610,17 @@ impl<K: Kept> Feed<K> {
     pub(crate) fn settle(&self) {
         self.wait(None, |state| state.held || state.is_idle());
     }
+
+    /// How many writes have landed since this was last asked.
+    #[cfg(test)]
+    pub(crate) fn take_saves(&self) -> usize {
+        std::mem::take(&mut self.shared.lock().saves)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_unsaved(&self) -> bool {
+        !self.shared.lock().unsaved.is_empty()
+    }
 }
 
 impl<K: Kept> Drop for Feed<K> {
@@ -552,6 +643,16 @@ impl<K: Kept> Drop for Feed<K> {
     }
 }
 
+/// Reads both files again, and waits for them no longer than `limit` in all.
+pub fn read_both<A: Kept, B: Kept>(a: &Feed<A>, b: &Feed<B>, limit: Duration) {
+    let end = Instant::now() + limit;
+    let left = || Some(end.saturating_duration_since(Instant::now()));
+    a.refresh();
+    b.refresh();
+    a.wait(left(), State::is_idle);
+    b.wait(left(), State::is_idle);
+}
+
 /// The last change made on a page, and who says so if it isn't saved: the
 /// page, or a notice once that has closed.
 #[derive(Default)]
@@ -560,12 +661,22 @@ pub struct LastChange {
     on_page: Option<u64>,
     /// Its number once the page has closed without telling.
     left: Option<u64>,
+    /// Why it failed, if the file was read anew for the page before anyone
+    /// could tell.
+    dropped: Option<String>,
 }
 
 impl LastChange {
     /// The page opens: it tells what no one has yet.
     pub fn page_opens(&mut self) {
         self.on_page = self.left.take();
+    }
+
+    /// [`page_opens`](Self::page_opens), for a page that shows what is in
+    /// the file: see [`Feed::page_opens`].
+    pub fn page_rereads<K: Kept>(&mut self, feed: &Feed<K>) {
+        self.dropped = feed.page_opens(&mut self.left);
+        self.page_opens();
     }
 
     /// The change with this `number` was made on the page.
@@ -590,7 +701,7 @@ impl LastChange {
     /// Why a change made on the page couldn't be saved, if that came out
     /// after it had closed; told once.
     pub fn failed_since<K: Kept>(&mut self, feed: &Feed<K>) -> Option<String> {
-        feed.failed(&mut self.left)
+        (self.dropped.take()).or_else(|| feed.failed(&mut self.left))
     }
 }
 
@@ -741,6 +852,11 @@ pub(crate) mod tests {
         fn trouble(&self, error: &LoadError) -> Option<String> {
             Some(error.to_string())
         }
+
+        /// Only the lowest bit isn't on the page.
+        fn outlives_page(change: &u32) -> Option<u32> {
+            (change & 1 != 0).then_some(1)
+        }
     }
 
     struct Rig {
@@ -889,6 +1005,84 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_page_drops_what_failed_before_it_opened_and_nothing_else() {
+        let rig = Rig::new();
+        for change in [1, 2] {
+            rig.answer.send(Err("full")).unwrap();
+            rig.feed.change(change);
+            rig.feed.settle();
+        }
+        assert_eq!(rig.shown(), 3);
+        let _: Vec<_> = rig.asked.try_iter().collect();
+        rig.feed.page_opens(&mut None);
+        assert_eq!(rig.next(), None);
+        // Made on the page, before the disk has answered.
+        rig.feed.change(4);
+        for _ in 0..3 {
+            rig.answer.send(Ok(())).unwrap();
+        }
+        rig.feed.settle();
+        assert_eq!((rig.shown(), rig.holds()), (5, 5));
+    }
+
+    #[test]
+    fn a_change_that_fails_after_its_page_was_opened_anew_stays_and_is_told() {
+        let rig = Rig::new();
+        let mut change = left(&rig, 2);
+        change.page_rereads(&rig.feed);
+        rig.answer.send(Err("full")).unwrap();
+        assert_eq!(rig.next(), None);
+        rig.answer.send(Ok(())).unwrap();
+        rig.feed.settle();
+        assert_eq!(rig.shown(), 2, "dropped, though it had not failed");
+        assert_eq!(change.failed_since(&rig.feed), None, "told twice");
+        assert_eq!(change.page_says(&rig.feed).as_deref(), Some("full"));
+        // The next time, it has failed.
+        change.page_closes(&rig.feed);
+        rig.answer.send(Ok(())).unwrap();
+        change.page_rereads(&rig.feed);
+        rig.feed.settle();
+        assert_eq!(rig.shown(), 0);
+        assert_eq!(change.page_says(&rig.feed), None);
+    }
+
+    /// Before its window could say so.
+    #[test]
+    fn a_failure_that_the_page_drops_is_told() {
+        let rig = Rig::new();
+        let mut change = left(&rig, 2);
+        fail(&rig);
+        rig.answer.send(Ok(())).unwrap();
+        change.page_rereads(&rig.feed);
+        rig.feed.settle();
+        assert_eq!(rig.shown(), 0);
+        assert_eq!(change.page_says(&rig.feed), None);
+        assert_eq!(change.failed_since(&rig.feed).as_deref(), Some("full"));
+        assert_eq!(change.failed_since(&rig.feed), None);
+    }
+
+    /// Two files that hang take no longer than one.
+    #[test]
+    fn both_files_are_read_side_by_side() {
+        let (a, b) = (Rig::new(), Rig::new());
+        thread::scope(|scope| {
+            let reads = scope.spawn(|| read_both(&a.feed, &b.feed, READ_WAIT));
+            assert_eq!((a.next(), b.next()), (None, None));
+            assert!(!reads.is_finished());
+            assert!(!a.feed.shared.lock().is_idle(), "one after the other");
+            for rig in [&a, &b] {
+                rig.answer.send(Ok(())).unwrap();
+            }
+        });
+        a.feed.refresh();
+        b.feed.refresh();
+        read_both(&a.feed, &b.feed, Duration::ZERO);
+        for rig in [&a, &b] {
+            rig.answer.send(Ok(())).unwrap();
+        }
+    }
+
+    #[test]
     fn quitting_waits_for_the_write_and_tries_a_failed_one_once_more() {
         let rig = Rig::new();
         let feeds = Feeds(vec![rig.feed.clone()]);
@@ -996,12 +1190,12 @@ pub(crate) mod tests {
         assert_eq!(asked.try_iter().next(), None);
     }
 
-    /// The change made on a page, which closes before the disk answers.
-    fn left(rig: &Rig) -> LastChange {
+    /// A change of `bits` made on a page, which closes before the disk answers.
+    fn left(rig: &Rig, bits: u32) -> LastChange {
         let mut change = LastChange::default();
         change.page_opens();
-        change.made(rig.feed.change(1));
-        assert_eq!(rig.next(), Some(1));
+        change.made(rig.feed.change(bits));
+        assert_eq!(rig.next(), Some(bits));
         assert_eq!(change.page_says(&rig.feed), None);
         change.page_closes(&rig.feed);
         assert_eq!(change.failed_since(&rig.feed), None);
@@ -1016,7 +1210,7 @@ pub(crate) mod tests {
     #[test]
     fn a_change_that_fails_after_its_page_closed_is_told_once() {
         let rig = Rig::new();
-        let mut change = left(&rig);
+        let mut change = left(&rig, 1);
         fail(&rig);
         assert_eq!(change.failed_since(&rig.feed).as_deref(), Some("full"));
         assert_eq!(change.failed_since(&rig.feed), None);
@@ -1038,7 +1232,7 @@ pub(crate) mod tests {
     #[test]
     fn a_page_opened_anew_tells_of_a_change_still_on_its_way() {
         let rig = Rig::new();
-        let mut change = left(&rig);
+        let mut change = left(&rig, 1);
         change.page_opens();
         fail(&rig);
         assert_eq!(change.failed_since(&rig.feed), None, "told twice");
@@ -1050,7 +1244,7 @@ pub(crate) mod tests {
     #[test]
     fn a_page_opened_and_closed_in_between_does_not_hide_a_failure() {
         let rig = Rig::new();
-        let mut change = left(&rig);
+        let mut change = left(&rig, 1);
         change.page_opens();
         assert_eq!(change.page_says(&rig.feed), None);
         change.page_closes(&rig.feed);
