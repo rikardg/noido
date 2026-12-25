@@ -7,7 +7,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use noido_core::PageTransform;
-use noido_engine::{Destination, Document, Link, OutlineEntry, PdfBytes, PdfEngine, Rect};
+use noido_engine::{
+    Destination, Document, EngineError, Link, OutlineEntry, PdfBytes, PdfEngine, Rect,
+};
 use noido_text::PageText;
 
 use crate::{Transformed, Transforms, open_transformed};
@@ -31,14 +33,17 @@ pub enum LinkReply {
         area: Option<Rect>,
     },
     /// Where the place named `name` is; `None` if the document has none.
+    /// Here and below, an error says that the file can't be read now, so
+    /// nothing is known.
     Named {
         name: String,
-        target: Option<Destination>,
+        target: Result<Option<Destination>, EngineError>,
     },
-    /// Each page's label; empty if there are none or they couldn't be read.
-    Labels(Vec<Option<String>>),
-    /// The document's outline; empty if there is none or it couldn't be read.
-    Outline(Vec<OutlineEntry>),
+    /// Each page's label; empty if there are none, or the engine panicked.
+    Labels(Result<Vec<Option<String>>, EngineError>),
+    /// The document's outline; empty if there is none, or the engine
+    /// panicked.
+    Outline(Result<Vec<OutlineEntry>, EngineError>),
 }
 
 enum Command {
@@ -129,14 +134,14 @@ fn run(
                 area: crate::caught_none(|| flash_area(document, target)),
             },
             Command::Named(name) => LinkReply::Named {
-                target: crate::caught_none(|| document.named_destination(&name)),
+                target: answered(document, || document.named_destination(&name)),
                 name,
             },
             Command::Labels => LinkReply::Labels(
-                crate::caught_none(|| Some(document.page_labels())).unwrap_or_default(),
+                answered(document, || Some(document.page_labels())).map(Option::unwrap_or_default),
             ),
             Command::Outline => LinkReply::Outline(
-                crate::caught_none(|| Some(document.outline())).unwrap_or_default(),
+                answered(document, || Some(document.outline())).map(Option::unwrap_or_default),
             ),
         };
         if replies.send(reply).is_err() {
@@ -144,6 +149,16 @@ fn run(
         }
         waker();
     }
+}
+
+/// What `ask` gets from `document`, `None` if it panics; an error if the
+/// file couldn't be read by then, whatever was got from it.
+fn answered<T>(
+    document: &Transformed,
+    ask: impl FnOnce() -> Option<T>,
+) -> Result<Option<T>, EngineError> {
+    let answer = crate::caught_none(ask);
+    document.checked(Ok(answer))
 }
 
 /// The line at `target`; without one, a bar across the text (or most of

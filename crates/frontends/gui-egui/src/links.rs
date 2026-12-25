@@ -19,6 +19,8 @@ pub const FLASH_SECONDS: f64 = 1.0;
 pub enum Named {
     Found(Destination),
     Unknown(String),
+    /// The file can't be read now, so there is no telling.
+    Unreadable(String),
 }
 
 pub struct Links {
@@ -183,13 +185,18 @@ impl Links {
                     if self.named.as_ref() == Some(&name) {
                         self.named = None;
                         answer = Some(match target {
-                            Some(target) => Named::Found(target),
-                            None => Named::Unknown(name),
+                            Ok(Some(target)) => Named::Found(target),
+                            Ok(None) => Named::Unknown(name),
+                            Err(_) => Named::Unreadable(name),
                         });
                     }
                 }
-                LinkReply::Labels(labels) => self.numbers = PageNumbers::new(labels),
-                LinkReply::Outline(entries) => {
+                // Those there are stay while the file can't be read: once it
+                // can, the watcher's new version is asked for its own.
+                LinkReply::Labels(Err(_)) => {}
+                LinkReply::Labels(Ok(labels)) => self.numbers = PageNumbers::new(labels),
+                LinkReply::Outline(Err(_)) => self.outline_replies += 1,
+                LinkReply::Outline(Ok(entries)) => {
                     self.outline_replies += 1;
                     match &mut self.outline {
                         Some(tree) => self.outline_changed |= !tree.replace(entries),
@@ -386,5 +393,113 @@ mod tests {
         links.resolve("a".into());
         links.cancel_named();
         assert_eq!(answer(&mut links, QUIET), None);
+    }
+
+    /// A page labelled "i", an entry "One" and a place "a", for as long as
+    /// the file they are read from can be: none of them after.
+    struct Shared(PdfBytes);
+
+    impl PdfEngine for Shared {
+        fn open(&self, bytes: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
+            Ok(Box::new(Shared(bytes)))
+        }
+    }
+
+    impl Document for Shared {
+        fn page_count(&self) -> usize {
+            1
+        }
+        fn page_size(&self, _: usize) -> Result<Size, EngineError> {
+            Places.page_size(0)
+        }
+        fn render_tile(&self, _: usize, _: f32, _: PixelRect) -> Result<Rgba8Image, EngineError> {
+            Err(EngineError::Render("not drawn".into()))
+        }
+        fn named_destination(&self, name: &str) -> Option<Destination> {
+            (self.0.readable() && name == "a").then_some(Destination {
+                page: 0,
+                x: None,
+                y: None,
+            })
+        }
+        fn outline(&self) -> Vec<noido_engine::OutlineEntry> {
+            let one = noido_engine::OutlineEntry {
+                title: "One".into(),
+                target: None,
+                open: true,
+                children: Vec::new(),
+            };
+            self.0.readable().then_some(one).into_iter().collect()
+        }
+        fn page_labels(&self) -> Vec<Option<String>> {
+            let label = self.0.readable().then(|| Some("i".to_owned()));
+            label.into_iter().collect()
+        }
+    }
+
+    /// The links of a [`Shared`] document whose labels and outline are
+    /// known, and what breaks its file.
+    fn shared() -> (Links, noido_engine::Breaker) {
+        let mut links = Links::new(1);
+        let breaker = shared_linker(&mut links);
+        until(&mut links, |links| links.outline_replies() > 0);
+        assert_known(&links);
+        (links, breaker)
+    }
+
+    /// Has `links` read a [`Shared`] document of its own.
+    fn shared_linker(links: &mut Links) -> noido_engine::Breaker {
+        let (bytes, breaker) = PdfBytes::breakable(vec![0; 16]);
+        let linker = Linker::start(
+            Arc::new(Shared(PdfBytes::default())),
+            bytes,
+            Transforms::default(),
+            Box::new(|| {}),
+        );
+        links.set_linker(linker, 1);
+        breaker
+    }
+
+    /// Takes in replies until `done`.
+    fn until(links: &mut Links, done: impl Fn(&Links) -> bool) {
+        let start = Instant::now();
+        while !done(links) {
+            assert!(start.elapsed() < HANG, "no reply came");
+            assert_eq!(links.receive(0.0, &Transforms::default()), None);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[track_caller]
+    fn assert_known(links: &Links) {
+        let outline = links.outline.as_ref().expect("no outline");
+        assert!(!outline.is_empty(), "the outline was lost");
+        assert_eq!(links.numbers.both(0).label, Some("i"));
+    }
+
+    #[test]
+    fn the_outline_and_labels_stay_while_the_file_cannot_be_read() {
+        let (mut links, breaker) = shared();
+        breaker.break_now();
+        // A page was turned: the outline is asked for again.
+        links.forget_pages();
+        links.linker.as_ref().unwrap().request_labels();
+        links.linker.as_ref().unwrap().request_outline();
+        until(&mut links, |links| links.outline_replies() > 2);
+        assert_known(&links);
+        assert!(!links.take_outline_changed());
+        // Read again: the new version's own are asked for.
+        shared_linker(&mut links);
+        until(&mut links, |links| links.outline_replies() > 0);
+        assert_known(&links);
+    }
+
+    #[test]
+    fn a_name_is_not_unknown_for_a_file_that_cannot_be_read() {
+        let (mut links, breaker) = shared();
+        breaker.break_now();
+        links.resolve("a".into());
+        let named = answer(&mut links, HANG);
+        assert_eq!(named, Some(Named::Unreadable("a".into())));
     }
 }

@@ -104,7 +104,11 @@ impl Transformed {
         }
     }
 
-    fn checked<T>(&self, result: Result<T, EngineError>) -> Result<T, EngineError> {
+    /// `result`, or `Unreadable` if the file went unreadable while it was
+    /// made. The document's pages, text and links are checked already; its
+    /// outline, page labels and named places can't say so themselves, and
+    /// are for the caller to check.
+    pub(crate) fn checked<T>(&self, result: Result<T, EngineError>) -> Result<T, EngineError> {
         checked(&self.bytes, result)
     }
 
