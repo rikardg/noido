@@ -1570,6 +1570,87 @@ mod tests {
         }
     }
 
+    #[test]
+    fn no_text_leaves_a_single_line_on_either_side_of_a_break() {
+        let long = "The quick brown fox jumps over the lazy dog and runs on. ".repeat(6);
+        let short = "Two lines, or a little more than one, of the same words again.";
+        let hebrew = "שלום עולם ספר ".repeat(25);
+        let code = "a line of code\n".repeat(7);
+        let item = |inner: &str| format!("<li><p>{long}</p>{inner}</li><li><p>{short}</p></li>");
+        let kinds = [
+            (
+                "paragraphs",
+                format!("<p>{long}</p><p>{short}</p><p>{long}</p>"),
+            ),
+            (
+                "headings",
+                format!("<h2>Part</h2><h3>Section</h3><p>{long}</p><h3>Next</h3><p>{short}</p>"),
+            ),
+            (
+                "a list",
+                format!("<ul>{}</ul>", item(&format!("<ol>{}</ol>", item("")))),
+            ),
+            (
+                "a quote",
+                format!("<blockquote><p>{long}</p><p>{short}</p></blockquote>"),
+            ),
+            ("code", format!("<pre>{code}</pre>")),
+            (
+                "a quote's code",
+                format!("<blockquote><pre>{code}</pre></blockquote>"),
+            ),
+            (
+                "right to left",
+                format!("<p dir=\"rtl\">{hebrew}</p><p>{long}</p>"),
+            ),
+            (
+                "a note",
+                format!(
+                    "<p>Text.<a epub:type=\"noteref\" href=\"#n\">1</a></p>\
+                     <aside epub:type=\"footnote\" id=\"n\"><p>{long}</p><p>{short}</p></aside>"
+                ),
+            ),
+        ];
+        for (kind, body) in kinds {
+            let mut broken = 0;
+            for fill in LINES - 18..=LINES {
+                let html = format!(
+                    "<html xmlns=\"http://www.w3.org/1999/xhtml\" \
+                     xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>t</title></head>\
+                     <body>{}{body}</body></html>",
+                    filler(fill)
+                );
+                let x = noido_blocks::xhtml::parse(html.as_bytes()).unwrap();
+                let parts = [Content::Blocks(&x.tree, None)];
+                let set = set_parts(&parts, Lang::English, &mut Images::none());
+                let part = &set.parts[0];
+                let last_page = part.placed.last().unwrap().page;
+                for flow in fill..part.paras.len() {
+                    let pages: Vec<usize> = (part.placed.iter())
+                        .filter(|at| at.flow == flow)
+                        .map(|at| at.page)
+                        .collect();
+                    let (Some(&first), Some(&last)) = (pages.first(), pages.last()) else {
+                        continue;
+                    };
+                    let on = |page| pages.iter().filter(|p| **p == page).count();
+                    let case = format!("{kind} after {fill}: paragraph {}", flow - fill);
+                    if first != last {
+                        broken += 1;
+                        assert!(on(first) > 1 && on(last) > 1, "{case}: {pages:?}");
+                    }
+                    if is_heading(&part.paras[flow].role) {
+                        let under = part.placed.iter().filter(|at| at.flow > flow);
+                        let under = under.filter(|at| at.page == last).count();
+                        assert!(under > 1, "{case}: nothing under it");
+                    }
+                }
+                assert!(last_page <= 2, "{kind} after {fill}");
+            }
+            assert!(broken > 0, "{kind}: never broken over a page");
+        }
+    }
+
     fn set_html(body: &str) -> SetBook {
         set_with(body, &mut Images::none())
     }
