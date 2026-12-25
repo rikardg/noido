@@ -14,6 +14,7 @@ use noido_settings::Settings;
 use noido_state::Frame;
 
 use crate::app::{Incoming, NoidoApp, RETRY_WAIT};
+use crate::feed::Feeds;
 use crate::instance::{Activation, Answer, AppRequests, Reply};
 use crate::leave::{Leaving, Question, Unsaved};
 use crate::pane::Pane;
@@ -361,6 +362,8 @@ pub struct Shell {
     say_document: Option<SayDocument>,
     unhide: Option<Unhide>,
     theme: Option<crate::theme::Live>,
+    /// Where the settings and presets are saved, for quitting.
+    feeds: Feeds,
     /// Root frames run so far, up to [`HIDE_FRAMES`].
     frames: u32,
     /// The documents open at the last quit.
@@ -416,6 +419,7 @@ impl Shell {
             say_document: None,
             unhide: None,
             theme: None,
+            feeds: Feeds::default(),
             frames: 0,
             open_at_quit: None,
             open_list: None,
@@ -487,6 +491,13 @@ impl Shell {
     /// Follows the OS theme for every window.
     pub fn with_theme(mut self, live: crate::theme::Live) -> Self {
         self.theme = Some(live);
+        self
+    }
+
+    /// Has quitting wait for what `feeds` are writing. Before
+    /// [`Shell::saver`] is asked for: that keeps a copy.
+    pub fn with_feeds(mut self, feeds: Feeds) -> Self {
+        self.feeds = feeds;
         self
     }
 
@@ -629,7 +640,8 @@ impl Shell {
         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
     }
 
-    /// Saves every document, and gives the windows of those that can't be.
+    /// Saves every document, and gives the windows of those that can't be, as
+    /// [`save_again`](Self::save_again) does.
     fn save_all(&self) -> Vec<(ViewportId, Unsaved)> {
         // As `save_or_why` does for one, but a step at a time for all: the
         // writes, and the wait for the second try, go on side by side.
@@ -645,6 +657,7 @@ impl Shell {
     /// [`save_all`](Self::save_all) does.
     pub fn saver(&self) -> impl Fn() -> bool + Send + Sync + 'static {
         let (panes, retry_wait) = (self.panes.clone(), self.retry_wait);
+        let feeds = self.feeds.clone();
         let (skipped, left_unsaved) = (self.saver_skipped.clone(), self.left_unsaved.clone());
         move || {
             skipped.store(false, Ordering::SeqCst);
@@ -672,7 +685,8 @@ impl Shell {
             let again = |app: &mut &mut NoidoApp| {
                 app.save_again(end.saturating_duration_since(Instant::now()))
             };
-            let unsaved: Vec<_> = apps.iter_mut().filter_map(again).collect();
+            let mut unsaved: Vec<_> = apps.iter_mut().filter_map(again).collect();
+            unsaved.extend(feeds.save_by(end));
             if unsaved.iter().any(|unsaved| unsaved.lost) {
                 return false;
             }
@@ -685,23 +699,30 @@ impl Shell {
                 for app in &apps {
                     app.give_up_saving();
                 }
+                feeds.give_up();
             }
             true
         }
     }
 
     /// Tries once more to save every document, waiting no longer than for
-    /// one, and gives the windows of those that can't be.
+    /// one, and gives the windows of those that can't be. Settings and
+    /// presets, whose first try is in that time too, come with the root,
+    /// which is no window.
     fn save_again(&self) -> Vec<(ViewportId, Unsaved)> {
         self.each_app(|app| app.save_now());
         let end = Instant::now() + self.retry_wait;
-        self.windows
+        let mut unsaved: Vec<_> = self
+            .windows
             .iter()
             .filter_map(|(id, window)| {
                 let left = end.saturating_duration_since(Instant::now());
                 Some((id, lock(&window.pane).app()?.unsaved_after(left)?))
             })
-            .collect()
+            .collect();
+        let choices = self.feeds.save_by(end).into_iter();
+        unsaved.extend(choices.map(|unsaved| (ViewportId::ROOT, unsaved)));
+        unsaved
     }
 
     /// Runs `act` on every document that is in.
@@ -726,6 +747,7 @@ impl Shell {
         if self.has_left_unsaved() {
             // Some may hang rather than fail.
             self.each_app(|app| app.give_up_saving());
+            self.feeds.give_up();
         }
     }
 
@@ -2454,6 +2476,24 @@ mod tests {
         assert_eq!(shell.open_at_quit, Some(shell.open_paths()));
         assert_eq!(shell.open_paths().len(), 2);
         assert!(root_commands(&ctx).contains(&ViewportCommand::Close));
+    }
+
+    /// With no window left, too: one that has just closed may have changed
+    /// something.
+    #[test]
+    fn a_quit_waits_for_settings_and_presets_and_does_not_ask() {
+        let ctx = egui::Context::default();
+        let (feeds, failing) = crate::feed::tests::Failing::feeds();
+        let mut shell = shell_with(&ctx, None).with_feeds(feeds);
+        assert!(shell.saver()(), "macOS may not quit");
+        let all = ["flush", "retry", "unsaved", "give up"];
+        assert_eq!(failing.asked(), all);
+        shell.left_unsaved.store(false, Ordering::SeqCst);
+        shell.handle(&ctx, Request::Quit);
+        assert!(quits(&ctx));
+        // Once: a disk that hangs isn't waited for again.
+        assert_eq!(failing.asked(), all);
+        assert!(shell.left_unsaved.load(Ordering::SeqCst), "said nothing");
     }
 
     /// A shell with `paths` open, a page pinned in each, whose saves all
