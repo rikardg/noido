@@ -119,6 +119,9 @@ pub struct Cards {
     /// The note whose card or icon the pointer was over last frame: its
     /// icon is drawn in full.
     pub lit: Option<usize>,
+    /// The text field that the primary button went down in, until the pointer
+    /// has moved.
+    pub still: Option<egui::Id>,
     /// A card being moved or resized: its note, which, and how far so far.
     pub dragging: Option<(usize, Drag, Vec2)>,
     /// The card's size, as drawn, when its resize began.
