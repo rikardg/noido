@@ -36748,12 +36748,740 @@ pub(crate) mod tests {
         }
     }
 
+    // Notes written while anything happens, in an order drawn from a seed.
+
+    /// Numbers that a seed gives, the same ones each time.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, n: usize) -> usize {
+            // SplitMix64.
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ (z >> 31)) % n as u64) as usize
+        }
+
+        fn between(&mut self, from: f32, to: f32) -> f32 {
+            from + (to - from) * self.below(1000) as f32 / 999.0
+        }
+
+        fn one_in(&mut self, n: usize) -> bool {
+            self.below(n) == 0
+        }
+    }
+
+    /// What a frame left on the screen and in the notes.
+    struct Seen {
+        cards: Vec<(usize, crate::notes::Controls)>,
+        /// Their fields, in the same order.
+        fields: Vec<egui::Id>,
+        /// The card whose field has the keys.
+        written: Option<usize>,
+        /// The text there.
+        text: String,
+        /// What is selected in it, or where its cursor is.
+        cursor: std::ops::Range<usize>,
+        /// The text of every note, with what is being written, in order.
+        texts: Vec<String>,
+        held: Option<usize>,
+        view: Rect,
+        /// The notes whose icons were drawn.
+        icons: Vec<usize>,
+        /// The pages drawn, and where.
+        pages: Vec<(usize, Rect)>,
+        scale: f32,
+        dual: bool,
+    }
+
     /// The text of note `index` with what is being written.
     fn text_with_draft(h: &Harness, index: usize) -> String {
         match &h.app.cards.draft {
             Some(draft) if h.app.cards.draft_is(index) => draft.text.clone(),
             _ => note_text(h, index).unwrap_or_default(),
         }
+    }
+
+    fn in_order(texts: impl IntoIterator<Item = String>) -> Vec<String> {
+        // A new note with nothing typed isn't one yet.
+        let mut texts: Vec<_> = texts.into_iter().filter(|t| !t.is_empty()).collect();
+        texts.sort();
+        texts
+    }
+
+    impl Seen {
+        fn of(h: &Harness) -> Self {
+            let cards = h.app.cards.controls.clone();
+            let written = cards.iter().map(|(i, _)| *i).find(|&i| focused_on(h, i));
+            let id = written.and_then(|index| h.app.cards.text_id(index));
+            let range = id
+                .and_then(|id| egui::TextEdit::load_state(&h.ctx, id))
+                .and_then(|state| state.cursor.char_range())
+                .map(|range| range.as_sorted_char_range());
+            let mut texts: Vec<String> = (0..h.app.annotations.items().len())
+                .map(|index| text_with_draft(h, index))
+                .collect();
+            if h.app.cards.draft_is(crate::notes::NEW) {
+                texts.push(text_with_draft(h, crate::notes::NEW));
+            }
+            let last = h.app.last_scroll.unwrap();
+            let fields = cards.iter().filter_map(|(i, _)| h.app.cards.text_id(*i));
+            Self {
+                fields: fields.collect(),
+                cards,
+                written,
+                text: written.map_or_else(String::new, |index| text_with_draft(h, index)),
+                cursor: range.map_or(0..0, |r| r.start.0..r.end.0),
+                texts: in_order(texts),
+                held: h.app.cards.held().map(|(index, _)| index),
+                view: last.inner,
+                icons: h.app.note_icons.iter().map(|(i, _)| *i).collect(),
+                pages: (h.app.drawn_pages.iter())
+                    .map(|&(page, rect, _)| (page, rect))
+                    .collect(),
+                scale: h.app.view.scale(),
+                dual: h.app.view.dual(),
+            }
+        }
+
+        /// How far the pages have moved since `before`; `None` if they are all
+        /// others.
+        fn moved_since(&self, before: &Self) -> Option<Vec2> {
+            self.pages.iter().find_map(|(page, now)| {
+                let mut then = before.pages.iter().filter(|(p, _)| p == page);
+                then.next().map(|(_, was)| now.min - was.min)
+            })
+        }
+
+        fn card(&self, index: usize) -> Option<&crate::notes::Controls> {
+            self.cards.iter().find(|(i, _)| *i == index).map(|(_, c)| c)
+        }
+
+        /// The card that was `index`'s in `before`: a note emptied before it
+        /// may have gone meanwhile.
+        fn same_card(
+            &self,
+            before: &Self,
+            index: usize,
+        ) -> Option<(usize, crate::notes::Controls)> {
+            let at = before.cards.iter().position(|(i, _)| *i == index)?;
+            let now = self.fields.iter().position(|id| *id == before.fields[at])?;
+            Some(self.cards[now])
+        }
+
+        /// Says that `card` can be written in: a large one may be cut off at
+        /// its text.
+        #[track_caller]
+        fn can_write_in(&self, card: &crate::notes::Controls) {
+            let shows = self.view.intersect(card.card).height();
+            let lines = self.view.intersect(card.text);
+            assert!(
+                shows >= card.card.height().min(79.0) - 1.0 && lines.width() > 100.0,
+                "{:?} can't be written in in {:?}",
+                card.card,
+                self.view
+            );
+        }
+    }
+
+    /// What a key does to the text of the field that has the keys.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Typed {
+        Nothing,
+        D,
+        Backspace,
+        SelectAll,
+    }
+
+    fn key_with(key: egui::Key, modifiers: Modifiers, pressed: bool) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// Someone who writes in the cards of a document and does all else there
+    /// is to do meanwhile.
+    struct Writer {
+        h: Harness,
+        dice: Dice,
+        /// What was done, for a failure to say.
+        log: Vec<String>,
+        /// Where the button went down, while it is held.
+        pressed: Option<egui::Pos2>,
+        /// Frames in which another layout may still show.
+        laying_out: usize,
+        /// Whether the pages were still at the last change of the layout, and
+        /// the reader hasn't scrolled since.
+        at_rest: bool,
+        /// Whether all of the text being written is selected.
+        selected: bool,
+        /// The version of the document whose text isn't read yet.
+        unread: Option<TextEngine>,
+        versions: usize,
+    }
+
+    /// The pages of the document in its `version`th version: the text of each
+    /// stays, moves down or is gone, and the last pages may be missing.
+    fn pages_of(dice: &mut Dice, version: usize) -> TextEngine {
+        const WORDS: [&str; 5] = ["alpha", "beta", "gamma", "delta", "epsilon"];
+        const SIZES: [(f32, f32); 5] = [
+            (612.0, 792.0),
+            (300.0, 300.0),
+            (900.0, 1400.0),
+            (612.0, 300.0),
+            (612.0, 792.0),
+        ];
+        let count = if version == 0 { 5 } else { 3 + dice.below(3) };
+        let mut pages: Vec<Vec<String>> = Vec::new();
+        for word in &WORDS[..count] {
+            let mut lines = Vec::new();
+            let above = if version == 0 { 0 } else { dice.below(3) * 4 };
+            for line in 0..above {
+                lines.push(format!("{word} more {line} of version {version}"));
+            }
+            if version == 0 || !dice.one_in(4) {
+                lines.push(format!("the {word} sat on the mat"));
+                lines.push(format!("and the {word} slept"));
+            }
+            lines.push(format!("{word} ends"));
+            pages.push(lines);
+        }
+        let pages: Vec<Vec<&str>> = pages
+            .iter()
+            .map(|lines| lines.iter().map(String::as_str).collect())
+            .collect();
+        let pages: Vec<&[&str]> = pages.iter().map(Vec::as_slice).collect();
+        let sizes = SIZES[..count].iter();
+        let sizes = sizes.map(|&(width, height)| Size { width, height });
+        TextEngine::new(&pages).with_sizes(sizes.collect())
+    }
+
+    impl Writer {
+        fn new(seed: u64) -> Self {
+            let mut dice = Dice(seed);
+            let mut h = searching(&pages_of(&mut dice, 0));
+            let solid = dice.one_in(2);
+            if solid {
+                h = h.solid_bars();
+            }
+            h.size = vec2(700.0, 700.0);
+            let mut log = vec![format!("solid bars: {solid}")];
+            if dice.one_in(2) {
+                h.app.queue(Action::ToggleContinuous);
+                log.push("paged".into());
+            }
+            let fit = [Action::FitWidth, Action::FitWidth, Action::FitPage][dice.below(3)];
+            log.push(format!("{fit:?}"));
+            h.app.queue(fit);
+            h.frames(2, vec![]);
+            let long = "first line\nsecond line\nthird line\nfourth line";
+            let longer = [long; 4].join("\n");
+            for (page, char, text) in [
+                (0, 4, long),
+                (0, 11, "short"),
+                (0, 30, longer.as_str()),
+                (1, 2, long),
+                (2, 5, "another"),
+            ] {
+                let index = add_spot(&mut h, page, char, text);
+                let size = [None, Some([330.0, 200.0])][dice.below(2)];
+                let offset = [None, Some([dice.between(-60.0, 200.0), 60.0])][dice.below(2)];
+                h.app.annotations.set_card(index, size, offset);
+                log.push(format!("note {index}: {size:?} {offset:?}"));
+            }
+            h.app.anchor(false);
+            answered(&mut h);
+            if !dice.one_in(3) {
+                showing(&mut h);
+                log.push("notes shown".into());
+            }
+            Self {
+                h,
+                dice,
+                log,
+                pressed: None,
+                laying_out: 0,
+                at_rest: true,
+                selected: false,
+                unread: None,
+                versions: 0,
+            }
+        }
+
+        /// Runs a frame with `events` and checks what it did. `typed` says
+        /// which key is among them, and `leaving` that they may take the keys
+        /// from the field.
+        #[track_caller]
+        fn frame(&mut self, events: Vec<Event>, typed: Typed, leaving: bool) {
+            let before = Seen::of(&self.h);
+            let waited = self.h.app.anchoring.relocate;
+            self.h.frames(1, events);
+            let after = Seen::of(&self.h);
+            let waits = self.h.app.anchoring.relocate;
+            let laying_out = self.laying_out > 0 || waited || waits;
+            self.laying_out = self.laying_out.saturating_sub(1);
+            let by = after.moved_since(&before);
+            let moved = by.is_none_or(|by| by.abs().max_elem() > 0.01);
+
+            // No text changes but by what is typed.
+            let mut texts = before.texts.clone();
+            assert!(!leaving || typed == Typed::Nothing);
+            self.selected &= !leaving && matches!(typed, Typed::Nothing | Typed::SelectAll);
+            self.selected |= typed == Typed::SelectAll;
+            let edits = matches!(typed, Typed::D | Typed::Backspace);
+            if edits && let Some(index) = before.written {
+                assert_eq!(after.dual, before.dual, "D reached the shortcuts");
+                let swallowed = moved && after.written.is_none() && after.texts == before.texts;
+                if !swallowed {
+                    // None yet for a new note with nothing typed.
+                    let text = match texts.iter().position(|t| *t == before.text) {
+                        Some(at) => &mut texts[at],
+                        None => {
+                            assert_eq!(before.text, "", "no note {index}");
+                            texts.push(String::new());
+                            texts.last_mut().unwrap()
+                        }
+                    };
+                    let at = |char: usize| {
+                        let mut starts = text.char_indices().map(|(byte, _)| byte);
+                        starts.nth(char).unwrap_or(text.len())
+                    };
+                    let std::ops::Range { start, end } = before.cursor;
+                    match typed {
+                        Typed::D => text.replace_range(at(start)..at(end), "d"),
+                        // The letter before the cursor.
+                        _ if start == end => {
+                            text.replace_range(at(start.saturating_sub(1))..at(end), "");
+                        }
+                        _ => text.replace_range(at(start)..at(end), ""),
+                    }
+                }
+            }
+            assert_eq!(after.texts, in_order(texts), "a note's text changed");
+            // The pointer is never moved with the button held.
+            let selected = self.selected || after.cursor.is_empty();
+            assert!(selected, "selected {:?}", after.cursor);
+
+            let Some(index) = before.written.filter(|_| !leaving) else {
+                return;
+            };
+            let was = before.card(index).unwrap();
+            let now = after.same_card(&before, index);
+            let writes = |now: Option<(usize, crate::notes::Controls)>| {
+                now.is_some_and(|(index, _)| after.written == Some(index))
+            };
+            if laying_out {
+                if self.at_rest || !moved || before.held == Some(index) {
+                    assert!(writes(now), "another layout took the keys");
+                    let (_, card) = now.expect("another layout closed the card");
+                    if after.view != before.view || after.scale != before.scale {
+                        after.can_write_in(&card);
+                    }
+                }
+                return;
+            }
+            if before.held == Some(index) {
+                assert!(now.is_some(), "a held card is gone");
+                return;
+            }
+            assert_eq!(after.held, None, "held though no layout changed");
+            let Some(by) = by else {
+                assert!(now.is_none(), "over another page");
+                return;
+            };
+            if after.scale != before.scale {
+                // Where the pages are fitted, each at its own scale.
+                return;
+            }
+            let there = was.stand.place.unwrap_or(was.stand.icon).translate(by);
+            let shows = there.intersect(after.view.expand(1.5));
+            if !shows.is_positive() || !after.icons.contains(&index) {
+                // A card goes with its page.
+                assert!(now.is_none(), "drawn out of view");
+            } else if after.view.shrink(1.5).intersects(there) {
+                assert!(writes(now), "it let go of the keys");
+                let (_, now) = now.expect("gone though in view");
+                if now.card.height() < was.card.height() - 0.5 && now.card.min != was.card.min + by
+                {
+                    // It got lower with its text.
+                    after.can_write_in(&now);
+                    return;
+                }
+                // One that hangs from its icon is kept inside the view, and
+                // grows as it is typed in.
+                if was.stand.place.is_some() || !(moved || edits) {
+                    let off = now.card.min - (was.card.min + by);
+                    assert!(off.abs().max_elem() < 1.01, "moved by {off:?} by itself");
+                }
+            }
+        }
+
+        fn idle(&mut self, frames: usize) {
+            for _ in 0..frames {
+                self.frame(vec![], Typed::Nothing, false);
+            }
+        }
+
+        /// Runs frames until the pages have stopped scrolling: what then
+        /// moves a card isn't the reader's scrolling.
+        fn come_to_rest(&mut self) {
+            for _ in 0..200 {
+                let before = self.h.app.last_scroll.unwrap().offset;
+                self.idle(2);
+                // At an edge the rest of a wheel's turn is still to come: it
+                // scrolls the pages once another layout gives them room.
+                let turning = self.h.ctx.input(|i| i.smooth_scroll_delta() != Vec2::ZERO);
+                if !turning && self.h.app.last_scroll.unwrap().offset == before {
+                    self.at_rest = true;
+                    return;
+                }
+            }
+            panic!("the pages never stop");
+        }
+
+        /// Presses a key in the field that has the keys, if one has.
+        fn write(&mut self, typed: Typed) {
+            if !self.h.app.cards.controls.iter().any(|(_, c)| c.focused) {
+                return;
+            }
+            let (key, modifiers) = match typed {
+                Typed::Nothing => return,
+                Typed::D => (egui::Key::D, Modifiers::NONE),
+                Typed::Backspace => (egui::Key::Backspace, Modifiers::NONE),
+                Typed::SelectAll => (egui::Key::A, Modifiers::COMMAND),
+            };
+            let mut events = vec![key_with(key, modifiers, true)];
+            if typed == Typed::D {
+                events.push(Event::Text("d".into()));
+            }
+            events.push(key_with(key, modifiers, false));
+            self.frame(events, typed, false);
+        }
+
+        fn release(&mut self) {
+            if let Some(at) = self.pressed.take() {
+                self.log.push("release".into());
+                self.frame(vec![primary(at, false)], Typed::Nothing, false);
+            }
+        }
+
+        fn wheel(&mut self, by: f32) {
+            let frames = 1 + self.dice.below(12);
+            self.log.push(format!("wheel {by} in {frames}"));
+            let event = wheel(egui::MouseWheelUnit::Point, by, MouseWheelSource::Wheel);
+            self.scroll(vec![event]);
+            self.idle(frames);
+        }
+
+        /// Scrolls until little of the card being written shows at the top of
+        /// the view, where a change of its height or the layout can take it
+        /// out of view, and makes one.
+        fn cut_off(&mut self) {
+            // Where the pages can be scrolled.
+            self.queue(Action::FitWidth);
+            self.idle(4);
+            let now = Seen::of(&self.h);
+            let Some(card) = now.written.and_then(|index| now.card(index)) else {
+                return;
+            };
+            // Over the card, the wheel would scroll its text.
+            self.release();
+            let aside = now.view.max - vec2(20.0, 5.0);
+            self.frame(vec![Event::PointerMoved(aside)], Typed::Nothing, false);
+            let left = self.dice.between(5.0, 80.0);
+            self.wheel(now.view.min.y + left - card.card.max.y);
+            if self.dice.one_in(2) {
+                self.log.push("write it anew".into());
+                self.come_to_rest();
+                self.write(Typed::SelectAll);
+                self.write(Typed::D);
+                self.write(Typed::D);
+            } else {
+                for _ in 0..2 {
+                    self.queue(Action::ZoomIn);
+                }
+            }
+        }
+
+        /// The reader's own scrolling.
+        fn scroll(&mut self, events: Vec<Event>) {
+            self.at_rest = false;
+            self.frame(events, Typed::Nothing, false);
+        }
+
+        /// Presses the button in the text of a card, and says whether there
+        /// was one.
+        fn press_in_a_card(&mut self) -> bool {
+            let view = self.h.app.last_scroll.unwrap().inner;
+            let cards = self.h.app.cards.controls.clone();
+            if cards.is_empty() {
+                return false;
+            }
+            let card = cards[self.dice.below(cards.len())].1;
+            let text = card.text.intersect(card.card.shrink(8.0));
+            let mut text = text.intersect(view.shrink(4.0));
+            if card.scrolls {
+                // Its scroll bar.
+                text.max.x -= 16.0;
+            }
+            if !text.is_positive() {
+                return false;
+            }
+            let at = pos2(
+                self.dice.between(text.min.x, text.max.x),
+                self.dice.between(text.min.y, text.max.y),
+            );
+            // Not the second click of two.
+            self.h.time += 1.0;
+            self.log.push(format!("press at {at:?}"));
+            self.frame(vec![Event::PointerMoved(at)], Typed::Nothing, false);
+            // A card takes no presses in the first frame that it is in.
+            self.idle(1);
+            // The pages may scroll still, and other cards lie over it.
+            let was = Seen::of(&self.h);
+            let mut under = was
+                .cards
+                .iter()
+                .filter(|(_, c)| c.card.expand(6.0).contains(at));
+            let (Some(&(index, controls)), None) = (under.next(), under.next()) else {
+                return false;
+            };
+            // Text scrolled away lies under the buttons.
+            let inside = controls
+                .text
+                .shrink(1.0)
+                .intersect(controls.card.shrink(8.0));
+            if !inside.contains(at) || at.y < controls.delete.max.y + 12.0 {
+                return false;
+            }
+            self.frame(vec![primary(at, true)], Typed::Nothing, true);
+            self.pressed = Some(at);
+            if self.laying_out == 0
+                && was.held.is_none()
+                && let now = Seen::of(&self.h)
+                && now.moved_since(&was) == Some(Vec2::ZERO)
+            {
+                assert_eq!(now.written, Some(index), "the press began nothing");
+                let (was, now) = (was.card(index).unwrap(), now.card(index).unwrap());
+                assert_eq!(was.card.min, now.card.min, "moved under the pointer");
+            }
+            true
+        }
+
+        /// Begins writing in a card, half of the times that none is written in.
+        fn begin_perhaps(&mut self) {
+            if self.pressed.is_none() && self.dice.one_in(2) && Seen::of(&self.h).written.is_none()
+            {
+                self.press_in_a_card();
+            }
+        }
+
+        fn lay_out(&mut self, name: String, change: impl FnOnce(&mut Harness)) {
+            self.begin_perhaps();
+            self.log.push(name);
+            self.come_to_rest();
+            change(&mut self.h);
+            self.laying_out = 4;
+            self.idle(1);
+        }
+
+        fn queue(&mut self, action: Action) {
+            self.lay_out(format!("{action:?}"), |h| h.app.queue(action));
+        }
+
+        fn step(&mut self) {
+            if self.dice.one_in(3) {
+                self.release();
+            }
+            match self.dice.below(29) {
+                0..6 => {
+                    let selects = self.dice.one_in(4);
+                    let typed = [Typed::D, Typed::D, Typed::Backspace][self.dice.below(3)];
+                    let most = [4, 12][self.dice.below(2)];
+                    let times = self.dice.below(most);
+                    self.log
+                        .push(format!("select all: {selects}, {times} {typed:?}"));
+                    if selects {
+                        self.write(Typed::SelectAll);
+                    }
+                    for _ in 0..times {
+                        self.write(typed);
+                    }
+                }
+                6..10 if self.pressed.is_none() => {
+                    self.press_in_a_card();
+                }
+                10 | 11 => {
+                    let frames = self.dice.below(60);
+                    self.log.push(format!("wait {frames}"));
+                    self.idle(frames);
+                }
+                12..14 => {
+                    self.begin_perhaps();
+                    let by = self.dice.between(-300.0, 300.0);
+                    self.wheel(by);
+                }
+                26..29 => self.cut_off(),
+                14 | 24 | 25 => {
+                    self.begin_perhaps();
+                    if self.dice.one_in(2) {
+                        let page = self.dice.below(self.h.app.view.layout().page_count());
+                        self.log.push(format!("go to {page}"));
+                        self.come_to_rest();
+                        self.h.app.arrival = Some((Target::Page(page), true));
+                        self.scroll(vec![]);
+                        self.idle(3);
+                        return;
+                    }
+                    let key = [egui::Key::PageDown, egui::Key::PageUp][self.dice.below(2)];
+                    self.log.push(format!("{key:?}"));
+                    let event = |pressed| key_with(key, Modifiers::NONE, pressed);
+                    self.scroll(vec![event(true), event(false)]);
+                }
+                15 => {
+                    let size = vec2(
+                        self.dice.between(420.0, 1700.0).round(),
+                        self.dice.between(300.0, 1100.0).round(),
+                    );
+                    self.lay_out(format!("{size:?}"), |h| h.size = size);
+                }
+                16 => {
+                    let action = [Action::ToggleSidebar, Action::ToggleNotes][self.dice.below(2)];
+                    self.queue(action);
+                }
+                17 => self.queue(Action::ToggleScaleToFit),
+                18 => {
+                    let zooms = [
+                        Action::ZoomIn,
+                        Action::ZoomOut,
+                        Action::FitWidth,
+                        Action::FitPage,
+                    ];
+                    let action = zooms[self.dice.below(4)];
+                    for _ in 0..=self.dice.below(3) {
+                        self.queue(action);
+                    }
+                }
+                19 => {
+                    let modes = [
+                        Action::ToggleContinuous,
+                        Action::ToggleDual,
+                        Action::ToggleOddLeft,
+                        Action::ToggleGapless,
+                    ];
+                    let action = modes[self.dice.below(4)];
+                    self.log.push(format!("{action:?}"));
+                    self.come_to_rest();
+                    at_once(&mut self.h, &[action]);
+                    self.laying_out = 4;
+                    self.idle(1);
+                }
+                20 | 21 => match self.unread.take() {
+                    Some(engine) => {
+                        self.log.push("read".into());
+                        engine.open_gate();
+                        let deadline = std::time::Instant::now() + Harness::UNTIL;
+                        while self.h.app.anchoring.sent.is_some() {
+                            assert!(std::time::Instant::now() < deadline, "never read");
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                            self.idle(1);
+                        }
+                    }
+                    None => {
+                        self.versions += 1;
+                        let version = self.versions;
+                        self.log.push(format!("version {version}"));
+                        self.come_to_rest();
+                        let engine = pages_of(&mut self.dice, version).gated();
+                        let key = format!("version {version}");
+                        let key = DocKey::new(key.as_bytes(), std::path::Path::new("/test.pdf"));
+                        let bytes = PdfBytes::from(vec![version as u8]);
+                        self.h.bring(Arc::new(engine.clone()), bytes, key);
+                        self.unread = Some(engine);
+                        self.laying_out = 4;
+                        self.idle(1);
+                    }
+                },
+                22 if self.pressed.is_none() && !self.h.app.annotations.items().is_empty() => {
+                    let count = self.h.app.annotations.items().len();
+                    let index = self.dice.below(count);
+                    if !self.h.app.cards.open.contains(&index) {
+                        self.log.push(format!("open {index}"));
+                        self.h.app.cards.open.push(index);
+                        self.idle(2);
+                    }
+                }
+                23 if self.pressed.is_none() => {
+                    if self.dice.one_in(2) {
+                        self.log.push("Esc".into());
+                        let event = key_with(egui::Key::Escape, Modifiers::NONE, true);
+                        self.frame(vec![event], Typed::Nothing, true);
+                    } else if let Some(page) = self.h.app.view.centre_page()
+                        && matches!(self.h.app.texts.get(page), PageTextState::Known(_))
+                    {
+                        self.log.push(format!("new on {page}"));
+                        let at = noido_engine::Location {
+                            part: page,
+                            char: self.dice.below(5),
+                        };
+                        // By a click on the page, which first takes the keys
+                        // from a field.
+                        self.frame(
+                            vec![Event::PointerMoved(pos2(1.0, 1.0))],
+                            Typed::Nothing,
+                            false,
+                        );
+                        if let Some(id) = self.h.ctx.memory(|m| m.focused()) {
+                            self.h.ctx.memory_mut(|m| m.surrender_focus(id));
+                        }
+                        self.frame(vec![], Typed::Nothing, true);
+                        let app = &mut self.h.app;
+                        app.cards.write_new(at, &mut app.annotations);
+                        self.frame(vec![], Typed::Nothing, true);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Has a writer do `steps` things for each of `seeds`. Prints what they
+    /// did before a failure.
+    fn write_at_random(seeds: std::ops::Range<u64>, steps: usize) {
+        for seed in seeds {
+            let mut writer = Writer::new(seed);
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for _ in 0..steps {
+                    writer.step();
+                }
+            }));
+            if let Some(engine) = &writer.unread {
+                engine.open_gate();
+            }
+            if let Err(why) = done {
+                println!("seed {seed}: {}", writer.log.join("; "));
+                std::panic::resume_unwind(why);
+            }
+        }
+    }
+
+    /// Whatever comes in between: what is typed goes into the note and
+    /// nowhere else, no other text changes, a card moves only when it has to,
+    /// and only the reader's own scrolling takes it away.
+    ///
+    /// `NOIDO_SEEDS=0..5000` runs those instead, by hand.
+    #[test]
+    fn notes_are_written_whole_whatever_happens_meanwhile() {
+        let seeds = std::env::var("NOIDO_SEEDS").ok().map(|seeds| {
+            let (from, to) = seeds.split_once("..").expect("a range, as 0..5000");
+            from.parse().unwrap()..to.parse().unwrap()
+        });
+        write_at_random(seeds.unwrap_or(0..60), 60);
     }
 
     #[test]
