@@ -230,6 +230,78 @@ fn a_card_moved_by_hand_stays_off_its_icon_as_it_grows() {
     }
 }
 
+/// The icon at the end of a line as long as its page is wide stands past
+/// the page's edge, where the cards of the margin are.
+#[test]
+fn a_peek_in_a_margin_is_clear_of_an_icon_past_the_pages_edge() {
+    let line = "x".repeat(80);
+    let engine = TextEngine::new(&[&[line.as_str()]]).placed(|_| (130.0, 200.0));
+    let mut h = searching(&engine);
+    h.size = vec2(1600.0, 1000.0);
+    h.press(egui::Key::F, Modifiers::NONE);
+    h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+    let index = add_spot(&mut h, 0, 80, "at the edge");
+    h.app.anchor(false);
+    answered(&mut h);
+    let icon = icon_of(&h, index);
+    hover(&mut h, icon.center());
+    h.frames(2, vec![]);
+    let peek = controls_of(&h, index);
+    assert!(peek.stand.in_margin);
+    assert!(!peek.card.intersects(icon), "{:?} on {icon:?}", peek.card);
+    // Nor does it move as it is written in.
+    h.click(peek.text.center());
+    h.frames(2, vec![]);
+    keep_typing(&mut h, index, 2);
+    assert_eq!(card_rect_of(&h, index).min, peek.card.min);
+}
+
+/// In a margin only just wide enough, beside an icon past the page's edge.
+#[test]
+fn a_card_in_a_tight_margin_is_scrolled_out_of_view_while_written_in() {
+    let line = "x".repeat(80);
+    let page: &[&str] = &[&line];
+    let changes: [fn(&mut Harness); 2] = [
+        |h| h.app.queue(Action::ToggleNotes),
+        |h| h.app.queue(Action::ToggleGapless),
+    ];
+    let mut tight = 0;
+    for width in (1050..1300).step_by(4) {
+        let engine = TextEngine::new(&[page, page, page]).placed(|_| (130.0, 200.0));
+        let mut h = searching(&engine);
+        h.size = vec2(width as f32, 1000.0);
+        h.press(egui::Key::F, Modifiers::NONE);
+        h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+        let index = add_spot(&mut h, 0, 80, "at the edge");
+        h.app.anchor(false);
+        answered(&mut h);
+        open_card(&mut h, index);
+        if !controls_of(&h, index).stand.in_margin {
+            continue;
+        }
+        tight += 1;
+        if tight > 6 {
+            break;
+        }
+        let view = h.app.last_scroll.unwrap().inner;
+        let icon = icon_of(&h, index);
+        let card = card_rect_of(&h, index);
+        assert!(view.expand(0.5).contains_rect(card), "{width}: {card:?}");
+        for part in buttons_of(&h, index) {
+            assert!(!part.intersects(icon), "{width}: {part:?} on {icon:?}");
+        }
+        type_in(&mut h, index, "x");
+        changes[tight % 2](&mut h);
+        keep_typing(&mut h, index, 6);
+        assert_eq!(h.app.cards.held, None, "{width}");
+        for _ in 0..3 {
+            scroll_in_the_corner(&mut h, 400.0);
+        }
+        assert_eq!(cards_drawn(&h), [], "{width}");
+    }
+    assert!(tight > 6, "no margin");
+}
+
 /// It grows away from the icon, on the side it was on, up to the edge of
 /// the pages.
 #[test]

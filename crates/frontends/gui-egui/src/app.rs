@@ -4675,7 +4675,7 @@ impl NoidoApp {
     /// just drawn, and whether it is in a margin; clear of those that hang.
     fn card_places(&self, ctx: &egui::Context, view: Rect) -> Vec<(usize, Rect, bool)> {
         use noido_core::note_layout::{
-            Area, LaidCard, LaidPage, has_margin, lay_out, margin_room, margin_x,
+            Area, LaidCard, LaidPage, has_margin, lay_out, margin_place, margin_room,
         };
         let area = |r: Rect| Area {
             x: r.min.x,
@@ -4747,8 +4747,11 @@ impl NoidoApp {
                     .iter()
                     .filter(|p| p.page == page && index != notes::NEW)
                     .filter(|_| self.cards.pinned.is_some_and(|(i, _)| i == index))
-                    .find_map(|p| margin_room(p, &margins).map(|room| (p, room)));
-                let width = beside.map_or(width, |(_, room)| width.min(room));
+                    .find_map(|p| {
+                        let room = margin_room(p, &margins)?;
+                        Some(margin_place(p, room, &area(icon), width, &margins))
+                    });
+                let width = beside.map_or(width, |(_, width)| width);
                 let from = match self.cards.pinned {
                     Some((i, at)) if i == index => Some(at),
                     _ if index == notes::NEW => {
@@ -4766,7 +4769,7 @@ impl NoidoApp {
                     _ => note.and_then(|n| n.offset).map(|[x, y]| vec2(x, y)),
                 };
                 let fixed = from.map(|from| Area {
-                    x: beside.map_or(icon.min.x + from.x, |(p, _)| margin_x(p, width)),
+                    x: beside.map_or(icon.min.x + from.x, |(x, _)| x),
                     y: icon.min.y + from.y,
                     width,
                     height: height(index, width),

@@ -111,7 +111,7 @@ pub fn lay_out(
         let group = &order[start..end];
         let page = pages.iter().find(|p| p.page == page_no);
         match page.and_then(|p| margin_room(p, margins).map(|room| (p, room))) {
-            Some((page, room)) => margin(page, room, group, &height, &mut placed),
+            Some((page, room)) => margin(page, room, margins, group, &height, &mut placed),
             None => {
                 for card in group {
                     on_page(card, page, doc_x, &height, &mut placed);
@@ -141,11 +141,28 @@ pub fn margin_room(page: &LaidPage, margins: &Margins) -> Option<f32> {
     (room >= margins.least).then_some(room)
 }
 
-/// The left edge of a card `width` wide in the margin beside `page`.
-pub fn margin_x(page: &LaidPage, width: f32) -> f32 {
+/// The left edge and the width of a card in the margin beside `page`, which
+/// has `room`: `width` wide if it can be, and clear of its `icon`, which can
+/// stand past the page's right edge.
+pub fn margin_place(
+    page: &LaidPage,
+    room: f32,
+    icon: &Area,
+    width: f32,
+    margins: &Margins,
+) -> (f32, f32) {
     match page.side {
-        Side::Right => page.rect.right() + GAP,
-        Side::Left => page.rect.x - GAP - width,
+        Side::Right => {
+            let past = (icon.right() - page.rect.right()).max(0.0);
+            let width = width.min((room - past).max(margins.least));
+            // Into the gaps rather than past the edge of the view.
+            let x = (page.rect.right() + past + GAP).min(margins.view_x.1 - width);
+            (x, width)
+        }
+        Side::Left => {
+            let width = width.min(room);
+            (page.rect.x - GAP - width, width)
+        }
     }
 }
 
@@ -170,6 +187,7 @@ fn below_the_rest(mut area: Area, placed: &[(usize, Area)]) -> Area {
 fn margin(
     page: &LaidPage,
     room: f32,
+    margins: &Margins,
     group: &[&LaidCard],
     height: &impl Fn(usize, f32) -> f32,
     placed: &mut Vec<(usize, Area)>,
@@ -177,8 +195,7 @@ fn margin(
     let before = placed.len();
     let mut last_bottom = f32::NEG_INFINITY;
     for card in group {
-        let width = card.width.min(room);
-        let x = margin_x(page, width);
+        let (x, width) = margin_place(page, room, &card.icon, card.width, margins);
         let y = card.icon.y.max(last_bottom + GAP);
         let area = Area {
             x,
@@ -382,6 +399,59 @@ mod tests {
         assert!(last.bottom() > PAGE.bottom());
         assert!(place(&out, 10).y >= last.bottom() + GAP);
         apart(&out, &cards);
+    }
+
+    /// The icon stands to the right of its place in the text, past the page's
+    /// edge at the end of a long line.
+    #[test]
+    fn a_card_in_a_margin_is_clear_of_an_icon_past_the_pages_edge() {
+        // Also slid up from the page's bottom, beside the icon.
+        for y in [100.0, 780.0] {
+            let inside = card(0, 0, 680.0, y);
+            let past = card(1, 0, 698.0, y);
+            for (card, x) in [(inside, 708.0), (past, 722.0)] {
+                let pages = [page(0, 0.0, Side::Right)];
+                let placed = lay_out(&pages, &[card], WIDE, DOC, |_, _| 100.0);
+                let area = placed[0].1;
+                assert_eq!(area.x, x);
+                assert!(!area.overlaps(&card.icon), "{area:?}");
+            }
+        }
+        // As wide as there is room for beside it.
+        let margins = Margins {
+            view_x: (0.0, 1000.0),
+            ..*WIDE
+        };
+        let wide = LaidCard {
+            width: 400.0,
+            ..card(0, 0, 698.0, 100.0)
+        };
+        let placed = lay_out(
+            &[page(0, 0.0, Side::Right)],
+            &[wide],
+            &margins,
+            DOC,
+            |_, _| 100.0,
+        );
+        assert_eq!((placed[0].1.x, placed[0].1.right()), (722.0, 992.0));
+    }
+
+    /// Its gaps get smaller where the margin has only just enough room.
+    #[test]
+    fn a_card_beside_an_icon_past_the_pages_edge_stays_in_the_view() {
+        let icon = card(0, 0, 698.0, 100.0);
+        for right in [876.0, 880.0, 884.0, 900.0] {
+            let margins = Margins {
+                view_x: (0.0, right),
+                ..*WIDE
+            };
+            let pages = [page(0, 0.0, Side::Right)];
+            let placed = lay_out(&pages, &[icon], &margins, DOC, |_, _| 100.0);
+            let area = placed[0].1;
+            assert!(area.right() <= right, "{right}: {area:?}");
+            assert!(area.width >= MARGIN_MIN, "{right}: {area:?}");
+            assert!(!area.overlaps(&icon.icon), "{right}: {area:?}");
+        }
     }
 
     #[test]
