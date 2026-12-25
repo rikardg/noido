@@ -2024,6 +2024,8 @@ impl NoidoApp {
         if let Some((page, text)) = pagelet {
             self.move_pagelet(page, text);
         } else {
+            // It stays at its page number, whatever text is there now.
+            self.pagelet_text = None;
             let sizes = self.view.layout().page_sizes().to_vec();
             self.reshape_pagelet(|page| sizes.get(page) != old_sizes.get(page));
         }
@@ -25478,6 +25480,36 @@ pub(crate) mod tests {
             let size = image.texture.size_vec2();
             (size.x / size.y - page.width / page.height).abs() < 0.01
         })
+    }
+
+    /// The text it came to the page with is not the page's any more.
+    #[test]
+    fn a_pagelet_follows_the_text_a_reload_left_on_its_page() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, _) = typeset_harness(
+            &numbered_markdown(1500),
+            &feed(),
+            PresetId::pocketbook(),
+            dir.path(),
+        );
+        h.app.pending_pagelet = Some(20);
+        h.frames(3, vec![]);
+        h.app.choose_preset(PresetId::a4());
+        h.until(is_a4);
+        h.frames(3, vec![]);
+        let page = h.app.pin_preview.as_ref().unwrap().page;
+        // Fewer characters to a page.
+        let short: String = (0..1500).map(|n| format!("Line {n}.\n\n")).collect();
+        let engine = h.app.source_engine().unwrap();
+        h.reload_as(engine, markdown_bytes(&short), recompiled_key());
+        h.frames(3, vec![]);
+        assert!(pagelet_on(&h, page));
+        let text = h.app.locations.page_start(page).unwrap();
+        h.app.choose_preset(PresetId::pocketbook());
+        h.until(is_pocketbook);
+        h.frames(3, vec![]);
+        let shown = h.app.pin_preview.as_ref().map(|p| p.page);
+        assert_eq!(shown, Some(page_with(&h, text)));
     }
 
     #[test]
