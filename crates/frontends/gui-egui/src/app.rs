@@ -4155,6 +4155,41 @@ impl NoidoApp {
         Rect::from_min_size(pos2(inside.min.x, y), place.size())
     }
 
+    /// Moves the card being written to where it can be written in, if it got
+    /// lower as its text did and shows too little for that now. It is pinned
+    /// there, so it scrolls with its page. Says whether it was moved.
+    fn pin_shrunk(
+        &mut self,
+        ctx: &egui::Context,
+        places: &[(usize, Rect, bool)],
+        view: Rect,
+    ) -> bool {
+        let Some(index) = self.cards.draft_card() else {
+            return false;
+        };
+        let place = places.iter().find(|(i, ..)| *i == index);
+        let icon = self.note_icons.iter().find(|(i, _)| *i == index);
+        let drawn = self.cards.controls.iter().find(|(i, _)| *i == index);
+        let before = drawn.and_then(|(_, c)| c.stand.place);
+        let (Some(&(_, place, in_margin)), Some(&(_, icon)), Some(before)) = (place, icon, before)
+        else {
+            return false;
+        };
+        // As it would be at its height until now: what the reader has scrolled
+        // away stays away.
+        let as_before = Rect::from_min_size(place.min, before.size());
+        // Lower by more than rounding makes it.
+        if place.height() > before.height() - 0.5 || !view.intersects(as_before) {
+            return false;
+        }
+        let to = Self::writable_place(ctx, place, !in_margin, view);
+        if to.min.y == place.min.y {
+            return false;
+        }
+        self.cards.pinned = Some((index, pos2(place.min.x, to.min.y) - icon.min));
+        true
+    }
+
     /// Whether `index`'s icon is drawn, and its card, where `places` has it,
     /// can be written in there.
     fn has_place(
@@ -4416,6 +4451,9 @@ impl NoidoApp {
         }
         if self.cards.held().is_none() {
             self.cards.held = None;
+            if !rearranged && self.pin_shrunk(ctx, &places, view) {
+                places = self.card_places(ctx, view);
+            }
         }
         self.cards.controls.clear();
         let margins = notes::margins(ctx, view);
@@ -35761,6 +35799,86 @@ pub(crate) mod tests {
         assert!((now - left).abs() <= 1.0, "{now}, not {left}");
     }
 
+    /// Begins writing at the end of a note of nine lines, with every card
+    /// shown on the page or `in_margin`, and scrolls until only `left`
+    /// points of its card show at the top of the pages.
+    fn written_cut_off(in_margin: bool, left: f32) -> (Harness, usize) {
+        let (mut h, _) = selecting();
+        let (width, fit) = [(700.0, egui::Key::W), (1600.0, egui::Key::F)][in_margin as usize];
+        h.size = vec2(width, 1000.0);
+        h.press(fit, Modifiers::NONE);
+        h.frames(2, vec![]);
+        let lines: Vec<String> = (0..9).map(|n| format!("line {n}")).collect();
+        let index = add_spot(&mut h, 0, 4, &lines.join("\n"));
+        h.app.anchor(false);
+        answered(&mut h);
+        showing(&mut h);
+        let c = controls_of(&h, index);
+        assert_eq!(c.stand.in_margin, in_margin);
+        h.click(c.text.intersect(c.card.shrink(10.0)).center());
+        h.frames(2, vec![]);
+        h.press(egui::Key::A, Modifiers::COMMAND);
+        h.press(egui::Key::ArrowRight, Modifiers::NONE);
+        h.frames(2, vec![]);
+        scroll_to_leave(&mut h, index, left);
+        assert!(focused_on(&h, index));
+        (h, index)
+    }
+
+    /// The card gets lower with its text, and is cut off at the top.
+    #[test]
+    fn a_card_that_shrinks_while_written_in_can_be_written_in() {
+        for in_margin in [false, true] {
+            for left in [0.0, 30.0, 60.0, 90.0] {
+                let name = format!("in margin: {in_margin}, {left}");
+                let (mut h, index) = written_cut_off(in_margin, left);
+                h.press(egui::Key::A, Modifiers::COMMAND);
+                h.press(egui::Key::Backspace, Modifiers::NONE);
+                keep_typing(&mut h, index, 4);
+                can_be_written_in(&h, index, &name);
+                assert_eq!(text_with_draft(&h, index), "dddd", "{name}");
+
+                let (mut h, index) = written_cut_off(in_margin, left);
+                for _ in 0..80 {
+                    h.press(egui::Key::Backspace, Modifiers::NONE);
+                    assert!(focused_on(&h, index), "{name}: let go of the keys");
+                }
+                assert_eq!(text_with_draft(&h, index), "", "{name}");
+                keep_typing(&mut h, index, 1);
+                can_be_written_in(&h, index, &name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_that_shrank_while_written_in_is_scrolled_out_of_view() {
+        let (mut h, index) = written_cut_off(false, 60.0);
+        h.press(egui::Key::A, Modifiers::COMMAND);
+        h.press(egui::Key::Backspace, Modifiers::NONE);
+        keep_typing(&mut h, index, 2);
+        let before = card_rect_of(&h, index);
+        assert_eq!(h.app.cards.held, None);
+        scroll_by(&mut h, 30.0);
+        let by = card_rect_of(&h, index).min - before.min;
+        assert!((by - vec2(0.0, -30.0)).length() < 1.0, "moved by {by:?}");
+        scroll_by(&mut h, 60.0);
+        assert_eq!(cards_drawn(&h), []);
+        assert_eq!(text_with_draft(&h, index), "dd");
+    }
+
+    #[test]
+    fn a_card_that_shrinks_and_shows_enough_stays_where_it_is() {
+        let (mut h, index) = written_cut_off(false, 150.0);
+        h.press(egui::Key::Backspace, Modifiers::NONE);
+        let before = card_rect_of(&h, index);
+        for _ in 0..7 {
+            h.press(egui::Key::Backspace, Modifiers::NONE);
+        }
+        let now = card_rect_of(&h, index);
+        assert!(now.height() < before.height(), "no lower");
+        assert_eq!(now.min, before.min);
+    }
+
     /// The quote of a new note is asked for as it is begun.
     #[test]
     fn a_new_note_scrolled_away_before_its_answer_is_not_pulled_back() {
@@ -36583,6 +36701,14 @@ pub(crate) mod tests {
             h.frames(1, vec![primary(at + vec2(0.0, 30.0), false)]);
             h.typed("!");
             assert_eq!(selected(&h, 0), 0, "{shown}");
+        }
+    }
+
+    /// The text of note `index` with what is being written.
+    fn text_with_draft(h: &Harness, index: usize) -> String {
+        match &h.app.cards.draft {
+            Some(draft) if h.app.cards.draft_is(index) => draft.text.clone(),
+            _ => note_text(h, index).unwrap_or_default(),
         }
     }
 
