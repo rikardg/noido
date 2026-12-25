@@ -4717,8 +4717,7 @@ impl NoidoApp {
         };
         // Kept where they are: a card moved by hand on a page without a
         // margin (in a margin, cards are always placed for it), the one
-        // being written, a note being made, hanging from its icon, and the
-        // others that hang.
+        // being written, and those that hang: a note being made does.
         let making = self
             .cards
             .draft
@@ -4754,13 +4753,9 @@ impl NoidoApp {
                 let width = beside.map_or(width, |(_, width)| width);
                 let from = match self.cards.pinned {
                     Some((i, at)) if i == index => Some(at),
-                    _ if index == notes::NEW => {
-                        let size = vec2(width, height(index, width));
-                        Some(notes::card_rect(icon, size, None, view).min - icon.min)
-                    }
                     // Where it hangs, but for the view's top and bottom,
                     // which can hold it: that moves with a scroll.
-                    _ if self.hangs(index, &margins) => {
+                    _ if index == notes::NEW || self.hangs(index, &margins) => {
                         let card = self.by_icon(ctx, index, icon, width, height(index, width));
                         let side = self.cards.hung(index).map(|hung| hung.side);
                         Some(card.unbounded(side, view).min - icon.min)
@@ -4824,9 +4819,30 @@ impl NoidoApp {
             .filter(|&(index, _)| !self.hangs(index, &margins))
             .map(|(index, a)| {
                 let rect = Rect::from_min_size(pos2(a.x, a.y), vec2(a.width, a.height));
+                let hung = (index == notes::NEW)
+                    .then(|| self.hang_new(ctx, view))
+                    .flatten();
+                let rect = hung.map_or(rect, |(_, rect)| rect);
                 (index, rect, page_of(index).is_some_and(margin))
             })
             .collect()
+    }
+
+    /// How the card of the note being made hangs from its icon, while that is
+    /// in view. Out of view with its icon, the card goes with it, and so does
+    /// one that has been [moved to where it can be written
+    /// in](Self::pin_shrunk).
+    fn hang_new(&self, ctx: &egui::Context, view: Rect) -> Option<(notes::Hung, Rect)> {
+        let draft = self.cards.draft.as_ref()?;
+        let &(_, icon) = self.note_icons.iter().find(|(i, _)| *i == notes::NEW)?;
+        let pinned = self.cards.pinned.is_some_and(|(i, _)| i == notes::NEW);
+        if pinned || !view.intersects(icon) {
+            return None;
+        }
+        let width = notes::card_width(ctx);
+        let height = notes::card_height(ctx, &draft.text, width, false);
+        let card = self.by_icon(ctx, notes::NEW, icon, width, height);
+        Some(card.place(self.cards.hung(notes::NEW), view))
     }
 
     /// `index`'s card by its `icon`, `width` wide and as high as `height`, on a
@@ -4943,7 +4959,14 @@ impl NoidoApp {
             };
             vec2(width, height)
         } else if let Some(place) = place {
-            place.size()
+            let mut size = place.size();
+            if self.cards.draft_is(index) {
+                // No further than the edge of the view, or the line written
+                // would be past it: the text scrolls.
+                let least = notes::card_least_height(ctx, size.x, with_auto);
+                size.y = size.y.min((view.max.y - place.min.y).max(least));
+            }
+            size
         } else {
             size
         };
@@ -4955,7 +4978,13 @@ impl NoidoApp {
         // Moved from where it stands, and kept in view while moving; a laid
         // out card scrolls with its page, so it isn't held in view.
         let (stands, at) = if let Some(place) = place {
-            self.cards.set_hung(key, None);
+            let hung = if new {
+                let hung = self.hang_new(ctx, view).map(|(hung, _)| hung);
+                hung.or(self.cards.hung(index))
+            } else {
+                None
+            };
+            self.cards.set_hung(key, hung);
             (place.min, Rect::from_min_size(place.min + moved, size))
         } else {
             let height = if exact {
@@ -5000,6 +5029,8 @@ impl NoidoApp {
         let mut parts = None;
         let mut field = None;
         let mut scrolls = false;
+        let was = self.cards.line.filter(|line| line.key == key);
+        let mut line = None;
         let one_row = notes::header_fits(ctx, size.x, with_auto);
         // egui has the whole card lie over the sidebar and the bars, also
         // the part that is cut off, and wouldn't scroll those under it.
@@ -5118,17 +5149,34 @@ impl NoidoApp {
                             .min_scrolled_height(room.min(64.0))
                             .auto_shrink([false, !exact])
                             .show(ui, |ui| {
-                                let response = ui
-                                    .add(
-                                        egui::TextEdit::multiline(&mut text)
-                                            .id(text_id)
-                                            .frame(egui::Frame::NONE)
-                                            .desired_rows(2)
-                                            .desired_width(f32::INFINITY),
-                                    )
-                                    .accessible_name("Note");
+                                let output = egui::TextEdit::multiline(&mut text)
+                                    .id(text_id)
+                                    .frame(egui::Frame::NONE)
+                                    .desired_rows(2)
+                                    .desired_width(f32::INFINITY)
+                                    .show(ui);
+                                let response = output.response.response.accessible_name("Note");
+                                let at = output.cursor_range.map(|range| {
+                                    let at = output.galley.pos_from_cursor(range.primary);
+                                    at.translate(output.galley_pos.to_vec2())
+                                });
+                                // egui follows the cursor only as it moves.
+                                let resized = was.is_some_and(|was| was.shows && was.card != size);
+                                if let Some(at) = at.filter(|_| resized && !response.changed()) {
+                                    let at_once = egui::style::ScrollAnimation::none();
+                                    ui.scroll_to_rect_animation(at, None, at_once);
+                                }
                                 field = Some(response);
+                                at.map(|at| (at, resized))
                             });
+                        line = text_area.inner.map(|(at, resized)| {
+                            let rows = text_area.inner_rect.expand(1.0).y_range();
+                            notes::Line {
+                                key,
+                                card: size,
+                                shows: resized || rows.contains(at.center().y),
+                            }
+                        });
                         scrolls = text_area.content_size.y > text_area.inner_rect.height() + 0.5;
                         parts = Some((swatches, delete_rect, close_rect));
                     });
@@ -5153,6 +5201,9 @@ impl NoidoApp {
                 }
                 grip = Some(response);
             });
+        if line.is_some() {
+            self.cards.line = line;
+        }
         let card = shown.response.rect;
         let grip_rect = grip.as_ref().map_or(Rect::NOTHING, |g| g.rect);
         // A click that nothing on the card took; the grip takes only drags.
@@ -5259,6 +5310,7 @@ impl NoidoApp {
                 field.request_focus();
             }
             if place.is_some()
+                && !new
                 && field.has_focus()
                 && self.cards.draft_is(index)
                 && self.cards.pinned.is_none_or(|(i, _)| i != index)

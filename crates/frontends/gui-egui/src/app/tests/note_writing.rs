@@ -1410,6 +1410,54 @@ fn a_card_written_in_is_off_its_icon_when_the_margin_goes() {
     }
 }
 
+/// The card gets lower, or narrower in a margin, so that its text wraps.
+#[test]
+fn the_line_being_written_stays_in_view_as_the_window_gets_smaller() {
+    let words = vec!["some words that fill a line of the card"; 24].join(" ");
+    let low = (vec2(700.0, 1000.0), vec2(700.0, 380.0), 440.0);
+    let narrow = (vec2(1700.0, 900.0), vec2(1000.0, 900.0), 200.0);
+    for (points, (from, to, y)) in [11.0, 14.67, 20.0]
+        .into_iter()
+        .flat_map(|points| [low, narrow].map(|sizes| (points, sizes)))
+    {
+        let mut resized = false;
+        for shown in [false, true] {
+            let (mut h, index) = long_note((from, points), (1, 20, y), &words, None);
+            if from.x > from.y {
+                h.press(egui::Key::F, Modifiers::NONE);
+                h.frames(30, vec![]);
+            }
+            if shown {
+                showing(&mut h);
+            } else {
+                open_card(&mut h, index);
+            }
+            write_at_the_top(&mut h, index);
+            h.press(egui::Key::ArrowDown, Modifiers::COMMAND);
+            keep_typing(&mut h, index, 2);
+            h.frames(30, vec![]);
+            let line_shows = |h: &Harness| {
+                let c = controls_of(h, index);
+                let view = h.app.last_scroll.unwrap().inner;
+                // It is a little higher than the line.
+                let line = h.text_cursor.expect("no cursor").shrink2(vec2(0.0, 2.0));
+                let shows = c.card.intersect(view).contains_rect(line);
+                let name = format!("{points}, {to:?}, {shown}");
+                assert!(shows, "{name}: {line:?} in {:?}, {view:?}", c.card);
+            };
+            line_shows(&h);
+            let before = card_rect_of(&h, index).size();
+            for step in 1..=20 {
+                h.size = from + (to - from) * step as f32 / 20.0;
+                h.frames(3, vec![]);
+                line_shows(&h);
+                resized |= card_rect_of(&h, index).size() != before;
+            }
+        }
+        assert!(resized, "{points}, {to:?}");
+    }
+}
+
 /// The sidebar, or a window that is made smaller for a moment.
 #[test]
 fn a_card_is_back_at_its_icon_when_the_window_is_as_it_was() {
@@ -2109,7 +2157,12 @@ impl Writer {
             // Where the pages are fitted, each at its own scale.
             return;
         }
-        let there = was.stand.place.unwrap_or(was.stand.icon).translate(by);
+        // A new one hangs from its icon while that shows, and then goes
+        // with its page.
+        let new = index == crate::notes::NEW;
+        let icon = was.stand.icon.translate(by);
+        let hangs = was.stand.place.is_none() || new && after.view.intersects(icon);
+        let there = (was.stand.place.filter(|_| !hangs)).map_or(icon, |place| place.translate(by));
         let shows = there.intersect(after.view.expand(1.5));
         if !shows.is_positive() || !after.icons.contains(&index) {
             // A card goes with its page.
@@ -2124,7 +2177,7 @@ impl Writer {
             }
             // One that hangs from its icon is kept inside the view, and
             // grows as it is typed in.
-            if was.stand.place.is_some() || !(moved || edits) {
+            if !(hangs || new) || !(moved || edits) {
                 let off = now.card.min - (was.card.min + by);
                 assert!(off.abs().max_elem() < 1.01, "moved by {off:?} by itself");
             }
