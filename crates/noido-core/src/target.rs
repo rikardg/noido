@@ -129,12 +129,6 @@ pub fn to_fragment(target: &Target) -> String {
     }
 }
 
-/// The `noido:` link to `page` (from 0) of the document at `canonical`;
-/// `None` for a relative path.
-pub fn page_link(canonical: &Path, page: usize) -> Option<String> {
-    place_link(canonical, &Target::Page(page))
-}
-
 /// The `noido:` link to `target` in the document at `path`; `None` for a
 /// relative path.
 pub fn place_link(path: &Path, target: &Target) -> Option<String> {
@@ -145,24 +139,79 @@ pub fn place_link(path: &Path, target: &Target) -> Option<String> {
     Some(format!("noido:{}", link.strip_prefix("file:")?))
 }
 
-/// [`page_link`] as a Markdown link labelled with `name` (the file name)
-/// and the page: `[Some Book, p. 51](noido:///…#page=51)`.
-pub fn markdown_page_link(canonical: &Path, name: &str, page: usize) -> Option<String> {
-    let link = page_link(canonical, page)?;
-    let title = match name.len().checked_sub(4) {
-        Some(end) if name.is_char_boundary(end) && name[end..].eq_ignore_ascii_case(".pdf") => {
-            &name[..end]
+/// [`place_link`] as a Markdown link labelled with `name` (the file name)
+/// and the page, `[Some Book, p. 51](noido:///…#page=51)`, or for a place
+/// in text the `heading` it is under, if there is one:
+/// `[Some Book, Chapter 7](noido:///…#page=51&at=7.1234)`.
+pub fn markdown_link(
+    path: &Path,
+    name: &str,
+    target: &Target,
+    heading: Option<&str>,
+) -> Option<String> {
+    let link = place_link(path, target)?;
+    let mut label = escaped(&one_line(without_ending(name)));
+    let place = match target {
+        Target::Page(page) => Some(format!("p. {}", page + 1)),
+        Target::Text { .. } => heading
+            .map(|heading| escaped(&shortened(one_line(heading))))
+            .filter(|heading| !heading.is_empty()),
+        Target::Named(_) => None,
+    };
+    if let Some(place) = place {
+        label.push_str(", ");
+        label.push_str(&place);
+    }
+    Some(format!("[{label}]({link})"))
+}
+
+/// The endings left out of a document's name in a label.
+const ENDINGS: [&str; 5] = ["pdf", "epub", "md", "markdown", "txt"];
+
+/// The most characters of a heading that a label shows.
+const HEADING_CHARS: usize = 80;
+
+/// `name` without its ending, if it is one of [`ENDINGS`].
+fn without_ending(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((stem, ending))
+            if !stem.is_empty() && ENDINGS.iter().any(|e| ending.eq_ignore_ascii_case(e)) =>
+        {
+            stem
         }
         _ => name,
-    };
-    let mut label = String::new();
-    for c in title.chars() {
-        if matches!(c, '\\' | '[' | ']') {
-            label.push('\\');
-        }
-        label.push(c);
     }
-    Some(format!("[{label}, p. {}]({link})", page + 1))
+}
+
+/// `text` with one space for each run of white space and control
+/// characters, and none around it: a blank line would end the label.
+fn one_line(text: &str) -> String {
+    text.split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `text` cut after [`HEADING_CHARS`] characters, with an ellipsis, if it
+/// is longer.
+fn shortened(text: String) -> String {
+    match text.char_indices().nth(HEADING_CHARS) {
+        Some((cut, _)) => format!("{}…", text[..cut].trim_end()),
+        None => text,
+    }
+}
+
+/// `text` for a Markdown link's label: brackets would end it, and code and
+/// HTML starting in it would swallow its end.
+fn escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '[' | ']' | '`' | '<') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -399,6 +448,10 @@ mod tests {
         assert_eq!(to_fragment(&Target::Page(51)), "page=52");
     }
 
+    fn page_link(path: &Path, page: usize) -> Option<String> {
+        place_link(path, &Target::Page(page))
+    }
+
     #[cfg(unix)]
     #[test]
     fn page_link_form() {
@@ -457,20 +510,79 @@ mod tests {
         assert_eq!(page_link(Path::new("x.pdf"), 0), None);
     }
 
+    /// The label of a Markdown link, with its brackets.
+    #[cfg(unix)]
+    fn label(name: &str, target: &Target, heading: Option<&str>) -> String {
+        let link = markdown_link(Path::new("/b/x"), name, target, heading).unwrap();
+        link[..link.find("](").unwrap() + 1].to_owned()
+    }
+
     #[cfg(unix)]
     #[test]
     fn markdown_form() {
         let book = Path::new("/b/Some Book.pdf");
         assert_eq!(
-            markdown_page_link(book, "Some Book.pdf", 50).as_deref(),
+            markdown_link(book, "Some Book.pdf", &Target::Page(50), None).as_deref(),
             Some("[Some Book, p. 51](noido:///b/Some%20Book.pdf#page=51)")
         );
-        let label = |name| {
-            let link = markdown_page_link(book, name, 0).unwrap();
-            link[..link.find("](").unwrap() + 1].to_owned()
-        };
+        let label = |name| label(name, &Target::Page(0), None);
         assert_eq!(label("Notes.PDF"), "[Notes, p. 1]");
-        assert_eq!(label("a.pdf.txt"), "[a.pdf.txt, p. 1]");
+        assert_eq!(label("a.pdf.zip"), "[a.pdf.zip, p. 1]");
         assert_eq!(label("x [draft] \\ y.pdf"), "[x \\[draft\\] \\\\ y, p. 1]");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_markdown_link_to_text_has_the_heading_for_the_page() {
+        let book = Path::new("/b/Some Book.epub");
+        let link = |heading| markdown_link(book, "Some Book.epub", &in_text(), heading).unwrap();
+        let to = "(noido:///b/Some%20Book.epub#page=51&at=7.1234)";
+        assert_eq!(
+            link(Some("Chapter 7")),
+            format!("[Some Book, Chapter 7]{to}")
+        );
+        assert_eq!(link(None), format!("[Some Book]{to}"));
+        assert_eq!(link(Some(" \n ")), format!("[Some Book]{to}"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_heading_is_fit_for_a_label() {
+        let label = |heading: &str| label("B.md", &in_text(), Some(heading));
+        assert_eq!(label("a [b] \\ c]"), "[B, a \\[b\\] \\\\ c\\]]");
+        assert_eq!(
+            label(" One\r\n\n two\t\u{7}three\u{a0} "),
+            "[B, One two three]"
+        );
+        assert_eq!(label("`Vec<T>` in use"), "[B, \\`Vec\\<T>\\` in use]");
+        let long = "å".repeat(80);
+        assert_eq!(label(&long), format!("[B, {long}]"));
+        assert_eq!(label(&format!("{long}å")), format!("[B, {long}…]"));
+        // Cut before it is escaped, and without the space at the cut.
+        let brackets = "[".repeat(81);
+        assert_eq!(label(&brackets), format!("[B, {}…]", "\\[".repeat(80)));
+        let spaced = format!("{} b", "a".repeat(79));
+        assert_eq!(label(&spaced), format!("[B, {}…]", "a".repeat(79)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_endings_of_documents_are_left_out_of_the_name() {
+        for (name, title) in [
+            ("a.epub", "a"),
+            ("a.EPUB", "a"),
+            ("a.md", "a"),
+            ("a.Markdown", "a"),
+            ("a.txt", "a"),
+            ("a.pdf.md", "a.pdf"),
+            ("a.cbz", "a.cbz"),
+            ("a.b", "a.b"),
+            ("Vol. 2", "Vol. 2"),
+            ("å", "å"),
+            (".md", ".md"),
+            ("two\nlines.md", "two lines"),
+        ] {
+            assert_eq!(label(name, &in_text(), None), format!("[{title}]"));
+        }
     }
 }
