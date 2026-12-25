@@ -263,3 +263,112 @@ fn the_layout_key_follows_the_images_drawn() {
     let moved = key(source);
     assert!(moved != taller && moved != plain);
 }
+
+/// A folder with `small.png`, which stays in its line, and `big.png`, too
+/// tall for one.
+fn small_and_big() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    png(&dir.path().join("small.png"), 8, 8, [0; 3]);
+    png(&dir.path().join("big.png"), 40, 60, [0; 3]);
+    dir
+}
+
+/// The titles of the outline, those of nested entries after their parent's.
+fn titles(book: &Book) -> Vec<String> {
+    fn add(entries: Vec<noido_engine::OutlineEntry>, to: &mut Vec<String>) {
+        for entry in entries {
+            to.push(entry.title);
+            add(entry.children, to);
+        }
+    }
+    let mut titles = Vec::new();
+    add(book.outline(), &mut titles);
+    titles
+}
+
+#[test]
+fn a_heading_with_images_is_one_entry_without_them() {
+    let dir = small_and_big();
+    for (heading, title) in [
+        ("# ![Logo](small.png) One", "One"),
+        ("# One ![Logo](small.png)", "One"),
+        ("# ![Logo](big.png) One", "One"),
+        ("# One ![Logo](big.png) two", "One two"),
+        (
+            "# One ![a](small.png) two ![b](big.png) three",
+            "One two three",
+        ),
+        ("# One ![Logo](none.png) two", "One two"),
+        ("# [![Logo](small.png)](http://x.org) One", "One"),
+    ] {
+        let book = typeset_in(&format!("{heading}\n\nText.\n"), dir.path());
+        assert_eq!(titles(&book), [title], "{heading}");
+        let first = book.properties().title;
+        assert_eq!(first.as_deref(), Some(title), "{heading}");
+    }
+}
+
+#[test]
+fn a_heading_of_only_images_goes_by_their_alt_text() {
+    let dir = small_and_big();
+    for (heading, title) in [
+        ("# ![Logo](small.png)", "Logo"),
+        ("# ![Logo](big.png)", "Logo"),
+        ("# ![Logo](none.png)", "Logo"),
+        ("# ![A](small.png) ![B](big.png)", "A B"),
+        ("# ![](small.png)![B](small.png)", "B"),
+    ] {
+        let book = typeset_in(&format!("{heading}\n\nText.\n"), dir.path());
+        assert_eq!(titles(&book), [title], "{heading}");
+        let first = book.properties().title;
+        assert_eq!(first.as_deref(), Some(title), "{heading}");
+    }
+    // No alt text, or only the file's name: nothing to call it by, as an
+    // empty heading.
+    for heading in ["# ![](big.png)", "# ![](small.png)", "# ![big](big.png)"] {
+        let book = typeset_in(&format!("{heading}\n\n## Two\n"), dir.path());
+        assert_eq!(titles(&book), ["Two"], "{heading}");
+        let first = book.properties().title;
+        assert_eq!(first.as_deref(), Some("Two"), "{heading}");
+    }
+}
+
+#[test]
+fn an_entry_goes_to_where_its_heading_starts() {
+    let dir = small_and_big();
+    let source = "# One\n\n# ![Logo](big.png) Two\n\n# ![Three](big.png)\n";
+    let book = typeset_in(source, dir.path());
+    let first_line = book.named_destination("one").unwrap().y;
+    let targets: Vec<_> = book.outline().into_iter().map(|e| e.target).collect();
+    for (page, target) in targets.into_iter().enumerate() {
+        let Some(LinkTarget::Internal(at)) = target else {
+            panic!("{target:?}");
+        };
+        assert_eq!((at.page, at.y), (page, first_line));
+    }
+}
+
+#[test]
+fn a_heading_with_images_has_the_anchor_of_its_text() {
+    let dir = small_and_big();
+    let page = |source: &str, name: &str| {
+        let book = typeset_in(source, dir.path());
+        book.named_destination(name).map(|at| at.page)
+    };
+    // As GitHub makes them: an image is nothing, the spaces by it stay.
+    for image in ["small", "big", "none"] {
+        let source = format!("# A\n\n# One ![Logo]({image}.png) two\n");
+        assert_eq!(page(&source, "one--two"), Some(1), "{image}");
+        // The text around it is no heading of its own.
+        let source = format!("# A\n\n# Set ![Logo]({image}.png) up\n\n# Set\n\n# Up\n");
+        assert_eq!(page(&source, "set"), Some(2), "{image}");
+        assert_eq!(page(&source, "up"), Some(3), "{image}");
+        let source = format!("# A\n\n# ![Logo]({image}.png)\n");
+        assert_eq!(page(&source, "logo"), Some(1), "{image}");
+        // An alt text takes no other heading's anchor.
+        let source = format!("# ![Logo]({image}.png)\n\n# Logo\n\n# Logo\n");
+        assert_eq!(page(&source, "logo"), Some(1), "{image}");
+        assert_eq!(page(&source, "logo-1"), Some(2), "{image}");
+        assert_eq!(page(&source, "logo-2"), Some(0), "{image}");
+    }
+}

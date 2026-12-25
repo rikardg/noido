@@ -12,7 +12,7 @@ use crate::book::{Book, SetPart};
 use crate::house::Style;
 use crate::lines::SetLine;
 use crate::pages::Placed;
-use crate::paragraphs::{Front, Para, Role};
+use crate::paragraphs::{Front, Para};
 
 /// Heading slugs by GitHub's rules: lowercase, punctuation dropped
 /// (but '-' and '_' kept), spaces to '-', repeats numbered from 1.
@@ -146,6 +146,9 @@ pub(crate) fn marks(
     let mut names = HashMap::new();
     let mut notes = HashMap::new();
     let mut headings = Vec::new();
+    // The headings of only images: they have no anchor by GitHub's rules,
+    // and get one from their alt text.
+    let mut of_images = Vec::new();
     let mut raw: Vec<Vec<RawLink>> = (0..pages).map(|_| Vec::new()).collect();
     gather(style, paras, set, placed, turned, &mut raw, |at, para| {
         let here = Destination {
@@ -153,17 +156,27 @@ pub(crate) fn marks(
             x: None,
             y: Some(at.y),
         };
-        if let Role::Heading(level) = para.role {
-            let title = para.text.string.trim().to_string();
-            names.entry(slugs.slug(&title)).or_insert(here);
-            if !title.is_empty() {
-                headings.push((level, title, here));
+        if let Some(title) = &para.heading {
+            match &title.anchor {
+                Some(text) => {
+                    names.entry(slugs.slug(text)).or_insert(here);
+                }
+                None => of_images.push((title.shown.clone(), here)),
+            }
+            if !title.shown.is_empty() {
+                headings.push((title.level, title.shown.clone(), here));
             }
         }
         if let Some(label) = &para.note {
             notes.entry(label.clone()).or_insert(here);
         }
     });
+    // Last, so that they take no other heading's anchor.
+    for (alt, here) in of_images {
+        if !alt.is_empty() {
+            names.entry(slugs.slug(&alt)).or_insert(here);
+        }
+    }
     let links = raw
         .into_iter()
         .map(|page| {

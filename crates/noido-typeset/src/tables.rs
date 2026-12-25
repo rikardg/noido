@@ -368,6 +368,7 @@ pub(crate) fn cell_para(table: &Para, range: Range<usize>, header: bool, size: f
         inset: 0.0,
         new_page: false,
         note: None,
+        heading: None,
         images: Vec::new(),
     }
 }
