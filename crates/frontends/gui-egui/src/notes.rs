@@ -149,8 +149,35 @@ pub struct Cards {
     pub pinned: Option<(usize, Vec2)>,
     /// The card being written, kept on the screen where it was while its
     /// icon has no place in view: the document's text is being read again,
-    /// or its own is gone.
+    /// its own is gone, or the pages are laid out another way.
     pub held: Option<(usize, Stand)>,
+    /// How the pages were laid out when the cards were last drawn.
+    pub arranged: Option<Arranged>,
+    /// Whether the reader has gone to another page since the pages were laid
+    /// out in another way.
+    pub went_on: bool,
+}
+
+/// What puts a note's icon and card at another place in the window, but for
+/// the reader's own moves. So the scale isn't in it where the zoom fits the
+/// pages: it can be another one for each.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Arranged {
+    /// The room for the pages and the bars beside them.
+    pub area: Rect,
+    /// The room for the pages.
+    pub view: Rect,
+    pub zoom: noido_core::ZoomMode,
+    pub scale: Option<f32>,
+    pub mode: noido_core::ViewMode,
+    pub odd_left: bool,
+    pub gapless: bool,
+    /// How many times pages have been turned or scaled.
+    pub reshaped: usize,
+    /// Whether every card shows.
+    pub all_shown: bool,
+    /// The page in the middle of the view.
+    pub page: Option<usize>,
 }
 
 /// What places a card on the screen.
@@ -395,6 +422,27 @@ impl Cards {
             DraftTarget::Note(index) => index,
             DraftTarget::NewSpot(_) => NEW,
         })
+    }
+
+    /// Whether the pages are laid out in another way than when this was last
+    /// asked. Solid bars take room from the view as the page in the middle
+    /// needs them, sometimes frames later: that is another way too, but not
+    /// after the reader's own move to that page.
+    pub fn rearranged(&mut self, now: Arranged) -> bool {
+        let Some(before) = self.arranged.replace(now) else {
+            return false;
+        };
+        let but_for_bars = Arranged {
+            view: now.view,
+            page: now.page,
+            ..before
+        };
+        if but_for_bars != now {
+            self.went_on = false;
+            return true;
+        }
+        self.went_on |= before.page != now.page;
+        before.view != now.view && !self.went_on
     }
 
     /// Where the card being written is held, if it is.
@@ -896,5 +944,64 @@ mod tests {
         assert_eq!(kept[0].note.as_ref().unwrap().text, "0");
         assert_eq!(kept[1].note.as_ref().unwrap().text, "being written");
         assert_eq!(list.items()[1].note.as_ref().unwrap().text, "1");
+    }
+
+    /// Fitted, a page has its scale, and the bars that it needs, frames after
+    /// it is in the middle of the view.
+    #[test]
+    fn bars_that_follow_the_readers_own_move_are_no_other_layout() {
+        let room = Rect::from_min_size(pos2(0.0, 50.0), vec2(700.0, 700.0));
+        let less = Rect::from_min_size(room.min, vec2(683.0, 700.0));
+        let first = Arranged {
+            area: room,
+            view: room,
+            zoom: noido_core::ZoomMode::FitPage,
+            scale: None,
+            mode: noido_core::ViewMode {
+                dual: false,
+                continuous: true,
+            },
+            odd_left: false,
+            gapless: false,
+            reshaped: 0,
+            all_shown: false,
+            page: Some(0),
+        };
+        let with_bars = Arranged {
+            view: less,
+            ..first
+        };
+        // Whatever comes frames after another layout belongs to it.
+        let wider = Arranged {
+            area: less,
+            ..with_bars
+        };
+        let mut cards = Cards::default();
+        assert!(!cards.rearranged(first), "the first frame");
+        assert!(cards.rearranged(with_bars));
+        assert!(cards.rearranged(first));
+        assert!(cards.rearranged(wider));
+        assert!(cards.rearranged(Arranged {
+            view: room,
+            ..wider
+        }));
+        let next = |arranged: Arranged| Arranged {
+            page: Some(1),
+            ..arranged
+        };
+        for between in 0..2 {
+            let mut cards = Cards::default();
+            cards.rearranged(first);
+            for _ in 0..between {
+                assert!(!cards.rearranged(next(first)));
+            }
+            assert!(!cards.rearranged(next(with_bars)), "{between}");
+            // As soon as there is another layout, they are that one's again.
+            assert!(cards.rearranged(next(wider)));
+            assert!(cards.rearranged(next(Arranged {
+                view: room,
+                ..wider
+            })));
+        }
     }
 }
