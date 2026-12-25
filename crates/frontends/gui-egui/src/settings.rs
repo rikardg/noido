@@ -3,7 +3,7 @@
 
 use eframe::egui;
 use noido_core::{Defaults, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, Paper, StartZoom};
-use noido_settings::Settings;
+use noido_settings::{LoadError, Settings};
 
 use crate::image::paper_colour;
 
@@ -38,6 +38,15 @@ impl Page {
     /// The paper to show the document on instead of the chosen one.
     pub fn preview(&self) -> Option<Paper> {
         self.preview
+    }
+
+    /// The file is another version's, as `error` says.
+    pub fn block(&mut self, error: &LoadError) {
+        self.blocked = true;
+        self.error = Some(format!(
+            "{error}. Its values are not used, and a change here does \
+             not save over it unless you press Replace."
+        ));
     }
 }
 

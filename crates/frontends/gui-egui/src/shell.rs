@@ -556,7 +556,7 @@ impl Shell {
             Request::SettingsSaved(settings) => {
                 for (_, window) in self.windows.iter() {
                     if let Some(app) = lock(&window.pane).app() {
-                        app.set_settings(settings);
+                        app.take_saved_settings(settings);
                     }
                 }
                 // A window not in focus paints only when asked.
@@ -2956,6 +2956,44 @@ mod tests {
         for (_, window) in shell.windows.iter() {
             assert_eq!(settings_of(lock(&window.pane).app().unwrap()), settings);
         }
+    }
+
+    #[test]
+    fn saved_settings_leave_a_change_another_window_could_not_save() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // A file is where the settings' folder belongs: no save succeeds.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "").unwrap();
+        let file = noido_settings::SettingsFile::at(&blocker.join("noido"));
+        let open_doc: OpenDoc = Arc::new(move |_, _, _, _| {
+            Ok(blank_app().with_settings(Some(file.clone()), Settings::default()))
+        });
+        let ctx = egui::Context::default();
+        crate::configure(&ctx);
+        let mut shell =
+            Shell::new(&ctx, open_doc, mpsc::channel()).with_spawn(Box::new(|job| job()));
+        handle_now(&mut shell, &ctx, open(fixture("text.pdf"), None));
+        handle_now(&mut shell, &ctx, open(fixture("two-pages.pdf"), None));
+        let shown = |shell: &Shell, at: usize| {
+            let (_, window) = shell.windows.iter().nth(at).unwrap();
+            settings_of(lock(&window.pane).app().unwrap())
+        };
+        {
+            let (_, window) = shell.windows.iter().next().unwrap();
+            let mut pane = lock(&window.pane);
+            pane.app().unwrap().queue(noido_core::Action::ToggleNotes);
+        }
+        window_texts(&shell, &ctx, id_at(&shell, 0));
+        assert!(!shown(&shell, 0).show_notes, "not switched");
+        let mut saved = Settings::default();
+        saved.new_documents.gapless = true;
+        shell.handle(&ctx, Request::SettingsSaved(saved));
+        let both = Settings {
+            show_notes: false,
+            ..saved
+        };
+        assert_eq!(shown(&shell, 0), both);
+        assert_eq!(shown(&shell, 1), saved);
     }
 
     #[test]
