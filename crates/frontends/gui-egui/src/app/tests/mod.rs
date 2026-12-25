@@ -397,6 +397,8 @@ struct Harness {
     commands: Vec<egui::ViewportCommand>,
     /// The pointer's cursor after the last frame.
     cursor: egui::CursorIcon,
+    /// Where text is typed, in the field with the focus.
+    text_cursor: Option<Rect>,
     /// The URLs the app asked to open.
     opened: Vec<String>,
     /// The text the app put on the clipboard.
@@ -578,6 +580,7 @@ impl Harness {
             shapes: vec![],
             commands: vec![],
             cursor: egui::CursorIcon::Default,
+            text_cursor: None,
             opened: vec![],
             copied: vec![],
             maximized: false,
@@ -684,6 +687,7 @@ impl Harness {
                 }
             }
             self.cursor = output.platform_output.cursor_icon;
+            self.text_cursor = output.platform_output.ime.map(|ime| ime.cursor_rect);
             for command in &output.platform_output.commands {
                 match command {
                     egui::OutputCommand::OpenUrl(open) => self.opened.push(open.url.clone()),
@@ -3581,6 +3585,15 @@ fn type_in(h: &mut Harness, index: usize, text: &str) {
     h.frames(1, vec![]);
     h.typed(text);
     h.frames(1, vec![]);
+}
+
+/// The buttons and colours of `index`'s card.
+fn buttons_of(h: &Harness, index: usize) -> Vec<Rect> {
+    let c = controls_of(h, index);
+    let auto = c.auto.map(|(rect, _)| rect);
+    (c.swatches.into_iter().chain([c.delete, c.close]))
+        .chain(auto)
+        .collect()
 }
 
 /// Scrolls the pages by `by` points, the pointer away from any card.

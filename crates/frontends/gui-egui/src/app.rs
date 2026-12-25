@@ -4191,7 +4191,10 @@ impl NoidoApp {
         if to.min.y == place.min.y {
             return false;
         }
-        self.cards.pinned = Some((index, pos2(place.min.x, to.min.y) - icon.min));
+        let to = pos2(place.min.x, to.min.y);
+        let to = Rect::from_min_size(to, place.size());
+        let to = self.off_icon(ctx, index, (place, in_margin), to, icon, view);
+        self.cards.pinned = Some((index, to.min - icon.min));
         true
     }
 
@@ -4209,7 +4212,8 @@ impl NoidoApp {
         };
         match places.iter().find(|(i, ..)| *i == index) {
             Some(&(_, place, in_margin)) => {
-                let at = Self::whole_place(ctx, place, !in_margin, view);
+                let to = Self::whole_place(ctx, place, !in_margin, view);
+                let at = self.off_icon(ctx, index, (place, in_margin), to, *icon, view);
                 (at.min - place.min).abs().max_elem() < 0.5
             }
             // Hanging from it, all of the card is in view.
@@ -4226,6 +4230,48 @@ impl NoidoApp {
             return to;
         }
         notes::card_rect(place, place.size(), Some(Vec2::ZERO), view)
+    }
+
+    /// Where the card of `index` goes to be written in, if `to` is where it
+    /// shows enough and `place` where the layout has it: `to`, or above or
+    /// below its icon rather than over it. Only where the reader put it is its
+    /// own place, as long as that shows.
+    fn off_icon(
+        &self,
+        ctx: &egui::Context,
+        index: usize,
+        (place, in_margin): (Rect, bool),
+        to: Rect,
+        icon: Rect,
+        view: Rect,
+    ) -> Rect {
+        let near = |a: Vec2, b: Vec2| (a - b).abs().max_elem() < 1.0;
+        let with_auto = index != notes::NEW;
+        if in_margin && with_auto {
+            return to;
+        }
+        let note = self.annotations.get(index).and_then(|a| a.note.as_ref());
+        let given = note.and_then(|note| note.offset).map(Vec2::from);
+        let kept = to.min == place.min;
+        let theirs = given.is_some_and(|given| near(given, place.min - icon.min));
+        let least = notes::card_least_height(ctx, to.width(), with_auto);
+        let header = vec2(to.width(), least - notes::two_lines(ctx));
+        // Its text can be over the icon if it grew while it was written in.
+        let over = if kept {
+            !theirs && Rect::from_min_size(to.min, header).intersects(icon)
+        } else {
+            to.intersects(icon)
+        };
+        if !over {
+            return to;
+        }
+        let card = notes::ByIcon {
+            offset: Some(to.min - icon.min),
+            peek: true,
+            ..self.by_icon(ctx, index, icon, to.width(), to.height())
+        };
+        let (_, at) = card.place(None, view);
+        Rect::from_min_size(at.min, to.size())
     }
 
     /// Pins the card being written where it can be written in, nearest to
@@ -4246,6 +4292,7 @@ impl NoidoApp {
             return false;
         };
         let to = Self::whole_place(ctx, place, !in_margin, view);
+        let to = self.off_icon(ctx, index, (place, in_margin), to, icon, view);
         self.cards.pinned = Some((index, to.min - icon.min));
         true
     }
@@ -4490,6 +4537,7 @@ impl NoidoApp {
                 break;
             }
         }
+        self.cards.forget_hung();
         if std::mem::take(&mut self.cards.commit_later) {
             self.cards.commit(&mut self.annotations);
         }
@@ -4710,13 +4758,9 @@ impl NoidoApp {
                     // Where it hangs, but for the view's top and bottom,
                     // which can hold it: that moves with a scroll.
                     _ if self.hangs(index, &margins) => {
-                        let size = vec2(width, height(index, width));
-                        let offset = note.and_then(|n| n.offset).map(Vec2::from);
-                        let endless = Rect::from_x_y_ranges(
-                            view.x_range(),
-                            f32::NEG_INFINITY..=f32::INFINITY,
-                        );
-                        Some(notes::card_rect(icon, size, offset, endless).min - icon.min)
+                        let card = self.by_icon(ctx, index, icon, width, height(index, width));
+                        let side = self.cards.hung(index).map(|hung| hung.side);
+                        Some(card.unbounded(side, view).min - icon.min)
                     }
                     _ if margin(page) => None,
                     _ => note.and_then(|n| n.offset).map(|[x, y]| vec2(x, y)),
@@ -4780,6 +4824,28 @@ impl NoidoApp {
                 (index, rect, page_of(index).is_some_and(margin))
             })
             .collect()
+    }
+
+    /// `index`'s card by its `icon`, `width` wide and as high as `height`, on a
+    /// page without a margin.
+    fn by_icon(
+        &self,
+        ctx: &egui::Context,
+        index: usize,
+        icon: Rect,
+        width: f32,
+        height: f32,
+    ) -> notes::ByIcon {
+        let note = self.annotations.get(index).and_then(|a| a.note.as_ref());
+        let least = notes::card_least_height(ctx, width, index != notes::NEW);
+        notes::ByIcon {
+            icon,
+            size: vec2(width, height.max(least)),
+            least,
+            lines: notes::two_lines(ctx),
+            offset: note.and_then(|note| note.offset).map(Vec2::from),
+            peek: self.cards.peek == Some(index),
+        }
     }
 
     /// One note's card, by its icon, inside `view`; at `place` when the
@@ -4862,7 +4928,7 @@ impl NoidoApp {
         let given = note.as_ref().and_then(|n| n.size);
         let least = notes::card_min(ctx);
         let kept = notes::kept_size(given, self.cards.resize_from, grown, least);
-        let size = if resizing {
+        let mut size = if resizing {
             let mut width = kept.x.max(least.x);
             if in_margin && let Some(room) = self.margin_room(index, &notes::margins(ctx, view)) {
                 width = width.min(room);
@@ -4886,13 +4952,29 @@ impl NoidoApp {
         // Moved from where it stands, and kept in view while moving; a laid
         // out card scrolls with its page, so it isn't held in view.
         let (stands, at) = if let Some(place) = place {
+            self.cards.set_hung(key, None);
             (place.min, Rect::from_min_size(place.min + moved, size))
         } else {
-            let placed = notes::card_rect(icon, size, offset, view);
+            let height = if exact {
+                size.y
+            } else {
+                notes::card_height(ctx, &text, size.x, with_auto)
+            };
+            let card = self.by_icon(ctx, index, icon, size.x, height);
+            let (hung, placed) = card.place(self.cards.hung(index), view);
+            self.cards.set_hung(key, Some(hung));
+            if placed.height() < card.size.y {
+                size.y = placed.height();
+            }
             let at = if moved == Vec2::ZERO {
                 placed
             } else {
-                notes::card_rect(icon, size, Some(placed.min - icon.min + moved), view)
+                notes::card_rect(
+                    icon,
+                    placed.size(),
+                    Some(placed.min - icon.min + moved),
+                    view,
+                )
             };
             (placed.min, at)
         };
@@ -5130,6 +5212,7 @@ impl NoidoApp {
                         let offset = at.min - icon.min;
                         self.annotations
                             .set_card(index, stored_size, Some([offset.x, offset.y]));
+                        self.cards.set_hung(key, None);
                     }
                     notes::Drag::Resize => {
                         self.annotations

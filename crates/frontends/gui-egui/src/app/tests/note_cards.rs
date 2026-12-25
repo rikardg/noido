@@ -38,6 +38,229 @@ fn the_pointer_can_move_from_icon_into_the_peek() {
     assert_eq!(h.app.cards.peek, Some(index));
 }
 
+/// A window `size` large, with a note above character `char` of a long
+/// line. Its icon is `y` points below the top of the pages.
+fn noted_at(size: Vec2, y: f32, char: usize, text: &str) -> (Harness, usize) {
+    let line = "x".repeat(80);
+    let page: &[&str] = &[&line];
+    let engine = TextEngine::new(&[page, page, page]).placed(|_| (72.0, 700.0));
+    let mut h = searching(&engine);
+    h.size = size;
+    h.press(egui::Key::W, Modifiers::NONE);
+    go_to(&mut h, 1);
+    h.until(|h| matches!(h.app.texts.get(1), PageTextState::Known(_)));
+    let index = add_spot(&mut h, 1, char, text);
+    h.app.anchor(false);
+    answered(&mut h);
+    h.frames(2, vec![]);
+    let view = h.app.last_scroll.unwrap().inner;
+    let icon = crate::notes::icon_rect(caret_on_screen(&h, 1, char));
+    let by = icon.min.y - view.min.y - y;
+    hover(&mut h, view.max - vec2(30.0, 5.0));
+    let (unit, source) = (egui::MouseWheelUnit::Point, MouseWheelSource::Trackpad);
+    h.frames(30, vec![wheel(unit, -by, source)]);
+    let off = icon_of(&h, index).min.y - view.min.y - y;
+    assert!(off.abs() <= 1.0, "{off} from {y}");
+    (h, index)
+}
+
+/// Hovers the icon of `index`, checks that its card stays where it is and
+/// keeps its buttons and colours off the icon, and that the pointer gets
+/// to them.
+#[track_caller]
+fn peeks_off_its_icon(h: &mut Harness, index: usize, name: &str) {
+    let icon = icon_of(h, index);
+    let view = h.app.last_scroll.unwrap().inner;
+    hover(h, icon.center());
+    assert_eq!(h.app.cards.peek, Some(index), "{name}: no peek");
+    let first = controls_of(h, index);
+    for part in first.swatches.iter().chain([&first.delete, &first.close]) {
+        assert!(!part.intersects(icon), "{name}: {part:?} on {icon:?}");
+        assert!(view.contains_rect(*part), "{name}: {part:?} in {view:?}");
+    }
+    assert!(!first.auto.unwrap().0.intersects(icon), "{name}");
+    for _ in 0..5 {
+        h.frames(1, vec![]);
+        let now = controls_of(h, index).card.min;
+        assert_eq!(now, first.card.min, "{name}: it moved");
+    }
+    let first = controls_of(h, index);
+    // In steps slower than the time it stays for after the pointer left.
+    for to in [first.delete, first.grip] {
+        for step in 1..=2 {
+            let at = icon.center() + (to.center() - icon.center()) * step as f32 / 2.0;
+            hover(h, at);
+            h.frames(20, vec![]);
+            assert_eq!(h.app.cards.peek, Some(index), "{name}: closed at {at:?}");
+            let now = controls_of(h, index).card;
+            assert_eq!(now, first.card, "{name}: it moved");
+        }
+    }
+    hover(h, icon.center());
+    h.frames(1, vec![]);
+}
+
+/// Its card is pushed off the icon by no edge of the pages, however large
+/// it is and wherever it was moved to.
+#[test]
+fn a_click_on_an_icon_hits_no_button_of_its_peek() {
+    let long = ["a line"; 20].join("\n");
+    let window = vec2(700.0, 900.0);
+    let lowest = vec2(480.0, 300.0);
+    for size in [window, lowest] {
+        let bottom = size.y - 60.0 - 8.0;
+        for y in [
+            1.0,
+            bottom / 2.0 - 11.0,
+            bottom - 110.0,
+            bottom - 60.0,
+            bottom - 23.0,
+        ] {
+            for char in [0, 74] {
+                for (text, given, offset) in [
+                    ("something worth keeping\nand more", None, None),
+                    (long.as_str(), None, None),
+                    ("large", Some([330.0, 700.0]), None),
+                    ("narrow", Some([200.0, 80.0]), None),
+                    ("moved", None, Some([-40.0, 60.0])),
+                    ("moved onto its icon", None, Some([-250.0, -10.0])),
+                ] {
+                    let name = format!("{size:?}, {y}, {char}, {text:.10}");
+                    let (mut h, index) = noted_at(size, y, char, text);
+                    h.app.annotations.set_card(index, given, offset);
+                    peeks_off_its_icon(&mut h, index, &name);
+                    let peek = controls_of(&h, index);
+                    let icon = icon_of(&h, index).center();
+                    let on_icon = !peek.card.contains(icon);
+                    h.click(icon);
+                    h.frames(2, vec![]);
+                    let note = h.app.annotations.items()[index].note.as_ref();
+                    assert_eq!(note.map(|n| n.text.as_str()), Some(text), "{name}");
+                    if on_icon {
+                        assert_eq!(h.app.cards.open, [index], "{name}: not opened");
+                    }
+                    let opened = controls_of(&h, index).card;
+                    assert_eq!(opened.min, peek.card.min, "{name}: it moved");
+                }
+            }
+        }
+    }
+}
+
+/// Scrolls the pages by `by` points, down for a positive one, with the
+/// pointer in the corner of the view, away from the card.
+fn scroll_in_the_corner(h: &mut Harness, by: f32) {
+    let corner = h.app.last_scroll.unwrap().inner.max - vec2(5.0, 5.0);
+    hover(h, corner);
+    let (unit, source) = (egui::MouseWheelUnit::Point, MouseWheelSource::Trackpad);
+    h.frames(20, vec![wheel(unit, -by, source)]);
+}
+
+/// The reader moved it off its icon; the edges of the pages don't push it
+/// back over that, whether or not it is written in.
+#[test]
+fn an_open_card_moved_by_hand_stays_off_its_icon_as_the_pages_scroll() {
+    let text = "moved\nand kept";
+    for offset in [[-200.0, 40.0], [-250.0, 40.0], [-200.0, -130.0]] {
+        for given in [None, Some([330.0, 200.0])] {
+            for (y, write) in [(400.0, false), (832.0 - 60.0, false), (400.0, true)] {
+                let (mut h, index) = noted_at(vec2(700.0, 900.0), y, 40, text);
+                h.app.annotations.set_card(index, given, Some(offset));
+                open_card(&mut h, index);
+                if write {
+                    type_in(&mut h, index, "x");
+                }
+                let name = format!("{offset:?}, {given:?}, {y}, {write}");
+                let view = h.app.last_scroll.unwrap().inner;
+                let aside = controls_of(&h, index).card.min.x - icon_of(&h, index).min.x;
+                let mut y = y;
+                for by in [-7.0, 7.0] {
+                    loop {
+                        if !(10.0..view.height() - 30.0).contains(&(y - by)) {
+                            break;
+                        }
+                        y -= by;
+                        scroll_in_the_corner(&mut h, by);
+                        let icon = icon_of(&h, index);
+                        let card = controls_of(&h, index).card;
+                        for part in buttons_of(&h, index) {
+                            assert!(!part.intersects(icon), "{name}, {y}: {card:?}");
+                        }
+                        let now = card.min.x - icon.min.x;
+                        assert!((now - aside).abs() < 1.0, "{name}, {y}: {now}");
+                        assert!(view.expand(0.5).contains_rect(card), "{name}, {y}");
+                    }
+                }
+                let icon = icon_of(&h, index);
+                h.click(icon.center());
+                h.frames(2, vec![]);
+                if !write {
+                    assert_eq!(h.app.cards.open, [], "{name}: not closed");
+                }
+                let left = note_text(&h, index).expect("the note is gone");
+                assert_eq!(left.replace('x', ""), text, "{name}");
+            }
+        }
+    }
+}
+
+/// Nor does it jump to another side as it grows.
+#[test]
+fn a_card_moved_by_hand_stays_off_its_icon_as_it_grows() {
+    for (y, offset) in [(640.0, [-200.0, 40.0]), (150.0, [-200.0, -100.0])] {
+        let (mut h, index) = noted_at(vec2(700.0, 900.0), y, 40, "line");
+        h.app.annotations.set_card(index, None, Some(offset));
+        open_card(&mut h, index);
+        type_in(&mut h, index, "x");
+        let view = h.app.last_scroll.unwrap().inner;
+        let icon = icon_of(&h, index);
+        let before = card_rect_of(&h, index);
+        for line in 0..20 {
+            h.press(egui::Key::Enter, Modifiers::NONE);
+            keep_typing(&mut h, index, 1);
+            let card = card_rect_of(&h, index);
+            assert_eq!(card.min.x, before.min.x, "{y}, {line}");
+            let below = |card: Rect| card.center().y > icon.center().y;
+            assert_eq!(below(card), below(before), "{y}, {line}: {card:?}");
+            assert!(view.expand(0.5).contains_rect(card), "{y}, {line}");
+            for part in buttons_of(&h, index) {
+                assert!(!part.intersects(icon), "{y}, {line}: {card:?}");
+            }
+        }
+    }
+}
+
+/// It grows away from the icon, on the side it was on, up to the edge of
+/// the pages.
+#[test]
+fn a_card_hanging_low_in_the_view_stays_off_its_icon_as_it_grows() {
+    let bottom = 900.0 - 60.0 - 8.0;
+    // Below its icon with little room, and above it.
+    for y in [bottom - 150.0, bottom - 60.0] {
+        let (mut h, index) = noted_at(vec2(700.0, 900.0), y, 40, "line");
+        let icon = icon_of(&h, index);
+        h.click(icon.center());
+        h.frames(2, vec![]);
+        let below = controls_of(&h, index).card.min.y > icon.max.y;
+        assert_eq!(below, y == bottom - 150.0);
+        let text = controls_of(&h, index).text;
+        h.click(text.center());
+        h.frames(2, vec![]);
+        let view = h.app.last_scroll.unwrap().inner;
+        for line in 0..20 {
+            h.press(egui::Key::Enter, Modifiers::NONE);
+            keep_typing(&mut h, index, 1);
+            let card = card_rect_of(&h, index);
+            assert!(!card.intersects(icon), "{y}, {line}: {card:?} on {icon:?}");
+            assert_eq!(card.min.y > icon.max.y, below, "{y}, {line}: {card:?}");
+            assert!(
+                view.expand(0.5).contains_rect(card),
+                "{y}, {line}: {card:?}"
+            );
+        }
+    }
+}
+
 /// With every note shown, scrolls a card's top 20 points past the top
 /// of the pages, under the title bar: a laid-out card scrolls with
 /// its page.
@@ -495,14 +718,14 @@ fn at_the_top(h: &mut Harness, height: f32) {
 }
 
 /// Makes the window so low that `index`'s open card has no room where
-/// it was, and is held at the bottom of the view.
-fn hold_at_the_bottom(h: &mut Harness, index: usize) {
+/// it was, and is drawn further up.
+fn push_up(h: &mut Harness, index: usize) {
     let before = from_icon(h, index).y;
     let room = h.app.last_scroll.unwrap().inner.max.y - controls_of(h, index).card.max.y;
     let height = h.size.y - room - 20.0;
     at_the_top(h, height);
     let held = from_icon(h, index).y;
-    assert!(held < before - 5.0, "not held: {before} to {held}");
+    assert!(held < before - 5.0, "not pushed: {before} to {held}");
 }
 
 #[test]
@@ -512,7 +735,7 @@ fn a_press_on_a_cards_header_leaves_it_placed_automatically() {
     open_card(&mut h, index);
     let height = h.size.y;
     let before = from_icon(&h, index);
-    hold_at_the_bottom(&mut h, index);
+    push_up(&mut h, index);
     let at = header_of(&h, index);
     h.click(at);
     h.frames(1, vec![]);
@@ -549,7 +772,7 @@ fn a_press_on_a_moved_card_keeps_the_place_it_was_given() {
     h.frames(1, vec![]);
     let offset = card_of(&h, index).unwrap().offset;
     assert!(offset.is_some(), "not moved");
-    hold_at_the_bottom(&mut h, index);
+    push_up(&mut h, index);
     let at = header_of(&h, index);
     h.click(at);
     h.frames(1, vec![]);
@@ -585,12 +808,12 @@ fn a_card_dragged_out_and_back_is_not_moved() {
 
 #[test]
 fn a_card_dragged_against_the_edge_that_holds_it_is_not_moved() {
-    let (mut h, _) = selecting();
-    let index = add_spot(&mut h, 0, 7, "pressed");
+    let (mut h, index) = noted_at(vec2(700.0, 900.0), 100.0, 74, "pressed");
     open_card(&mut h, index);
-    hold_at_the_bottom(&mut h, index);
+    let right = h.app.last_scroll.unwrap().inner.max.x;
+    assert!((controls_of(&h, index).card.max.x - right).abs() < 1.0);
     let at = header_of(&h, index);
-    h.drag(at, vec2(0.0, 15.0));
+    h.drag(at, vec2(15.0, 0.0));
     h.frames(1, vec![]);
     assert_eq!(card_of(&h, index).unwrap().offset, None, "it never moved");
     // Along the edge it does move, and is kept where it was put.
@@ -600,7 +823,7 @@ fn a_card_dragged_against_the_edge_that_holds_it_is_not_moved() {
     assert!(card_of(&h, index).unwrap().offset.is_some(), "not kept");
     let after = controls_of(&h, index).card;
     assert!(
-        (after.min - before.min - vec2(15.0, 0.0)).length() < 1.0,
+        (after.min - before.min - vec2(0.0, 15.0)).length() < 1.0,
         "{before:?} to {after:?}"
     );
 }
