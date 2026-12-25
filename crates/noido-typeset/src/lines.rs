@@ -80,6 +80,7 @@ pub(crate) struct Shaper {
     font_cx: FontContext,
     layout_cx: LayoutContext<()>,
     style: House,
+    reordered: bool,
 }
 
 impl Shaper {
@@ -94,7 +95,15 @@ impl Shaper {
             font_cx: fonts().context(),
             layout_cx: LayoutContext::new(),
             style,
+            reordered: false,
         }
+    }
+
+    /// Whether any text so far had parts that parley draws in another order
+    /// than the text's, as right-to-left words are: it was once broken into
+    /// lines in that order.
+    pub(crate) fn reordered(&self) -> bool {
+        self.reordered
     }
 
     /// The style it sets by.
@@ -298,17 +307,10 @@ impl Shaper {
             _ => Metrics::of(extent, size, &self.style),
         };
         let mut atoms = atoms_of(&layout, &shape, &para.role);
-        // An image in the line: one glyph at the text's height at most. The
-        // atoms are in the order they are read in, which may not be that
-        // of the text.
-        let at: HashMap<usize, usize> = match shape.inline.is_empty() {
-            true => HashMap::new(),
-            false => (atoms.iter().enumerate())
-                .map(|(n, a)| (a.range.start, n))
-                .collect(),
-        };
+        // An image in the line: one glyph at the text's height at most.
         for inline in &shape.inline {
-            let Some(atom) = at.get(&inline.at).map(|&n| &mut atoms[n]) else {
+            let at = atoms.binary_search_by_key(&inline.at, |a| a.range.start);
+            let Some(atom) = at.ok().map(|n| &mut atoms[n]) else {
                 debug_assert!(
                     false,
                     "no atom starts at the inline image's offset {}; it would draw as nothing",
@@ -436,6 +438,9 @@ impl Shaper {
             max_styled()
         );
         layout.break_all_lines(None);
+        let in_order =
+            |l: parley::Line<'_, ()>| l.runs().is_sorted_by_key(|r| r.text_range().start);
+        self.reordered |= !layout.lines().all(in_order);
         layout
     }
 }
@@ -899,11 +904,18 @@ fn glyph_id(id: u32) -> u16 {
     u16::try_from(id).unwrap_or(0)
 }
 
+/// The atoms of the text, in its order whatever their direction: right-to-left
+/// text is broken into lines, read and looked up like any other. It is also
+/// drawn from left to right (#456).
 fn atoms_of(layout: &parley::Layout<()>, shape: &Shape, role: &Role) -> Vec<Atom> {
     let text = &shape.text;
     let mut atoms: Vec<Atom> = Vec::new();
     for line in layout.lines() {
-        for run in line.runs() {
+        // Parley has them from left to right, but the clusters in each in
+        // the text's order.
+        let mut runs: Vec<_> = line.runs().collect();
+        runs.sort_by_key(|run| run.text_range().start);
+        for run in runs {
             let font = run.font();
             let face = fonts().face_of(font.data.data());
             debug_assert!(face.is_some(), "a shaped run uses a bundled face");
@@ -1335,8 +1347,16 @@ impl Ctx<'_> {
             // Whatever shaping did, the text is kept: as .notdef.
             out.push(glyph(0, 0, 0.0, atom.advance));
         } else {
-            for (i, &(id, dx, adv)) in atom.glyphs.iter().enumerate() {
-                out.push(glyph(i, id, dx, adv));
+            // The first with a width has the text: Hebrew has a letter's
+            // vowel points before it, with no width and out over the letter,
+            // and a place taken from one would leave a gap after the letter
+            // before. The others follow it, as its box is to reach over them.
+            let glyphs = &atom.glyphs;
+            let main = glyphs.iter().position(|g| g.2 > 0.0).unwrap_or(0);
+            let others = (0..glyphs.len()).filter(|&i| i != main);
+            for (n, i) in std::iter::once(main).chain(others).enumerate() {
+                let (id, dx, adv) = glyphs[i];
+                out.push(glyph(n, id, dx, adv));
             }
         }
     }
@@ -1717,8 +1737,8 @@ impl Ctx<'_> {
     /// Underlines, strike-throughs and link areas over the lines' glyphs.
     fn decorate(&self, lines: &mut [SetLine]) {
         // Where the glyphs with a source start in it, and their lines, in
-        // the text's order. The lines are not in it where directions mix.
-        let mut at: Vec<(usize, usize)> = lines
+        // the text's order.
+        let at: Vec<(usize, usize)> = lines
             .iter()
             .enumerate()
             .flat_map(|(n, line)| {
@@ -1726,7 +1746,7 @@ impl Ctx<'_> {
                 drawn.map(move |d| (d.start, n))
             })
             .collect();
-        at.sort_unstable();
+        debug_assert!(at.is_sorted(), "glyphs are in the text's order");
         for styled in &self.para.text.styles {
             let kinds: &[Decoration] = match styled.style {
                 Style::Strikethrough => &[Decoration::Strike],
@@ -1740,7 +1760,6 @@ impl Ctx<'_> {
             let mut on: Vec<usize> = (at.get(from..to).into_iter().flatten())
                 .map(|g| g.1)
                 .collect();
-            on.sort_unstable();
             on.dedup();
             for n in on {
                 self.decorate_line(&mut lines[n], styled, kinds);
@@ -3438,8 +3457,7 @@ mod tests {
     }
 
     /// Sets `md` in a narrow measure, with links over `overlapping` added,
-    /// and checks that every line has what its styles draw there. The
-    /// lines are not in the text's order.
+    /// and checks that every line has what its styles draw there.
     fn assert_every_style_is_drawn(name: &str, md: &str, overlapping: &[Range<usize>]) {
         let (mut paras, notes) = paragraphs(&parse(md), &mut no_images, &mut Shaper::new());
         let para = &mut paras[0];
@@ -3453,19 +3471,6 @@ mod tests {
             });
         }
         let lines = Shaper::new().set_at(para, &notes, Lang::English, 90.0);
-        let starts: Vec<usize> = lines
-            .iter()
-            .filter_map(|l| {
-                l.glyphs
-                    .iter()
-                    .filter_map(|g| Some(g.drawn.as_ref()?.start))
-                    .min()
-            })
-            .collect();
-        assert!(
-            !starts.is_sorted(),
-            "{name}: the lines are in order, {starts:?}"
-        );
         let mut drawn = 0;
         for (n, line) in lines.iter().enumerate() {
             let found = looked_for(line, &para.text.styles);
@@ -3479,8 +3484,43 @@ mod tests {
         assert!(drawn > 0, "{name}: nothing to draw");
     }
 
+    /// Whatever the directions, a line's glyphs come from left to right in
+    /// the order of the text, and the lines after each other.
     #[test]
-    fn styles_are_drawn_where_the_lines_are_not_in_the_text_s_order() {
+    fn glyphs_are_in_the_text_s_order_whatever_the_direction() {
+        let hebrew = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd}";
+        let points = "\u{5d1}\u{5bc}\u{5b0}\u{5e8}\u{5b5}\u{5d0} \u{5d1}\u{5bc}\u{5b8}";
+        let arabic = "\u{633}\u{644}\u{627}\u{645} \u{644}\u{627}";
+        for text in [
+            format!("{hebrew} {hebrew}"),
+            format!("{hebrew} 1948 ({hebrew}), 3.5 \u{2013} [{hebrew}]"),
+            format!("English {hebrew} English {arabic} 12 English"),
+            format!("{hebrew} English words {hebrew} fine 12 {arabic}"),
+            format!("{points} **{points}** *{hebrew}* {points}"),
+            format!("a `{hebrew} code {hebrew}` b [{hebrew} link {hebrew}](#x) c"),
+            format!("a {hebrew}[^1] {hebrew}[^1] b\n\n[^1]: n\n"),
+            format!("\u{202e}abc 12\u{202c} x \u{2067}a {hebrew} 1\u{2069} \u{200f}!\u{200f} b"),
+            format!("# {hebrew} 12 a {hebrew}"),
+            format!("```\n{hebrew} = {hebrew}; // {hebrew}\n{hebrew} 1 {hebrew}\n```"),
+        ] {
+            for width in [60.0, 150.0, 1000.0] {
+                let lines = set_md_at(&text, width);
+                let glyphs = || lines.iter().flat_map(|l| &l.glyphs);
+                let at: Vec<usize> = (glyphs())
+                    .filter_map(|g| Some(g.drawn.as_ref()?.start))
+                    .collect();
+                assert!(at.len() > 8 && at.is_sorted(), "{text:?} {at:?}");
+                for line in &lines {
+                    let with_text = line.glyphs.iter().filter(|g| !g.text.is_empty());
+                    let x: Vec<f32> = with_text.map(|g| g.x).collect();
+                    assert!(x.is_sorted(), "{text:?} {x:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn styles_are_drawn_in_right_to_left_text() {
         // "shalom olam", several times over.
         let words = |n| "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd} ".repeat(n);
         let (few, many) = (words(2), words(8));
