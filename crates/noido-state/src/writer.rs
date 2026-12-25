@@ -10,7 +10,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::{Work, names};
+use crate::Work;
+use crate::names::{self, StateId};
 
 /// An open document: a number of its own for each time one is opened.
 pub(crate) type DocId = u64;
@@ -61,20 +62,45 @@ enum Done {
     NotMoved,
 }
 
+/// What a write of a document's file is for.
+#[derive(Clone)]
+pub(crate) struct ForDocument {
+    pub(crate) id: StateId,
+    pub(crate) document: DocId,
+    /// What the text has of the reader's.
+    pub(crate) work: Arc<Work>,
+}
+
+/// What a write replaces.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Target {
+    Document(StateId),
+    /// One that is no document's.
+    File(PathBuf),
+}
+
+impl Target {
+    /// Of a write of `named`.
+    fn of(named: &Path, document: Option<&ForDocument>) -> Self {
+        match document {
+            Some(document) => Self::Document(document.id.clone()),
+            None => Self::File(named.to_path_buf()),
+        }
+    }
+}
+
 /// One piece of work for the writer.
 #[derive(Clone)]
 pub(crate) enum Job {
-    /// Replaces `target` with `text` by way of `temp`. For a `document`'s
-    /// file, what is there is kept first if need be, see [`keep_at_risk`].
-    /// A document's `target` is its id: the file is the one that has it, or
-    /// else `named`, and `named` after if it had an old name.
+    /// Replaces the file `named` with `text` by way of `temp`. A document's
+    /// is the one that has its id, or else `named`, and `named` after if it
+    /// had an old name; what is there is kept first if need be, see
+    /// [`keep_at_risk`].
     Write {
-        target: PathBuf,
         named: PathBuf,
         temp: PathBuf,
         text: String,
-        /// The document it is for, and what `text` has of the reader's.
-        document: Option<(DocId, Arc<Work>)>,
+        document: Option<ForDocument>,
     },
     /// Moves the file of `document` from one id to another; best effort. A
     /// missing one is not moved, nor one that another document, or another
@@ -86,12 +112,12 @@ pub(crate) enum Job {
     /// say which contents its places are for is made to, or it stays where
     /// it is: see [`crate::marked_to_move`].
     Rename {
-        from: PathBuf,
+        from: StateId,
         /// The file that the document was given, if it was looked for by its
         /// path. Another with the id of `from` may go before it, which is
         /// not to be moved in its place: it can be another document's.
         file: Option<PathBuf>,
-        to: PathBuf,
+        to: StateId,
         named: PathBuf,
         document: DocId,
     },
@@ -100,18 +126,18 @@ pub(crate) enum Job {
     /// to first, as by a [`Job::Rename`]; one that can't be read keeps its
     /// name, and so does one that [goes by it](crate::goes_by_name). Nothing
     /// of the document's work hangs on it, so none is told.
-    Name { id: PathBuf, named: PathBuf },
+    Name { id: StateId, named: PathBuf },
     /// Panics: for the tests of a job that goes wrong.
     #[cfg(test)]
     Panic,
 }
 
 impl Job {
-    fn touches(&self, path: &Path) -> bool {
+    fn touches(&self, touched: &StateId) -> bool {
         match self {
-            Job::Write { target, .. } => target == path,
-            Job::Rename { from, to, .. } => from == path || to == path,
-            Job::Name { id, .. } => id == path,
+            Job::Write { document, .. } => (document.as_ref()).is_some_and(|d| d.id == *touched),
+            Job::Rename { from, to, .. } => from == touched || to == touched,
+            Job::Name { id, .. } => id == touched,
             #[cfg(test)]
             Job::Panic => false,
         }
@@ -120,7 +146,7 @@ impl Job {
     /// The document it is for.
     fn document(&self) -> Option<DocId> {
         match self {
-            Job::Write { document, .. } => document.as_ref().map(|(document, _)| *document),
+            Job::Write { document, .. } => document.as_ref().map(|d| d.document),
             Job::Rename { document, .. } => Some(*document),
             Job::Name { .. } => None,
             #[cfg(test)]
@@ -132,8 +158,18 @@ impl Job {
     /// document: whatever else is in it, only its content would be left.
     fn replaces(&self, other: &Job) -> bool {
         match (self, other) {
-            (Job::Write { target, .. }, Job::Write { target: old, .. }) => {
-                target == old && self.document() == other.document()
+            (
+                Job::Write {
+                    named, document, ..
+                },
+                Job::Write {
+                    named: old_named,
+                    document: old,
+                    ..
+                },
+            ) => {
+                Target::of(named, document.as_ref()) == Target::of(old_named, old.as_ref())
+                    && self.document() == other.document()
             }
             _ => false,
         }
@@ -141,28 +177,28 @@ impl Job {
 
     /// Does the job, with what `shared` knows of the owners of its files.
     fn run(&self, shared: &Shared) -> io::Result<Done> {
-        let owners = |file: &Path| shared.owners(file, self.document());
+        let owners = |id: &StateId| shared.owners(id, self.document());
         match self {
             Job::Write {
-                target,
                 named,
                 temp,
                 text,
                 document,
             } => {
-                if let Some(dir) = target.parent() {
+                if let Some(dir) = named.parent() {
                     fs::create_dir_all(dir)?;
                 }
                 let file = write_atomically(temp, text, || match document {
-                    Some((by, _)) => {
-                        keep_at_risk(target, named, &owners(target), *by, text.as_bytes())
+                    Some(ForDocument { id, document, .. }) => {
+                        keep_at_risk(id, named, &owners(id), *document, text.as_bytes())
                     }
                     None => Ok(named.clone()),
                 })?;
-                give_up_old_name(target, &file, named);
-                Ok(Done::Written(
-                    document.as_ref().map(|_| blake3::hash(text.as_bytes())),
-                ))
+                let Some(document) = document else {
+                    return Ok(Done::Written(None));
+                };
+                give_up_old_name(&document.id, &file, named);
+                Ok(Done::Written(Some(blake3::hash(text.as_bytes()))))
             }
             Job::Rename {
                 from,
@@ -249,14 +285,14 @@ struct Queue {
     open: HashMap<DocId, Weak<DocId>>,
     /// What wakes a document when it gets into `failed`, while it is open.
     wakers: HashMap<DocId, Weak<dyn Fn() + Send + Sync>>,
-    /// Files whose failure was printed, until a write of them lands.
-    warned: HashSet<PathBuf>,
+    /// What it was printed for that a write failed, until one lands.
+    warned: HashSet<Target>,
     /// The documents that read each document's file in full or wrote it, the
     /// last one last, each once. Only those were made with all of the
     /// annotations in it, and only in the bytes they read or wrote. Of a
     /// file that is moved, only the one that moves it goes along; one that
     /// can't move it is no owner of it any more.
-    owners: HashMap<PathBuf, Vec<Owner>>,
+    owners: HashMap<StateId, Vec<Owner>>,
     /// The writer is being dropped: finish the queue, then stop.
     closing: bool,
     /// Nobody waits any more for the jobs that aren't done.
@@ -278,10 +314,10 @@ impl Queue {
         !self.jobs.is_empty() || self.current.is_some()
     }
 
-    /// Makes `owner` the last one of `file`, in place of what it was to it
-    /// before and of the owners that are gone.
-    fn own(&mut self, file: &Path, owner: Owner) {
-        let owners = self.owners.entry(file.to_path_buf()).or_default();
+    /// Makes `owner` the last one of the file of `id`, in place of what it
+    /// was to it before and of the owners that are gone.
+    fn own(&mut self, id: &StateId, owner: Owner) {
+        let owners = self.owners.entry(id.clone()).or_default();
         owners
             .retain(|old| old.document != owner.document && self.open.contains_key(&old.document));
         owners.push(owner);
@@ -318,10 +354,10 @@ impl Shared {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The owners of `file` for a job by `document`.
-    fn owners(&self, file: &Path, document: Option<DocId>) -> Owners {
+    /// The owners of the file of `id` for a job by `document`.
+    fn owners(&self, id: &StateId, document: Option<DocId>) -> Owners {
         let queue = self.lock();
-        let all = queue.owners.get(file).cloned().unwrap_or_default();
+        let all = queue.owners.get(id).cloned().unwrap_or_default();
         let here =
             |owner: &&Owner| Some(owner.document) == document || queue.is_open(owner.document);
         let last = all.iter().rfind(here).or(all.last()).copied();
@@ -334,7 +370,7 @@ impl Shared {
     /// neither a crash after any step nor a full disk leaves the file under
     /// the new name without it. `false` when it doesn't hold `old` any more:
     /// what another process has put there is not to be moved or replaced.
-    fn mark(&self, id: &Path, file: &Path, old: &[u8], marked: &str) -> io::Result<bool> {
+    fn mark(&self, id: &StateId, file: &Path, old: &[u8], marked: &str) -> io::Result<bool> {
         let temp = file.with_extension(format!("tmp-{}", std::process::id()));
         let mut replaced = false;
         let written = write_atomically(&temp, marked, || {
@@ -356,7 +392,7 @@ impl Shared {
 
     /// The file of `id` holds `new` in place of `old`, which says the same:
     /// whoever knew all of the one knows all of the other.
-    fn remarked(&self, id: &Path, old: &[u8], new: &[u8]) {
+    fn remarked(&self, id: &StateId, old: &[u8], new: &[u8]) {
         let (old, new) = (blake3::hash(old), blake3::hash(new));
         if let Some(owners) = self.lock().owners.get_mut(id) {
             for owner in owners.iter_mut().filter(|owner| owner.content == old) {
@@ -475,8 +511,9 @@ impl Writer {
         landed.unwrap_or_default().is(work)
     }
 
-    /// The content the newest queued or running write gives `target`.
-    pub(crate) fn queued_text(&self, target: &Path) -> Option<String> {
+    /// The content the newest queued or running write gives `file`, which is
+    /// no document's.
+    pub(crate) fn queued_text(&self, file: &Path) -> Option<String> {
         let queue = self.shared.lock();
         queue
             .jobs
@@ -485,62 +522,63 @@ impl Writer {
             .chain(queue.current.iter())
             .find_map(|job| match job {
                 Job::Write {
-                    target: queued,
+                    named,
                     text,
+                    document: None,
                     ..
-                } if queued == target => Some(text.clone()),
+                } if named == file => Some(text.clone()),
                 _ => None,
             })
     }
 
     /// The documents' files that are still to be written, each with the
     /// content its newest write gives it, the newest write first.
-    pub(crate) fn queued_documents(&self) -> Vec<(PathBuf, String)> {
+    pub(crate) fn queued_documents(&self) -> Vec<(StateId, String)> {
         let queue = self.shared.lock();
-        let mut documents: Vec<(PathBuf, String)> = vec![];
+        let mut documents: Vec<(StateId, String)> = vec![];
         for job in queue.jobs.iter().rev().chain(queue.current.iter()) {
             if let Job::Write {
-                target,
                 text,
-                document: Some(_),
+                document: Some(ForDocument { id, .. }),
                 ..
             } = job
-                && documents.iter().all(|(known, _)| known != target)
+                && documents.iter().all(|(known, _)| known != id)
             {
-                documents.push((target.clone(), text.clone()));
+                documents.push((id.clone(), text.clone()));
             }
         }
         documents
     }
 
-    /// Whether a job that touches `path` is queued or under way.
-    pub(crate) fn pending(&self, path: &Path) -> bool {
+    /// Whether a job that touches the file of `id` is queued or under way.
+    pub(crate) fn pending(&self, id: &StateId) -> bool {
         let queue = self.shared.lock();
         queue
             .jobs
             .iter()
             .chain(queue.current.iter())
-            .any(|job| job.touches(path))
+            .any(|job| job.touches(id))
     }
 
-    /// Makes `document` an owner of `file`, for as long as that holds what
-    /// the document was given all of: bytes with the hash `content`.
-    pub(crate) fn own(&self, file: &Path, document: DocId, content: blake3::Hash) {
+    /// Makes `document` an owner of the file of `id`, for as long as that
+    /// holds what the document was given all of: bytes with the hash
+    /// `content`.
+    pub(crate) fn own(&self, id: &StateId, document: DocId, content: blake3::Hash) {
         let owner = Owner { document, content };
-        self.shared.lock().own(file, owner);
+        self.shared.lock().own(id, owner);
     }
 
-    /// Leaves `file` without the owners that are closed: it wasn't given in
-    /// full to the document it was read for, which may move it all the same.
-    /// Those that are open know what they were given.
-    pub(crate) fn disown(&self, file: &Path) {
+    /// Leaves the file of `id` without the owners that are closed: it wasn't
+    /// given in full to the document it was read for, which may move it all
+    /// the same. Those that are open know what they were given.
+    pub(crate) fn disown(&self, id: &StateId) {
         let mut queue = self.shared.lock();
-        let Some(mut owners) = queue.owners.remove(file) else {
+        let Some(mut owners) = queue.owners.remove(id) else {
             return;
         };
         owners.retain(|owner| queue.is_open(owner.document));
         if !owners.is_empty() {
-            queue.owners.insert(file.to_path_buf(), owners);
+            queue.owners.insert(id.clone(), owners);
         }
     }
 
@@ -663,13 +701,10 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>, hidden: bool) 
     {
         queue.finished += 1;
     }
-    let (target, named, document) = match job {
+    let (named, document) = match job {
         Job::Write {
-            target,
-            named,
-            document,
-            ..
-        } => (target, named, document),
+            named, document, ..
+        } => (named, document),
         Job::Rename {
             from,
             to,
@@ -677,8 +712,8 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>, hidden: bool) 
             document,
             ..
         } => {
-            if queue.warned.remove(from) {
-                queue.warned.insert(to.clone());
+            if queue.warned.remove(&Target::Document(from.clone())) {
+                queue.warned.insert(Target::Document(to.clone()));
             }
             if let Err(e) = &result {
                 eprintln!("noido: cannot move the state to {}: {e}", named.display());
@@ -715,28 +750,26 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>, hidden: bool) 
         #[cfg(test)]
         Job::Panic => return None,
     };
+    let target = Target::of(named, document.as_ref());
     match result {
         Ok(done) => {
-            queue.warned.remove(target);
-            if let (Some((document, work)), Done::Written(Some(content))) = (document, done) {
-                queue.failed.remove(document);
-                queue.errors.remove(document);
-                queue.landed.insert(*document, work.clone());
-                let owner = Owner {
-                    document: *document,
-                    content,
-                };
-                queue.own(target, owner);
+            queue.warned.remove(&target);
+            if let (Some(of), Done::Written(Some(content))) = (document, done) {
+                let document = of.document;
+                queue.failed.remove(&document);
+                queue.errors.remove(&document);
+                queue.landed.insert(document, of.work.clone());
+                queue.own(&of.id, Owner { document, content });
             }
             None
         }
         Err(e) => {
-            if queue.warned.insert(target.clone()) {
+            if queue.warned.insert(target) {
                 eprintln!("noido: cannot save {}: {e}", named.display());
             }
-            let document = document.as_ref().map(|(document, _)| *document)?;
+            let document = document.as_ref()?.document;
             queue.failed.insert(document);
-            queue.errors.insert(document, reason(&e, target));
+            queue.errors.insert(document, reason(&e, named));
             Some(document)
         }
     }
@@ -782,7 +815,7 @@ const KEEP_ROUNDS: usize = 4;
 /// as the other goes on. The first rounds copy all the same: from the move
 /// until the job is done, a document that opens, or a crash, finds no file.
 fn keep_at_risk(
-    id: &Path,
+    id: &StateId,
     named: &Path,
     owners: &Owners,
     document: DocId,
@@ -841,7 +874,7 @@ fn keep_at_risk(
 /// now which contents its places are for. Best effort, as by a
 /// [`Job::Name`], and done once: two open copies of a document don't rename
 /// their file in turns.
-fn give_up_old_name(id: &Path, file: &Path, named: &Path) {
+fn give_up_old_name(id: &StateId, file: &Path, named: &Path) {
     if crate::hash_of_name(file).is_none()
         || !names::only(id).is_ok_and(|only| only.as_deref() == Some(file))
     {
@@ -857,7 +890,7 @@ fn give_up_old_name(id: &Path, file: &Path, named: &Path) {
 /// newest is, and a move leaves a file's time as it was. Best effort, as for
 /// a file that is read-only: the time only tells several apart, and is no
 /// reason not to move it.
-fn go_first(file: &Path, to: &Path, to_file: &Path) {
+fn go_first(file: &Path, to: &StateId, to_file: &Path) {
     let set_time = || {
         let files = names::of(to)?;
         let [.., _, first] = &files[..] else {
@@ -989,9 +1022,9 @@ pub(crate) mod tests {
 
     use tempfile::TempDir;
 
-    use crate::names;
+    use crate::names::{self, StateId};
 
-    use super::{DocId, Done, Job, Shared, Work, Writer, reason};
+    use super::{DocId, Done, ForDocument, Job, Shared, Work, Writer, reason};
 
     thread_local! {
         /// What a job run on this thread is to do each time it has kept a
@@ -1048,7 +1081,6 @@ pub(crate) mod tests {
         let writer = Arc::new(Writer::default());
         writer.push(Job::Panic);
         writer.push(Job::Write {
-            target: target.clone(),
             named: target.clone(),
             temp: dir.path().join("after.toml.tmp-1"),
             text: "written".into(),
@@ -1076,8 +1108,17 @@ pub(crate) mod tests {
     const ID: &str = "0123456789abcdef.toml";
 
     /// What stands for the document's file `file`.
-    fn id(file: &Path) -> PathBuf {
-        file.with_file_name(ID)
+    fn id(file: &Path) -> StateId {
+        StateId::at(file.with_file_name(ID))
+    }
+
+    /// A write by `document` of the file of `id`, with no work in it.
+    fn by(document: DocId, id: StateId) -> Option<ForDocument> {
+        Some(ForDocument {
+            id,
+            document,
+            work: Arc::default(),
+        })
     }
 
     /// A name for the document's file, with no room for a copy's ending: 255
@@ -1090,11 +1131,10 @@ pub(crate) mod tests {
     /// whether it failed.
     fn write_fails(writer: &Writer, target: &Path, text: &str) -> bool {
         writer.push(Job::Write {
-            target: id(target),
             named: target.to_path_buf(),
             temp: target.with_file_name("temp"),
             text: text.into(),
-            document: Some((DOCUMENT, Arc::default())),
+            document: by(DOCUMENT, id(target)),
         });
         writer.flush();
         writer.take_failure(DOCUMENT)
@@ -1161,11 +1201,10 @@ pub(crate) mod tests {
         }
         let writer = Writer::default();
         writer.push(Job::Write {
-            target: id(&target),
             named: target.clone(),
             temp: dir.path().join("no such directory").join("temp"),
             text: "new".into(),
-            document: Some((DOCUMENT, Arc::default())),
+            document: by(DOCUMENT, id(&target)),
         });
         writer.flush();
         assert!(writer.take_failure(DOCUMENT));
@@ -1188,7 +1227,7 @@ pub(crate) mod tests {
             fs::write(&to, text).unwrap();
             let writer = Writer::default();
             writer.push(Job::Rename {
-                from: from.clone(),
+                from: StateId::at(from.clone()),
                 file: None,
                 to: id(&to),
                 named: to.clone(),
@@ -1224,7 +1263,7 @@ pub(crate) mod tests {
             };
             writer.landed(DOCUMENT, work.clone());
             writer.push(Job::Rename {
-                from: from.clone(),
+                from: StateId::at(from.clone()),
                 file: None,
                 to: id(&to),
                 named: to,
@@ -1237,9 +1276,9 @@ pub(crate) mod tests {
     }
 
     /// What stands for the file `old`, which has an old name.
-    fn id_of_old(old: &Path) -> PathBuf {
+    fn id_of_old(old: &Path) -> StateId {
         let name = old.file_name().unwrap().to_str().unwrap();
-        old.with_file_name(format!("{}.toml", &name[..16]))
+        StateId::at(old.with_file_name(format!("{}.toml", &name[..16])))
     }
 
     /// A file for an unmarked entry, and one to move it to, in `dir`: both
@@ -1292,7 +1331,7 @@ pub(crate) mod tests {
         writer.push(Job::Rename {
             from: id_of_old(&from),
             file: None,
-            to: dir.path().join("none").join(ID),
+            to: StateId::at(dir.path().join("none").join(ID)),
             named: dir.path().join("none").join(to.file_name().unwrap()),
             document: DOCUMENT,
         });
@@ -1302,11 +1341,10 @@ pub(crate) mod tests {
         assert!(marked.contains(&"a".repeat(64)), "{marked}");
         // The other drops the pin.
         writer.push(Job::Write {
-            target: id_of_old(&from),
             named: from.clone(),
             temp: dir.path().join("temp"),
             text: HEALTHY.replace("[3]", "[]"),
-            document: Some((OTHER, Arc::default())),
+            document: by(OTHER, id_of_old(&from)),
         });
         writer.flush();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "copied");
@@ -1343,11 +1381,10 @@ pub(crate) mod tests {
             assert!(writer.has_landed(document, &work));
             // Each drops the pin, and the first has it back before the next.
             writer.push(Job::Write {
-                target: id.clone(),
                 named: file.clone(),
                 temp: dir.path().join("temp"),
                 text: HEALTHY.replace("[3]", "[]"),
-                document: Some((document, Arc::default())),
+                document: by(document, id.clone()),
             });
             writer.flush();
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "copied");
@@ -1366,7 +1403,7 @@ pub(crate) mod tests {
             let (file, _) = hashed(dir.path());
             fs::write(&file, text).unwrap();
             let id = id_of_old(&file);
-            let named = id.clone();
+            let named = file.with_file_name(format!("{}.toml", "a".repeat(16)));
             let done = Job::Name { id, named }.run(&Shared::default());
             assert!(done.is_ok());
             assert_eq!(fs::read_to_string(&file).unwrap(), text);
@@ -1380,7 +1417,7 @@ pub(crate) mod tests {
         let dir = TempDir::new().unwrap();
         let (file, _) = hashed(dir.path());
         let id = id_of_old(&file);
-        let named = id.with_file_name(format!("a-{}", id.file_name().unwrap().display()));
+        let named = file.with_file_name(format!("a-{}.toml", "a".repeat(16)));
         let other = named.clone();
         AFTER_KEEP.set(Some(Box::new(move || {
             fs::write(&other, pinned(6)).unwrap();
@@ -1463,7 +1500,7 @@ pub(crate) mod tests {
         let first = || names::find(&id).unwrap().unwrap().file;
         assert_eq!(first(), file("a"));
         let job = Job::Rename {
-            from,
+            from: StateId::at(from),
             file: None,
             to: id.clone(),
             named: file("c"),
@@ -1485,7 +1522,7 @@ pub(crate) mod tests {
         fs::set_permissions(&from, permissions).unwrap();
         let job = Job::Rename {
             to: id(&from),
-            from,
+            from: StateId::at(from),
             file: None,
             named: file("c"),
             document: DOCUMENT,
@@ -1509,7 +1546,7 @@ pub(crate) mod tests {
             let from = target.with_file_name(FROM);
             fs::write(&from, pinned(1)).unwrap();
             return Job::Rename {
-                from,
+                from: StateId::at(from),
                 file: None,
                 to: id(target),
                 named: target.to_path_buf(),
@@ -1517,11 +1554,10 @@ pub(crate) mod tests {
             };
         }
         Job::Write {
-            target: id(target),
             named: target.to_path_buf(),
             temp: target.with_file_name("temp"),
             text: pinned(1),
-            document: Some((DOCUMENT, Arc::default())),
+            document: by(DOCUMENT, id(target)),
         }
     }
 
