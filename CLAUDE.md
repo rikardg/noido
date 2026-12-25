@@ -155,5 +155,5 @@ is the daily driver; macOS and Windows build but are unchecked.
 - `ScrollArea` has no keyboard scrolling.
 - Nested `ctx` locks deadlock: resolve `global_style()` before
   `fonts_mut`.
-- `painter().with_clip_rect` replaces the clip; intersect with the
-  existing one.
+- `painter().with_clip_rect` intersects with the existing clip;
+  `set_clip_rect` replaces it.
