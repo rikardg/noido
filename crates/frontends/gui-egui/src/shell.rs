@@ -169,8 +169,9 @@ pub type Answerer = Box<dyn FnMut(Answer)>;
 /// Finds a file's real path; tests: one that takes its time.
 type LookUp = Arc<dyn Fn(&Path) -> PathBuf + Send + Sync>;
 
-/// How long an open waits for the file's real path before its window comes
-/// up without it. A share that is busy or asleep takes seconds to answer.
+/// How long an open waits for the file's real path, or files that come
+/// together for all of theirs, before their windows come up without. A share
+/// that is busy or asleep takes seconds to answer.
 const LOOK_UP_WAIT: Duration = Duration::from_millis(if cfg!(test) { 30_000 } else { 100 });
 
 /// How long closing one window waits for its save, to say so if it fails.
@@ -190,6 +191,18 @@ struct Found {
     later: Option<mpsc::Receiver<PathBuf>>,
 }
 
+/// Where `path` is, waiting until `end` for its `real` path. An answer that
+/// is there by then is taken, however late this is called.
+fn found_by(path: &Path, real: mpsc::Receiver<PathBuf>, end: Instant) -> Found {
+    match real.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        Ok(path) => Found { path, later: None },
+        Err(_) => Found {
+            path: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
+            later: Some(real),
+        },
+    }
+}
+
 /// A document being loaded, and who asked for it.
 struct Loading {
     id: u64,
@@ -203,6 +216,10 @@ struct Loading {
     /// has loaded: whether the Open panel was wanted before, to go back to
     /// if no restored document opens. None once the reader asks for it.
     panel_before: Option<bool>,
+}
+
+fn answerer(mut reply: Reply) -> Answerer {
+    Box::new(move |answer| reply.send(answer))
 }
 
 /// Why a document whose window was closed while it was opening isn't open.
@@ -522,9 +539,7 @@ impl Shell {
                 target,
                 reply,
             } => {
-                let answer =
-                    reply.map(|mut reply| -> Answerer { Box::new(move |a| reply.send(a)) });
-                self.open(ctx, &path, target, answer);
+                self.open(ctx, &path, target, reply.map(answerer));
             }
             Request::Unreadable { link, reason } => self.unreadable(ctx, link, reason),
             Request::Resolved { load, real } => self.resolved(ctx, load, real),
@@ -908,12 +923,41 @@ impl Shell {
     /// Where `path` is, waiting a moment for its real path.
     fn find_file(&self, path: &Path) -> Found {
         let real = self.ask_real(path);
-        match real.recv_timeout(self.look_up_wait) {
-            Ok(path) => Found { path, later: None },
-            Err(_) => Found {
-                path: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
-                later: Some(real),
-            },
+        found_by(path, real, Instant::now() + self.look_up_wait)
+    }
+
+    /// Where each of `paths` is, in their order, waiting for all their real
+    /// paths no longer than for one.
+    fn find_files(&self, paths: &[&Path]) -> Vec<Found> {
+        // All are asked for before the first is waited for.
+        let asked: Vec<_> = paths.iter().map(|path| self.ask_real(path)).collect();
+        let end = Instant::now() + self.look_up_wait;
+        let asked = paths.iter().zip(asked);
+        asked
+            .map(|(path, real)| found_by(path, real, end))
+            .collect()
+    }
+
+    /// [`handle`](Self::handle) for `requests` that came together: the files
+    /// to open are looked up side by side.
+    fn handle_all(&mut self, ctx: &egui::Context, requests: Vec<Request>) {
+        let paths = requests.iter().filter_map(|request| match request {
+            Request::Open { path, .. } => Some(path.as_path()),
+            _ => None,
+        });
+        let mut found = self.find_files(&paths.collect::<Vec<_>>()).into_iter();
+        for request in requests {
+            match request {
+                Request::Open {
+                    path,
+                    target,
+                    reply,
+                } => {
+                    let found = found.next().expect("one for each file to open");
+                    self.open_found(ctx, &path, found, target, reply.map(answerer));
+                }
+                other => self.handle(ctx, other),
+            }
         }
     }
 
@@ -1411,9 +1455,7 @@ impl Shell {
                 });
             }
         }
-        for request in arrived {
-            self.handle(ctx, request);
-        }
+        self.handle_all(ctx, arrived);
         // Until none is left: a load that finishes at once sends its
         // result while this runs.
         while let Ok(request) = self.received.try_recv() {
@@ -3496,6 +3538,61 @@ mod tests {
         assert_eq!(store.recent(), vec![real.clone()]);
         assert_eq!(shell.windows.find(&real), Some(id));
         assert_eq!(shell.windows.find(&link), Some(id));
+    }
+
+    /// Many files opened at once from a slow share take no longer than one.
+    #[cfg(unix)]
+    #[test]
+    fn files_that_come_together_are_looked_up_side_by_side() {
+        let ctx = egui::Context::default();
+        let (mut shell, _jobs, _) = held_shell(&ctx);
+        let files: Vec<_> = (0..3).map(|_| linked()).collect();
+        let mut sent: Vec<_> = (files.iter())
+            .map(|(_, _, link)| link.clone().into_os_string())
+            .collect();
+        // Each is answered once all are asked for.
+        let asked = Arc::new((Mutex::new(0), std::sync::Condvar::new()));
+        let alone = Arc::new(Mutex::new(false));
+        let waited_in_vain = alone.clone();
+        shell.look_up = Arc::new(move |path| {
+            let (count, more) = &*asked;
+            let mut count = lock(count);
+            *count += 1;
+            more.notify_all();
+            let guard = Duration::from_secs(30);
+            let waited = more.wait_timeout_while(count, guard, |count| *count < 3);
+            if waited.unwrap().1.timed_out() {
+                *lock(&waited_in_vain) = true;
+            }
+            Windows::<Window>::canonical(path)
+        });
+        // Longer than the guard: one at a time, they are not given up before
+        // that says so.
+        shell.look_up_wait = Duration::from_secs(120);
+        let mut shell = shell.with_incoming(Incoming {
+            take: Box::new(move || std::mem::take(&mut sent)),
+        });
+        shell.receive(&ctx);
+        assert!(!*lock(&alone), "looked up one after another");
+        let real: Vec<_> = files.iter().map(|(_, real, _)| real.clone()).collect();
+        assert_eq!(shell.windows.paths(), real);
+    }
+
+    /// Behind one that used up the wait.
+    #[test]
+    fn a_real_path_that_is_there_is_taken_past_the_deadline() {
+        let (given, real) = (Path::new("/given.pdf"), PathBuf::from("/real.pdf"));
+        let over = Instant::now();
+        let (tx, there) = mpsc::channel();
+        tx.send(real.clone()).unwrap();
+        let found = found_by(given, there, over);
+        assert_eq!(found.path, real);
+        assert!(found.later.is_none());
+        let (tx, late) = mpsc::channel();
+        let found = found_by(given, late, over);
+        assert_eq!(found.path, std::path::absolute(given).unwrap());
+        tx.send(real.clone()).unwrap();
+        assert_eq!(found.later.unwrap().recv(), Ok(real));
     }
 
     #[cfg(unix)]
