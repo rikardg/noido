@@ -1,6 +1,6 @@
 //! The reader's typeset presets, in `presets.toml` beside the settings: a
 //! file of its own, as an older noido that saves `settings.toml` drops what
-//! it doesn't know.
+//! it doesn't know. Its comments and order stay when it is changed.
 
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use noido_core::{Preset, PresetId, Presets, TextKind, Typography};
 use toml::{Table, Value};
 
-use crate::{LoadError, default_dir, write_atomically};
+use crate::{LoadError, default_dir, text, write_atomically};
 
 const VERSION: u32 = 1;
 const FILE_NAME: &str = "presets.toml";
@@ -108,20 +108,24 @@ impl PresetsFile {
     /// left alone. A file that isn't noido's presets, or is another
     /// version's, is an error.
     pub fn load(&self) -> Result<Presets, LoadError> {
-        Ok(presets(&self.read()?))
+        Ok(presets(&self.read()?.1))
     }
 
     /// Makes `change` in the file as it is now, which another noido may
     /// have written since it was loaded, and gives the presets it then
-    /// holds. What this noido doesn't know stays in it.
+    /// holds. What else is in it stays as it is written.
     pub fn save(&self, change: &Change) -> Result<Presets, SaveError> {
-        let mut table = self.read().map_err(SaveError::Load)?;
+        let (text, old) = self.read().map_err(SaveError::Load)?;
+        let mut table = old.clone();
         table.insert("version".to_owned(), VERSION.into());
         let mut now = presets(&table);
         change.apply(&mut now);
         make(change, &mut table);
         settle(&now, change, &mut table);
-        self.write(&table).map_err(SaveError::Write)?;
+        text::carry(&text, &old, &table)
+            .map_err(io::Error::other)
+            .and_then(|text| write_atomically(&self.path, &text))
+            .map_err(SaveError::Write)?;
         Ok(presets(&table))
     }
 
@@ -136,19 +140,16 @@ impl PresetsFile {
         for preset in presets.all().filter(|preset| !preset.id.is_built_in()) {
             make(&Change::Add(preset.clone()), &mut table);
         }
-        self.write(&table)
-    }
-
-    fn write(&self, table: &Table) -> io::Result<()> {
-        let text = toml::to_string(table).map_err(io::Error::other)?;
+        let text = toml::to_string(&table).map_err(io::Error::other)?;
         write_atomically(&self.path, &text)
     }
 
-    /// The file as TOML that this noido may write to; empty without one.
-    fn read(&self) -> Result<Table, LoadError> {
+    /// The file as TOML that this noido may write to, as text and read; both
+    /// empty without one.
+    fn read(&self) -> Result<(String, Table), LoadError> {
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Table::new()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
             // Not text, so not noido's.
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                 return Err(LoadError::Syntax(e.to_string()));
@@ -171,7 +172,7 @@ impl PresetsFile {
         if table.get("defaults").is_some_and(|v| !v.is_table()) {
             return Err(LoadError::Syntax("defaults is not a table".to_owned()));
         }
-        Ok(table)
+        Ok((text, table))
     }
 }
 
@@ -577,6 +578,69 @@ mod tests {
         ] {
             assert!(text.contains(kept), "{kept} is gone: {text}");
         }
+    }
+
+    #[test]
+    fn a_change_leaves_the_rest_of_the_file_as_it_was() {
+        let dir = dir();
+        let file = PresetsFile::at(dir.path());
+        for of in ["x", "y", "z"] {
+            file.save(&Change::Add(mine(of, of))).unwrap();
+        }
+        let epub = |of: &str| Change::Default(TextKind::Epub, id(of));
+        file.save(&epub("y")).unwrap();
+        // The reader's comments, and an order of their own.
+        let own = text(&dir)
+            .replace("version = 1\n", "# Mine.\nversion = 1 # one\n")
+            .replace("epub = \"y\"", "later = 1\nepub = \"y\" # books")
+            .replace("id = \"x\"", "# For novels.\nnew = [1, 2]\nid = \"x\"")
+            .replace("size = 13.0", "size = 13.00 # points")
+            .replace("id = \"z\"", "id = \"z\" # last");
+        write(&dir, &own);
+        file.save(&epub("x")).unwrap();
+        let own = own.replace("epub = \"y\"", "epub = \"x\"");
+        assert_eq!(text(&dir), own);
+        file.save(&Change::Default(TextKind::Epub, id("y")))
+            .unwrap();
+        file.save(&Change::Delete(id("y"))).unwrap();
+        let after = text(&dir);
+        assert!(!after.contains("\"y\""), "{after}");
+        for kept in [
+            "# Mine.\nversion = 1 # one\n",
+            "# For novels.\nnew = [1, 2]\nid = \"x\"\n",
+            "id = \"z\" # last\n",
+            "later = 1\n",
+        ] {
+            assert!(after.contains(kept), "{kept}: {after}");
+        }
+        let mut larger = mine("z", "z");
+        larger.typography.size = 14.0;
+        file.save(&edit(mine("z", "z"), larger)).unwrap();
+        let (x, z) = after.split_once("id = \"z\"").unwrap();
+        let z = z.replace("size = 13.00 # points", "size = 14.0 # points");
+        assert_eq!(text(&dir), format!("{x}id = \"z\"{z}"));
+    }
+
+    #[test]
+    fn presets_written_in_one_line_are_saved() {
+        let dir = dir();
+        let file = PresetsFile::at(dir.path());
+        write(
+            &dir,
+            "# Mine.\npresets = [{ id = \"x\", name = \"X\", later = 1 }]\n\
+             defaults = { epub = \"x\", later = 2 }\n",
+        );
+        file.save(&Change::Add(mine("y", "Y"))).unwrap();
+        let saved = file
+            .save(&Change::Default(TextKind::Epub, id("y")))
+            .unwrap();
+        assert_eq!(file.load().unwrap(), saved);
+        assert_eq!(saved.default_for(TextKind::Epub), &id("y"));
+        assert_eq!(saved.all().count(), 4);
+        let (_, table) = file.read().unwrap();
+        assert_eq!(table["presets"][0]["later"].as_integer(), Some(1));
+        assert_eq!(table["defaults"]["later"].as_integer(), Some(2));
+        assert!(text(&dir).starts_with("# Mine.\n"), "{}", text(&dir));
     }
 
     #[test]
