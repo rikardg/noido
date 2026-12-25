@@ -1280,6 +1280,8 @@ mod tests {
         for line in &t.lines {
             let text = text_of(line);
             let last = text.split_whitespace().last().unwrap_or("");
+            // The mark that joins code to the next line.
+            let last = last.trim_end_matches('\u{ad}');
             assert!(
                 last.ends_with(dashes) || words.iter().any(|w| w.ends_with(last)),
                 "{text:?}"

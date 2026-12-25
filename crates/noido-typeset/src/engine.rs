@@ -212,9 +212,12 @@ impl Document for TypesetDocument {
 
     fn layout_key(&self) -> Option<String> {
         let mut key = self.0.style().key();
-        // Only such text was laid out in another way before this.
+        // Only such text was laid out in another way before these.
         if self.0.reordered {
             key.push_str(" source-order");
+        }
+        if self.0.broken_again {
+            key.push_str(" code-breaks");
         }
         // The pages depend on the image files too, which change without the
         // document's bytes.
