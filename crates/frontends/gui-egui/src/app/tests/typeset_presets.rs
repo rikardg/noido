@@ -1002,6 +1002,17 @@ fn a_chosen_font_is_saved() {
 }
 
 #[test]
+fn a_sans_serif_font_can_be_chosen_for_text() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (mut h, ..) = typesetting_page(dir.path(), mine(), Some(my_preset(12.0)));
+    for font in ["Libertinus Sans", "Alegreya Sans"] {
+        choose_in(&mut h, "Text", font);
+        let saved = saved_presets(dir.path()).get(&mine()).unwrap().clone();
+        assert_eq!(saved.typography.text, font);
+    }
+}
+
+#[test]
 fn delete_asks_first() {
     let dir = tempfile::TempDir::new().unwrap();
     let (mut h, _, feed) = typesetting_page(dir.path(), mine(), Some(my_preset(12.0)));

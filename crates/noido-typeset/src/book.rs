@@ -1321,6 +1321,7 @@ mod tests {
         // acute: three bytes, two characters, one after NFC.
         let glyph = SetGlyph {
             face: FaceId(0),
+            thick: false,
             id: 0,
             size: 10.0,
             x: 0.0,

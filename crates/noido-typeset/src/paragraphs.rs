@@ -9,7 +9,7 @@ use std::ops::Range;
 use noido_blocks::{Align, Block, BlockKind, Cell, Segment, Style, Styled, Text, Tree};
 
 use crate::images::{ImageId, fit};
-use crate::lines::{Shaper, readable_alt};
+use crate::lines::{BULLET, Shaper, readable_alt};
 
 /// How a paragraph is set.
 #[derive(Clone, Debug, PartialEq)]
@@ -514,7 +514,7 @@ impl Out<'_> {
                 let markers: Vec<String> = (0..items.len().max(1) as u64)
                     .map(|i| match start {
                         Some(start) => format!("{}.", start.saturating_add(i)),
-                        None => "\u{2022}".to_string(),
+                        None => BULLET.to_string(),
                     })
                     .collect();
                 // The widest marker sits flush where the list starts, the

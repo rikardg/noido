@@ -11,7 +11,8 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider};
 use unicode_general_category::{GeneralCategory, get_general_category};
 
-use crate::fonts::{EMOJI, FaceId, Faces, Family, fonts, is_emoji};
+use crate::draw::THICKER;
+use crate::fonts::{EMOJI, FaceId, Faces, Family, fonts, is_emoji, is_italic_for_bold};
 use crate::hang;
 use crate::house::{CODE_SCALE, INDENT_EM, Style as House};
 use crate::images::{ImageId, fit};
@@ -23,6 +24,8 @@ use crate::tables::{Want, spacing};
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SetGlyph {
     pub face: FaceId,
+    /// Drawn thicker than it is in `face`: bold, in an italic without one.
+    pub thick: bool,
     pub id: u16,
     pub size: f32,
     /// From the line's left edge.
@@ -63,6 +66,12 @@ const NOTE_SCALE: f32 = 0.7;
 const NOTE_RISE: f32 = 0.33;
 /// A subscript is lowered by this share of the size.
 const SUB_DROP: f32 = 0.15;
+/// The least room seen between two words in thicker letters, in ems. The
+/// spaces of Alegreya Sans are narrow: a third off, as in other text, and
+/// such words run together.
+const LEAST_BETWEEN_THICK: f32 = 0.125;
+/// The marker of an item in a list without numbers.
+pub(crate) const BULLET: char = '\u{2022}';
 /// The cost of a hyphenation point.
 const HYPHEN_PENALTY: i32 = 50;
 /// A word shorter than this many characters is not hyphenated.
@@ -215,7 +224,7 @@ impl Shaper {
     pub(crate) fn want(&mut self, para: &Para, notes: &Notes, _lang: hypher::Lang) -> Want {
         let shape = Shape::new(para, notes);
         let layout = self.shape(&shape, para, Face::of(&para.role, &self.style));
-        let atoms = atoms_of(&layout, &shape, &para.role);
+        let atoms = atoms_of(&layout, &shape, &para.role, self.style.faces);
         let (mut min, mut max, mut wraps) = (0.0f32, 0.0f32, false);
         for segment in segments(&atoms) {
             let atoms = &atoms[segment];
@@ -316,7 +325,7 @@ impl Shaper {
             ),
             _ => Metrics::of(extent, size, &self.style),
         };
-        let mut atoms = atoms_of(&layout, &shape, &para.role);
+        let mut atoms = atoms_of(&layout, &shape, &para.role, self.style.faces);
         shape.place_stand_ins(&atoms);
         // An image in the line: one glyph at the text's height at most.
         for inline in &shape.inline {
@@ -750,11 +759,16 @@ fn asked(shape: &Shape, family: Family, faces: Faces) -> impl Iterator<Item = As
         let emoji = fonts().emoji_first(c).or_else(|| keycap().then_some(EMOJI));
         let selected =
             || matches!(c, ' ' | '0'..='9' | '#' | '*') && only_selected(&text[at.end..]);
-        if emoji.is_none() && !selected() {
+        let bullet = (c == BULLET && start < shape.prefix)
+            .then(|| faces.bullets())
+            .flatten();
+        if emoji.is_none() && bullet.is_none() && !selected() {
             return None;
         }
         let code = shape.code_at(start);
-        let family = emoji.unwrap_or(code.map_or(family, |_| Family::Code).first(faces));
+        let family = emoji
+            .or(bullet)
+            .unwrap_or(code.map_or(family, |_| Family::Code).first(faces));
         let after = code.map_or(at.end, |c| c.end);
         Some(Asked { at, family, after })
     })
@@ -798,6 +812,10 @@ struct Atom {
     advance: f32,
     kind: Kind,
     face: FaceId,
+    thick: bool,
+    /// The face that has the box for a character that no font has, if `face`
+    /// shows nothing for one.
+    boxes: Option<FaceId>,
     font_index: u32,
     size: f32,
     /// Glyph id, offset from the atom's left, advance.
@@ -808,6 +826,17 @@ struct Atom {
 }
 
 impl Atom {
+    /// How far a space can stretch and shrink. What the thicker letters
+    /// beside one reach into does neither, and some is left between them.
+    fn give(&self) -> (f32, f32) {
+        if !self.thick {
+            return (self.advance * 0.5, self.advance / 3.0);
+        }
+        let seen = self.advance - THICKER * self.size;
+        let least = LEAST_BETWEEN_THICK * self.size;
+        (seen * 0.5, (seen / 3.0).min((seen - least).max(0.0)))
+    }
+
     /// Sets it at the share `by` of its size.
     fn scale(&mut self, by: f32) {
         self.size *= by;
@@ -889,6 +918,7 @@ fn image_glyph(
     SetGlyph {
         // No face: an image's glyph draws no outline.
         face: FaceId(0),
+        thick: false,
         id: 0,
         size: height,
         x,
@@ -935,7 +965,7 @@ fn glyph_id(id: u32) -> u16 {
 /// The atoms of the text, in its order whatever their direction: right-to-left
 /// text is broken into lines, read and looked up like any other. It is also
 /// drawn from left to right (#456).
-fn atoms_of(layout: &parley::Layout<()>, shape: &Shape, role: &Role) -> Vec<Atom> {
+fn atoms_of(layout: &parley::Layout<()>, shape: &Shape, role: &Role, faces: Faces) -> Vec<Atom> {
     let text = &shape.text;
     let mut atoms: Vec<Atom> = Vec::new();
     for line in layout.lines() {
@@ -948,6 +978,18 @@ fn atoms_of(layout: &parley::Layout<()>, shape: &Shape, role: &Role) -> Vec<Atom
             let face = fonts().face_of(font.data.data());
             debug_assert!(face.is_some(), "a shaped run uses a bundled face");
             let face = face.unwrap_or(FaceId(0));
+            // Headings keep the look they had before text could be set in
+            // such a font: Pocketbook has one for them.
+            let thick = !matches!(role, Role::Heading(_))
+                && run.synthesis().embolden()
+                && is_italic_for_bold(face);
+            let boxes = fonts().box_for(face, faces, run.font_size());
+            // A box is wider than what is there without one; a mark has no
+            // width of its own, box or not.
+            let box_width = |id: u32, width: f32| match boxes {
+                Some((_, wider)) if id == 0 && width > 0.0 => wider,
+                _ => width,
+            };
             for c in run.clusters() {
                 if c.is_ligature_continuation()
                     && let Some(last) = atoms.last_mut()
@@ -957,14 +999,25 @@ fn atoms_of(layout: &parley::Layout<()>, shape: &Shape, role: &Role) -> Vec<Atom
                     continue;
                 }
                 let mut pen = 0.0;
-                let glyphs = c
+                let mut advance = c.advance();
+                let mut glyphs: Vec<(u16, f32, f32)> = c
                     .glyphs()
                     .map(|g| {
-                        let at = (glyph_id(g.id), pen + g.x, g.advance);
-                        pen += g.advance;
+                        let width = box_width(g.id, g.advance);
+                        let at = (glyph_id(g.id), pen + g.x, width);
+                        pen += width;
+                        advance += width - g.advance;
                         at
                     })
                     .collect();
+                // The thicker letters on its sides reach into a space.
+                if thick && c.is_space_or_nbsp() {
+                    let added = THICKER * run.font_size();
+                    advance += added;
+                    if let Some(last) = glyphs.last_mut() {
+                        last.2 += added;
+                    }
+                }
                 let kind = if c.is_hard_line_break() {
                     Kind::Newline
                 } else if c.is_space_or_nbsp() && &text[c.text_range()] != "\u{a0}" {
@@ -974,9 +1027,11 @@ fn atoms_of(layout: &parley::Layout<()>, shape: &Shape, role: &Role) -> Vec<Atom
                 };
                 atoms.push(Atom {
                     range: c.text_range(),
-                    advance: c.advance(),
+                    advance,
                     kind,
                     face,
+                    thick,
+                    boxes: boxes.map(|(face, _)| face),
                     font_index: font.index,
                     size: run.font_size(),
                     glyphs,
@@ -1130,7 +1185,7 @@ fn extent(layout: &parley::Layout<()>, family: Family, faces: Faces, shape: &Sha
         let metrics = run.font_metrics();
         let (above, below) = fonts()
             .face_of(run.font().data.data())
-            .filter(|&face| family.only_signs_from(face))
+            .filter(|&face| family.only_signs_from(face, faces))
             .and_then(|face| {
                 let family = if shape.code_at(run.text_range().start).is_some() {
                     Family::Code
@@ -1138,7 +1193,7 @@ fn extent(layout: &parley::Layout<()>, family: Family, faces: Faces, shape: &Sha
                     family
                 };
                 family
-                    .only_signs_from(face)
+                    .only_signs_from(face, faces)
                     .then(|| fonts().extent(family, faces, run.font_size()))?
             })
             .unwrap_or((metrics.ascent, metrics.descent));
@@ -1352,6 +1407,7 @@ fn break_mark(atom: &Atom, x: f32) -> Option<SetGlyph> {
     let id = font.charmap().map(' ')?;
     Some(SetGlyph {
         face: atom.face,
+        thick: atom.thick,
         id: glyph_id(id.to_u32()),
         size: atom.size,
         x,
@@ -1485,7 +1541,8 @@ impl Ctx<'_> {
             return;
         }
         let glyph = |i: usize, id: u16, dx: f32, adv: f32| SetGlyph {
-            face: atom.face,
+            face: atom.boxes.filter(|_| id == 0).unwrap_or(atom.face),
+            thick: atom.thick,
             id,
             size: atom.size,
             x: x + dx,
@@ -1838,10 +1895,11 @@ impl Ctx<'_> {
                 }
             }
             let item = if atom.kind == Kind::Space {
+                let (stretch, shrink) = atom.give();
                 Item::Glue {
                     width: atom.advance,
-                    stretch: atom.advance * 0.5,
-                    shrink: atom.advance / 3.0,
+                    stretch,
+                    shrink,
                     cluster: Some(n),
                 }
             } else {
@@ -2010,6 +2068,7 @@ impl Ctx<'_> {
                     let at = &atoms[n];
                     glyphs.push(SetGlyph {
                         face: at.face,
+                        thick: at.thick,
                         id,
                         size: at.size,
                         x,
@@ -2743,7 +2802,7 @@ mod tests {
         );
         let shape = Shape::new(&para, &notes);
         let layout = Shaper::new().shape(&shape, &para, Face::of(&para.role, &House::pocketbook()));
-        let atoms = atoms_of(&layout, &shape, &para.role);
+        let atoms = atoms_of(&layout, &shape, &para.role, Faces::POCKETBOOK);
         let breaks: Vec<_> = (sign_breaks(&shape, &atoms).into_keys())
             .map(|n| &shape.text[atoms[n].range.start..])
             .collect();
@@ -4612,6 +4671,117 @@ mod tests {
     }
 
     #[test]
+    fn pocketbook_has_no_thicker_letters() {
+        for md in ["# a *b*", "# a ***b***", "***b***"] {
+            let lines = set_md(md);
+            assert!(lines[0].glyphs.iter().all(|g| !g.thick), "{md}");
+        }
+    }
+
+    /// Sets paragraphs on an A4 page, with `text` as the text font.
+    fn a4_in(text: &str) -> Shaper {
+        Shaper::with_style(House::from(&noido_core::Typography {
+            text: text.to_owned(),
+            ..noido_core::Typography::a4()
+        }))
+    }
+
+    /// The lines of the first paragraph of `md`, `width` wide.
+    fn set_in(text: &str, md: &str, width: f32) -> Vec<SetLine> {
+        let mut shaper = a4_in(text);
+        let (paras, notes) = paragraphs(&parse(md), &mut no_images, &mut shaper);
+        shaper.set_at(&paras[0], &notes, Lang::English, width)
+    }
+
+    #[test]
+    fn a_character_no_font_has_takes_the_same_room_in_alegreya_sans() {
+        // The text of each, and its width in hundredths of a point.
+        let missing = |font: &str, md: &str| -> Vec<(String, i32)> {
+            let lines = set_in(font, md, 300.0);
+            let glyphs = lines.iter().flat_map(|l| &l.glyphs);
+            let missing = glyphs.filter(|g| g.id == 0);
+            missing
+                .map(|g| (g.text.clone(), (g.advance * 100.0).round() as i32))
+                .collect()
+        };
+        for word in ["\u{706f}\u{53f0}", "\u{645}\u{64e}\u{646}", "e\u{1e8d0}"] {
+            for md in [
+                format!("a {word} b"),
+                format!("a **{word}** b"),
+                format!("a *{word}* b"),
+                format!("a ***{word}*** b"),
+                format!("# a {word} b"),
+                format!("- {word}"),
+            ] {
+                let serif = missing("Libertinus Serif", &md);
+                assert!(!serif.is_empty(), "{md}");
+                assert_eq!(missing("Alegreya Sans", &md), serif, "{md}");
+            }
+        }
+        // These show nothing, in any font.
+        for md in ["a\u{200d}b", "a\u{ad}b", "a\u{200b}b", "a\u{2060}b"] {
+            assert_eq!(missing("Alegreya Sans", md), [], "{md:?}");
+        }
+    }
+
+    #[test]
+    fn thicker_letters_take_no_room_from_the_spaces_between_words() {
+        for font in ["Libertinus Sans", "Alegreya Sans"] {
+            let spaces = |md: &str, width: f32| -> Vec<f32> {
+                let lines = set_in(font, md, width);
+                let glyphs = lines.iter().flat_map(|l| &l.glyphs);
+                let spaces = glyphs.filter(|g| g.text == " " && g.advance > 0.0);
+                spaces.map(|g| g.advance).collect()
+            };
+            let least = |all: Vec<f32>| all.into_iter().fold(f32::INFINITY, f32::min);
+            let taken = 12.0 * crate::draw::THICKER;
+            let italic = spaces("*a a*", 300.0)[0];
+            let both = spaces("***a a***", 300.0)[0];
+            assert!((both - italic - taken).abs() < 0.01, "{font}: {both}");
+
+            // The tightest there are.
+            let mut tightest = f32::INFINITY;
+            for width in 200..260 {
+                tightest = tightest.min(least(spaces(&format!("***{LONG}***"), width as f32)));
+            }
+            assert!(tightest < both - 0.1, "{font}: no tight line in the test");
+            // An eighth of an em at least: less runs together.
+            let shrunk = (italic * 2.0 / 3.0).max(12.0 / 8.0);
+            assert!(tightest - taken > shrunk - 0.01, "{font}: {tightest}");
+        }
+    }
+
+    #[test]
+    fn a_no_break_space_between_thicker_letters_is_as_wide_as_a_space() {
+        for md in ["***a a***", "***a\u{a0}a***"] {
+            let line = &set_in("Alegreya Sans", md, 300.0)[0];
+            let [_, space, after] = &line.glyphs[..] else {
+                panic!("{line:?}");
+            };
+            let italic = set_in("Alegreya Sans", "*a a*", 300.0)[0].glyphs[1].advance;
+            assert!(space.advance > italic + 0.1, "{md:?}: {}", space.advance);
+            assert!((space.x + space.advance - after.x).abs() < 0.01, "{md:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_in_alegreya_sans_has_the_bullets_of_libertinus_sans() {
+        let first = |md: &str| {
+            let g = set_in("Alegreya Sans", md, 300.0)[0].glyphs[0].clone();
+            assert_ne!(g.id, 0, "{md}");
+            (g.text.clone(), family(&g))
+        };
+        assert_eq!(first("- a"), ("\u{2022}".into(), "Libertinus Sans"));
+        assert_eq!(first("1. a"), ("1".into(), "Alegreya Sans"));
+        // One in the text is a character as any other.
+        assert_eq!(first("\u{2022} a"), ("\u{2022}".into(), "Alegreya Sans"));
+        // It is no taller than text, or it would hang lower at a figure.
+        let mut shaper = a4_in("Alegreya Sans");
+        let mut ascent = |m| shaper.marker_line(m, Lang::English).unwrap().ascent;
+        assert_eq!(ascent("\u{2022}"), ascent("1."));
+    }
+
+    #[test]
     fn plain_signs_the_text_fonts_lack_are_drawn_with_the_code_font() {
         for sign in ["\u{2713}", "\u{2717}", "\u{2611}", "\u{2610}", "\u{26a0}"] {
             for md in [
@@ -5024,7 +5194,7 @@ mod tests {
     fn shapes(para: &Para, notes: &Notes) {
         let shape = Shape::new(para, notes);
         let layout = Shaper::new().shape(&shape, para, Face::of(&para.role, &House::pocketbook()));
-        let atoms = atoms_of(&layout, &shape, &para.role);
+        let atoms = atoms_of(&layout, &shape, &para.role, Faces::POCKETBOOK);
         let mut at = 0;
         for atom in atoms {
             assert_eq!(atom.range.start, at, "{:?}", para.role);

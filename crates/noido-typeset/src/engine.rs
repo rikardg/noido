@@ -457,6 +457,8 @@ mod tests {
             change(&|t| t.size += 0.5),
             change(&|t| t.leading += 0.5),
             change(&|t| t.text = "Libertinus Serif".into()),
+            change(&|t| t.text = "Libertinus Sans".into()),
+            change(&|t| t.text = "Alegreya Sans".into()),
             change(&|t| t.headings = "Alegreya Sans".into()),
         ];
         for (i, key) in keys.iter().enumerate() {
