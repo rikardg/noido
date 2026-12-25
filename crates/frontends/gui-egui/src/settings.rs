@@ -61,10 +61,15 @@ impl Kept for SettingsFile {
         *settings = settings.with_changes(&change.from, &change.to);
     }
 
-    /// Only another version's file is left alone. One that can't be read is
-    /// written afresh when a setting changes.
     fn trouble(&self, error: &LoadError) -> Option<String> {
-        matches!(error, LoadError::Version(_)).then(|| error.to_string())
+        Some(match error {
+            LoadError::Version(_) => error.to_string(),
+            LoadError::Io(_) | LoadError::Syntax(_) => {
+                let (path, error) = (self.path().display(), error.to_string());
+                // The parser's ends with a line break.
+                format!("{path} can't be used: {}", error.trim_end())
+            }
+        })
     }
 
     /// Show notes isn't on the page.
@@ -88,6 +93,11 @@ pub struct Choices {
     typed_from: Option<Settings>,
     /// The last change made on the page.
     last_change: LastChange,
+    /// The number of the last change made elsewhere, until it is known how it
+    /// went.
+    off_page: Option<u64>,
+    /// Why such a change wasn't saved, as said last: not said each time.
+    said: Option<String>,
     /// Woken by the feed for as long as it is here.
     _waker: Waker,
 }
@@ -101,6 +111,8 @@ impl Choices {
             seen: None,
             typed_from: None,
             last_change: LastChange::default(),
+            off_page: None,
+            said: None,
             _waker: waker,
         }
     }
@@ -132,9 +144,14 @@ impl Choices {
         Some(settings)
     }
 
-    /// The reader changed the settings, from `from` to `to`.
+    /// The reader changed the settings, from `from` to `to`, not on the page.
     pub fn change(&mut self, from: Settings, to: Settings) {
-        self.feed.change(Change { from, to });
+        // It may fail before the window's next frame.
+        self.forget_cured();
+        let number = self.feed.change(Change { from, to });
+        // Without a folder for them, nothing is ever saved: only the page
+        // says so.
+        self.off_page = self.feed.file().map(|_| number);
     }
 
     /// The reader began to change something on the page, from `from`:
@@ -170,10 +187,32 @@ impl Choices {
         self.last_change.page_closes(&self.feed);
     }
 
-    /// Why a change made on the page couldn't be saved, if that came out
-    /// after it had closed; told once.
+    /// Forgets what was said once the failure is over, whatever cured it:
+    /// the next one is news.
+    fn forget_cured(&mut self) {
+        if !self.feed.is_failing() {
+            self.said = None;
+        }
+    }
+
+    /// Why a change couldn't be saved that the page doesn't tell of: made
+    /// there, if that came out after it had closed, or made elsewhere. Told
+    /// once; for changes made elsewhere, until one fails for another reason
+    /// or the failure is [over](Self::forget_cured).
     pub fn failed_since(&mut self) -> Option<String> {
-        self.last_change.failed_since(&self.feed).map(unsaved)
+        self.forget_cured();
+        let on_page = self.last_change.failed_since(&self.feed);
+        let waited = self.off_page.is_some();
+        let off_page = self.feed.failed(&mut self.off_page);
+        if off_page.is_some() {
+            if off_page != self.said {
+                self.said.clone_from(&off_page);
+                return off_page.map(unsaved);
+            }
+        } else if waited && self.off_page.is_none() {
+            self.said = None;
+        }
+        on_page.map(unsaved)
     }
 }
 
@@ -186,8 +225,9 @@ fn unsaved(why: String) -> String {
 pub struct Page {
     /// Why the last change couldn't be saved, or why nothing can be.
     pub error: Option<String>,
-    /// The file on disk is another version's: its values are not used, and
-    /// nothing here is saved over it unless the reader presses Replace.
+    /// The file on disk is damaged or another version's: its values are not
+    /// used, and nothing here is saved over it unless the reader presses
+    /// Replace.
     pub blocked: bool,
     /// The pointer was over the Paper row last frame, or one of its squares
     /// had keyboard focus: the scrim clears, so the paper can be judged.
@@ -226,7 +266,8 @@ pub struct Output {
     pub editing: bool,
     pub close: bool,
     /// The reader asked for the file on disk to be replaced with these
-    /// settings, though it is another version's: save, and unblock.
+    /// settings, though it is damaged or another version's: save, and
+    /// unblock.
     pub replace: bool,
 }
 

@@ -268,6 +268,7 @@ impl<K: Kept> Shared<K> {
             return;
         }
         self.update(|state| {
+            let had_trouble = state.trouble.is_some();
             // What failed after the page opened, it is to tell.
             if let Read::ForPage { failures, .. } = how
                 && failures == state.failures
@@ -276,7 +277,9 @@ impl<K: Kept> Shared<K> {
             }
             match read {
                 Ok(value) => {
-                    if let Read::ForPage { tried, .. } = how {
+                    if let Read::ForPage { tried, .. } = how
+                        && !had_trouble
+                    {
                         state.unsaved = std::mem::take(&mut state.unsaved)
                             .into_iter()
                             .filter_map(|(number, change)| {
@@ -291,6 +294,11 @@ impl<K: Kept> Shared<K> {
                     }
                     state.said = None;
                     state.take(value);
+                    // The file couldn't be used when they were made. If a
+                    // write is asked for, they go along with it.
+                    if had_trouble && !state.unsaved.is_empty() && !state.is_writing() {
+                        state.jobs.push_back(Job::Save(state.last));
+                    }
                 }
                 Err(e) => {
                     state.trouble = file.trouble(&e);
@@ -466,6 +474,13 @@ impl<K: Kept> Feed<K> {
         self.shared.lock().error.clone()
     }
 
+    /// Whether there are changes that aren't in the file, and the
+    /// [`trouble`](Self::trouble) or the [`error`](Self::error) is why.
+    pub fn is_failing(&self) -> bool {
+        let state = self.shared.lock();
+        !state.unsaved.is_empty() && (state.trouble.is_some() || state.error.is_some())
+    }
+
     /// Calls `waker` at each new version, for as long as its owner has it.
     pub fn wake(&self, waker: &Waker) {
         self.shared.lock().wakers.push(Arc::downgrade(waker));
@@ -506,7 +521,8 @@ impl<K: Kept> Feed<K> {
 
     /// Reads the file again as the page opens: that shows what is in the
     /// file. Of the changes that have failed to save, only those are kept
-    /// that [aren't on it](Kept::outlives_page).
+    /// that [aren't on it](Kept::outlives_page), or all if the file couldn't
+    /// be used until now: they are saved then.
     /// One still on its way is not dropped, whether it fails or not.
     ///
     /// Gives why the change `left` has failed, as [`failed`](Self::failed)
@@ -1002,6 +1018,40 @@ pub(crate) mod tests {
         assert_eq!(asked, [Some(1), Some(1), Some(2)]);
         assert_eq!(rig.feed.error(), None);
         assert_eq!(rig.holds(), 3);
+    }
+
+    /// Whether it is read for the page or not.
+    #[test]
+    fn changes_are_saved_once_a_file_that_could_not_be_used_can_be() {
+        for for_page in [false, true] {
+            let rig = Rig::new();
+            rig.answer.send(Err("damaged")).unwrap();
+            rig.feed.refresh();
+            rig.feed.settle();
+            assert_eq!(rig.feed.trouble().as_deref(), Some("damaged"));
+            rig.feed.change(2);
+            fail(&rig);
+            // Still damaged: nothing more is tried.
+            rig.answer.send(Err("damaged")).unwrap();
+            rig.feed.refresh();
+            rig.feed.settle();
+            assert_eq!(rig.shown(), 2);
+            let _: Vec<_> = rig.asked.try_iter().collect();
+            *lock(&rig.holds) = 8;
+            for _ in 0..2 {
+                rig.answer.send(Ok(())).unwrap();
+            }
+            if for_page {
+                rig.feed.page_opens(&mut None);
+            } else {
+                rig.feed.refresh();
+            }
+            rig.feed.settle();
+            let asked: Vec<_> = rig.asked.try_iter().collect();
+            assert_eq!(asked, [None, Some(2)], "{for_page}");
+            assert_eq!((rig.shown(), rig.holds()), (10, 10));
+            assert_eq!((rig.feed.trouble(), rig.feed.error()), (None, None));
+        }
     }
 
     #[test]
