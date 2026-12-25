@@ -211,9 +211,13 @@ impl Document for TypesetDocument {
     }
 
     fn layout_key(&self) -> Option<String> {
+        let mut key = self.0.style().key();
+        // Only such text was laid out in another way before this.
+        if self.0.reordered {
+            key.push_str(" source-order");
+        }
         // The pages depend on the image files too, which change without the
         // document's bytes.
-        let key = self.0.style().key();
         Some(match self.0.images.files_mark() {
             Some(mark) => format!("{key} files {mark:x}"),
             None => key,
