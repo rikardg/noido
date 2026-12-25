@@ -100,10 +100,15 @@ is the daily driver; macOS and Windows build but are unchecked.
   `main` bookmark is not moved by the agent.
 - One commit per step that stands on its own; specs and plans get their
   own commit (`Spec: …`, `Plan: …`).
-- Messages: `prefix: what changed, in plain words`, e.g. `egui: leave
-  arrow keys to egui while a widget or menu is using them`. The title fits
-  in 72 characters; what doesn't fit goes into a body after a blank line,
-  wrapped at 72.
+- Load the `writing-style` skill before writing a message. The rules here
+  win where they differ.
+- Titles: `prefix: imperative, in plain words`, e.g. `egui: show the page
+  number briefly after a page turn in fullscreen`, not `egui: a page turn
+  in fullscreen shows the page number for a moment`. Lowercase after the
+  prefix, no final period, at most 72 characters. Older commits often
+  have a statement as the title; don't copy that.
+- Bodies start with the problem, then give the solution in the
+  imperative, wrapped at 72. Many commits need no body.
 - The prefix is the crate, by its short name in lowercase: `engine`,
   `hayro`, `text`, `core`, `render`, `state`, `settings`, `egui` (and so
   on for new crates). The feature goes in the words after it. A commit
@@ -113,7 +118,7 @@ is the daily driver; macOS and Windows build but are unchecked.
 - Docs and process: `Spec`, `Plan`, `Backlog`, `Investigation`, and
   `Repo` for CLAUDE.md, crate metadata and workspace setup.
 - A fix from a review is, first choice, a fixup commit: marked as such
-  in the title (`fixup: <crate>: what changed`), so the user can follow
+  in the title (`fixup: <crate>: <imperative>`), so the user can follow
   the fix as a separate commit, then squashed into the commit it
   corrects before the work is reported done. A fixup does not belong in
   the finished history. A fix large or distinct enough to stand on its
