@@ -148,9 +148,15 @@ fn a_click_on_an_icon_hits_no_button_of_its_peek() {
 }
 
 /// Scrolls the pages by `by` points, down for a positive one, with the
-/// pointer in the corner of the view, away from the card.
+/// pointer in a lower corner of the view, away from the cards: over one,
+/// its text would scroll.
 fn scroll_in_the_corner(h: &mut Harness, by: f32) {
-    let corner = h.app.last_scroll.unwrap().inner.max - vec2(5.0, 5.0);
+    let view = h.app.last_scroll.unwrap().inner.shrink(5.0);
+    let cards = cards_drawn(h);
+    let corner = [view.right_bottom(), view.left_bottom()]
+        .into_iter()
+        .find(|at| !cards.iter().any(|(_, card)| card.contains(*at)))
+        .expect("a corner without a card");
     hover(h, corner);
     let (unit, source) = (egui::MouseWheelUnit::Point, MouseWheelSource::Trackpad);
     h.frames(20, vec![wheel(unit, -by, source)]);
@@ -227,6 +233,113 @@ fn a_card_moved_by_hand_stays_off_its_icon_as_it_grows() {
                 assert!(!part.intersects(icon), "{y}, {line}: {card:?}");
             }
         }
+    }
+}
+
+/// Writes 14 more lines in `card`, and says that the last one, its buttons
+/// and its icon always show.
+#[track_caller]
+fn write_lines_in_view(h: &mut Harness, card: usize, name: &str) {
+    let view = h.app.last_scroll.unwrap().inner.expand(0.5);
+    for line in 0..14 {
+        h.press(egui::Key::Enter, Modifiers::NONE);
+        keep_typing(h, card, 1);
+        h.frames(20, vec![]);
+        let c = controls_of(h, card);
+        let name = format!("{name}, {line}: {:?}", c.card);
+        assert!(view.contains_rect(c.card), "{name} in {view:?}");
+        let last = c.text.max.y;
+        assert!(
+            last <= c.card.max.y && last > c.delete.max.y,
+            "{name}: {last}"
+        );
+        for part in buttons_of(h, card) {
+            assert!(!part.intersects(icon_of(h, card)), "{name}");
+        }
+    }
+}
+
+/// How far below the top of the pages it is `up` points from their bottom,
+/// in a window 900 points high.
+fn from_the_bottom(up: f32) -> f32 {
+    // The title bar and the margins above and below the pages.
+    900.0 - TITLE_BAR_HEIGHT - 2.0 * 8.0 - up
+}
+
+/// Begins a new note whose icon is `y` points below the top of the pages.
+fn new_note_at(y: f32, shown: bool) -> Harness {
+    let (mut h, _) = noted_at(vec2(700.0, 900.0), y, 40, "gone");
+    let at = h.app.annotations.items()[0].span().0;
+    h.app.annotations.remove(0);
+    h.app.cards.removed(0);
+    if shown {
+        showing(&mut h);
+    }
+    let app = &mut h.app;
+    app.cards.write_new(at, &mut app.annotations);
+    h.frames(3, vec![]);
+    h
+}
+
+#[test]
+fn the_line_written_in_a_new_note_low_in_the_view_shows() {
+    let card = crate::notes::NEW;
+    for shown in [false, true] {
+        for up in [23.0, 60.0, 110.0, 150.0] {
+            let mut h = new_note_at(from_the_bottom(up), shown);
+            let name = format!("shown: {shown}, {up}");
+            let (icon, before) = (icon_of(&h, card), card_rect_of(&h, card));
+            assert!(!before.intersects(icon), "{name}: {before:?} on {icon:?}");
+            write_lines_in_view(&mut h, card, &name);
+            let now = card_rect_of(&h, card);
+            let below = |card: Rect| card.min.y > icon.max.y;
+            assert_eq!(below(now), below(before), "{name}: it jumped");
+        }
+    }
+}
+
+/// It goes with its page, and doesn't stay at the edge of the view.
+#[test]
+fn a_new_note_scrolls_out_of_view_with_its_page() {
+    let card = crate::notes::NEW;
+    for (up, by) in [(700.0, 20.0), (60.0, -20.0)] {
+        let mut h = new_note_at(from_the_bottom(up), false);
+        h.press(egui::Key::Enter, Modifiers::NONE);
+        // Its new height is known a frame later.
+        h.frames(1, vec![]);
+        let from = from_icon(&h, card);
+        let mut steps = 0;
+        while !cards_drawn(&h).is_empty() {
+            let now = from_icon(&h, card);
+            assert!((now - from).length() < 1.0, "{up}, {steps}: {now:?}");
+            scroll_in_the_corner(&mut h, by);
+            steps += 1;
+            assert!(steps < 40, "{up}: it stays");
+        }
+    }
+}
+
+/// The place of a card written in is kept by the layout.
+#[test]
+fn the_line_written_low_in_the_view_shows_with_every_card_shown() {
+    let ctx = selecting().0.ctx;
+    let least = crate::notes::card_least_height(&ctx, crate::notes::card_width(&ctx), true);
+    // Below its icon the card has room for two lines, just, or for more.
+    let just = 22.0 + noido_core::note_layout::GAP + least.ceil();
+    for up in [just, just + 40.0] {
+        let (mut h, index) = noted_at(vec2(700.0, 900.0), from_the_bottom(up), 40, "line");
+        showing(&mut h);
+        let before = card_rect_of(&h, index);
+        type_in(&mut h, index, "x");
+        write_lines_in_view(&mut h, index, &format!("{up}"));
+        assert_eq!(card_rect_of(&h, index).min, before.min, "{up}: it moved");
+        // The reader's own scrolling still takes it away, with its page.
+        let view = h.app.last_scroll.unwrap().inner;
+        let steps = ((view.max.y - before.min.y) / 20.0).ceil() as usize + 1;
+        for _ in 0..steps {
+            scroll_in_the_corner(&mut h, -20.0);
+        }
+        assert_eq!(cards_drawn(&h), [], "{up}");
     }
 }
 

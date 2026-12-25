@@ -161,6 +161,8 @@ pub struct Cards {
     /// Whether the reader has gone to another page since the pages were laid
     /// out in another way.
     pub went_on: bool,
+    /// The line being written, as last drawn.
+    pub line: Option<Line>,
 }
 
 /// What puts a note's icon and card at another place in the window, but for
@@ -183,6 +185,17 @@ pub struct Arranged {
     pub all_shown: bool,
     /// The page in the middle of the view.
     pub page: Option<usize>,
+}
+
+/// The line that the cursor is on in a card's text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Line {
+    /// The card's key.
+    pub key: u64,
+    /// The size of the card.
+    pub card: Vec2,
+    /// Whether the card's text is scrolled to where the line shows.
+    pub shows: bool,
 }
 
 /// What places a card on the screen.
