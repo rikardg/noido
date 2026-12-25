@@ -8,7 +8,6 @@ use engine_comic::ComicEngine;
 use engine_hayro::HayroEngine;
 use noido_core::{Target, TextKind, Typography, preset_of};
 use noido_engine::{Document, EngineError, PdfBytes, PdfEngine};
-use noido_render::{Linker, Renderer, TextSearcher, Thumbnailer};
 use noido_settings::{PresetsFile, SettingsFile};
 use noido_state::{DocKey, DocState, Slot, Store};
 use noido_typeset::TypesetEngine;
@@ -20,7 +19,7 @@ use crate::load::load_document;
 use crate::presets::PresetsFeed;
 use crate::relayout::Typesetting;
 use crate::settings::{Choices, SettingsFeed};
-use crate::watch::{self, Watcher};
+use crate::watch::{self, Version, Watcher};
 
 /// Documents whose state is kept; older ones are forgotten unless they
 /// hold highlights or pins.
@@ -119,13 +118,7 @@ impl Shared {
     }
 }
 
-/// Wakes `viewport` and no other, for a worker thread to call.
-pub fn waker(ctx: &egui::Context, viewport: egui::ViewportId) -> Box<dyn Fn() + Send> {
-    let ctx = ctx.clone();
-    Box::new(move || ctx.request_repaint_of(viewport))
-}
-
-/// The same waker, shareable between threads.
+/// Wakes `viewport` and no other, for worker threads to call.
 pub fn shared_waker(ctx: &egui::Context, viewport: egui::ViewportId) -> watch::Waker {
     let ctx = ctx.clone();
     Arc::new(move || ctx.request_repaint_of(viewport))
@@ -190,31 +183,17 @@ pub fn open(
     );
     // One engine for every thread: a text file is laid out once.
     let engine = typesetting.engine();
-    // Shares the document bytes with the renderer; opens it in the background.
-    let thumbnailer = Thumbnailer::start(
-        engine.clone(),
-        bytes.clone(),
-        transforms.clone(),
-        waker(ctx, viewport),
-    );
-    let sidebar_renderer = Renderer::start_background(
-        engine.clone(),
-        bytes.clone(),
-        transforms.clone(),
-        waker(ctx, viewport),
-    );
-    let searcher = TextSearcher::start(
-        engine.clone(),
-        bytes.clone(),
-        transforms.clone(),
-        waker(ctx, viewport),
-    );
-    let linker = Linker::start(
-        engine.clone(),
-        bytes.clone(),
-        transforms.clone(),
-        waker(ctx, viewport),
-    );
+    let Version {
+        renderer,
+        thumbnailer,
+        sidebar,
+        searcher,
+        linker,
+        info,
+        engine,
+        bytes,
+    } = Version::start(&engine, &transforms, bytes, &shared_waker(ctx, viewport))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     let source = info::Source {
         engine: engine.clone(),
         bytes: bytes.clone(),
@@ -222,20 +201,13 @@ pub fn open(
         // what it shows is decided in one place (and `..` folded there).
         path: path.to_owned(),
     };
-    let (renderer, info) = Renderer::start(
-        engine.clone(),
-        bytes,
-        transforms.clone(),
-        waker(ctx, viewport),
-    )
-    .map_err(|e| format!("{}: {e}", path.display()))?;
 
     let watcher = Watcher::start(
         real,
         key,
-        source.bytes.clone(),
+        bytes,
         stamp,
-        engine.clone(),
+        engine,
         transforms.clone(),
         shared_waker(ctx, viewport),
     )
@@ -247,7 +219,7 @@ pub fn open(
         .with_name(crate::shell::name_of(path))
         .with_link_path(real.to_owned())
         .with_thumbnails(thumbnailer)
-        .with_sidebar_renderer(sidebar_renderer)
+        .with_sidebar_renderer(sidebar)
         .with_searcher(searcher)
         .with_linker(linker)
         .with_source(source)
@@ -278,7 +250,7 @@ mod tests {
         let ctx = egui::Context::default();
         let id = ViewportId::from_hash_of("doc");
         let _ = ctx.run_logic(&egui::RawInput::default(), |_| {});
-        waker(&ctx, id)();
+        shared_waker(&ctx, id)();
         assert!(ctx.has_requested_repaint_for(&id));
     }
 

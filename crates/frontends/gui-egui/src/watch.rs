@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use noido_engine::{PdfBytes, PdfEngine};
+use noido_engine::{EngineError, PdfBytes, PdfEngine};
 use noido_render::{DocumentInfo, Linker, Renderer, TextSearcher, Thumbnailer, Transforms};
 use noido_state::DocKey;
 use notify::event::{AccessKind, AccessMode};
@@ -48,6 +48,37 @@ pub struct Version {
     pub engine: Arc<dyn PdfEngine>,
     /// The file's contents, for reading its properties.
     pub bytes: PdfBytes,
+}
+
+impl Version {
+    /// Opens `bytes` with `engine` and starts the threads that read them.
+    /// The renderer comes first: the others have nothing to do for bytes that
+    /// can't be opened.
+    pub fn start(
+        engine: &Arc<dyn PdfEngine>,
+        transforms: &Transforms,
+        bytes: PdfBytes,
+        waker: &Waker,
+    ) -> Result<Self, EngineError> {
+        let engine = || engine.clone();
+        let read = || bytes.clone();
+        let turned = || transforms.clone();
+        let wake = || -> Box<dyn Fn() + Send> {
+            let waker = waker.clone();
+            Box::new(move || waker())
+        };
+        let (renderer, info) = Renderer::start(engine(), read(), turned(), wake())?;
+        Ok(Self {
+            renderer,
+            thumbnailer: Thumbnailer::start(engine(), read(), turned(), wake()),
+            sidebar: Renderer::start_background(engine(), read(), turned(), wake()),
+            searcher: TextSearcher::start(engine(), read(), turned(), wake()),
+            linker: Linker::start(engine(), read(), turned(), wake()),
+            info,
+            engine: engine(),
+            bytes,
+        })
+    }
 }
 
 /// The newest version not shown yet. A newer one replaces it, so versions
@@ -138,53 +169,9 @@ pub fn open_bytes(
     bytes: PdfBytes,
     waker: &Waker,
 ) -> Result<Version, NoReload> {
-    let boxed = |waker: &Waker| -> Box<dyn Fn() + Send> {
-        let waker = waker.clone();
-        Box::new(move || waker())
-    };
-    let (renderer, info) = Renderer::start(
-        engine.clone(),
-        bytes.clone(),
-        transforms.clone(),
-        boxed(waker),
-    )
-    .map_err(|_| match bytes.readable() {
+    Version::start(engine, transforms, bytes.clone(), waker).map_err(|_| match bytes.readable() {
         true => NoReload::Refused,
         false => NoReload::Unread,
-    })?;
-    let thumbnailer = Thumbnailer::start(
-        engine.clone(),
-        bytes.clone(),
-        transforms.clone(),
-        boxed(waker),
-    );
-    let sidebar = Renderer::start_background(
-        engine.clone(),
-        bytes.clone(),
-        transforms.clone(),
-        boxed(waker),
-    );
-    let linker = Linker::start(
-        engine.clone(),
-        bytes.clone(),
-        transforms.clone(),
-        boxed(waker),
-    );
-    let searcher = TextSearcher::start(
-        engine.clone(),
-        bytes.clone(),
-        transforms.clone(),
-        boxed(waker),
-    );
-    Ok(Version {
-        renderer,
-        thumbnailer,
-        sidebar,
-        searcher,
-        linker,
-        info,
-        engine: engine.clone(),
-        bytes,
     })
 }
 
@@ -809,6 +796,28 @@ mod tests {
             .err(),
             Some(NoReload::Refused)
         );
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_opened_starts_no_other_threads() {
+        /// Counts how often it is asked to open a file.
+        struct Counting(Arc<AtomicUsize>);
+
+        impl PdfEngine for Counting {
+            fn open(&self, bytes: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                ByteEngine.open(bytes)
+            }
+        }
+
+        let opened = Arc::new(AtomicUsize::new(0));
+        let engine: Arc<dyn PdfEngine> = Arc::new(Counting(opened.clone()));
+        let bytes = PdfBytes::from(b"bad pdf".to_vec());
+        let version = Version::start(&engine, &Transforms::default(), bytes, &no_waker());
+        assert!(version.is_err());
+        // Each thread has the engine until it is done.
+        wait_for(|| Arc::strong_count(&engine) == 1);
+        assert_eq!(opened.load(Ordering::SeqCst), 1, "the renderer alone");
     }
 
     /// Opening a version that is then dropped leaves the shown document's
