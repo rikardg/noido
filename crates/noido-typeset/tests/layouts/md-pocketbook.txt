@@ -1,0 +1,286 @@
+key: b-format 11/14 images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs note-numbers source-order
+sample: 51fe6ce2cadf31cd
+
+page 1
+  75.8 18.0  47.8-140.7 Paragraphs
+        (20 lines of filler)
+ 381.3 11.0  58.8-319.9 The compositor set each line by hand, letter by let¬
+ 395.3 11.0  47.8-317.8 ter, and justified it with thin spaces until it was tight
+ 409.3 11.0  47.8-317.8 in the stick. Hyphenation was a last resort, although
+ 423.3 11.0  47.8-319.9 extraordinarily long words such as internationali¬
+ 437.3 11.0  47.8-318.2 sation or counterrevolutionary left little choice. A
+ 451.3 11.0  47.8-317.8 page was made up from the galleys afterwards; the
+ 465.3 11.0  47.8-319.9 maker-up kept the first and the last line of a para¬
+ 479.3 11.0  47.8-317.8 graph from standing alone. Where that could not
+
+page 2
+  66.3 11.0  47.8-317.8 be done, a word was added or taken out somewhere
+  80.3 11.0  47.8-204.3 above, which nobody noticed.
+  94.3 11.0  58.8-317.8 A paragraph of its own, in italics here, bold here
+ 108.3 11.0  47.8-318.2 and struck there. The compositor set each line by
+ 122.3 11.0  47.8-317.8 hand, letter by letter, and justified it with thin
+ 136.3 11.0  47.8-317.8 spaces until it was tight in the stick. Hyphenation
+ 150.3 11.0  47.4-317.8 was a last resort, although extraordinarily long
+ 164.3 11.0  47.4-319.9 words such as internationalisation or counterrevo¬
+ 178.3 11.0  47.8-185.6 lutionary left little choice.
+
+page 3
+  75.8 18.0  46.9-114.1 Widows
+        (26 lines of filler)
+
+page 4
+  66.3 11.0  58.8-78.3 one
+  80.3 11.0  47.8-67.8 two
+  94.3 11.0  47.8-75.8 three
+
+page 5
+  75.8 18.0  47.8-118.9 Orphans
+        (25 lines of filler)
+ 451.3 11.0  58.8-78.3 one
+ 465.3 11.0  47.8-67.8 two
+
+page 6
+  66.3 11.0  47.8-75.8 three
+  80.3 11.0  47.8-70.5 four
+
+page 7
+  75.8 18.0  47.8-301.8 Headings of a length that takes
+ 103.8 18.0  47.8-251.3 more than one line to set
+ 144.5 14.0  47.4-152.9 The second level
+ 171.9 12.0  47.5-127.3 The third level
+ 199.6 11.0  47.5-127.6 The fourth level
+ 227.6 11.0  47.5-117.4 The fifth level
+ 255.6 11.0  47.5-120.1 The sixth level
+ 276.3 11.0  47.4-318.8 A page was made up from the galleys afterwards;
+ 290.3 11.0  47.8-317.8 the maker-up kept the first and the last line of a
+ 304.3 11.0  47.8-317.8 paragraph from standing alone. Where that could
+ 318.3 11.0  47.8-319.9 not be done, a word was added or taken out some¬
+ 332.3 11.0  47.4-239.1 where above, which nobody noticed.
+        (10 lines of filler)
+
+page 8
+  67.5 14.0  47.3-242.3 A heading that would be alone
+  87.3 11.0  47.4-318.8 A page was made up from the galleys afterwards;
+ 101.3 11.0  47.8-317.8 the maker-up kept the first and the last line of a
+ 115.3 11.0  47.8-317.8 paragraph from standing alone. Where that could
+ 129.3 11.0  47.8-319.9 not be done, a word was added or taken out some¬
+ 143.3 11.0  47.4-239.1 where above, which nobody noticed.
+
+page 9
+  75.8 18.0  47.8-85.5 Lists
+        (18 lines of filler)
+ 353.3 11.0  47.8-318.2 • The compositor set each line by hand, letter by
+ 367.3 11.0  57.9-317.8 letter, and justified it with thin spaces until it
+ 381.3 11.0  57.5-319.9 was tight in the stick. Hyphenation was a last re¬
+ 395.3 11.0  57.9-317.8 sort, although extraordinarily long words such as
+ 409.3 11.0  57.9-317.8 internationalisation or counterrevolutionary left
+ 423.3 11.0  57.9-122.6 little choice.
+ 437.3 11.0  47.8-90.4 • Short.
+ 451.3 11.0  57.9-156.9 1. One, numbered.
+ 465.3 11.0  57.9-319.9 2. A page was made up from the galleys after¬
+ 479.3 11.0  72.4-317.8 wards; the maker-up kept the first and the last
+
+page 10
+  66.3 11.0  72.9-317.8 line of a paragraph from standing alone. Where
+  80.3 11.0  72.9-318.1 that could not be done, a word was added or
+  94.3 11.0  72.9-319.9 taken out somewhere above, which nobody no¬
+ 108.3 11.0  72.9-102.1 ticed.
+ 122.3 11.0  72.9-142.9 • Third level.
+ 136.3 11.0  72.5-241.7 A second paragraph of the item.
+ 150.3 11.0  47.8-99.0 • ☐ To do.
+ 164.3 11.0  47.8-98.2 • ☑ Done.
+ 178.3 11.0  47.4-318.8 A page was made up from the galleys afterwards;
+ 192.3 11.0  47.8-317.8 the maker-up kept the first and the last line of a
+ 206.3 11.0  47.8-317.8 paragraph from standing alone. Where that could
+ 220.3 11.0  47.8-319.9 not be done, a word was added or taken out some¬
+ 234.3 11.0  47.4-239.1 where above, which nobody noticed.
+ 248.3 11.0  54.5-97.7 9. Nine.
+ 262.3 11.0  47.8-92.0 10. Ten.
+
+page 11
+  75.8 18.0  47.8-106.1 Quotes
+        (21 lines of filler)
+ 395.3 11.0  47.5-319.9 The compositor set each line by hand, letter by let¬
+ 409.3 11.0  47.8-317.8 ter, and justified it with thin spaces until it was tight
+ 423.3 11.0  47.8-317.8 in the stick. Hyphenation was a last resort, although
+ 437.3 11.0  47.8-319.9 extraordinarily long words such as internationali¬
+ 451.3 11.0  47.8-299.8 sation or counterrevolutionary left little choice.
+ 465.3 11.0  47.4-317.8 A quote in it. A page was made up from the galleys
+ 479.3 11.0  47.8-317.8 afterwards; the maker-up kept the first and the last
+
+page 12
+  66.3 11.0  47.8-317.8 line of a paragraph from standing alone. Where that
+  80.3 11.0  47.8-317.8 could not be done, a word was added or taken out
+  94.3 11.0  47.8-267.4 somewhere above, which nobody noticed.
+ 108.3 11.0  47.8-112.3 • A list in it.
+
+page 13
+  75.8 18.0  47.8-90.6 Code
+ 101.3 11.0  47.8-318.8 Inline code_in_text(1) and a longer crates/noido-¬
+ 115.3  9.4  47.8-300.8 typeset/src/lines.rs::break_paragraph, over a
+ 129.3 11.0  47.8-100.8 line’s end.
+        (19 lines of filler)
+ 409.5  9.4  47.8-111.6 fn main() {
+ 423.5  9.4  47.8-314.5     let long = "a line that is a good deal lon¬
+ 437.5  9.4  47.8-314.5 ger than the measure of either page, so it is ¬
+ 451.5  9.4  47.8-94.2 broken";
+ 465.5  9.4  47.8-158.0     for i in 0..3 {
+
+page 14
+  66.5  9.4  47.8-187.0         println!("{i}");
+  80.5  9.4  47.8-76.8     }
+  94.5  9.4  47.8-53.6 }
+ 122.5  9.4  47.8-146.4 // Over the page.
+ 136.5  9.4  47.8-111.6 fn one() {}
+ 150.5  9.4  47.8-111.6 fn two() {}
+
+page 15
+  75.8 18.0  47.3-99.3 Tables
+        (16 lines of filler)
+ 338.2 11.0  78.0-106.9 Wood | 129.0-171.6 Used for | 189.1-227.8 Growth | 251.8-287.7 Weight
+ 362.5 11.0  78.0-99.8 Oak | 132.3-168.3 timber | 189.1-213.4 slow | 267.7-287.7 720
+ 381.5 11.0  78.0-98.8 Ash | 129.3-171.3 handles | 189.1-218.7 quick | 267.7-287.7 680
+ 400.5 11.0  78.0-98.9 Elm | 132.8-167.8 coffins | 189.1-218.7 quick | 267.7-287.7 560
+ 419.5 11.0  78.0-104.4 Lime | 130.1-170.5 carving | 189.1-218.7 quick | 267.7-287.7 530
+ 438.5 11.0  78.0-109.8 Beech | 138.3-162.3 type | 189.1-213.4 slow | 267.7-287.7 710
+ 457.5 11.0  78.0-102.0 Pear | 133.2-167.4 blocks | 189.1-213.4 slow | 267.7-287.7 700
+ 476.5 11.0  78.0-98.2 Box | 123.5-177.1 engraving | 189.1-239.8 very slow | 267.7-287.7 950
+
+page 16
+  72.2 11.0  78.0-106.9 Wood | 129.0-171.6 Used for | 189.1-227.8 Growth | 251.8-287.7 Weight
+  96.5 11.0  78.0-106.8 Holly | 137.0-163.6 inlay | 189.1-213.4 slow | 267.7-287.7 750
+ 115.5 11.0  78.0-111.5 Maple | 133.2-167.4 rollers | 189.1-213.4 slow | 267.7-287.7 640
+ 134.5 11.0  78.0-101.8 Pine | 136.2-164.4 cases | 189.1-218.7 quick | 267.7-287.7 500
+ 164.3 11.0  47.4-318.8 A page was made up from the galleys afterwards;
+ 178.3 11.0  47.8-317.8 the maker-up kept the first and the last line of a
+ 192.3 11.0  47.8-317.8 paragraph from standing alone. Where that could
+ 206.3 11.0  47.8-319.9 not be done, a word was added or taken out some¬
+ 220.3 11.0  47.4-239.1 where above, which nobody noticed.
+
+page 17
+  75.8 18.0  46.9-143.9 Wide tables
+ 101.3 11.0  47.8-134.6 Before the table.
+
+page 18
+  61.1  9.0 sideways  453.5-490.0 Foundry | 415.2-438.6 Town | 349.1-386.0 Founded | 311.5-339.3 Closed | 252.7-294.8 Typefaces
+  72.5  9.0 sideways  252.7-269.8 sold
+  61.1  9.0 sideways  194.6-242.9 Still known
+  72.5  9.0 sideways  230.4-242.9 for
+  61.1  9.0 sideways  140.0-178.6 Moved to | 83.9-121.8 Remarks
+  92.5  9.0 sideways  460.2-490.0 Caslon | 405.2-438.6 London | 349.1-370.9 1720 | 311.5-333.3 1937 | 252.7-269.1 212 | 195.4-242.9 Caslon Old
+ 103.9  9.0 sideways  223.6-242.9 Face
+  92.5  9.0 sideways  140.6-178.6 Sheffield | 70.8-121.8 by royal ap¬
+ 103.9  9.0 sideways  75.6-121.8 pointment
+ 119.5  9.0 sideways  448.4-490.0 Enschedé | 401.1-438.6 Haarlem | 349.1-370.9 1743 | 311.5-333.3 1990 | 252.7-269.1 530 | 193.0-242.9 Fleischman | 141.0-178.6 Haarlem | 69.5-121.8 kept its mu¬
+ 130.9  9.0 sideways  98.7-121.8 seum
+ 146.5  9.0 sideways  458.4-490.0 Berling | 416.2-438.6 Lund | 349.1-370.9 1837 | 311.5-333.3 1980 | 252.7-263.6 96 | 193.4-242.9 Berling An¬
+ 157.9  9.0 sideways  220.3-242.9 tikva
+ 146.5  9.0 sideways  147.8-178.6 Malmö | 55.5-121.8 printers as well
+ 173.5  9.0 sideways  454.4-490.0 Stempel | 395.8-438.6 Frankfurt | 349.1-370.9 1895 | 311.5-333.3 1985 | 252.7-269.1 417 | 206.5-242.9 Palatino | 131.6-178.6 Darmstadt | 66.9-121.8 part of Lino¬
+ 184.9  9.0 sideways  102.2-121.8 type
+ 200.5  9.0 sideways  460.2-490.0 Caslon | 405.2-438.6 London | 349.1-370.9 1720 | 311.5-333.3 1937 | 252.7-269.1 212 | 195.4-242.9 Caslon Old
+ 211.9  9.0 sideways  223.6-242.9 Face
+ 200.5  9.0 sideways  140.6-178.6 Sheffield | 70.8-121.8 by royal ap¬
+ 211.9  9.0 sideways  75.6-121.8 pointment
+ 227.5  9.0 sideways  448.4-490.0 Enschedé | 401.1-438.6 Haarlem | 349.1-370.9 1743 | 311.5-333.3 1990 | 252.7-269.1 530 | 193.0-242.9 Fleischman | 141.0-178.6 Haarlem | 69.5-121.8 kept its mu¬
+ 238.9  9.0 sideways  98.7-121.8 seum
+ 254.5  9.0 sideways  458.4-490.0 Berling | 416.2-438.6 Lund | 349.1-370.9 1837 | 311.5-333.3 1980 | 252.7-263.6 96 | 193.4-242.9 Berling An¬
+ 265.9  9.0 sideways  220.3-242.9 tikva
+ 254.5  9.0 sideways  147.8-178.6 Malmö | 55.5-121.8 printers as well
+ 281.5  9.0 sideways  454.4-490.0 Stempel | 395.8-438.6 Frankfurt | 349.1-370.9 1895 | 311.5-333.3 1985 | 252.7-269.1 417 | 206.5-242.9 Palatino | 131.6-178.6 Darmstadt | 66.9-121.8 part of Lino¬
+ 292.9  9.0 sideways  102.2-121.8 type
+
+page 19
+  61.1  9.0 sideways  453.5-490.0 Foundry | 415.2-438.6 Town | 349.1-386.0 Founded | 311.5-339.3 Closed | 252.7-294.8 Typefaces
+  72.5  9.0 sideways  252.7-269.8 sold
+  61.1  9.0 sideways  194.6-242.9 Still known
+  72.5  9.0 sideways  230.4-242.9 for
+  61.1  9.0 sideways  140.0-178.6 Moved to | 83.9-121.8 Remarks
+  92.5  9.0 sideways  460.2-490.0 Caslon | 405.2-438.6 London | 349.1-370.9 1720 | 311.5-333.3 1937 | 252.7-269.1 212 | 195.4-242.9 Caslon Old
+ 103.9  9.0 sideways  223.6-242.9 Face
+  92.5  9.0 sideways  140.6-178.6 Sheffield | 70.8-121.8 by royal ap¬
+ 103.9  9.0 sideways  75.6-121.8 pointment
+ 119.5  9.0 sideways  448.4-490.0 Enschedé | 401.1-438.6 Haarlem | 349.1-370.9 1743 | 311.5-333.3 1990 | 252.7-269.1 530 | 193.0-242.9 Fleischman | 141.0-178.6 Haarlem | 69.5-121.8 kept its mu¬
+ 130.9  9.0 sideways  98.7-121.8 seum
+ 146.5  9.0 sideways  458.4-490.0 Berling | 416.2-438.6 Lund | 349.1-370.9 1837 | 311.5-333.3 1980 | 252.7-263.6 96 | 193.4-242.9 Berling An¬
+ 157.9  9.0 sideways  220.3-242.9 tikva
+ 146.5  9.0 sideways  147.8-178.6 Malmö | 55.5-121.8 printers as well
+ 173.5  9.0 sideways  454.4-490.0 Stempel | 395.8-438.6 Frankfurt | 349.1-370.9 1895 | 311.5-333.3 1985 | 252.7-269.1 417 | 206.5-242.9 Palatino | 131.6-178.6 Darmstadt | 66.9-121.8 part of Lino¬
+ 184.9  9.0 sideways  102.2-121.8 type
+ 200.5  9.0 sideways  460.2-490.0 Caslon | 405.2-438.6 London | 349.1-370.9 1720 | 311.5-333.3 1937 | 252.7-269.1 212 | 195.4-242.9 Caslon Old
+ 211.9  9.0 sideways  223.6-242.9 Face
+ 200.5  9.0 sideways  140.6-178.6 Sheffield | 70.8-121.8 by royal ap¬
+ 211.9  9.0 sideways  75.6-121.8 pointment
+ 227.5  9.0 sideways  448.4-490.0 Enschedé | 401.1-438.6 Haarlem | 349.1-370.9 1743 | 311.5-333.3 1990 | 252.7-269.1 530 | 193.0-242.9 Fleischman | 141.0-178.6 Haarlem | 69.5-121.8 kept its mu¬
+ 238.9  9.0 sideways  98.7-121.8 seum
+ 254.5  9.0 sideways  458.4-490.0 Berling | 416.2-438.6 Lund | 349.1-370.9 1837 | 311.5-333.3 1980 | 252.7-263.6 96 | 193.4-242.9 Berling An¬
+ 265.9  9.0 sideways  220.3-242.9 tikva
+ 254.5  9.0 sideways  147.8-178.6 Malmö | 55.5-121.8 printers as well
+ 281.5  9.0 sideways  454.4-490.0 Stempel | 395.8-438.6 Frankfurt | 349.1-370.9 1895 | 311.5-333.3 1985 | 252.7-269.1 417 | 206.5-242.9 Palatino | 131.6-178.6 Darmstadt | 66.9-121.8 part of Lino¬
+ 292.9  9.0 sideways  102.2-121.8 type
+
+page 20
+  66.3 11.0  47.4-127.4 After the table.
+
+page 21
+  75.8 18.0  47.8-105.9 Images
+ 101.3 11.0  47.4-144.3 A small dot dot in the text.
+        (23 lines of filler)
+ 449.0 15.0  167.8-197.8 A plate
+ 466.3 11.0  47.5-118.7 A missing one
+
+page 22
+  66.3 11.0  58.8-318.8 A page was made up from the galleys afterwards;
+  80.3 11.0  47.8-317.8 the maker-up kept the first and the last line of a
+  94.3 11.0  47.8-317.8 paragraph from standing alone. Where that could
+ 108.3 11.0  47.8-319.9 not be done, a word was added or taken out some¬
+ 122.3 11.0  47.4-239.1 where above, which nobody noticed.
+
+page 23
+  75.8 18.0  47.8-128.7 Footnotes
+ 101.3 11.0  47.4-247.0 A note1 and another.2 The first again.1
+        (21 lines of filler)
+ 409.3 11.0  47.8-319.9 1 The compositor set each line by hand, letter by let¬
+ 423.3 11.0  47.8-317.8 ter, and justified it with thin spaces until it was tight
+ 437.3 11.0  47.8-317.8 in the stick. Hyphenation was a last resort, although
+ 451.3 11.0  47.8-319.9 extraordinarily long words such as internationali¬
+ 465.3 11.0  47.8-299.8 sation or counterrevolutionary left little choice.
+
+page 24
+  66.3 11.0  58.8-318.8 A page was made up from the galleys afterwards;
+  80.3 11.0  47.8-317.8 the maker-up kept the first and the last line of a
+  94.3 11.0  47.8-317.8 paragraph from standing alone. Where that could
+ 108.3 11.0  47.8-319.9 not be done, a word was added or taken out some¬
+ 122.3 11.0  47.4-239.1 where above, which nobody noticed.
+ 136.3 11.0  47.8-89.7 2 Short.
+
+page 25
+  75.8 18.0  47.8-92.9 Links
+ 101.3 11.0  47.4-313.8 A link, https://example.org/a/rather/long/address/¬
+ 115.3 11.0  47.8-311.6 that/has/to/be/broken/somewhere/in/it.html and
+ 129.3 11.0  47.8-166.7 one to the paragraphs.
+ 157.3 11.0  47.4-110.7 After a rule.
+
+page 26
+  75.8 18.0  47.8-145.8 Right to left
+        (20 lines of filler)
+ 381.6 11.0  58.8-317.8 המדפיס סידר כל שורה ביד, אות אחר אות, עד שהיתה ישרה. המדפיס
+ 395.6 11.0  47.8-317.8 סידר כל שורה ביד, אות אחר אות, עד שהיתה ישרה. המדפיס סידר כל
+ 409.6 11.0  47.8-319.3 שורה ביד, אות אחר אות, עד שהיתה ישרה. המדפיס סידר כל שורה ביד,
+ 423.6 11.0  47.8-317.8 אות אחר אות, עד שהיתה ישרה. המדפיס סידר כל שורה ביד, אות אחר
+ 437.6 11.0  47.8-317.8 אות, עד שהיתה ישרה. המדפיס סידר כל שורה ביד, אות אחר אות, עד
+ 451.6 11.0  47.8-317.8 שהיתה ישרה. המדפיס סידר כל שורה ביד, אות אחר אות, עד שהיתה
+ 465.6 11.0  47.8-71.0 ישרה.
+
+page 27
+  66.3 11.0  58.8-317.8 كان الطابع يصف كل سطر بيده حرفا بعد حرف حتى يستقيم. كان
+  80.3 11.0  47.8-317.8 الطابع يصف كل سطر بيده حرفا بعد حرف حتى يستقيم. كان الطابع
+  94.3 11.0  47.8-317.8 يصف كل سطر بيده حرفا بعد حرف حتى يستقيم. كان الطابع يصف كل
+ 108.3 11.0  47.8-317.8 سطر بيده حرفا بعد حرف حتى يستقيم. كان الطابع يصف كل سطر بيده
+ 122.3 11.0  47.8-317.8 حرفا بعد حرف حتى يستقيم. كان الطابع يصف كل سطر بيده حرفا
+ 136.3 11.0  47.8-317.8 بعد حرف حتى يستقيم. كان الطابع يصف كل سطر بيده حرفا بعد حرف
+ 150.3 11.0  47.8-100.3 حتى يستقيم.
+ 164.6 11.0  58.8-318.1 A line in English with שלום עולם in it, and 123 after
+ 178.6 11.0  47.8-76.8 مرحبا.
+ 192.6 11.0  47.8-103.0 • פריט ראשון
+ 206.6 11.0  47.8-92.5 • פריט שני
