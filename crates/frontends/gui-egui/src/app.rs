@@ -473,7 +473,7 @@ pub struct NoidoApp {
     menu_point: Option<noido_core::DocPoint>,
     /// The note cards: peeked, open, and the text being written.
     cards: notes::Cards,
-    /// How many times pages were turned or scaled.
+    /// How many times pages were turned or scaled, or fitted again.
     reshaped: usize,
     /// Picks a PDF when asked, in the desktop's own dialog, handing it to
     /// [`NoidoApp::open`] with the window as the dialog's parent and the
@@ -2949,6 +2949,11 @@ impl NoidoApp {
                 let place = |view: &View| (view.offset(), view.current_spread(), view.scale());
                 let before = place(&self.view);
                 self.view.apply(action);
+                let fits = matches!(action, Action::FitPage | Action::FitWidth);
+                if fits && self.view.scale() != before.2 {
+                    // Fitted already, but to another page.
+                    self.reshaped += 1;
+                }
                 // A press that moves nothing leaves the last line fading.
                 if matches!(action, Action::ScrollScreenUp | Action::ScrollScreenDown)
                     && let Some(edge) = self.view.take_screen_edge()
@@ -35998,6 +36003,45 @@ pub(crate) mod tests {
                 h.app.set_rotation(0, noido_core::Rotation::R180);
             }),
         ]);
+    }
+
+    /// Scrolled to from a larger page, a page has that one's scale until it is
+    /// asked to be fitted again.
+    #[test]
+    fn a_card_is_written_in_when_its_page_is_fitted_again() {
+        let sizes = [(612.0, 792.0), (900.0, 1100.0)];
+        let sizes = sizes.map(|(width, height)| Size { width, height });
+        let lines: &[&str] = &["the cat sat", "on the mat"];
+        let engine = TextEngine::new(&[lines, &["a dog"]]).with_sizes(sizes.to_vec());
+        let mut h = searching(&engine);
+        h.size = vec2(700.0, 700.0);
+        h.press(egui::Key::F, Modifiers::NONE);
+        h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+        let index = add_spot(&mut h, 0, 4, "old");
+        h.app
+            .annotations
+            .set_card(index, Some([330.0, 200.0]), None);
+        h.app.anchor(false);
+        answered(&mut h);
+        showing(&mut h);
+        h.app.arrival = Some((Target::Page(1), true));
+        h.frames(30, vec![]);
+        h.app.queue(Action::FitPage);
+        h.frames(30, vec![]);
+        let small = h.app.view.scale();
+        // Back by the wheel, which leaves the scale as it is.
+        let view = h.app.last_scroll.unwrap().inner;
+        hover(&mut h, view.max - vec2(20.0, 5.0));
+        let (unit, source) = (egui::MouseWheelUnit::Point, MouseWheelSource::Trackpad);
+        h.frames(30, vec![wheel(unit, 5000.0, source)]);
+        assert_eq!(h.app.view.scale(), small);
+        type_in(&mut h, index, "x");
+        scroll_to_leave(&mut h, index, 140.0);
+        let before = card_rect_of(&h, index);
+        h.app.queue(Action::FitPage);
+        keep_typing(&mut h, index, 6);
+        assert!(h.app.view.scale() > small + 0.1, "no other scale");
+        assert_eq!(card_rect_of(&h, index), before);
     }
 
     #[test]

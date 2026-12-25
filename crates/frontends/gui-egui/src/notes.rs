@@ -175,7 +175,7 @@ pub struct Arranged {
     pub mode: noido_core::ViewMode,
     pub odd_left: bool,
     pub gapless: bool,
-    /// How many times pages have been turned or scaled.
+    /// How many times pages have been turned or scaled, or fitted again.
     pub reshaped: usize,
     /// Whether every card shows.
     pub all_shown: bool,
