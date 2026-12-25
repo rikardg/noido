@@ -18,6 +18,40 @@ const ID_LEN: usize = 16;
 /// How many characters of the document's name are.
 const NAME_LEN: usize = 40;
 
+/// What stands for a document's state file, whatever that is called and
+/// whether or not there is one. The path in it is not that of the file.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct StateId(PathBuf);
+
+impl StateId {
+    /// For the document `key`, whose file is in the directory `docs`.
+    pub(crate) fn new(docs: &Path, key: &DocKey) -> Self {
+        Self::named(docs, &key.hex()[..ID_LEN])
+    }
+
+    fn named(docs: &Path, id: &str) -> Self {
+        Self(docs.join(format!("{id}{STATE_SUFFIX}")))
+    }
+
+    /// The one in `path`, a file name with an id only and its directory.
+    #[cfg(test)]
+    pub(crate) fn at(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    /// The directory its file is in.
+    fn docs(&self) -> &Path {
+        self.0.parent().unwrap_or(&self.0)
+    }
+
+    /// Whether it stands for the file of the document with the hash `hex`.
+    pub(crate) fn is_of(&self, hex: &str) -> bool {
+        let name = self.0.file_name().and_then(|name| name.to_str());
+        let own = name.and_then(|name| name.strip_suffix(STATE_SUFFIX));
+        own.is_some() && own == hex.get(..ID_LEN)
+    }
+}
+
 /// The file name for the state of the document `key`.
 pub(crate) fn file_name(key: &DocKey) -> String {
     let document = key.path.file_stem().unwrap_or_default().to_string_lossy();
@@ -40,9 +74,8 @@ pub(crate) fn file_name(key: &DocKey) -> String {
     }
 }
 
-/// The file name with the id only. It stands for the document's file,
-/// whatever that is called.
-pub(crate) fn id_name(key: &DocKey) -> String {
+/// The file name with the id only.
+fn id_name(key: &DocKey) -> String {
     format!("{}{STATE_SUFFIX}", &key.hex()[..ID_LEN])
 }
 
@@ -60,8 +93,8 @@ fn parse(name: &str) -> Option<(&str, bool)> {
 
 /// A state file.
 pub(crate) struct Found {
-    /// The directory and [`id_name`] of its document.
-    pub(crate) id: PathBuf,
+    /// Its document's.
+    pub(crate) id: StateId,
     pub(crate) file: PathBuf,
     /// Has a new name. Such a file goes before one with an old name: an
     /// older noido used alongside writes those, starting afresh, and they
@@ -79,34 +112,26 @@ pub(crate) fn all(docs: &Path) -> Vec<Found> {
 
 /// The files of the document that `id` stands for, the one to use last. An
 /// error means that there may be some.
-pub(crate) fn of(id: &Path) -> io::Result<Vec<Found>> {
-    let docs = id.parent().unwrap_or(id);
-    let mut files = list(docs, |found| found == id)?;
+pub(crate) fn of(id: &StateId) -> io::Result<Vec<Found>> {
+    let mut files = list(id.docs(), |found| found == id)?;
     files.sort_by(|a, b| (a.new, a.modified, &a.file).cmp(&(b.new, b.modified, &b.file)));
     Ok(files)
 }
 
 /// The file to use of [`of`]'s, if there is one.
-pub(crate) fn find(id: &Path) -> io::Result<Option<Found>> {
+pub(crate) fn find(id: &StateId) -> io::Result<Option<Found>> {
     Ok(of(id)?.pop())
 }
 
 /// The file of the document that `id` stands for, unless there are several.
-pub(crate) fn only(id: &Path) -> io::Result<Option<PathBuf>> {
+pub(crate) fn only(id: &StateId) -> io::Result<Option<PathBuf>> {
     Ok(match &of(id)?[..] {
         [only] => Some(only.file.clone()),
         _ => None,
     })
 }
 
-/// Whether `id` stands for the file of the document with the hash `hex`.
-pub(crate) fn is_of(id: &Path, hex: &str) -> bool {
-    let name = id.file_name().and_then(|name| name.to_str());
-    let own = name.and_then(|name| name.strip_suffix(STATE_SUFFIX));
-    own.is_some() && own == hex.get(..ID_LEN)
-}
-
-fn list(docs: &Path, wanted: impl Fn(&Path) -> bool) -> io::Result<Vec<Found>> {
+fn list(docs: &Path, wanted: impl Fn(&StateId) -> bool) -> io::Result<Vec<Found>> {
     let dir = match fs::read_dir(docs) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
         dir => dir?,
@@ -119,7 +144,7 @@ fn list(docs: &Path, wanted: impl Fn(&Path) -> bool) -> io::Result<Vec<Found>> {
 fn of_entries(
     docs: &Path,
     entries: impl Iterator<Item = io::Result<fs::DirEntry>>,
-    wanted: impl Fn(&Path) -> bool,
+    wanted: impl Fn(&StateId) -> bool,
 ) -> io::Result<Vec<Found>> {
     let mut files = vec![];
     for entry in entries {
@@ -128,7 +153,7 @@ fn of_entries(
         let Some((id, old)) = name.to_str().and_then(parse) else {
             continue;
         };
-        let id = docs.join(format!("{id}{STATE_SUFFIX}"));
+        let id = StateId::named(docs, id);
         if wanted(&id) {
             let modified = entry.metadata().and_then(|file| file.modified());
             files.push(Found {

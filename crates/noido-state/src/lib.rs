@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use directories::ProjectDirs;
-use names::Found;
+use names::{Found, StateId};
 use noido_core::{
     Annotation, AnnotationTarget, Annotations, DocPoint, HighlightColour, History, Location, Note,
     PageTransform, PageTransforms, Pins, Place, PresetId, Quote, Rotation, SIDEBAR_DEFAULT_WIDTH,
@@ -18,7 +18,7 @@ use noido_core::{
 };
 use serde::{Deserialize, Serialize};
 use unknown::{Unknown, Unread};
-use writer::{DocId, Job, Writer};
+use writer::{DocId, ForDocument, Job, Writer};
 
 mod names;
 mod unknown;
@@ -597,7 +597,7 @@ impl Store {
 
     /// What the writes still to land leave in the documents' files, with
     /// the ids of those, the newest first.
-    fn queued_entries(&self) -> Vec<(PathBuf, Entry)> {
+    fn queued_entries(&self) -> Vec<(StateId, Entry)> {
         self.writer
             .queued_documents()
             .into_iter()
@@ -606,7 +606,7 @@ impl Store {
     }
 
     /// [`last_frame`](Self::last_frame), with `queued` still to be written.
-    fn last_size(&self, queued: &[(PathBuf, Entry)]) -> Option<Frame> {
+    fn last_size(&self, queued: &[(StateId, Entry)]) -> Option<Frame> {
         let size = |entry: &Entry| {
             let frame = entry.frame.filter(Frame::has_size)?;
             Some(Frame::sized(frame.width, frame.height))
@@ -651,11 +651,14 @@ impl Store {
             .docs
             .join(format!("{}.tmp-{}", key.hex(), std::process::id()));
         self.writer.push(Job::Write {
-            target: self.id(key),
             named: self.docs.join(key.file_name()),
             temp,
             text,
-            document: Some((*slot.id, Arc::new(Work::of(state)))),
+            document: Some(ForDocument {
+                id: self.id(key),
+                document: *slot.id,
+                work: Arc::new(Work::of(state)),
+            }),
         });
         Ok(())
     }
@@ -719,11 +722,9 @@ impl Store {
                 .collect(),
         };
         let text = toml::to_string(&list).map_err(io::Error::other)?;
-        let target = self.dir.join(name);
         let temp = self.dir.join(format!("{name}.tmp-{}", std::process::id()));
         self.writer.push(Job::Write {
-            named: target.clone(),
-            target,
+            named: self.dir.join(name),
             temp,
             text,
             document: None,
@@ -847,8 +848,8 @@ impl Store {
     }
 
     /// What stands for the document's file, whatever that is called.
-    fn id(&self, key: &DocKey) -> PathBuf {
-        self.docs.join(names::id_name(key))
+    fn id(&self, key: &DocKey) -> StateId {
+        StateId::new(&self.docs, key)
     }
 
     /// The entry in the file `found`, read to open a document, and the hash
@@ -899,7 +900,7 @@ impl Store {
 }
 
 /// Whether one of the `queued` writes is to replace the file `found`.
-fn is_queued(queued: &[(PathBuf, Entry)], found: &Found) -> bool {
+fn is_queued(queued: &[(StateId, Entry)], found: &Found) -> bool {
     queued.iter().any(|(id, _)| *id == found.id)
 }
 
@@ -972,12 +973,12 @@ fn goes_by_name(bytes: &[u8]) -> bool {
 /// becomes [`NOWHERE`] too. Nothing else in it is touched, or where the mark can't be put
 /// in as a line, as next to a note with one like it, nothing but its form.
 /// `None` when it can stay as it is, or isn't an entry that this build reads.
-fn marked_to_move(from: &Path, to: Option<&Path>, bytes: &[u8]) -> Option<String> {
+fn marked_to_move(from: &Path, to: Option<&StateId>, bytes: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(bytes).ok()?;
     let entry = read_text(text)?;
     let mark = match entry.mark() {
         None => hash_of_name(from).or(to.map(|_| NOWHERE))?,
-        Some(mark) if to.is_some_and(|to| names::is_of(to, mark)) => NOWHERE,
+        Some(mark) if to.is_some_and(|to| to.is_of(mark)) => NOWHERE,
         Some(_) => return None,
     };
     let line = format!("{MARK} = \"{mark}\"\n");
