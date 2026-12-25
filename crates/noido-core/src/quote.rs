@@ -8,8 +8,10 @@
 //! spaces a line is broken at are in the text, and at a dash or inside a word
 //! there is none.
 
-use noido_text::{PageText, QUOTE_CONTEXT};
+use noido_engine::Run;
+use noido_text::{PageText, QUOTE_CONTEXT, folded_prefix, folded_suffix, same_text};
 
+use crate::anchor::{LONG_QUOTE, NEAR_NEIGHBOURS, letters};
 use crate::{Annotation, Location, LocationMap, Quote};
 
 /// The quote of the text at `annotation`'s place, where `map` lays that out
@@ -22,11 +24,125 @@ pub fn quote_in_flow<'a>(
     page_count: usize,
     text: impl Fn(usize) -> Option<&'a PageText>,
 ) -> Result<Option<Quote>, usize> {
+    let read = read_in_flow(annotation, map, page_count, text, |_| false)?;
+    Ok(match read {
+        Read::Text { quote, .. } => Some(quote),
+        Read::Nothing | Read::Unknown => None,
+    })
+}
+
+/// What the text at a highlight's place says of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlowCheck {
+    /// Its text is there: with the quote it has now, unless some of its
+    /// neighbours couldn't be read.
+    Stands(Option<Quote>),
+    /// Other text is, or none.
+    Gone,
+    /// It can't be told: it has no quote, its page can't be read, or the
+    /// text isn't in the source's order.
+    Unknown,
+}
+
+/// Whether `annotation` still has the text of its quote where it is, in text
+/// that reflows; the pages are as for [`quote_in_flow`], and those that are
+/// `unread` have a text that can't be read. It isn't looked for elsewhere.
+pub fn check_in_flow<'a>(
+    annotation: &Annotation,
+    map: &LocationMap,
+    page_count: usize,
+    text: impl Fn(usize) -> Option<&'a PageText>,
+    unread: impl Fn(usize) -> bool,
+) -> Result<FlowCheck, usize> {
+    let Some(old) = &annotation.quote else {
+        return Ok(FlowCheck::Unknown);
+    };
+    let read = read_in_flow(annotation, map, page_count, text, unread)?;
+    Ok(match read {
+        Read::Text { quote, cut } => {
+            let whole = cut == (false, false);
+            match agrees(annotation.is_highlight(), old, &quote, cut) {
+                Some(true) => FlowCheck::Stands(whole.then_some(quote)),
+                Some(false) => FlowCheck::Gone,
+                None => FlowCheck::Unknown,
+            }
+        }
+        // The map finds a place only among runs that are in order.
+        Read::Nothing if in_order((0..page_count).flat_map(|page| map.runs_on(page))) => {
+            FlowCheck::Gone
+        }
+        Read::Nothing | Read::Unknown => FlowCheck::Unknown,
+    })
+}
+
+/// Whether the text of the quote `now`, read at a highlight's or a spot's
+/// place, is that of the quote it has, `old`; `None` if that hangs on the
+/// neighbours before it, after it or both that are `cut` off by a page that
+/// can't be read. The same with the two quotes swapped, so a quote that is
+/// replaced by one that agrees goes on agreeing with the old text.
+fn agrees(highlight: bool, old: &Quote, now: &Quote, cut: (bool, bool)) -> Option<bool> {
+    if !same_text(&old.exact, &now.exact) {
+        return Some(false);
+    }
+    let whole = cut == (false, false);
+    if highlight {
+        let alone = |quote: &Quote| quote.prefix.is_empty() && quote.suffix.is_empty();
+        if letters(&folded_prefix(&old.exact)) >= LONG_QUOTE || whole && (alone(old) || alone(now))
+        {
+            return Some(true);
+        }
+    }
+    let backwards = |prefix: &str| {
+        let mut prefix = folded_prefix(prefix);
+        prefix.reverse();
+        prefix
+    };
+    if side_agrees(&backwards(&old.prefix), &backwards(&now.prefix), cut.0)
+        || side_agrees(
+            &folded_suffix(&old.suffix),
+            &folded_suffix(&now.suffix),
+            cut.1,
+        )
+    {
+        return Some(true);
+    }
+    whole.then_some(false)
+}
+
+/// Whether the neighbours on one side, from the quote outwards, agree: the
+/// nearest letters, or all there are, unless those are `cut` off.
+fn side_agrees(old: &[char], now: &[char], cut: bool) -> bool {
+    let same = (old.iter().zip(now)).take_while(|(a, b)| a == b).count();
+    letters(&old[..same]) >= NEAR_NEIGHBOURS || !cut && !old.is_empty() && old == now
+}
+
+/// What is at a place in text that reflows.
+enum Read {
+    /// Its quote, and whether an unread page cuts off the neighbours before
+    /// it, and after it.
+    Text { quote: Quote, cut: (bool, bool) },
+    /// The place isn't in the text.
+    Nothing,
+    /// Its own page is unread, or the text isn't in the source's order.
+    Unknown,
+}
+
+fn read_in_flow<'a>(
+    annotation: &Annotation,
+    map: &LocationMap,
+    page_count: usize,
+    text: impl Fn(usize) -> Option<&'a PageText>,
+    unread: impl Fn(usize) -> bool,
+) -> Result<Read, usize> {
     let Some((start, end)) = annotation.carets(map) else {
-        return Ok(None);
+        return Ok(Read::Nothing);
     };
     let has_text = |page: &usize| map.runs_on(*page).any(|(_, run)| run.chars > 0);
     let (mut first, mut last) = (start.page, end.page);
+    if (first..=last).filter(has_text).any(&unread) {
+        return Ok(Read::Unknown);
+    }
+    let mut cut = (false, false);
     loop {
         let pages = (first..=last).filter(has_text);
         let pages: Vec<(usize, &PageText)> = pages
@@ -36,19 +152,42 @@ pub fn quote_in_flow<'a>(
         for (page, text) in pages {
             flow.add_page(text, map.runs_on(page));
         }
+        if flow.disordered {
+            return Ok(Read::Unknown);
+        }
         let Some(quote) = flow.quote(annotation) else {
-            return Ok(None);
+            return Ok(Read::Nothing);
         };
         // More of the text for a side that is short of neighbours.
         let short = |side: &str| side.chars().count() < QUOTE_CONTEXT;
         let before = (0..first).rev().find(has_text);
         let after = (last + 1..page_count).find(has_text);
         match (before, after) {
-            (Some(page), _) if short(&quote.prefix) => first = page,
-            (_, Some(page)) if short(&quote.suffix) => last = page,
-            _ => return Ok(Some(quote)),
+            (Some(page), _) if !cut.0 && short(&quote.prefix) => {
+                cut.0 = unread(page);
+                if !cut.0 {
+                    first = page;
+                }
+            }
+            (_, Some(page)) if !cut.1 && short(&quote.suffix) => {
+                cut.1 = unread(page);
+                if !cut.1 {
+                    last = page;
+                }
+            }
+            _ => return Ok(Read::Text { quote, cut }),
         }
     }
+}
+
+/// Whether each of `runs` comes after the one before it in the source too.
+fn in_order(runs: impl Iterator<Item = (usize, Run)>) -> bool {
+    let mut end = None;
+    runs.into_iter().all(|(_, run)| {
+        let ordered = end.is_none_or(|end| end <= run.start);
+        end = Some(run.end());
+        ordered
+    })
 }
 
 /// The text of consecutive pages without what their layout added.
@@ -67,11 +206,7 @@ struct Flow {
 }
 
 impl Flow {
-    fn add_page(
-        &mut self,
-        text: &PageText,
-        runs: impl Iterator<Item = (usize, noido_engine::Run)>,
-    ) {
+    fn add_page(&mut self, text: &PageText, runs: impl Iterator<Item = (usize, Run)>) {
         let mut sources = vec![None; text.char_count()];
         for (offset, run) in runs {
             self.disordered |= self.end.is_some_and(|end| run.start < end);
@@ -181,7 +316,6 @@ fn collapse(chars: impl Iterator<Item = char>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use noido_engine::Run;
     use noido_text::testing::page;
 
     use super::*;
@@ -372,5 +506,196 @@ mod tests {
         assert_eq!(quote_of(&spot(9), pages), quote("one two ", "", "three"));
         assert_eq!(quote_of(&spot(0), pages), quote("", "", "one two three"));
         assert_eq!(quote_of(&spot(14), pages), quote("one two three", "", ""));
+    }
+
+    /// What `annotation`, quoted from the source `old`, is told in `new`,
+    /// where the pages `broken` can't be read. Both are laid out in pages of
+    /// twenty characters.
+    fn told(annotation: &Annotation, old: &str, new: &str, broken: &[usize]) -> FlowCheck {
+        let lay = |source: &str| {
+            let chars: Vec<char> = source.chars().collect();
+            let texts: Vec<String> = chars.chunks(20).map(|c| c.iter().collect()).collect();
+            let pieces: Vec<Piece> = (texts.iter().enumerate())
+                .map(|(n, text)| (text.as_str(), Some(n * 20)))
+                .collect();
+            let lines: Vec<&[Piece]> = pieces.iter().map(std::slice::from_ref).collect();
+            let pages: Vec<Lines> = lines.iter().map(std::slice::from_ref).collect();
+            laid_out(&pages)
+        };
+        let (texts, map) = lay(old);
+        let quote = quote_in_flow(annotation, &map, texts.len(), |page| texts.get(page));
+        let quoted = Annotation {
+            quote: Some(quote.unwrap().expect("a quote of the old text")),
+            ..annotation.clone()
+        };
+        let (texts, map) = lay(new);
+        let unread = |page: usize| broken.contains(&page);
+        let text = |page: usize| (!unread(page)).then(|| &texts[page]);
+        check_in_flow(&quoted, &map, texts.len(), text, unread).expect("no page is missing")
+    }
+
+    /// The place of `words` in `source`, both in ASCII.
+    fn on_words(source: &str, words: &str) -> Annotation {
+        let start = source.find(words).unwrap();
+        on(start, start + words.len())
+    }
+
+    /// Whether a highlight on `words` is still there, both when the text goes
+    /// from `old` to `new` and when it goes back.
+    fn stays(words: &str, old: &str, new: &str) -> bool {
+        let there = |old, new| match told(&on_words(old, words), old, new, &[]) {
+            FlowCheck::Stands(quote) => {
+                assert!(quote.is_some(), "no new quote");
+                true
+            }
+            FlowCheck::Gone => false,
+            FlowCheck::Unknown => panic!("not told"),
+        };
+        let stays = there(old, new);
+        if stays {
+            assert!(there(new, old), "not when it is put back");
+        }
+        stays
+    }
+
+    #[test]
+    fn a_highlight_is_there_while_its_words_are() {
+        let old = "One day the quick fox came over the hill to us.";
+        assert!(stays("the quick fox", old, old));
+        for new in [
+            "One fine day the quick fox came over the hill to us.",
+            "One day the quack fox came over the hill to us.",
+            "One day.",
+            "",
+        ] {
+            assert!(!stays("the quick fox", old, new), "{new}");
+        }
+    }
+
+    #[test]
+    fn a_short_highlight_needs_eight_letters_beside_it() {
+        // Other words on the other side, always.
+        let old = "aaaa bbbb cccc dddd the eeee ffff gggg hhhh";
+        assert!(stays(
+            "the",
+            old,
+            "aaaa bbbb cccc dddd the xxxx xxxx gggg hhhh"
+        ));
+        assert!(stays(
+            "the",
+            old,
+            "aaaa xxxx cccc dddd the xxxx xxxx gggg hhhh"
+        ));
+        assert!(!stays(
+            "the",
+            old,
+            "aaaa xxxx xccc dddd the xxxx xxxx gggg hhhh"
+        ));
+        assert!(stays(
+            "the",
+            old,
+            "aaaa xxxx xxxx xxxx the eeee ffff xxxx hhhh"
+        ));
+        assert!(!stays(
+            "the",
+            old,
+            "aaaa xxxx xxxx xxxx the eeee fffx xxxx hhhh"
+        ));
+    }
+
+    #[test]
+    fn a_short_side_must_agree_and_end_where_it_did() {
+        let old = "aaaa bbbb cccc the end.";
+        assert!(stays("the", old, "aaaa bbbb xxxx the end."));
+        assert!(!stays("the", old, "aaaa bbbb xxxx the end. And so on."));
+        // At the very start every text is at its start.
+        assert!(!stays("the", "the cat sat on it", "the dog ran to it"));
+    }
+
+    #[test]
+    fn a_long_highlight_stays_by_its_words_alone() {
+        // Twenty letters, and nineteen.
+        let old = "aaaa one two three fourth six bbbb";
+        let new = "xxxx one two three fourth six xxxx";
+        assert!(stays("one two three fourth six", old, new));
+        assert!(!stays("one two three fourth si", old, new));
+    }
+
+    #[test]
+    fn a_highlight_on_all_there_is_needs_no_neighbours() {
+        assert!(stays("the", "the", "the cat sat"));
+        assert!(!stays("the", "the", "a cat sat"));
+    }
+
+    #[test]
+    fn a_spot_goes_by_its_neighbours() {
+        let old = "aaaa bbbb cccc dddd eeee ffff";
+        let spot = Annotation::spot(at(14), Note::new("n"));
+        let there = |new| matches!(told(&spot, old, new, &[]), FlowCheck::Stands(Some(_)));
+        assert!(there(old));
+        assert!(there("aaaa bbbb cccc xxxx eeee ffff"));
+        assert!(there("aaaa bbbb cccx dddd eeee ffff"));
+        assert!(!there("aaaa bbbx cccc dddx eeee ffff"));
+        assert_eq!(told(&spot, old, "aaaa", &[]), FlowCheck::Gone);
+    }
+
+    /// Two pages before the highlight's own and two after it.
+    #[test]
+    fn a_page_that_cannot_be_read_hides_nothing() {
+        let old = "aaaa aaaa aaaa aaaa bbbb the cccc cccc c dddd dddd dddd dddd";
+        let the = on_words(old, "the");
+        assert_eq!(told(&the, old, old, &[1]), FlowCheck::Unknown);
+        // No neighbours but the four letters before it and nine after it.
+        assert_eq!(told(&the, old, old, &[0]), FlowCheck::Stands(None));
+        assert_eq!(told(&the, old, old, &[0, 2]), FlowCheck::Stands(None));
+        let near = old.replace("cccc cccc", "xxxx cccc");
+        assert_eq!(told(&the, old, &near, &[0]), FlowCheck::Unknown);
+        assert!(matches!(told(&the, old, &near, &[2]), FlowCheck::Stands(_)));
+        // Its own words were read.
+        let other = old.replace("the", "one");
+        assert_eq!(told(&the, old, &other, &[0, 2]), FlowCheck::Gone);
+    }
+
+    #[test]
+    fn a_check_asks_for_the_pages_it_needs() {
+        let (texts, map) = laid_out(&[&[&[("one two", Some(0))]], &[&[("three", Some(9))]]]);
+        let quoted = Annotation {
+            quote: Some(Quote {
+                exact: "three".into(),
+                prefix: "one two ".into(),
+                suffix: String::new(),
+            }),
+            ..on(9, 14)
+        };
+        let ask = |known: &[usize]| {
+            let text = |page: usize| known.contains(&page).then(|| &texts[page]);
+            check_in_flow(&quoted, &map, 2, text, |_| false)
+        };
+        assert_eq!(ask(&[]), Err(1));
+        assert_eq!(ask(&[1]), Err(0));
+        let same = FlowCheck::Stands(quoted.quote.clone());
+        assert_eq!(ask(&[0, 1]), Ok(same));
+        let bare = Annotation {
+            quote: None,
+            ..quoted.clone()
+        };
+        let told = check_in_flow(&bare, &map, 2, |page| texts.get(page), |_| false);
+        assert_eq!(told, Ok(FlowCheck::Unknown));
+    }
+
+    /// No map can be made of runs in another order here, see above.
+    #[test]
+    fn runs_are_in_order_or_not() {
+        let run = |start, chars| {
+            let run = Run {
+                start: at(start),
+                chars,
+                top: 0.0,
+                bottom: 10.0,
+            };
+            (0, run)
+        };
+        assert!(in_order([run(0, 5), run(5, 2), run(9, 1)].into_iter()));
+        assert!(!in_order([run(0, 5), run(7, 2), run(5, 2)].into_iter()));
     }
 }

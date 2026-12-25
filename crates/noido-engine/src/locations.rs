@@ -15,7 +15,8 @@ pub struct Run {
 }
 
 impl Run {
-    fn end(&self) -> Location {
+    /// One past its last character.
+    pub fn end(&self) -> Location {
         Location {
             part: self.start.part,
             char: self.start.char + self.chars,

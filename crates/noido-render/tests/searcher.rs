@@ -897,14 +897,15 @@ fn in_flow(from: usize, to: usize, quote: Option<(&str, &str, &str)>) -> Annotat
 fn highlights_in_text_that_reflows_take_a_quote_from_the_pages_around_them() {
     let engine = flowing();
     let searcher = start(&engine);
-    // On page 10; and one whose words aren't there, which stays.
+    // On page 10; and one that isn't asked to be checked, though its words
+    // aren't there.
     let elsewhere = in_flow(0, 5, Some(("other", "", "")));
     let old = Annotation {
         old_place: true,
         ..in_flow(40, 45, None)
     };
     let asked = vec![elsewhere, old, in_flow(180, 185, None)];
-    searcher.anchor(asked.clone(), true, true);
+    searcher.anchor(asked.clone(), true, false);
     let (_, answer) = until_anchored(&searcher);
     assert!(!answer.relocated);
     assert_eq!(answer.items[..2], asked[..2]);
@@ -927,6 +928,82 @@ fn no_quote_is_taken_beside_a_page_that_cannot_be_read() {
     let (_, answer) = until_anchored(&searcher);
     assert_eq!(answer.items[0].quote, None);
     assert!(answer.items[1].quote.is_some());
+}
+
+/// The quote of "words" on page `n` of [`flowing`], if it is `words`.
+fn on_flowing(n: usize, words: &str) -> Annotation {
+    let prefix = format!("s of page {}, words of page {}, ", n + 8, n + 9);
+    let suffix = format!(" of page {}, words of page {}, w", n + 10, n + 11);
+    in_flow(n * 18, n * 18 + 5, Some((words, &prefix, &suffix)))
+}
+
+fn hidden(h: &Annotation) -> Annotation {
+    Annotation {
+        orphaned: true,
+        ..h.clone()
+    }
+}
+
+#[test]
+fn a_highlight_whose_words_are_elsewhere_in_text_that_reflows_is_hidden() {
+    let searcher = start(&flowing());
+    let (here, gone) = (on_flowing(10, "words"), on_flowing(5, "other"));
+    let bare = Annotation {
+        old_place: true,
+        ..in_flow(40, 45, None)
+    };
+    let asked = vec![here.clone(), gone.clone(), bare.clone(), hidden(&here)];
+    searcher.anchor(asked, true, true);
+    let (_, answer) = until_anchored(&searcher);
+    let expected = [here.clone(), hidden(&gone), bare.clone(), here.clone()];
+    assert_eq!(answer.items, expected);
+    assert!(answer.relocated && answer.unsettled);
+    // Those without a quote aren't waited for.
+    searcher.anchor(vec![here, bare], true, true);
+    let (_, answer) = until_anchored(&searcher);
+    assert!(!answer.relocated && !answer.unsettled);
+}
+
+#[test]
+fn many_highlights_in_text_that_reflows_read_each_page_once() {
+    let engine = flowing();
+    let searcher = start(&engine);
+    // In no order, and several on a page.
+    let asked: Vec<_> = (0..60)
+        .map(|i| on_flowing(4 + i * 7 % 10, "words"))
+        .collect();
+    searcher.anchor(asked.clone(), true, true);
+    let (_, answer) = until_anchored(&searcher);
+    assert_eq!(answer.items, asked);
+    // Two on either side.
+    assert_eq!(engine.calls(), 14);
+}
+
+#[test]
+fn a_page_that_cannot_be_read_hides_no_highlight_in_text_that_reflows() {
+    let engine = TextEngine {
+        failing: Some(9),
+        ..flowing()
+    };
+    let searcher = start(&engine);
+    // On the page, beside it, and away from it. What was hidden stays so.
+    let asked = vec![
+        on_flowing(9, "words"),
+        on_flowing(9, "other"),
+        hidden(&on_flowing(9, "words")),
+        on_flowing(10, "words"),
+        on_flowing(10, "other"),
+    ];
+    searcher.anchor(asked.clone(), true, true);
+    let (_, answer) = until_anchored(&searcher);
+    assert_eq!(answer.items[..4], asked[..4]);
+    assert_eq!(answer.items[4], hidden(&asked[4]));
+    assert!(answer.unsettled);
+    searcher.anchor(vec![asked[3].clone()], true, true);
+    let (_, answer) = until_anchored(&searcher);
+    assert!(answer.unsettled, "its quote is not all checked");
+    searcher.anchor(vec![on_flowing(15, "words")], true, true);
+    assert!(!until_anchored(&searcher).1.unsettled);
 }
 
 #[test]
