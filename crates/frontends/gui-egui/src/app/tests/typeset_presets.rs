@@ -595,14 +595,56 @@ fn a_pdf_has_no_typeset_as() {
 }
 
 #[test]
-fn a_lost_preset_checks_none() {
+fn a_document_whose_preset_is_gone_checks_the_default_it_is_typeset_by() {
+    use noido_core::TextKind::Markdown;
     let dir = tempfile::TempDir::new().unwrap();
+    let feed = feed();
+    feed.change(noido_settings::Change::Add(my_preset(12.0)));
     let bytes = numbered_markdown(100);
-    let gone = PresetId("gone".into());
-    let (mut h, _) = typeset_harness(&bytes, &feed(), gone, dir.path());
-    open_typeset_page_menu(&mut h);
-    open_typeset_as(&mut h);
-    assert!(!checked(&h, "Pocketbook") && !checked(&h, "A4"));
+    let (mut h, _) = typeset_harness(&bytes, &feed, mine(), dir.path());
+    feed.change(noido_settings::Change::Delete(mine()));
+    h.until(is_a4);
+    for (default, name) in [
+        (PresetId::pocketbook(), "Pocketbook"),
+        (PresetId::a4(), "A4"),
+    ] {
+        feed.change(noido_settings::Change::Default(Markdown, default));
+        h.until(|h| is_a4(h) == (name == "A4"));
+        for menu in [open_typeset_page_menu, open_menu] {
+            menu(&mut h);
+            open_typeset_as(&mut h);
+            for entry in ["Pocketbook", "A4"] {
+                assert_eq!(checked(&h, entry), entry == name, "{entry}, not {name}");
+            }
+            h.press(egui::Key::Escape, Modifiers::NONE);
+            h.press(egui::Key::Escape, Modifiers::NONE);
+            h.frames(3, vec![]);
+        }
+    }
+    // In case the file with it comes back.
+    assert_eq!(h.app.doc_state().unwrap().preset, Some(mine()));
+}
+
+#[test]
+fn choosing_the_checked_default_makes_it_the_documents_own() {
+    use noido_core::TextKind::Markdown;
+    for menu in [open_typeset_page_menu, open_menu] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let feed = feed();
+        let bytes = numbered_markdown(100);
+        let (mut h, _) = typeset_harness(&bytes, &feed, mine(), dir.path());
+        menu(&mut h);
+        open_typeset_as(&mut h);
+        h.click_text("A4");
+        h.frames(3, vec![]);
+        assert_eq!(h.app.doc_state().unwrap().preset, Some(PresetId::a4()));
+        let pocketbook = PresetId::pocketbook();
+        feed.change(noido_settings::Change::Default(Markdown, pocketbook));
+        h.frames(3, vec![]);
+        open_typeset_page_menu(&mut h);
+        open_typeset_as(&mut h);
+        assert!(checked(&h, "A4") && !checked(&h, "Pocketbook"));
+    }
 }
 
 #[test]
@@ -997,6 +1039,23 @@ fn use_for_this_document_typesets_it() {
     click_button(&mut h, "Pocketbook");
     click_button(&mut h, "Use for this document");
     h.until(is_pocketbook);
+}
+
+#[test]
+fn a_document_whose_preset_is_gone_can_take_the_default_for_good() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (mut h, ..) = typesetting_page(dir.path(), PresetId("gone".into()), None);
+    let a4 = h.node(egui::Role::Button, "A4");
+    let selected = a4.toggled() == Some(egui::accesskit::Toggled::True);
+    assert!(selected, "the page opens on another");
+    assert_eq!(a4.description(), Some("used by this document"));
+    click_button(&mut h, "Use for this document");
+    assert_eq!(h.app.doc_state().unwrap().preset, Some(PresetId::a4()));
+    assert!(is_disabled(
+        &mut h,
+        egui::Role::Button,
+        "Use for this document"
+    ));
 }
 
 /// A PDF's harness with the Typesetting page open.

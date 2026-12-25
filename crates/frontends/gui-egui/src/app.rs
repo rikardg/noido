@@ -795,7 +795,7 @@ impl NoidoApp {
         let typesetting = self.typesetting.as_ref().filter(|_| self.is_typeset())?;
         Some(TypesetAs {
             presets: typesetting.presets(),
-            current: typesetting.preset.clone(),
+            current: typesetting.in_use(),
         })
     }
 
@@ -2899,11 +2899,11 @@ impl NoidoApp {
                 let Some(typesetting) = &self.typesetting else {
                     return;
                 };
-                let presets = typesetting.presets();
-                let preset = self
-                    .is_typeset()
-                    .then(|| presets.resolve(typesetting.kind, Some(&typesetting.preset)))
-                    .map_or_else(PresetId::pocketbook, |preset| preset.id.clone());
+                let preset = if self.is_typeset() {
+                    typesetting.in_use()
+                } else {
+                    PresetId::pocketbook()
+                };
                 if self.settings_page.is_some() {
                     self.apply(ctx, parent, Action::OpenSettings);
                 }
@@ -6749,8 +6749,14 @@ impl NoidoApp {
         // What the page says of the changes made so far.
         let trouble = feed.trouble();
         page.error = self.preset_change.page_says(feed).map(unsaved_presets);
-        let document = typeset.then_some(&typesetting.preset);
-        let output = typesetting::show(page, ctx, &presets, document, trouble.as_deref());
+        let document = typeset.then(|| {
+            let in_use = typesetting.in_use();
+            typesetting::Document {
+                chosen: in_use == typesetting.preset,
+                in_use,
+            }
+        });
+        let output = typesetting::show(page, ctx, &presets, document.as_ref(), trouble.as_deref());
         for change in output.changes {
             self.preset_change.made(feed.change(change));
             ctx.request_repaint();

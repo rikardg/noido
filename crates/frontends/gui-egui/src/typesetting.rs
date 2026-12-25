@@ -65,6 +65,15 @@ pub struct Output {
     pub close: bool,
 }
 
+/// How the open document is typeset.
+pub struct Document {
+    /// The preset it is typeset by.
+    pub in_use: PresetId,
+    /// It names that one itself; else the one it names is gone, and this is
+    /// the default.
+    pub chosen: bool,
+}
+
 impl Page {
     pub fn open(selected: PresetId) -> Self {
         Self {
@@ -106,13 +115,13 @@ fn shown(value: f64) -> f64 {
     (value * 10.0).round()
 }
 
-/// Shows the page. `document` is the preset the open document names, if it
-/// is one that is typeset; `trouble` is why `presets.toml` can't be used.
+/// Shows the page. `document` is the open document, if it is one that is
+/// typeset; `trouble` is why `presets.toml` can't be used.
 pub fn show(
     page: &mut Page,
     ctx: &egui::Context,
     presets: &Presets,
-    document: Option<&PresetId>,
+    document: Option<&Document>,
     trouble: Option<&str>,
 ) -> Output {
     let mut output = Output::default();
@@ -165,7 +174,7 @@ fn contents(
     ui: &mut egui::Ui,
     page: &mut Page,
     presets: &Presets,
-    document: Option<&PresetId>,
+    document: Option<&Document>,
     trouble: Option<&str>,
     output: &mut Output,
 ) {
@@ -252,7 +261,8 @@ fn contents(
         if let Some(document) = document {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let button = egui::Button::new("Use for this document");
-                if ui.add_enabled(*document != stored.id, button).clicked() {
+                let own = document.chosen && document.in_use == stored.id;
+                if ui.add_enabled(!own, button).clicked() {
                     output.use_for_document = Some(stored.id.clone());
                 }
             });
@@ -317,11 +327,11 @@ fn list_row(
     ui: &mut egui::Ui,
     preset: &Preset,
     page: &Page,
-    document: Option<&PresetId>,
+    document: Option<&Document>,
 ) -> egui::Response {
     let selected = preset.id == page.selected;
     let mut row = egui::Button::selectable(selected, &preset.name).truncate();
-    let in_use = document == Some(&preset.id);
+    let in_use = document.is_some_and(|document| document.in_use == preset.id);
     if in_use {
         // Room for the dot.
         row = row.right_text("    ");
