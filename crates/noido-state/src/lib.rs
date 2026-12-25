@@ -250,8 +250,8 @@ pub struct Pagelet {
     pub x: f32,
     pub y: f32,
     pub width: f32,
-    /// The page it shows: a page's top left, or the first character of
-    /// the page in text that reflows.
+    /// The page it shows: a page's top left, or a character on the page
+    /// in text that reflows, its first or the one it was opened at.
     pub page: Option<Place>,
 }
 

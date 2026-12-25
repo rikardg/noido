@@ -305,9 +305,9 @@ pub struct NoidoApp {
     layout_key: Option<String>,
     /// How the document is typeset. Nothing to one that isn't.
     typesetting: Option<Typesetting>,
-    /// The page the pagelet came to in a new layout, and the text it shows:
-    /// the page may start before it, and layouts in a row would walk
-    /// backwards.
+    /// The page the pagelet came to in a new layout or at the open, and the
+    /// text it shows: the page may start before it, and layouts in a row
+    /// would walk backwards.
     pagelet_text: Option<(usize, noido_core::Place)>,
     /// The document's highlights.
     annotations: Annotations,
@@ -807,13 +807,7 @@ impl NoidoApp {
     /// Shows the same contents laid out anew, at the same place. No change
     /// of the document: highlights, Undo and the file's key stay.
     fn relaid(&mut self, version: Version, ctx: &egui::Context) {
-        let pagelet = self.pin_preview.as_ref().map(|preview| {
-            let held = self.pagelet_text.filter(|(page, _)| *page == preview.page);
-            held.map_or_else(
-                || noido_core::Place::of_page(preview.page, &self.locations),
-                |(_, text)| text,
-            )
-        });
+        let pagelet = self.pagelet_place();
         let old_sizes = self.view.layout().page_sizes().to_vec();
         let asked = std::mem::take(&mut self.anchoring);
         self.replace_version(version, |app, page_sizes, old| {
@@ -2199,10 +2193,10 @@ impl NoidoApp {
                 page: None,
                 ..pagelet
             });
-            self.pending_pagelet = state
-                .pagelet
-                .and_then(|pagelet| pagelet.page)
-                .and_then(|place| place.page(&self.locations));
+            if let Some(text) = state.pagelet.and_then(|pagelet| pagelet.page) {
+                self.pending_pagelet = text.page(&self.locations);
+                self.pagelet_text = self.pending_pagelet.map(|page| (page, text));
+            }
         }
         let frame = restored
             .as_ref()
@@ -2236,10 +2230,7 @@ impl NoidoApp {
             annotations: self.cards.written(&self.annotations),
             pins: self.pins.clone(),
             pagelet: self.pagelet.map(|pagelet| Pagelet {
-                page: self
-                    .pin_preview
-                    .as_ref()
-                    .map(|preview| noido_core::Place::of_page(preview.page, &self.locations)),
+                page: self.pagelet_place(),
                 ..pagelet
             }),
             anchor: self
@@ -5021,6 +5012,23 @@ impl NoidoApp {
             .last_scroll
             .map_or(content.min.y, |last| last.inner.min.y);
         Rect::from_min_max(pos2(content.min.x, top), content.max).shrink(PAGELET_PADDING)
+    }
+
+    /// The page the pagelet shows, or will once the window does.
+    fn pagelet_page(&self) -> Option<usize> {
+        let shown = self.pin_preview.as_ref().map(|preview| preview.page);
+        self.pending_pagelet.or(shown)
+    }
+
+    /// The text the pagelet shows, or will: what it follows into another
+    /// layout, and what is saved.
+    fn pagelet_place(&self) -> Option<noido_core::Place> {
+        let page = self.pagelet_page()?;
+        let held = self.pagelet_text.filter(|&(of, _)| of == page);
+        Some(held.map_or_else(
+            || noido_core::Place::of_page(page, &self.locations),
+            |(_, text)| text,
+        ))
     }
 
     /// Closes the pagelet, remembering where it was for the next one.
@@ -17637,6 +17645,42 @@ pub(crate) mod tests {
         assert!((panel.min.y - 120.0).abs() < 1.0, "{panel:?}");
         let page = h.app.pagelet_page_rect().unwrap();
         assert!((page.width() - 360.0).abs() < 1.0, "{page:?}");
+    }
+
+    /// [`keyed_flow_state`], with a pagelet open at character 230.
+    fn pagelet_at_230() -> DocState {
+        let at = noido_engine::Location { part: 0, char: 230 };
+        DocState {
+            pagelet: Some(noido_state::Pagelet {
+                x: 300.0,
+                y: 120.0,
+                width: 360.0,
+                page: Some(noido_core::Place::Text(at)),
+            }),
+            ..keyed_flow_state()
+        }
+    }
+
+    /// The document opened in a minimized window that was then closed.
+    #[test]
+    fn a_pagelet_whose_window_is_never_shown_is_saved_open() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = pagelet_at_230();
+        let h = Harness::build_unshown(
+            Arc::new(KeyedFlowEngine {
+                key: "paper-b",
+                chars: 50,
+            }),
+            |app| {
+                app.with_persistence(
+                    Store::at(dir.path()),
+                    test_slot(dir.path()),
+                    Some(state.clone()),
+                )
+            },
+        );
+        // Its own text, not the start of the page that is on.
+        assert_eq!(h.app.doc_state().unwrap().pagelet, state.pagelet);
     }
 
     #[test]
