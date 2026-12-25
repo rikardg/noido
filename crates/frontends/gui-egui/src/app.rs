@@ -3885,7 +3885,9 @@ impl NoidoApp {
         if start >= end {
             return None;
         }
-        let highlight = Annotation::from_carets(start, end, colour, &self.locations)?;
+        let highlight = Annotation::from_carets(start, end, colour, &self.locations, |page| {
+            self.texts.get(page)
+        })?;
         let index = self.annotations.add(highlight)?;
         self.anchor(false);
         Some(index)
@@ -25013,8 +25015,13 @@ pub(crate) mod tests {
             words.replace('\n', "")
         };
         let at = |char| Caret { page, char };
-        let highlight =
-            Annotation::from_carets(at(40), at(60), HighlightColour::Pink, &h.app.locations);
+        let highlight = Annotation::from_carets(
+            at(40),
+            at(60),
+            HighlightColour::Pink,
+            &h.app.locations,
+            |page| h.app.texts.get(page),
+        );
         h.app.annotations.add(highlight.unwrap());
         h.app.anchor(false);
         h.until(|h| h.app.annotations.items()[0].quote.is_some());
@@ -28242,6 +28249,47 @@ pub(crate) mod tests {
         assert_eq!(h.app.annotations.get(0).unwrap().span().1.char, 7);
         assert_eq!(h.app.annotations.get(0).unwrap().span().0.char, 0);
         assert_eq!(h.app.select.editing, None);
+    }
+
+    /// Past a line's end inside a paragraph there is only the space that the
+    /// line is broken at, which has no width: no highlight.
+    #[test]
+    fn a_handle_let_go_past_the_line_leaves_both_at_the_highlight() {
+        let words = "Some words that go on until the line is full. ";
+        let bytes = markdown_bytes(&words.repeat(20));
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = markdown_harness(&bytes, dir.path());
+        let noido_core::PageTextState::Known(text) = h.app.texts.get(0) else {
+            panic!("no text");
+        };
+        let line = text.text().lines().next().unwrap().trim_end();
+        let word = line.rsplit(' ').next().unwrap();
+        let (end, chars) = (line.chars().count(), word.chars().count());
+        let caret = |char| noido_core::Caret { page: 0, char };
+        let ends = (caret(end - chars), caret(end));
+        let rect = text.rects(end - chars..end)[0];
+        let middle = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+        let texts = &h.app.texts;
+        let made = Annotation::from_carets(
+            ends.0,
+            ends.1,
+            HighlightColour::Yellow,
+            &h.app.locations,
+            |page| texts.get(page),
+        );
+        let made = made.unwrap();
+        h.app.annotations.add(made.clone());
+        h.frames(2, vec![]);
+        h.click(screen_pos(&h, 0, middle.0, middle.1));
+        h.frames(1, vec![]);
+        assert_eq!(h.app.select.editing, Some(0));
+        let start = h.app.select.handles[0].expect("the start's handle shows");
+        let across = screen_pos(&h, 0, rect.x + rect.width + 30.0, middle.1).x;
+        h.drag(start, vec2(across - start.x, 0.0));
+        h.frames(1, vec![]);
+        assert_eq!(h.app.annotations.items()[0].span(), made.span());
+        let selected = h.app.select.selection.and_then(|s| s.carets());
+        assert_eq!(selected, Some(ends));
     }
 
     /// Two short pages, both in view, their second's text held back; the

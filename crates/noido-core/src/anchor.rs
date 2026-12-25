@@ -127,23 +127,23 @@ fn ends_within_word(after: &[char], suffix: &[char]) -> bool {
 /// The letters and digits a quote needs to be taken where it is found only
 /// once: about four words, which seldom come together twice by chance.
 /// Not words, as some scripts have no spaces between them.
-const LONG_QUOTE: usize = 20;
+pub(crate) const LONG_QUOTE: usize = 20;
 
 /// The letters and digits next to such a quote that must agree on one side:
 /// a word or two. It tells the place from another copy of the quote, whose
 /// own neighbours agree by chance for a few letters at most; and a page
 /// number or an edit is often no further away than that.
-const NEAR_NEIGHBOURS: usize = 8;
+pub(crate) const NEAR_NEIGHBOURS: usize = 8;
 
 /// Whether `c`, of folded text, counts as a letter or digit. Folding takes
 /// a Korean syllable apart: its first consonant counts for all of it, and
 /// the vowel and the last consonant don't.
-fn is_letter(c: char) -> bool {
+pub(crate) fn is_letter(c: char) -> bool {
     let rest_of_syllable = matches!(c, '\u{1160}'..='\u{11ff}' | '\u{d7b0}'..='\u{d7ff}');
     c.is_alphanumeric() && !rest_of_syllable
 }
 
-fn letters(text: &[char]) -> usize {
+pub(crate) fn letters(text: &[char]) -> usize {
     text.iter().filter(|c| is_letter(**c)).count()
 }
 
@@ -608,6 +608,9 @@ pub struct Anchored {
     /// The pages whose text was needed and could not be read, in order. With
     /// any, the search isn't done: what it didn't find may be on them.
     pub unread: Vec<usize>,
+    /// Whether some with a quote are hidden, or couldn't be checked, that
+    /// were not looked for in all of the text: they are still to be.
+    pub unsettled: bool,
 }
 
 /// Gives a highlight found by the walk the quote of its new place, so its
@@ -705,6 +708,7 @@ pub fn anchor(
         items,
         relocated,
         unread: Vec::new(),
+        unsettled: false,
     }
 }
 

@@ -8,7 +8,7 @@ use std::ops::{Range, RangeInclusive};
 use noido_text::PageText;
 
 use crate::selection::range_on_page;
-use crate::{Caret, DocPoint};
+use crate::{Caret, DocPoint, PageTextState};
 
 pub use noido_engine::{Location, LocationMap};
 
@@ -118,19 +118,31 @@ impl Annotation {
 
     /// A highlight between carets `a` and `b`, in document order, kept
     /// where `map` says their characters are; `None` when a caret isn't
-    /// on the text.
-    pub fn from_carets(
+    /// on the text, or in text that reflows nothing is between them. There
+    /// it ends right after its last character, whatever comes before the
+    /// next one in the source: what is written there later isn't in it.
+    /// `text` gives the pages' text, by which a space that hangs at a line's
+    /// end is told, and left out.
+    pub fn from_carets<'a>(
         a: Caret,
         b: Caret,
         colour: HighlightColour,
         map: &LocationMap,
+        text: impl Fn(usize) -> PageTextState<'a>,
     ) -> Option<Self> {
-        let (start, end) = (a.min(b), a.max(b));
-        Some(Self::range(
-            map.location(start.page, start.char)?,
-            map.location(end.page, end.char)?,
-            colour,
-        ))
+        let (start, end) = span_between(a, b, map, text)?;
+        Some(Self::range(start, end, colour))
+    }
+
+    /// Whether there is anything between the carets `a` and `b` for a highlight
+    /// to be on: see [`from_carets`](Self::from_carets).
+    pub fn fits<'a>(
+        a: Caret,
+        b: Caret,
+        map: &LocationMap,
+        text: impl Fn(usize) -> PageTextState<'a>,
+    ) -> bool {
+        span_between(a, b, map, text).is_some_and(|(start, end)| start < end)
     }
 
     /// A note at the gap before `at`, with no colour or quote.
@@ -217,6 +229,87 @@ impl Annotation {
         let (start, end) = self.span();
         Some((caret(start)?, caret(end)?))
     }
+}
+
+/// Where a highlight between the carets `a` and `b` starts and ends; `None`
+/// when a caret isn't on the text, or in text that reflows nothing is
+/// between them. See [`Annotation::from_carets`].
+fn span_between<'a>(
+    a: Caret,
+    b: Caret,
+    map: &LocationMap,
+    text: impl Fn(usize) -> PageTextState<'a>,
+) -> Option<(Location, Location)> {
+    let (start, end) = (a.min(b), a.max(b));
+    let start = map.location(start.page, start.char)?;
+    let end = if map.reflows() {
+        end_before(end, map, text)?
+    } else {
+        end.into()
+    };
+    (!map.reflows() || start < end).then_some((start, end))
+}
+
+/// One past the last character with a source that is before `caret` and has a
+/// width, in text that reflows: the spaces a line is broken at have none. On
+/// a page whose text isn't known, they count too. Something drawn that has a
+/// place but no characters in the source, as a figure has, is before it too:
+/// then the end is one past that place. Where a part or the document ends with
+/// it, or text follows it at once, that is no place or the text's own, and the
+/// end is where `caret` is.
+fn end_before<'a>(
+    caret: Caret,
+    map: &LocationMap,
+    text: impl Fn(usize) -> PageTextState<'a>,
+) -> Option<Location> {
+    let after = |at: Location, chars| Location {
+        char: at.char + chars,
+        ..at
+    };
+    for page in (0..=caret.page).rev() {
+        let text = match text(page) {
+            PageTextState::Known(text) => Some(text),
+            PageTextState::Unknown => None,
+        };
+        let blank = |c: char| c.is_whitespace();
+        // Of a turned line, the height is what a space doesn't have.
+        let thin = |r: noido_text::Rect| r.width.min(r.height) < 0.1;
+        let hangs = |text: &PageText, at: usize| {
+            text.text().chars().nth(at).is_some_and(blank)
+                && text.rects(at..at + 1).into_iter().all(thin)
+        };
+        let before = if page == caret.page {
+            caret.char
+        } else {
+            usize::MAX
+        };
+        let runs: Vec<_> = (map.runs_on(page))
+            .take_while(|(offset, _)| *offset < before)
+            .collect();
+        for (offset, run) in runs.into_iter().rev() {
+            if run.chars == 0 {
+                let drawn =
+                    text.is_none_or(|t| t.text().chars().nth(offset).is_some_and(|c| !blank(c)));
+                if !drawn {
+                    continue;
+                }
+                // Where the text after it starts, if one past its place is
+                // no place, or one in that text.
+                let next = map.location(caret.page, caret.char);
+                let own = after(run.start, 1);
+                let same = |next| map.page_char(next) == map.page_char(own);
+                let next = next.unwrap_or(run.start);
+                return Some(if same(next) { own } else { next });
+            }
+            let last = (0..run.chars.min(before - offset))
+                .rev()
+                .find(|i| !text.is_some_and(|text| hangs(text, offset + i)));
+            if let Some(last) = last {
+                return Some(after(run.start, last + 1));
+            }
+        }
+    }
+    None
 }
 
 /// A document's highlights, with the snapshots its changes can be undone
@@ -387,21 +480,27 @@ impl Annotations {
         true
     }
 
-    /// Resizes highlight `index` to the range between `a` and `b`, in
-    /// document order; `false`, and no change, when it is missing,
-    /// already that range, or the range holds nothing.
-    pub fn set_range(&mut self, index: usize, a: Caret, b: Caret, map: &LocationMap) -> bool {
-        let (start, end) = (a.min(b), a.max(b));
+    /// Resizes highlight `index` to the range between `a` and `b`, as
+    /// [`Annotation::from_carets`] has it; `false`, and no change, when it
+    /// is missing, already that range, or the range holds nothing.
+    pub fn set_range<'a>(
+        &mut self,
+        index: usize,
+        a: Caret,
+        b: Caret,
+        map: &LocationMap,
+        text: impl Fn(usize) -> PageTextState<'a>,
+    ) -> bool {
         let Some(current) = self.get(index).filter(|a| a.is_highlight()) else {
             return false;
         };
-        let (Some(start), Some(end)) = (
-            map.location(start.page, start.char),
-            map.location(end.page, end.char),
-        ) else {
+        let Some((start, end)) = span_between(a, b, map, &text).filter(|(a, b)| a < b) else {
             return false;
         };
-        if start >= end || current.span() == (start, end) {
+        // One saved before highlights ended at their last character may go
+        // on to the next: its ends are on the page where they were.
+        let same = |(a, b)| span_between(a, b, map, &text) == Some((start, end));
+        if current.span() == (start, end) || current.carets(map).is_some_and(same) {
             return false;
         }
         self.record();
@@ -540,6 +639,11 @@ mod tests {
         LocationMap::identity()
     }
 
+    /// No page's text is at hand.
+    fn unknown<'a>(_: usize) -> PageTextState<'a> {
+        PageTextState::Unknown
+    }
+
     /// Part 0 over two pages, page 1's text starting at char 120.
     fn two_pages() -> LocationMap {
         let run = |char, chars| noido_engine::Run {
@@ -567,8 +671,14 @@ mod tests {
 
     #[test]
     fn a_highlight_made_in_text_keeps_locations() {
-        let h = Annotation::from_carets(at(1, 3), at(1, 10), HighlightColour::Green, &two_pages())
-            .unwrap();
+        let h = Annotation::from_carets(
+            at(1, 3),
+            at(1, 10),
+            HighlightColour::Green,
+            &two_pages(),
+            unknown,
+        )
+        .unwrap();
         assert_eq!(
             h.span(),
             (
@@ -582,14 +692,114 @@ mod tests {
     fn a_highlight_resized_in_text_keeps_locations() {
         let mut highlights = Annotations::default();
         highlights.add(
-            Annotation::from_carets(at(1, 3), at(1, 10), HighlightColour::Green, &two_pages())
-                .unwrap(),
+            Annotation::from_carets(
+                at(1, 3),
+                at(1, 10),
+                HighlightColour::Green,
+                &two_pages(),
+                unknown,
+            )
+            .unwrap(),
         );
-        assert!(highlights.set_range(0, at(0, 100), at(1, 10), &two_pages()));
+        assert!(highlights.set_range(0, at(0, 100), at(1, 10), &two_pages(), unknown));
         assert_eq!(
             highlights.items()[0].span().0,
             Location { part: 0, char: 100 }
         );
+    }
+
+    /// Two parts. Page 0 has "one two " (the space hangs at a line's end),
+    /// "three" 3 characters further on in the source, and a figure. Page 1
+    /// is a figure. Page 2 has the next part's "four".
+    fn with_gaps() -> (Vec<PageText>, LocationMap) {
+        let run = |part, char, chars| noido_engine::Run {
+            start: Location { part, char },
+            chars,
+            top: 36.0,
+            bottom: 46.0,
+        };
+        let mut first = page(&["one two ", "three[image]"]);
+        // The space at the line's end hangs.
+        let [start, _, _, top] = first[7].quad.corners;
+        first[7].quad.corners = [start, start, top, top];
+        let texts = vec![
+            PageText::new(first),
+            PageText::new(page(&["[image]"])),
+            PageText::new(page(&["four"])),
+        ];
+        let map = LocationMap::from_placed(vec![
+            vec![(0, run(0, 0, 8)), (9, run(0, 11, 5)), (14, run(0, 18, 0))],
+            vec![(0, run(0, 20, 0))],
+            vec![(0, run(1, 0, 4))],
+        ]);
+        (texts, map)
+    }
+
+    #[test]
+    fn a_highlight_ends_after_the_last_character_drawn_in_it() {
+        let (texts, map) = with_gaps();
+        assert_eq!(texts[0].text(), "one two \nthree[image]");
+        let known = |page: usize| match texts.get(page) {
+            Some(text) => PageTextState::Known(text),
+            None => PageTextState::Unknown,
+        };
+        let end = |b| {
+            let made = Annotation::from_carets(at(0, 1), b, HighlightColour::Pink, &map, known);
+            let end = made.unwrap().span().1;
+            (end.part, end.char)
+        };
+        // Inside a line, a space counts as any character.
+        assert_eq!((end(at(0, 3)), end(at(0, 4))), ((0, 3), (0, 4)));
+        // At a line's end, before the space, after it, and where the next
+        // line starts.
+        for char in [7, 8, 9] {
+            assert_eq!(end(at(0, char)), (0, 7), "{char}");
+        }
+        assert_eq!(end(at(0, 10)), (0, 12));
+        // Before a figure, and over it to the next, which is on a page of its
+        // own; over that, where the next part starts.
+        assert_eq!((end(at(0, 14)), end(at(1, 0))), ((0, 16), (0, 19)));
+        assert_eq!((end(at(1, 7)), end(at(2, 0))), ((0, 20), (1, 0)));
+        assert_eq!(end(at(2, 4)), (1, 4));
+        // Past the last page, the text ends.
+        assert_eq!(end(at(3, 0)), (1, 4));
+        // Only a hanging space is no highlight.
+        let made = Annotation::from_carets(at(0, 7), at(0, 9), HighlightColour::Pink, &map, known);
+        assert_eq!(made, None);
+        // Without the page's text, the space can't be told.
+        let made =
+            Annotation::from_carets(at(0, 1), at(0, 9), HighlightColour::Pink, &map, unknown);
+        assert_eq!(made.unwrap().span().1.char, 8);
+    }
+
+    #[test]
+    fn a_highlight_is_resized_to_the_last_character_drawn_in_it() {
+        let (texts, map) = with_gaps();
+        let known = |page: usize| match texts.get(page) {
+            Some(text) => PageTextState::Known(text),
+            None => PageTextState::Unknown,
+        };
+        let place = |char| Location { part: 0, char };
+        let mut list = Annotations::default();
+        // As one was saved that went on to where the next line starts.
+        list.add(Annotation::range(
+            place(1),
+            place(11),
+            HighlightColour::Pink,
+        ));
+        let (start, end) = list.items()[0].carets(&map).unwrap();
+        assert_eq!((start, end), (at(0, 1), at(0, 9)));
+        // Its handles let go of where they were, or as near the words' end.
+        for caret in [end, at(0, 8), at(0, 7)] {
+            assert!(!list.set_range(0, start, caret, &map, known), "{caret:?}");
+        }
+        assert!(list.set_range(0, start, at(0, 3), &map, known));
+        assert!(list.set_range(0, start, end, &map, known));
+        assert_eq!(list.items()[0].span(), (place(1), place(7)));
+        let (_, end) = list.items()[0].carets(&map).unwrap();
+        assert!(!list.set_range(0, start, end, &map, known));
+        // Not to a hanging space alone.
+        assert!(!list.set_range(0, at(0, 7), at(0, 9), &map, known));
     }
 
     #[test]
@@ -665,11 +875,11 @@ mod tests {
         );
         assert!(!highlights.set_colour(0, HighlightColour::Green));
 
-        assert!(highlights.set_range(0, at(0, 9), at(0, 2), &fixed()));
+        assert!(highlights.set_range(0, at(0, 9), at(0, 2), &fixed(), unknown));
         let green = highlight((0, 2), (0, 9), HighlightColour::Green);
         assert_eq!(highlights.get(0), Some(&green));
 
-        assert!(!highlights.set_range(0, at(0, 4), at(0, 4), &fixed()));
+        assert!(!highlights.set_range(0, at(0, 4), at(0, 4), &fixed(), unknown));
         assert_eq!(highlights.get(0), Some(&green));
 
         assert_eq!(highlights.remove(0), Some(green.clone()));
@@ -688,7 +898,7 @@ mod tests {
         let resized = highlight((0, 1), (0, 3), HighlightColour::Blue);
         assert_eq!(highlights.add(added.clone()), Some(0));
         assert!(highlights.set_colour(0, HighlightColour::Blue));
-        assert!(highlights.set_range(0, at(0, 1), at(0, 3), &fixed()));
+        assert!(highlights.set_range(0, at(0, 1), at(0, 3), &fixed(), unknown));
         assert_eq!(highlights.remove(0), Some(resized.clone()));
         assert!(highlights.items().is_empty());
 
@@ -724,7 +934,7 @@ mod tests {
         // Changes that change nothing record no step.
         let mut highlights = Annotations::from_items(vec![blue.clone()]);
         assert!(!highlights.set_colour(0, HighlightColour::Blue));
-        assert!(!highlights.set_range(0, at(0, 0), at(0, 5), &fixed()));
+        assert!(!highlights.set_range(0, at(0, 0), at(0, 5), &fixed(), unknown));
         assert!(!highlights.undo());
     }
 
@@ -819,7 +1029,7 @@ mod tests {
         let fill = |list: &mut Annotations| list.fill_quotes(|_| Some(quote("the cat")));
         fill(&mut list);
         assert_eq!(list.items()[0].quote, None, "in its old place");
-        assert!(list.set_range(0, at(0, 0), at(0, 7), &fixed()));
+        assert!(list.set_range(0, at(0, 0), at(0, 7), &fixed(), unknown));
         fill(&mut list);
         assert_eq!(list.items()[0].quote, Some(quote("the cat")));
     }
@@ -829,7 +1039,7 @@ mod tests {
         let mut h = highlight((0, 2), (0, 5), HighlightColour::Yellow);
         h.quote = Some(quote("llo"));
         let mut highlights = Annotations::from_items(vec![h]);
-        assert!(highlights.set_range(0, at(0, 2), at(0, 9), &fixed()));
+        assert!(highlights.set_range(0, at(0, 2), at(0, 9), &fixed(), unknown));
         assert_eq!(highlights.get(0).unwrap().quote, None);
     }
 
@@ -1011,7 +1221,7 @@ mod tests {
             note: Some(Note::new("x")),
             ..highlight((0, 0), (0, 7), HighlightColour::Yellow)
         }]);
-        assert!(list.set_range(0, at(0, 0), at(0, 9), &fixed()));
+        assert!(list.set_range(0, at(0, 0), at(0, 9), &fixed(), unknown));
         assert!(list.set_card(0, None, Some([10.0, 20.0])));
         assert!(list.undo());
         let note = list.items()[0].note.clone().unwrap();

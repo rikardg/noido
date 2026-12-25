@@ -1,6 +1,7 @@
 //! The text thread: extracts page text on its own copy of the document,
 //! keeps it, and searches it, so the window never waits for either.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -8,8 +9,8 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
 use noido_core::{
-    AnchorCheck, Anchored, Annotation, AnnotationTarget, LocationMap, PageTransform, Quote, Walk,
-    check, quote_in_flow, requote, stands,
+    AnchorCheck, Anchored, Annotation, AnnotationTarget, FlowCheck, LocationMap, PageTransform,
+    Quote, Walk, check, check_in_flow, quote_in_flow, requote, stands,
 };
 use noido_engine::{Document, PdfBytes, PdfEngine};
 
@@ -171,8 +172,8 @@ impl TextSearcher {
     /// [`SearchUpdate::Anchored`]. With `fill_missing`, highlights without
     /// a quote take one from the text where they are, unless that is an old
     /// place. Only with `relocate` are those that moved searched for in the
-    /// whole document; in text that reflows none are, and those with a quote
-    /// are left as they are.
+    /// whole document; in text that reflows they are hidden where their text
+    /// isn't.
     pub fn anchor(&self, highlights: Vec<Annotation>, fill_missing: bool, relocate: bool) {
         let _ = self.commands.send(Command::Anchor {
             highlights,
@@ -256,15 +257,42 @@ struct AnchorJob {
     items: Vec<Annotation>,
     fill_missing: bool,
     relocate: bool,
-    /// Where the pages' characters are, in text that reflows.
-    flow: Option<LocationMap>,
+    /// How far it is in text that reflows, where the pages aren't the parts:
+    /// there [`flow_step`](Worker::flow_step) does all of it.
+    flow: Option<Flow>,
     /// The pages that could not be read in the last walk.
     retry: Vec<usize>,
     /// The pages that it needed and that could not be read.
     unread: BTreeSet<usize>,
+    /// See [`Anchored::unsettled`].
+    unsettled: bool,
     /// The pages of the window in hand.
     held: BTreeMap<usize, Arc<PageText>>,
     phase: Phase,
+}
+
+/// An anchoring in text that reflows: one pass over the highlights.
+struct Flow {
+    /// Where the pages' characters are.
+    map: LocationMap,
+    /// The highlights in the order of their places, and the next of them.
+    order: Vec<usize>,
+    next: usize,
+    /// See [`Anchored::unsettled`].
+    unsettled: bool,
+}
+
+impl Flow {
+    fn new(map: LocationMap, highlights: &[Annotation]) -> Flow {
+        let mut order: Vec<usize> = (0..highlights.len()).collect();
+        order.sort_by_key(|&i| highlights[i].span());
+        Flow {
+            map,
+            order,
+            next: 0,
+            unsettled: false,
+        }
+    }
 }
 
 struct Worker<'a> {
@@ -414,14 +442,17 @@ impl<'a> Worker<'a> {
                 unread,
             } => {
                 self.drop_anchoring();
+                let flow =
+                    (self.reflows).then(|| Flow::new(self.document.locations(), &highlights));
                 self.anchoring = Some(AnchorJob {
                     items: highlights.clone(),
                     asked: highlights,
                     fill_missing,
                     relocate,
-                    flow: self.reflows.then(|| self.document.locations()),
+                    flow,
                     retry: unread,
                     unread: BTreeSet::new(),
+                    unsettled: false,
                     held: BTreeMap::new(),
                     phase: Phase::Check {
                         next: 0,
@@ -554,8 +585,8 @@ impl<'a> Worker<'a> {
         let Some(mut job) = self.anchoring.take() else {
             return true;
         };
-        if let Some(map) = job.flow.take() {
-            return self.quote_step(job, map);
+        if let Some(flow) = job.flow.take() {
+            return self.flow_step(job, flow);
         }
         let n = self.texts.len();
         loop {
@@ -718,34 +749,68 @@ impl<'a> Worker<'a> {
         true
     }
 
-    /// One step of an anchoring in text that reflows, laid out as `map` says,
-    /// reading at most one page: those without a quote take one. Its pages
-    /// aren't its parts, so nothing is looked for by [`check`] or a walk.
-    fn quote_step(&mut self, mut job: AnchorJob, map: LocationMap) -> bool {
+    /// One step of an anchoring in text that reflows, reading at most one
+    /// page. Those without a quote take one. With `relocate` those with one
+    /// are checked, and hidden where their text isn't: it is not looked for
+    /// elsewhere yet.
+    fn flow_step(&mut self, mut job: AnchorJob, mut flow: Flow) -> bool {
         let n = self.texts.len();
-        while let Phase::Check { next, .. } = &mut job.phase
-            && let Some(h) = job.asked.get(*next)
-        {
-            if job.fill_missing && h.quote.is_none() && !h.old_place {
-                let held = |page: usize| job.held.get(&page).map(|text| &**text);
-                match quote_in_flow(h, &map, n, held) {
-                    Ok(quote) => job.items[*next].quote = quote,
-                    // None without all of its neighbours.
-                    Err(page) if job.unread.contains(&page) => {}
-                    Err(page) => {
-                        self.read_into(&mut job, page);
-                        if job.unread.contains(&page) {
-                            job.held.remove(&page);
+        while let Some(&i) = flow.order.get(flow.next) {
+            let h = &job.asked[i];
+            // The first page that the highlight in hand needs.
+            let first = Cell::new(usize::MAX);
+            let held = |page: usize| {
+                first.set(first.get().min(page));
+                job.held.get(&page).map(|text| &**text)
+            };
+            let unread = |page: usize| job.unread.contains(&page);
+            let done = if h.quote.is_some() && job.relocate {
+                check_in_flow(h, &flow.map, n, held, unread).map(|found| {
+                    let item = &mut job.items[i];
+                    match found {
+                        FlowCheck::Stands(quote) => {
+                            item.orphaned = false;
+                            // With a page beside it unread, the old one says
+                            // more; the next check is to give it a new one.
+                            flow.unsettled |= quote.is_none();
+                            item.quote = quote.or(item.quote.take());
                         }
-                        job.flow = Some(map);
-                        self.anchoring = Some(job);
-                        return true;
+                        FlowCheck::Gone => {
+                            item.orphaned = true;
+                            flow.unsettled = true;
+                        }
+                        FlowCheck::Unknown => flow.unsettled = true,
                     }
+                })
+            } else if h.quote.is_none() && job.fill_missing && !h.old_place {
+                match quote_in_flow(h, &flow.map, n, held) {
+                    Ok(quote) => {
+                        job.items[i].quote = quote;
+                        Ok(())
+                    }
+                    // None without all of its neighbours.
+                    Err(page) if unread(page) => Ok(()),
+                    Err(page) => Err(page),
                 }
+            } else {
+                Ok(())
+            };
+            if let Err(page) = done {
+                self.read_into(&mut job, page);
+                if job.unread.contains(&page) {
+                    job.held.remove(&page);
+                }
+                job.flow = Some(flow);
+                self.anchoring = Some(job);
+                return true;
             }
-            *next += 1;
-            self.release_before(&mut job, usize::MAX);
+            flow.next += 1;
+            // The next ones start no earlier, so they need none before it.
+            if first.get() < usize::MAX {
+                self.release_before(&mut job, first.get());
+            }
         }
+        job.unsettled = flow.unsettled;
         self.answer(job)
     }
 
@@ -768,6 +833,7 @@ impl<'a> Worker<'a> {
                 items: job.items,
                 relocated,
                 unread: job.unread.into_iter().collect(),
+                unsettled: job.unsettled,
             },
         })
     }

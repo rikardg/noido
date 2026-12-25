@@ -386,7 +386,8 @@ impl State {
 
     /// Keeps the highlight being edited in step with the selection: its
     /// new range while the selection holds characters, its stored one when
-    /// the selection has collapsed.
+    /// the selection has collapsed, or holds only the space that a line is
+    /// broken at.
     fn settle(
         &mut self,
         texts: &Texts,
@@ -405,10 +406,13 @@ impl State {
         let selected = self
             .selection
             .filter(|s| !s.is_empty(|page| texts.get(page)))
-            .and_then(|s| s.carets());
+            .and_then(|s| s.carets())
+            .filter(|(start, end)| {
+                noido_core::Annotation::fits(*start, *end, locations, |page| texts.get(page))
+            });
         match selected {
             Some((start, end)) => {
-                if highlights.set_range(index, start, end, locations) {
+                if highlights.set_range(index, start, end, locations, |page| texts.get(page)) {
                     self.resized = true;
                 }
                 self.selection = Some(Selection {
