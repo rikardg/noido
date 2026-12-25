@@ -5,7 +5,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, TryLockError, Weak, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, ViewportBuilder, ViewportCommand, ViewportId};
@@ -350,6 +350,79 @@ impl Window {
     }
 }
 
+/// The panes of the windows there are, or were.
+type Panes = Vec<(ViewportId, Weak<Mutex<Pane>>)>;
+
+/// What is saved before quitting: the documents that are in, each with its
+/// window, and the settings and presets.
+struct Saving<'a> {
+    apps: Vec<(ViewportId, &'a mut NoidoApp)>,
+    feeds: &'a Feeds,
+    retry_wait: Duration,
+    /// [`Shell::left_unsaved`].
+    left_unsaved: &'a AtomicBool,
+}
+
+impl Saving<'_> {
+    /// Saves all of it, and gives what can't be, as
+    /// [`save_again`](Self::save_again) does.
+    fn save_all(&mut self) -> Vec<(ViewportId, Unsaved)> {
+        // As `save_or_why` does for one, but a step at a time for all: the
+        // writes, and the wait for the second try, go on side by side.
+        for (_, app) in &mut self.apps {
+            app.save_now();
+        }
+        // The windows share one store and one writer; a test's may not.
+        for (_, app) in &self.apps {
+            app.flush_saves();
+        }
+        self.save_again()
+    }
+
+    /// Tries once more to save every document, waiting no longer than for
+    /// one, and gives the windows of those that can't be. Settings and
+    /// presets, whose first try is in that time too, come with the root,
+    /// which is no window.
+    fn save_again(&mut self) -> Vec<(ViewportId, Unsaved)> {
+        for (_, app) in &mut self.apps {
+            app.save_now();
+        }
+        let end = Instant::now() + self.retry_wait;
+        let documents = self.apps.iter().filter_map(|(id, app)| {
+            let left = end.saturating_duration_since(Instant::now());
+            Some((*id, app.unsaved_after(left)?))
+        });
+        let mut unsaved: Vec<_> = documents.collect();
+        let choices = self.feeds.save_by(end).into_iter();
+        unsaved.extend(choices.map(|unsaved| (ViewportId::ROOT, unsaved)));
+        unsaved
+    }
+
+    /// Says on stderr what is lost by quitting now, if anything.
+    fn leave(&self, unsaved: Vec<(ViewportId, Unsaved)>) {
+        for (_, unsaved) in unsaved {
+            eprintln!("noido: {unsaved}");
+            self.left_unsaved.store(true, Ordering::SeqCst);
+        }
+        if self.left_unsaved.load(Ordering::SeqCst) {
+            // Some may hang rather than fail.
+            for (_, app) in &self.apps {
+                app.give_up_saving();
+            }
+            self.feeds.give_up();
+        }
+    }
+}
+
+/// The documents that are in, among the windows held.
+fn apps_in<'a>(
+    held: &'a mut [(ViewportId, MutexGuard<'_, Pane>)],
+) -> Vec<(ViewportId, &'a mut NoidoApp)> {
+    (held.iter_mut())
+        .filter_map(|(id, pane)| Some((*id, pane.app()?)))
+        .collect()
+}
+
 /// The app on macOS: every document window, and what feeds them.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct Shell {
@@ -361,7 +434,7 @@ pub struct Shell {
     retry_wait: Duration,
     list_wait: Duration,
     /// Every window's pane, for [`Shell::saver`].
-    panes: Arc<Mutex<Vec<Weak<Mutex<Pane>>>>>,
+    panes: Arc<Mutex<Panes>>,
     /// Documents loading on workers, by real path as far as it is known.
     loading: Vec<(PathBuf, Loading)>,
     /// Loads started so far, to tell them apart.
@@ -641,33 +714,51 @@ impl Shell {
         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
     }
 
-    /// Saves every document, and gives the windows of those that can't be, as
-    /// [`save_again`](Self::save_again) does.
+    /// [`Saving::save_all`] for every window.
     fn save_all(&self) -> Vec<(ViewportId, Unsaved)> {
-        // As `save_or_why` does for one, but a step at a time for all: the
-        // writes, and the wait for the second try, go on side by side.
-        self.each_app(|app| app.save_now());
-        // The windows share one store and one writer; a test's may not.
-        self.each_app(|app| app.flush_saves());
-        self.save_again()
+        self.saving(|saving| saving.save_all())
+    }
+
+    /// [`Saving::save_again`] for every window.
+    fn save_again(&self) -> Vec<(ViewportId, Unsaved)> {
+        self.saving(|saving| saving.save_again())
+    }
+
+    /// [`Saving::leave`] for every window.
+    fn leave_unsaved(&self, unsaved: Vec<(ViewportId, Unsaved)>) {
+        self.saving(|saving| saving.leave(unsaved));
+    }
+
+    /// Runs `act` on what is saved before quitting.
+    fn saving<T>(&self, act: impl FnOnce(&mut Saving) -> T) -> T {
+        let windows = self.windows.iter();
+        let mut held: Vec<_> = windows.map(|(id, w)| (id, lock(&w.pane))).collect();
+        act(&mut Saving {
+            apps: apps_in(&mut held),
+            feeds: &self.feeds,
+            retry_wait: self.retry_wait,
+            left_unsaved: &self.left_unsaved,
+        })
     }
 
     /// Saves every document, for macOS asking noido to quit, which happens
     /// between the shell's frames: whether it may quit, as none of the
     /// reader's work would be lost. It tries as
-    /// [`save_all`](Self::save_all) does.
+    /// [`Saving::save_all`] does.
     pub fn saver(&self) -> impl Fn() -> bool + Send + Sync + 'static {
         let (panes, retry_wait) = (self.panes.clone(), self.retry_wait);
         let feeds = self.feeds.clone();
         let (skipped, left_unsaved) = (self.saver_skipped.clone(), self.left_unsaved.clone());
         move || {
             skipped.store(false, Ordering::SeqCst);
-            let panes: Vec<_> = lock(&panes).iter().filter_map(Weak::upgrade).collect();
+            let panes: Vec<_> = (lock(&panes).iter())
+                .filter_map(|(id, pane)| Some((*id, pane.upgrade()?)))
+                .collect();
             let mut held = Vec::new();
-            for pane in &panes {
+            for (id, pane) in &panes {
                 match pane.try_lock() {
-                    Ok(pane) => held.push(pane),
-                    Err(TryLockError::Poisoned(pane)) => held.push(pane.into_inner()),
+                    Ok(pane) => held.push((*id, pane)),
+                    Err(TryLockError::Poisoned(pane)) => held.push((*id, pane.into_inner())),
                     // In the middle of a frame: the shell sees to it after.
                     Err(TryLockError::WouldBlock) => {
                         skipped.store(true, Ordering::SeqCst);
@@ -675,58 +766,24 @@ impl Shell {
                     }
                 }
             }
-            let mut apps: Vec<_> = held.iter_mut().filter_map(|pane| pane.app()).collect();
-            for app in &mut apps {
-                app.save_now();
-            }
-            for app in &apps {
-                app.flush_saves();
-            }
-            let end = Instant::now() + retry_wait;
-            let again = |app: &mut &mut NoidoApp| {
-                app.save_again(end.saturating_duration_since(Instant::now()))
+            let mut saving = Saving {
+                apps: apps_in(&mut held),
+                feeds: &feeds,
+                retry_wait,
+                left_unsaved: &left_unsaved,
             };
-            let mut unsaved: Vec<_> = apps.iter_mut().filter_map(again).collect();
-            unsaved.extend(feeds.save_by(end));
-            if unsaved.iter().any(|unsaved| unsaved.lost) {
+            let unsaved = saving.save_all();
+            if unsaved.iter().any(|(_, unsaved)| unsaved.lost) {
                 return false;
             }
-            // As `leave_unsaved` does: noido quits now.
-            for unsaved in &unsaved {
-                eprintln!("noido: {unsaved}");
-            }
-            if !unsaved.is_empty() {
-                left_unsaved.store(true, Ordering::SeqCst);
-                for app in &apps {
-                    app.give_up_saving();
-                }
-                feeds.give_up();
-            }
+            // noido quits now.
+            saving.leave(unsaved);
             true
         }
     }
 
-    /// Tries once more to save every document, waiting no longer than for
-    /// one, and gives the windows of those that can't be. Settings and
-    /// presets, whose first try is in that time too, come with the root,
-    /// which is no window.
-    fn save_again(&self) -> Vec<(ViewportId, Unsaved)> {
-        self.each_app(|app| app.save_now());
-        let end = Instant::now() + self.retry_wait;
-        let mut unsaved: Vec<_> = self
-            .windows
-            .iter()
-            .filter_map(|(id, window)| {
-                let left = end.saturating_duration_since(Instant::now());
-                Some((id, lock(&window.pane).app()?.unsaved_after(left)?))
-            })
-            .collect();
-        let choices = self.feeds.save_by(end).into_iter();
-        unsaved.extend(choices.map(|unsaved| (ViewportId::ROOT, unsaved)));
-        unsaved
-    }
-
     /// Runs `act` on every document that is in.
+    #[cfg(test)]
     fn each_app(&self, act: impl Fn(&mut NoidoApp)) {
         for (_, window) in self.windows.iter() {
             if let Some(app) = lock(&window.pane).app() {
@@ -737,19 +794,6 @@ impl Shell {
 
     fn has_left_unsaved(&self) -> bool {
         self.left_unsaved.load(Ordering::SeqCst)
-    }
-
-    /// Says on stderr what is lost by quitting now, if anything.
-    fn leave_unsaved(&mut self, unsaved: Vec<(ViewportId, Unsaved)>) {
-        for (_, unsaved) in unsaved {
-            eprintln!("noido: {unsaved}");
-            self.left_unsaved.store(true, Ordering::SeqCst);
-        }
-        if self.has_left_unsaved() {
-            // Some may hang rather than fail.
-            self.each_app(|app| app.give_up_saving());
-            self.feeds.give_up();
-        }
     }
 
     /// Asks whether to leave `unsaved` behind, and sends `anyway` if so. One
@@ -1270,8 +1314,8 @@ impl Shell {
     fn insert(&mut self, ctx: &egui::Context, id: ViewportId, path: PathBuf, window: Window) {
         {
             let mut panes = lock(&self.panes);
-            panes.retain(|pane| pane.strong_count() > 0);
-            panes.push(Arc::downgrade(&window.pane));
+            panes.retain(|(_, pane)| pane.strong_count() > 0);
+            panes.push((id, Arc::downgrade(&window.pane)));
         }
         self.windows.insert(id, path, window);
         paint_root(ctx);
