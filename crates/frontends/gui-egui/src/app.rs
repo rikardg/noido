@@ -4229,10 +4229,31 @@ impl NoidoApp {
         }
     }
 
+    /// Lets the press in a card's text select once the pointer has moved
+    /// further than in a click.
+    fn drag_once_moved(&mut self, ctx: &egui::Context) {
+        let Some(field) = self.cards.still else {
+            return;
+        };
+        let threshold = ctx.options(|o| o.input_options.max_click_dist);
+        let (down, moved) = ctx.input(|i| {
+            let ends = i.pointer.press_origin().zip(i.pointer.latest_pos());
+            let by = ends.map_or(0.0, |(origin, at)| (at - origin).length());
+            (i.pointer.primary_down(), by > threshold)
+        });
+        if down && moved {
+            ctx.set_dragged_id(field);
+        }
+        if !down || moved {
+            self.cards.still = None;
+        }
+    }
+
     /// The note cards: a click on an icon opens or closes its card,
     /// hovering one peeks at it; then each card shown, with its colours,
     /// Delete, close and text.
     fn note_cards(&mut self, ctx: &egui::Context) {
+        self.drag_once_moved(ctx);
         let (pointer, released, origin, now) = ctx.input(|i| {
             (
                 i.pointer.hover_pos(),
@@ -5095,6 +5116,13 @@ impl NoidoApp {
             ));
         }
         if let Some(field) = field {
+            if field.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_pressed()) {
+                // egui takes a long press for a drag, though the pointer is
+                // still: what moves under it would be selected, and replaced
+                // by the next letter.
+                ctx.stop_dragging();
+                self.cards.still = Some(text_id);
+            }
             if self.cards.focus == Some(index) {
                 self.cards.focus = None;
                 field.request_focus();
@@ -36388,6 +36416,22 @@ pub(crate) mod tests {
         can_be_written_in(&h, index, "gaps");
     }
 
+    #[test]
+    fn a_double_click_in_a_card_selects_a_word() {
+        let mut h = three_notes(vec2(700.0, 900.0), egui::Key::W);
+        assert!(h.app.annotations.set_note_text(0, "wonderful"));
+        open_card(&mut h, 0);
+        let field = controls_of(&h, 0).text;
+        let at = field.min + vec2(20.0, 8.0);
+        hover(&mut h, at);
+        for _ in 0..2 {
+            h.frames(2, vec![primary(at, true)]);
+            h.frames(2, vec![primary(at, false)]);
+        }
+        h.typed("x");
+        assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "x");
+    }
+
     /// Where the layout puts a card depends on the others, and on which of
     /// them is written in.
     #[test]
@@ -36462,6 +36506,51 @@ pub(crate) mod tests {
                 assert_eq!(card_rect_of(&h, index).min, before.min);
                 return;
             }
+        }
+    }
+
+    /// With the button held for long, egui takes the pointer for dragging,
+    /// also when it is still and the card or the text moves under it.
+    #[test]
+    fn a_pointer_that_is_still_selects_nothing_in_a_card() {
+        let selected = |h: &Harness, index: usize| {
+            let id = h.app.cards.text_id(index).unwrap();
+            let state = egui::TextEdit::load_state(&h.ctx, id).unwrap();
+            let range = state.cursor.char_range().unwrap().as_sorted_char_range();
+            range.end.0 - range.start.0
+        };
+        for shown in [false, true] {
+            let mut h = three_notes(vec2(700.0, 900.0), egui::Key::W);
+            let text = "one line\ntwo lines\nthree lines\nfour lines";
+            assert!(h.app.annotations.set_note_text(0, text));
+            if shown {
+                showing(&mut h);
+            } else {
+                open_card(&mut h, 0);
+            }
+            let at = controls_of(&h, 0).text.center();
+            hover(&mut h, at);
+            h.frames(1, vec![primary(at, true)]);
+            for _ in 0..80 {
+                h.frames(1, vec![]);
+                assert_eq!(selected(&h, 0), 0, "{shown}");
+            }
+            // Written while the button is down.
+            h.typed("X");
+            h.typed("Y");
+            let (unit, source) = (egui::MouseWheelUnit::Point, MouseWheelSource::Wheel);
+            h.frames(10, vec![wheel(unit, -30.0, source)]);
+            h.typed("Z");
+            let draft = h.app.cards.draft.as_ref().unwrap().text.clone();
+            assert_eq!(draft.replacen("XYZ", "", 1), text, "{shown}: {draft}");
+            assert_eq!(selected(&h, 0), 0, "{shown}");
+            // Moved after all, it selects as ever.
+            hover(&mut h, at + vec2(0.0, 30.0));
+            h.frames(1, vec![]);
+            assert!(selected(&h, 0) > 0, "{shown}");
+            h.frames(1, vec![primary(at + vec2(0.0, 30.0), false)]);
+            h.typed("!");
+            assert_eq!(selected(&h, 0), 0, "{shown}");
         }
     }
 
