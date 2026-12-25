@@ -179,7 +179,7 @@ impl SettingsFile {
     fn read(&self) -> Result<Option<(Settings, String, toml::Table)>, LoadError> {
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if is_missing(&e) => return Ok(None),
             Err(e) => return Err(LoadError::Io(e)),
         };
         let mut mended = Vec::new();
@@ -195,24 +195,21 @@ impl SettingsFile {
     /// another noido may have saved others since. Gives all that the file
     /// holds after. What else is in it stays as it is written: keys and values
     /// that noido doesn't know, comments, the order. A setting it lacks is
-    /// added. Where there is no file, or none that can be read, all of
-    /// `settings` is written; another version's is left alone.
+    /// added. Where there is no file, all of `settings` is written; one that
+    /// can't be read, or is another version's, is left alone.
     pub fn save_changes(
         &self,
         base: &Settings,
         settings: &Settings,
     ) -> Result<Settings, SaveError> {
-        let (now, text) = match self.read() {
+        let (now, text) = match self.read().map_err(SaveError::Load)? {
             // The defaults of a missing file are nobody's choice.
-            Ok(None) | Err(LoadError::Io(_) | LoadError::Syntax(_)) => {
-                (*settings, File::from(settings).text())
-            }
-            Ok(Some((now, text, table))) => {
+            None => (*settings, File::from(settings).text()),
+            Some((now, text, table)) => {
                 let now = now.with_changes(base, settings);
                 let change = (&File::from(base), &File::from(settings));
                 (now, File::from(&now).text_in(&text, &table, change))
             }
-            Err(error @ LoadError::Version(_)) => return Err(SaveError::Load(error)),
         };
         text.and_then(|text| write_atomically(&self.path, &text))
             .map_err(SaveError::Write)?;
@@ -224,6 +221,12 @@ impl SettingsFile {
     pub fn save(&self, settings: &Settings) -> io::Result<()> {
         write_atomically(&self.path, &File::from(settings).text()?)
     }
+}
+
+/// Whether there is no file, or no folder for it.
+fn is_missing(error: &io::Error) -> bool {
+    use io::ErrorKind::{NotADirectory, NotFound};
+    matches!(error.kind(), NotFound | NotADirectory)
 }
 
 /// Replaces the file at `path` with `text` in one step, making its
@@ -609,20 +612,62 @@ mod tests {
     /// There is nothing of another noido's in it: all that this one has is
     /// written.
     #[test]
-    fn changes_are_saved_with_all_the_rest_where_there_is_no_file_to_read() {
-        for text in [None, Some("not toml [")] {
-            let dir = tempfile::tempdir().unwrap();
-            if let Some(text) = text {
-                write(&dir, text);
-            }
-            let base = Settings {
-                show_notes: true,
-                ..all_changed()
-            };
-            let saved = file(&dir).save_changes(&base, &all_changed()).unwrap();
-            assert_eq!(saved, all_changed(), "{text:?}");
-            assert_eq!(file(&dir).load().unwrap(), all_changed(), "{text:?}");
+    fn changes_are_saved_with_all_the_rest_where_there_is_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Settings {
+            show_notes: true,
+            ..all_changed()
+        };
+        let saved = file(&dir).save_changes(&base, &all_changed()).unwrap();
+        assert_eq!(saved, all_changed());
+        assert_eq!(file(&dir).load().unwrap(), all_changed());
+    }
+
+    /// It is no damaged file: it holds the defaults, as one without a
+    /// setting does for that.
+    #[test]
+    fn an_empty_file_holds_the_defaults_and_takes_changes() {
+        for text in ["", "# Mine.\n"] {
+            let after = with_gapless_on(text);
+            assert!(after.contains("gapless = true"), "{after}");
+            assert!(after.contains(text), "{after}");
         }
+    }
+
+    #[test]
+    fn changes_are_not_saved_over_a_file_that_cannot_be_read() {
+        for bytes in [&b"paper = \"sepia"[..], b"paper = \"\xff\"\n"] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(file(&dir).path(), bytes).unwrap();
+            let error = file(&dir).save_changes(&Settings::default(), &all_changed());
+            assert!(matches!(error, Err(SaveError::Load(_))), "{error:?}");
+            assert_eq!(fs::read(file(&dir).path()).unwrap(), bytes);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changes_are_not_saved_over_a_file_without_permission_to_read_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "paper = \"sepia\"\n");
+        let mode = |mode| {
+            let mode = fs::Permissions::from_mode(mode);
+            fs::set_permissions(file(&dir).path(), mode).unwrap();
+        };
+        mode(0o200);
+        if fs::read(file(&dir).path()).is_ok() {
+            // Root may read anything.
+            return;
+        }
+        let error = file(&dir).save_changes(&Settings::default(), &all_changed());
+        assert!(
+            matches!(error, Err(SaveError::Load(LoadError::Io(_)))),
+            "{error:?}"
+        );
+        mode(0o600);
+        let text = fs::read_to_string(file(&dir).path()).unwrap();
+        assert_eq!(text, "paper = \"sepia\"\n");
     }
 
     /// The file after Gapless mode was switched on, where it held `text`.

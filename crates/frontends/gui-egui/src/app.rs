@@ -12144,6 +12144,7 @@ pub(crate) mod tests {
             h.press(egui::Key::N, Modifiers::SHIFT);
             h.frames(2, vec![]);
         }
+        close_notice(&mut h);
         assert!(!h.app.settings.show_notes);
         let file = SettingsFile::at(dir.path());
         assert!(file.load().unwrap().show_notes, "the save did not fail");
@@ -12181,6 +12182,15 @@ pub(crate) mod tests {
         h.press(egui::Key::N, Modifiers::SHIFT);
         h.frames(2, vec![]);
         assert!(h.app.choices.feed().has_unsaved(), "the save did not fail");
+        close_notice(h);
+    }
+
+    /// Closes the word that something couldn't be saved.
+    fn close_notice(h: &mut Harness) {
+        assert!(h.app.notice.is_some(), "not said");
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert!(h.app.notice.is_none());
     }
 
     #[test]
@@ -12419,27 +12429,146 @@ pub(crate) mod tests {
         );
     }
 
+    /// Settings files that can't be used, though they are no other
+    /// version's: a slip in the text, and bytes that are no text.
+    const DAMAGED: [&[u8]; 2] = [b"paper = \"sepia\"\ndual [", b"paper = \"\xff\"\n"];
+
     #[test]
-    fn a_broken_settings_file_is_not_shown_on_the_page() {
+    fn a_damaged_settings_file_says_so_and_is_not_saved_over() {
+        for damaged in DAMAGED {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("settings.toml");
+            std::fs::write(&path, damaged).unwrap();
+            let mut h = settings_in(dir.path());
+            assert_eq!(h.app.settings, Settings::default());
+            open_settings(&mut h);
+            let error = h.app.settings_page.as_ref().unwrap().error.clone();
+            let error = error.expect("the page says nothing");
+            assert!(error.contains("settings.toml"), "{error}");
+            h.click_text("Gapless mode (default: off)");
+            h.frames(2, vec![]);
+            assert_eq!(std::fs::read(&path).unwrap(), damaged, "saved over");
+            assert!(h.app.settings.new_documents.gapless, "not kept");
+            assert!(h.app.settings_page.as_ref().unwrap().error.is_some());
+            h.click_text("Replace it with these settings");
+            h.frames(2, vec![]);
+            let saved = SettingsFile::at(dir.path()).load().unwrap();
+            assert_eq!(saved, h.app.settings);
+            assert!(saved.new_documents.gapless);
+            assert!(h.app.settings_page.as_ref().unwrap().error.is_none());
+        }
+    }
+
+    #[test]
+    fn a_corrected_settings_file_gets_the_changes_made_meanwhile() {
+        type Step = fn(&mut Harness);
+        let read_again: [(&str, Step); 2] = [
+            ("coming back", switch_away_and_back),
+            ("the page", open_settings),
+        ];
+        for (name, step) in read_again {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("settings.toml");
+            std::fs::write(&path, DAMAGED[0]).unwrap();
+            let mut h = settings_in(dir.path());
+            open_settings(&mut h);
+            h.click_text("Gapless mode (default: off)");
+            h.press(egui::Key::Escape, Modifiers::NONE);
+            h.frames(2, vec![]);
+            let corrected = "paper = \"sepia\" # mine\nnew_documents.dual = true\n";
+            std::fs::write(&path, corrected).unwrap();
+            step(&mut h);
+            h.frames(2, vec![]);
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains("# mine"), "{name}: {text}");
+            let saved = SettingsFile::at(dir.path()).load().unwrap();
+            assert!(saved.new_documents.gapless, "{name}: not saved");
+            assert!(saved.new_documents.dual, "{name}: undone");
+            assert_eq!(saved.paper, noido_core::Paper::Sepia, "{name}");
+            assert_eq!(h.app.settings, saved, "{name}");
+            assert!(!h.app.choices.feed().has_unsaved(), "{name}");
+        }
+    }
+
+    /// There is no page open to say it.
+    #[test]
+    fn show_notes_switched_with_a_damaged_file_says_once_that_it_is_not_saved() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("settings.toml");
-        std::fs::write(&path, "not toml [").unwrap();
+        std::fs::write(&path, DAMAGED[0]).unwrap();
         let mut h = settings_in(dir.path());
-        open_settings(&mut h);
-        assert!(
-            h.app.settings_page.as_ref().unwrap().error.is_none(),
-            "a syntax error is not the page's business"
-        );
-        h.click_text("Gapless mode (default: off)");
+        h.press(egui::Key::N, Modifiers::SHIFT);
         h.frames(2, vec![]);
-        assert!(
-            SettingsFile::at(dir.path())
-                .load()
-                .unwrap()
-                .new_documents
-                .gapless,
-            "the change was not saved"
-        );
+        assert!(!h.app.settings.show_notes, "not switched");
+        assert_eq!(std::fs::read(&path).unwrap(), DAMAGED[0]);
+        let said = h.texts().join("\n");
+        assert!(said.contains("Couldn't save settings"), "{said}");
+        close_notice(&mut h);
+        h.press(egui::Key::N, Modifiers::SHIFT);
+        h.frames(2, vec![]);
+        assert!(h.app.settings.show_notes, "not switched back");
+        assert!(h.app.notice.is_none(), "said each time");
+        // Saved in between, it is news again.
+        std::fs::write(&path, "").unwrap();
+        h.press(egui::Key::N, Modifiers::SHIFT);
+        h.frames(2, vec![]);
+        assert!(!SettingsFile::at(dir.path()).load().unwrap().show_notes);
+        std::fs::write(&path, DAMAGED[0]).unwrap();
+        h.press(egui::Key::N, Modifiers::SHIFT);
+        h.frames(2, vec![]);
+        assert!(h.app.notice.is_some(), "not said");
+    }
+
+    /// A failure that was cured, by whatever, is over: the next is news.
+    #[test]
+    fn show_notes_that_fails_to_save_again_after_a_cure_is_said_again() {
+        type Step = fn(&mut Harness, &std::path::Path);
+        let repaired: Step = |h, path| {
+            std::fs::write(path, "").unwrap();
+            switch_away_and_back(h);
+        };
+        let replaced: Step = |h, _| {
+            open_settings(h);
+            h.click_text("Replace it with these settings");
+            h.frames(2, vec![]);
+            h.press(egui::Key::Escape, Modifiers::NONE);
+        };
+        let mut silent = Vec::new();
+        for (name, cure) in [("repaired", repaired), ("replaced", replaced)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("settings.toml");
+            std::fs::write(&path, DAMAGED[0]).unwrap();
+            let mut h = settings_in(dir.path());
+            h.press(egui::Key::N, Modifiers::SHIFT);
+            h.frames(2, vec![]);
+            close_notice(&mut h);
+            cure(&mut h, &path);
+            h.frames(2, vec![]);
+            assert_eq!(h.app.choices.feed().trouble(), None, "{name}");
+            std::fs::write(&path, DAMAGED[0]).unwrap();
+            h.press(egui::Key::N, Modifiers::SHIFT);
+            h.frames(2, vec![]);
+            if h.app.notice.is_none() {
+                silent.push(name);
+            }
+        }
+        assert!(silent.is_empty(), "not said once {silent:?}");
+    }
+
+    #[test]
+    fn show_notes_that_fails_to_save_again_after_another_save_is_said_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        SettingsFile::at(dir.path())
+            .save(&Settings::default())
+            .unwrap();
+        let mut h = settings_in(dir.path());
+        failed_show_notes(&mut h, dir.path());
+        open_settings(&mut h);
+        h.click_text("Gapless mode (default: off)");
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert_eq!(h.app.choices.feed().error(), None);
+        failed_show_notes(&mut h, dir.path());
     }
 
     /// Puts the cursor in the search field.
