@@ -256,3 +256,100 @@ fn no_text_is_off_the_page_whatever_it_is() {
         }
     }
 }
+
+/// Words wider than a line, held together by no-break spaces, one of them
+/// narrow.
+fn held_together() -> Vec<String> {
+    (3..12)
+        .step_by(4)
+        .flat_map(|n| {
+            let word = "m".repeat(n);
+            ["\u{a0}", "\u{202f}", "-\u{a0}"].map(|space| vec![word.as_str(); 20].join(space))
+        })
+        .collect()
+}
+
+#[test]
+fn a_word_broken_at_a_no_break_space_is_copied_as_it_is() {
+    for words in held_together() {
+        let code_block = format!("```\n{words}\n```");
+        for source in [
+            words.clone(),
+            format!("`{words}`"),
+            format!("# {words}"),
+            code_block,
+        ] {
+            for typography in &presets() {
+                let copied = LaidOut::new(&source, typography).copied();
+                let at = typography.width;
+                assert!(!copied.contains('\u{ad}'), "at {at}: {copied:?}");
+                let spaced = |text: &str| text.replace(['\u{a0}', '\u{202f}'], " ");
+                assert_eq!(spaced(&copied), spaced(&words), "at {at}");
+            }
+        }
+    }
+}
+
+/// Two words with more no-break spaces between them than fit on a line.
+fn far_apart() -> String {
+    format!("Name:{}x", "\u{a0}".repeat(200))
+}
+
+#[test]
+fn a_long_run_of_no_break_spaces_stays_on_the_page() {
+    let words = far_apart();
+    for source in [
+        words.clone(),
+        format!("`{words}`"),
+        format!("# {words}"),
+        format!("[{words}](http://u.org)"),
+        format!("[`{words}`](http://u.org)"),
+    ] {
+        for typography in &presets() {
+            let document = LaidOut::new(&source, typography).document;
+            let edge = (typography.width - typography.right) as f32 * 72.0 / 25.4;
+            let at = typography.width;
+            for page in 0..document.page_count() {
+                for glyph in document.text(page).unwrap() {
+                    let right = glyph.quad.corners.map(|c| c.x).into_iter();
+                    let right = right.fold(0.0, f32::max);
+                    let most = edge + 0.45 * glyph.size;
+                    assert!(right <= most, "a glyph at {right} of {at}: {source}");
+                }
+                for area in document.links(page).unwrap().iter().flat_map(|l| &l.areas) {
+                    let right = area.x + area.width;
+                    assert!(right <= edge + 6.0, "a link at {right} of {at}: {source}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_break_before_a_no_break_space_is_found_and_quoted_as_the_space() {
+    let mut words = held_together();
+    words.push(far_apart());
+    for words in words {
+        for (source, from) in [(words.clone(), 0), (format!("`{words}`"), 1)] {
+            let at = |char| Location { part: 0, char };
+            let highlight = Annotation::range(
+                at(from),
+                at(from + words.chars().count()),
+                HighlightColour::Yellow,
+            );
+            let mut first = None;
+            for typography in &presets() {
+                let laid_out = LaidOut::new(&source, typography);
+                let width = typography.width;
+                let query = Query::new(&words).unwrap();
+                let found = laid_out.texts.iter().map(|t| t.find(&query).len());
+                assert_eq!(found.sum::<usize>(), 1, "{source} at {width}");
+                let text = |page: usize| laid_out.texts.get(page);
+                let quote = quote_in_flow(&highlight, &laid_out.map, laid_out.texts.len(), text);
+                let quote = quote.expect("every page is there").expect("a quote");
+                assert_eq!(first.get_or_insert_with(|| quote.clone()), &quote);
+                assert!(!quote.exact.contains('\u{ad}'), "at {width}: {quote:?}");
+            }
+        }
+    }
+}
