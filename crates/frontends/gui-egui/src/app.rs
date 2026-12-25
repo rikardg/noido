@@ -1965,16 +1965,14 @@ impl NoidoApp {
         let old_count = self.view.layout().page_count();
         let current = self.view.state();
         let wanted = self.wanted_place();
+        let here = current.map(|state| Wanted {
+            state,
+            shown: (state.centre.page < old_count).then(|| self.transforms.get(state.centre.page)),
+        });
         // A version no longer than this one has nothing to go back to: the
         // reader stays where they are, and the place stays remembered.
         let back = wanted.filter(|_| page_count > old_count);
-        let remembered = wanted.or_else(|| {
-            current.map(|state| Wanted {
-                state,
-                shown: (state.centre.page < old_count)
-                    .then(|| self.transforms.get(state.centre.page)),
-            })
-        });
+        let remembered = wanted.or(here);
         // A place restored before the window had a size still waits for
         // one: it is restored again from what it was restored from, so
         // the new version makes the same choice the open did.
@@ -1997,9 +1995,10 @@ impl NoidoApp {
                 app.clamped = None;
                 return;
             }
+            // With scale to fit, the page may be shown at another scale.
             let state = back
-                .map(|wanted| wanted.on(&app.transforms.snapshot(), &app.engine_sizes))
-                .or(current);
+                .or(here)
+                .map(|place| place.on(&app.transforms.snapshot(), &app.engine_sizes));
             let mut view = View::new(page_sizes);
             view.set_viewport_size(width, height);
             match (&state, waiting) {
@@ -2066,8 +2065,22 @@ impl NoidoApp {
         // The shared transforms take the new version's fit now that it is
         // the shown one, and not before.
         // Turns past its end wait there for a longer version.
-        let mut fitted = self.transforms.snapshot();
+        let old = self.transforms.snapshot();
+        let mut fitted = old.clone();
         fitted.refit(&info.engine_sizes);
+        // A page gone is at scale 1 until it is back, and so are the
+        // places on it.
+        for page in 0..page_count.max(self.engine_sizes.len()) {
+            let (from, to) = (old.get(page).scale, fitted.get(page).scale);
+            if from != to {
+                let by = to / from;
+                self.history.map_points(page, |p| noido_core::DocPoint {
+                    x: p.x * by,
+                    y: p.y * by,
+                    ..p
+                });
+            }
+        }
         let page_sizes = info
             .engine_sizes
             .iter()
@@ -32353,6 +32366,108 @@ pub(crate) mod tests {
         assert!(h.app.transforms.scale_to_fit());
         assert_eq!(h.app.transforms.get(2).scale, 1.0);
         assert_eq!(shown(&h, 2), page_of(595.0, 842.0));
+    }
+
+    /// Ten pages with text, page 5 of A4 and the others of `usual`; the
+    /// first `pages` of them.
+    fn usual_engine(usual: Size, pages: usize) -> TextEngine {
+        let mut sizes = vec![usual; 10];
+        sizes[5] = page_of(595.0, 842.0);
+        sizes.truncate(pages);
+        TextEngine::new(&vec![&["the cat sat"] as &[&str]; pages]).with_sizes(sizes)
+    }
+
+    /// Page 5 is the same, and is shown smaller or larger for the others.
+    #[test]
+    fn a_reload_to_another_usual_size_keeps_the_spot() {
+        let (a4, a5) = (page_of(595.0, 842.0), page_of(420.0, 595.0));
+        for (old, new) in [(a4, a5), (a5, a4)] {
+            for cut_short in [false, true] {
+                let mut h = fitting(&usual_engine(old, 10));
+                toggle_scale_to_fit(&mut h);
+                go_to(&mut h, 5);
+                let reload = |h: &mut Harness| {
+                    if cut_short {
+                        h.reload(Arc::new(usual_engine(old, 4)), recompiled_key());
+                        h.frames(3, vec![]);
+                    }
+                    h.reload(Arc::new(usual_engine(new, 10)), new_version());
+                    h.frames(3, vec![]);
+                };
+                let height = shown(&h, 5).height;
+                let before = h.centre();
+                reload(&mut h);
+                let factor = shown(&h, 5).height / height;
+                assert!((factor - 1.0).abs() > 0.2, "{factor}");
+                let after = h.centre();
+                assert_eq!(after.page, 5);
+                assert!(
+                    (after.y - before.y * factor).abs() < 1.0,
+                    "{before:?} to {after:?}, by {factor}, cut short: {cut_short}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn back_finds_its_spot_after_a_reload_to_another_usual_size() {
+        let (a4, a5) = (page_of(595.0, 842.0), page_of(420.0, 595.0));
+        for (old, new) in [(a4, a5), (a5, a4)] {
+            for cut_short in [false, true] {
+                let mut h = fitting(&usual_engine(old, 10));
+                toggle_scale_to_fit(&mut h);
+                go_to(&mut h, 5);
+                let height = shown(&h, 5).height;
+                let before = h.centre();
+                h.app.arrival = Some((Target::Page(0), true));
+                h.frames(3, vec![]);
+                if cut_short {
+                    h.reload(Arc::new(usual_engine(old, 4)), recompiled_key());
+                    h.frames(3, vec![]);
+                }
+                h.reload(Arc::new(usual_engine(new, 10)), new_version());
+                h.frames(3, vec![]);
+                let factor = shown(&h, 5).height / height;
+                // What is saved, and where Back goes.
+                let saved = h.app.history.back_entries()[0].point(&h.app.locations);
+                h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+                h.frames(3, vec![]);
+                for after in [saved.unwrap(), h.centre()] {
+                    assert_eq!(after.page, 5);
+                    assert!(
+                        (after.y - before.y * factor).abs() < 1.0,
+                        "{before:?} to {after:?}, by {factor}, cut short: {cut_short}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The reload comes before the window has a size to restore the place in.
+    #[test]
+    fn a_waiting_place_keeps_its_spot_at_another_usual_size() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut state = keyed_flow_state();
+        state.anchor = None;
+        state.view.zoom = noido_core::ZoomMode::FitWidth;
+        state.view.centre = noido_core::DocPoint {
+            page: 5,
+            x: 297.5,
+            y: 600.0,
+        };
+        state.transforms.set_scale_to_fit(true);
+        let opened = usual_engine(page_of(595.0, 842.0), 10);
+        let mut h = Harness::build_unshown(Arc::new(opened), |app| {
+            app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), Some(state))
+        });
+        h.reload(
+            Arc::new(usual_engine(page_of(420.0, 595.0), 10)),
+            new_version(),
+        );
+        h.frames(3, vec![]);
+        let wanted = 600.0 * shown(&h, 5).height / 842.0;
+        assert_eq!(h.centre().page, 5);
+        assert!((h.centre().y - wanted).abs() < 1.0, "{:?}", h.centre());
     }
 
     #[test]
