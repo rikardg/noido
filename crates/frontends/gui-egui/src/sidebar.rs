@@ -1330,16 +1330,7 @@ impl SidebarView {
         });
         self.pins_id = Some(shown.id);
         self.pins_offset = shown.state.clamped_offset().y;
-        Output {
-            clicked: shown.inner.clicked,
-            toggle_pin: shown.inner.toggle_pin,
-            pagelet: shown.inner.pagelet,
-            rotate: shown.inner.rotate,
-            copy_link: shown.inner.copy_link,
-            view_mode: shown.inner.view_mode,
-            action: shown.inner.action,
-            ..Output::default()
-        }
+        shown.inner
     }
 
     /// The list of matches, kept on the current one; returns the match
