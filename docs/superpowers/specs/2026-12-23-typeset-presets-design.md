@@ -77,9 +77,14 @@ when looked at by hand.
   proportion to the bottom margin. Every fixed length in the typesetter
   that assumes 11 on 14 pt has to follow, those in `tables.rs` included.
 - **Fonts on offer** (all bundled):
-  - Text: Libron, Libertinus Serif, New Computer Modern.
-  - Headings: Libertinus Sans, Alegreya Sans, or any of the text fonts.
-    Alegreya Sans is in `noido-fonts` already; its feature is turned on
+  - Text and headings alike: Libron, Libertinus Serif, New Computer
+    Modern, Libertinus Sans, Alegreya Sans. The list for headings has the
+    two sans-serif ones first.
+  - Neither sans-serif font comes with a bold italic. In text, bold italic
+    is their italic with thicker strokes, drawn by noido; its letters are
+    as wide as the italic's. Emphasis in a heading in such a font is their
+    plain italic, as Pocketbook has it.
+  - Alegreya Sans is in `noido-fonts` already; its feature is turned on
     and its licence added to THIRD-PARTY.md.
   - Code: Monaspace Neon only, for now. The page shows it, but there is
     nothing to choose.
@@ -169,14 +174,16 @@ too; the `Typeset as` submenu is only in noido's own menus.
   preset is deleted while the document is open, else as it is next opened.
   Its state goes on naming the lost preset until the reader chooses
   another, in case the file with it comes back. So this one does follow a
-  changed default, the next time it is opened.
+  changed default, at once if it is open. The menu and the page mark the
+  default as the one in use; choosing it there makes it the document's own.
 - To begin with, new EPUBs get Pocketbook and new markdown gets A4.
 
 ### Other open windows
 
 Open documents that use a changed preset are laid out again at once, in
 every window, those of other noido processes too (Linux and Windows have
-one per file). A changed name or default lays nothing out.
+one per file). A changed name or default lays nothing out, except in a
+document whose preset is gone.
 
 ## Storage
 
