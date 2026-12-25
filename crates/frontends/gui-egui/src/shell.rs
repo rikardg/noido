@@ -17,7 +17,7 @@ use crate::feed::Feeds;
 use crate::instance::{Activation, Answer, AppRequests, Reply};
 use crate::leave::{Leaving, Question, Unsaved};
 use crate::pane::Pane;
-use crate::windows::Windows;
+use crate::windows::{Windows, folded};
 
 /// What a document window asks the shell to do.
 #[derive(Debug)]
@@ -1226,10 +1226,10 @@ impl Shell {
     /// still to load, at the place it had when the document was last open.
     fn insert_opening(&mut self, ctx: &egui::Context, path: &Path, id: ViewportId, found: PathBuf) {
         let name = name_of(path);
-        let frame = self
-            .open_list
-            .as_ref()
-            .and_then(|store| store.frame_for(&found));
+        // The states know real paths, and this may not be one yet. At worst
+        // the folded one is another file's: a place is all it gives.
+        let store = self.open_list.as_ref();
+        let frame = store.and_then(|store| store.frame_for(&folded(&found)));
         let activation = Activation::default();
         let pane = Pane::opening(
             name.clone(),
@@ -3576,6 +3576,81 @@ mod tests {
         assert!(!*lock(&alone), "looked up one after another");
         let real: Vec<_> = files.iter().map(|(_, real, _)| real.clone()).collect();
         assert_eq!(shell.windows.paths(), real);
+    }
+
+    /// Has `store` know a window of `path` at [`some_frame`].
+    #[cfg(unix)]
+    fn save_frame(store: &Store, path: &Path) {
+        let saved = DocState {
+            frame: Some(some_frame()),
+            ..crate::app::tests::remembered(0)
+        };
+        let slot = store.load(DocKey::new(b"x", path)).0;
+        store.save(&slot, &saved).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_window_has_its_saved_place_though_its_real_path_comes_late() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (_dir, real, _) = linked();
+        save_frame(&store, &real);
+        let (shell, jobs, gate) = shell_on_a_busy_share(&ctx);
+        let mut shell = shell.with_open_list(store);
+        let folder = real.parent().unwrap();
+        std::fs::create_dir(folder.join("sub")).unwrap();
+        let busy = gate.lock().unwrap();
+        shell.open(&ctx, &folder.join("./sub/../real.pdf"), None, None);
+        let (_, window) = shell.windows.iter().next().unwrap();
+        assert_eq!(window.opens_at, Some(some_frame()));
+        drop(busy);
+        finish(&jobs, 0);
+        shell.receive(&ctx);
+        assert_eq!(shell.open_paths(), vec![real]);
+        let (_, window) = shell.windows.iter().next().unwrap();
+        assert_eq!(window.opens_at, Some(some_frame()));
+    }
+
+    /// `..` after a linked folder leads out of the folder linked to: the
+    /// text alone names another file, which may only lend its window's place.
+    #[cfg(unix)]
+    #[test]
+    fn a_way_out_of_a_linked_folder_opens_the_file_it_leads_to() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (_dir, other, _) = linked();
+        let (_elsewhere, real, _) = linked();
+        save_frame(&store, &other);
+        std::fs::create_dir(real.with_file_name("sub")).unwrap();
+        let folder = other.with_file_name("folder");
+        std::os::unix::fs::symlink(real.with_file_name("sub"), &folder).unwrap();
+        let given = folder.join("../real.pdf");
+        let (shell, jobs, gate) = shell_on_a_busy_share(&ctx);
+        let mut shell = shell.with_open_list(store);
+        let loaded = Arc::new(Mutex::new(Vec::new()));
+        shell.open_doc = Arc::new({
+            let loaded = loaded.clone();
+            move |path, real, _, _| {
+                lock(&loaded).push((path.to_owned(), real.to_owned()));
+                Ok(blank_app())
+            }
+        });
+        let busy = gate.lock().unwrap();
+        shell.open(&ctx, &given, None, None);
+        assert_eq!(shell.open_paths(), vec![given.clone()]);
+        // A file of its own: not taken for the one already opening.
+        shell.open(&ctx, &other, None, None);
+        assert_eq!(shell.windows.iter().count(), 2);
+        drop(busy);
+        finish(&jobs, 0);
+        shell.receive(&ctx);
+        let (_, window) = shell.windows.iter().next().unwrap();
+        assert!(lock(&window.pane).app().is_some());
+        assert_eq!(*lock(&loaded), [(given, real.clone())]);
+        assert_eq!(shell.open_paths(), vec![real, other]);
     }
 
     /// Behind one that used up the wait.
