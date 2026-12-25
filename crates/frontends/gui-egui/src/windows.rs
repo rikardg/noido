@@ -1,6 +1,6 @@
 //! The open document windows, one per file, in open order.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use eframe::egui::ViewportId;
 
@@ -64,6 +64,33 @@ impl<W> Windows<W> {
             .or_else(|_| std::path::absolute(path))
             .unwrap_or_else(|_| path.to_path_buf())
     }
+}
+
+/// `path` made absolute where it can be, with `.` and `..` folded away, and
+/// symlinks left as they were written: a path to show, or to look something
+/// up by, without asking the file system. The folding is lexical, as Windows'
+/// `GetFullPathNameW` is, so a `..` after a symlink names the folder that was
+/// written, not the one the link resolves to: this may be another file, so
+/// don't open it. A path that cannot be made absolute is folded as given.
+pub fn folded(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut kept: Vec<Component> = Vec::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match kept.last() {
+                // A name goes back over what `..` follows.
+                Some(Component::Normal(_)) => {
+                    kept.pop();
+                }
+                // Above the root there is nothing to go back over.
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => kept.push(component),
+            },
+            _ => kept.push(component),
+        }
+    }
+    kept.iter().collect()
 }
 
 #[cfg(test)]

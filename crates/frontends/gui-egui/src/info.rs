@@ -1,7 +1,7 @@
 //! The document info page: the file, what the document says about itself,
 //! its format, how much text it holds and its fonts.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -11,6 +11,7 @@ use noido_engine::{Date, DatePrecision, Format, PdfBytes, PdfEngine, Properties,
 use noido_render::{Counted, read_properties};
 
 use crate::icons;
+use crate::windows::folded;
 
 /// The settings row's copy button, by the id a test clicks.
 pub const COPY_BUTTON: &str = "info-settings-copy";
@@ -64,7 +65,7 @@ impl Page {
         );
         Self {
             reply,
-            shown: shown_path(&source.path),
+            shown: folded(&source.path),
             settings,
             read: None,
             lost: false,
@@ -275,37 +276,6 @@ fn contents(
         });
     }
     asked
-}
-
-/// The path the page shows: made absolute where it can be, with `.` and
-/// `..` folded away, and symlinks left as they were written. A `..` is a way
-/// of getting somewhere, not part of a folder's name. The folding is
-/// lexical, as Windows' `GetFullPathNameW` is, so a `..` after a symlink
-/// names the folder that was written, not the one the link resolves to.
-/// A path that cannot be made absolute is shown as it was given.
-fn shown_path(path: &Path) -> PathBuf {
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut kept: Vec<Component> = Vec::new();
-    for component in absolute.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => match kept.last() {
-                // A name goes back over what `..` follows.
-                Some(Component::Normal(_)) => {
-                    kept.pop();
-                }
-                // Above the root there is nothing to go back over.
-                Some(Component::RootDir | Component::Prefix(_)) => {}
-                _ => kept.push(component),
-            },
-            _ => kept.push(component),
-        }
-    }
-    let mut shown = PathBuf::new();
-    for component in kept {
-        shown.push(component.as_os_str());
-    }
-    shown
 }
 
 /// The width of the page's text.
@@ -612,7 +582,7 @@ mod tests {
     }
 
     fn shown(path: &str) -> PathBuf {
-        shown_path(Path::new(path))
+        folded(Path::new(path))
     }
 
     #[test]
@@ -659,7 +629,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("link")).unwrap();
 
         let through_the_link = dir.path().join("link").join("paper.pdf");
-        assert_eq!(shown_path(&through_the_link), through_the_link);
+        assert_eq!(folded(&through_the_link), through_the_link);
     }
 
     #[test]
