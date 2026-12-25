@@ -8,9 +8,10 @@ use eframe::egui::{self, Color32, Rect, ScrollArea, Sense, Stroke, Vec2, WidgetI
 use noido_core::note_layout::Margins;
 use noido_core::{
     Action, Annotation, Annotations, Defaults, Direction, DragKind, HighlightColour, History, Keep,
-    Key, KeyPress, Keymap, OFFSET_EPSILON, PageRect, PageTextState, Pins, PresetId, RenderTracker,
-    SidebarState, Spot, Stop, THUMBNAIL_BUDGET, Target, View, ViewMode, ViewState, drag_kind,
-    fit_page, page_point, render_bytes, render_scale, render_side_limit, window_keep, window_order,
+    Key, KeyPress, Keymap, LocationMap, OFFSET_EPSILON, PageRect, PageTextState, Pins, PresetId,
+    RenderTracker, SidebarState, Spot, Stop, THUMBNAIL_BUDGET, Target, View, ViewMode, ViewState,
+    drag_kind, fit_page, page_point, render_bytes, render_scale, render_side_limit, window_keep,
+    window_order,
 };
 use noido_render::{DocumentInfo, RenderRequest, Renderer, TextSearcher, Thumbnailer};
 use noido_settings::Settings;
@@ -988,15 +989,17 @@ impl NoidoApp {
         }
     }
 
-    /// Moves the view with `go`. If that moved it, returns where the reader
-    /// was; the screen edge and the flash marked that place, and go.
-    fn moved(&mut self, go: impl FnOnce(&mut View)) -> Option<Stop> {
+    /// Moves the view with `go`, which is given where the characters are. If
+    /// that moved it, returns where the reader was; the screen edge and the
+    /// flash marked that place, and go.
+    fn moved(&mut self, go: impl FnOnce(&mut View, &LocationMap)) -> Option<Stop> {
         let from = self.view.stop(&self.locations);
         // Whoever calls this was asked for a place by the reader, who then
         // wants that one and not the one a short version took: also when
         // it is the place they are at.
         self.clamped = None;
-        if !self.view.moves(go) {
+        let locations = &self.locations;
+        if !self.view.moves(|view| go(view, locations)) {
             return None;
         }
         self.drop_flashes();
@@ -1005,7 +1008,7 @@ impl NoidoApp {
 
     /// Moves the view with `go`, remembering the place left for Back if it
     /// moved; returns whether it did.
-    fn jump(&mut self, go: impl FnOnce(&mut View)) -> bool {
+    fn jump(&mut self, go: impl FnOnce(&mut View, &LocationMap)) -> bool {
         let left = self.moved(go);
         if let Some(from) = left {
             self.history.leave(from);
@@ -1017,14 +1020,14 @@ impl NoidoApp {
 
     /// A [`Self::jump`] to a place the reader asked for: a named place
     /// still being looked up is no longer wanted.
-    fn jump_to(&mut self, go: impl FnOnce(&mut View)) {
+    fn jump_to(&mut self, go: impl FnOnce(&mut View, &LocationMap)) {
         self.links.cancel_named();
         self.jump(go);
     }
 
     /// Jumps to `page`, clicked in the sidebar or gone to by a button.
     fn jump_to_page(&mut self, page: usize) {
-        self.jump_to(|view| view.go_to_page(page));
+        self.jump_to(|view, _| view.go_to_page(page));
         self.choose_page(page);
         self.search_state.reader_moved();
     }
@@ -1422,7 +1425,7 @@ impl NoidoApp {
         // A hit already in view moves nothing. A search is one jump, its
         // first hit that moves the view: stepping from hit to hit, or
         // searching again from a hit, adds nothing.
-        if let Some(from) = self.moved(|view| view.reveal(page, &rects))
+        if let Some(from) = self.moved(|view, _| view.reveal(page, &rects))
             && !std::mem::replace(&mut self.searched_away, true)
         {
             self.history.leave(from);
@@ -1702,8 +1705,8 @@ impl NoidoApp {
         }
     }
 
-    /// Goes where a link asked: to a page at once, like a thumbnail click;
-    /// to a named place once the links thread has found it.
+    /// Goes where a link asked: to a page or a place in text at once, like a
+    /// thumbnail click; to a named place once the links thread has found it.
     fn arrive(&mut self) {
         // Until the first frame has measured the window, the layout is a
         // placeholder that a jump would be lost in.
@@ -1722,7 +1725,7 @@ impl NoidoApp {
                 };
                 let page = page.min(last);
                 if leave {
-                    self.jump_to(|view| view.go_to_page(page));
+                    self.jump_to(|view, _| view.go_to_page(page));
                 } else {
                     self.view.go_to_page(page);
                 }
@@ -1733,6 +1736,20 @@ impl NoidoApp {
                 self.named_leaves = leave;
                 self.links.resolve(name);
             }
+            Target::Text { page, at } => {
+                let mut shown = None;
+                if leave {
+                    self.jump_to(|view, locations| {
+                        shown = view.go_to_text(page, at, locations);
+                    });
+                } else {
+                    shown = self.view.go_to_text(page, at, &self.locations);
+                }
+                if let Some(page) = shown {
+                    self.choose_page(page);
+                    self.search_state.reader_moved();
+                }
+            }
         }
     }
 
@@ -1741,7 +1758,7 @@ impl NoidoApp {
         match named {
             Named::Found(target) => {
                 if self.named_leaves {
-                    self.jump_to(|view| view.go_to_target(&target));
+                    self.jump_to(|view, _| view.go_to_target(&target));
                 } else {
                     self.view.go_to_target(&target);
                 }
@@ -2812,7 +2829,7 @@ impl NoidoApp {
             // Jumps, like a thumbnail click: Back returns to where the reader
             // was; a press that moves nothing leaves no entry.
             Action::FirstPage | Action::LastPage => {
-                if self.jump(|view| view.apply(action)) {
+                if self.jump(|view, _| view.apply(action)) {
                     self.reader_moved();
                 }
             }
@@ -4838,7 +4855,7 @@ impl NoidoApp {
     fn follow_target(&mut self, ctx: &egui::Context, target: noido_engine::LinkTarget) {
         match target {
             noido_engine::LinkTarget::Internal(target) => {
-                self.jump_to(|view| view.go_to_target(&target));
+                self.jump_to(|view, _| view.go_to_target(&target));
                 let last = self.view.layout().page_count().saturating_sub(1);
                 self.choose_page(target.page.min(last));
                 self.search_state.reader_moved();
@@ -23682,6 +23699,56 @@ pub(crate) mod tests {
         assert!(h.app.history.back_entries().is_empty());
     }
 
+    fn in_text(page: usize, part: usize, char: usize) -> Target {
+        Target::Text {
+            page,
+            at: noido_engine::Location { part, char },
+        }
+    }
+
+    #[test]
+    fn a_place_in_text_is_the_page_in_a_document_of_fixed_pages() {
+        for (page, shown) in [(5, 5), (99, 9)] {
+            let h = Harness::build(|app| app.opening_at(Some(in_text(page, 2, 30))));
+            assert_eq!(h.app.current_page(), Some(shown));
+        }
+        let h = harness_with_no_pages(|app| app.opening_at(Some(in_text(2, 0, 0))));
+        assert_eq!(h.app.current_page(), None);
+    }
+
+    #[test]
+    fn opens_at_the_linked_text_on_whatever_page_it_is() {
+        let flow =
+            |target| Harness::build_with(Arc::new(FlowEngine), |app| app.opening_at(Some(target)));
+        // A hundred characters a page: 640 is on page 6.
+        for (target, page) in [
+            (in_text(2, 0, 640), 6),
+            (in_text(6, 0, 600), 6),
+            (in_text(2, 0, 1001), 2),
+            (in_text(2, 7, 0), 2),
+            (in_text(99, 7, usize::MAX), 9),
+        ] {
+            let h = flow(target.clone());
+            assert_eq!(h.app.current_page(), Some(page), "{target:?}");
+            assert!(h.app.history.back_entries().is_empty());
+        }
+    }
+
+    #[test]
+    fn back_returns_from_a_place_in_text() {
+        let activation = crate::instance::Activation::default();
+        let mut h = Harness::build_with(Arc::new(FlowEngine), |app| {
+            app.with_activation(activation.clone())
+        });
+        go_to(&mut h, 4);
+        let page = h.centre().page;
+        activation.request(Some(in_text(2, 0, 830)));
+        h.frames(1, vec![]);
+        assert_eq!(h.app.current_page(), Some(8));
+        h.press(egui::Key::ArrowLeft, Modifiers::ALT);
+        assert_eq!(h.centre().page, page);
+    }
+
     /// A harness on ten pages with a place named "sec" on page 6, opening
     /// at `target`.
     fn named_places(target: Target) -> Harness {
@@ -25314,6 +25381,49 @@ pub(crate) mod tests {
         assert_eq!(edited(&h), before);
         h.app.apply(&h.ctx.clone(), None, Action::Undo);
         assert!(h.app.annotations.items().is_empty());
+    }
+
+    /// Whether the line holding `at` is on screen.
+    fn shows(h: &Harness, at: noido_engine::Location) -> bool {
+        let (page, run) = h.app.locations.line(at).unwrap();
+        let point = noido_core::DocPoint {
+            page,
+            x: 0.0,
+            y: run.top,
+        };
+        // None for a page of a spread that isn't shown.
+        h.app.view.layout().page_rect(page).is_some()
+            && h.app.view.layout().content_point(point).is_some_and(|p| {
+                let y = p.1 - h.app.view.offset().1;
+                (-0.5..h.app.view.viewport_size().1).contains(&y)
+            })
+    }
+
+    #[test]
+    fn a_link_followed_while_the_preset_changes_ends_at_its_text() {
+        for paged in [false, true] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let bytes = numbered_markdown(600);
+            let (mut h, engines) =
+                typeset_harness(&bytes, &feed(), PresetId::pocketbook(), dir.path());
+            if paged {
+                h.press(egui::Key::C, Modifiers::NONE);
+                assert!(!h.app.view.continuous());
+            }
+            // The last line of a page: not what the page starts with.
+            let (_, run) = h.app.locations.runs_on(12).last().unwrap();
+            engines.shut(true);
+            h.app.choose_preset(PresetId::a4());
+            h.frames(2, vec![]);
+            let at = run.start;
+            h.app.arrive_at(Some(Target::Text { page: 3, at }));
+            h.frames(2, vec![]);
+            assert!(is_pocketbook(&h) && shows(&h, at), "paged {paged}");
+            engines.shut(false);
+            h.until(is_a4);
+            h.frames(3, vec![]);
+            assert!(shows(&h, at), "paged {paged}");
+        }
     }
 
     #[test]

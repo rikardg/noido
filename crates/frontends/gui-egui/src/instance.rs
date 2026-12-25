@@ -1118,14 +1118,22 @@ mod tests {
     }
 
     #[test]
-    fn hand_over_carries_a_named_place() {
-        let named = Target::Named("sec 2&b".into());
-        assert_eq!(
-            handed(&[Some(named.clone())]),
-            Some(Request {
-                target: Some(named)
-            })
-        );
+    fn hand_over_carries_a_place() {
+        for place in [Target::Named("sec 2&b".into()), in_text()] {
+            assert_eq!(
+                handed(&[Some(place.clone())]),
+                Some(Request {
+                    target: Some(place)
+                })
+            );
+        }
+    }
+
+    fn in_text() -> Target {
+        Target::Text {
+            page: 50,
+            at: noido_core::Location { part: 7, char: 1 },
+        }
     }
 
     #[test]
@@ -1241,17 +1249,16 @@ mod tests {
 
     #[test]
     fn a_path_with_spaces_arrives_whole() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let address = dir.path().join("a.sock");
-        let served = serve_one(first_app(&address), Answer::Opened { pid: None });
-        let sent = request(
-            "/my papers/a b  c.pdf",
-            Some(Target::Named("sec 2&b".into())),
-        );
-        assert!(send_at(&address, &sent, ANSWER_TIMEOUT, &|_| {}).is_some());
-        let got = served.join().unwrap();
-        assert_eq!(got.path, PathBuf::from("/my papers/a b  c.pdf"));
-        assert_eq!(got.target, Some(Target::Named("sec 2&b".into())));
+        for place in [Target::Named("sec 2&b".into()), in_text()] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let address = dir.path().join("a.sock");
+            let served = serve_one(first_app(&address), Answer::Opened { pid: None });
+            let sent = request("/my papers/a b  c.pdf", Some(place.clone()));
+            assert!(send_at(&address, &sent, ANSWER_TIMEOUT, &|_| {}).is_some());
+            let got = served.join().unwrap();
+            assert_eq!(got.path, PathBuf::from("/my papers/a b  c.pdf"));
+            assert_eq!(got.target, Some(place));
+        }
     }
 
     #[test]

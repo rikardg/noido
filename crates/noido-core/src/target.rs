@@ -1,9 +1,11 @@
 //! What noido is asked to open: a path, or a `file:` or `noido:` link to a
-//! page or a named place (RFC 8118 fragments, `#page=12`).
+//! page or a named place (RFC 8118 fragments, `#page=12`), or to a place in
+//! text that reflows (`#page=12&at=3.456`).
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use noido_engine::Location;
 pub use noido_engine::Target;
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use url::Url;
@@ -81,19 +83,40 @@ fn other_scheme(text: &str) -> bool {
 /// The target in an RFC 8118 fragment (without the `#`); `None` when it
 /// names none that noido understands. Parameters are taken left to right;
 /// a later one replaces an earlier one, and ones not understood are skipped.
+/// `at` is noido's own: with a page, the place in text that reflows. It
+/// may stand before the page or after it.
 pub fn parse_fragment(fragment: &str) -> Option<Target> {
     // The last parameter that parses wins: look from the end.
-    fragment.rsplit(['&', '#']).find_map(|parameter| {
-        let (name, value) = parameter.split_once('=')?;
-        let value = percent_decode_str(value).decode_utf8_lossy();
-        match name {
-            "page" => match value.parse::<usize>() {
-                Ok(page @ 1..) => Some(Target::Page(page - 1)),
-                _ => None,
-            },
-            "nameddest" if !value.is_empty() => Some(Target::Named(value.into_owned())),
+    let parameters = || {
+        fragment.rsplit(['&', '#']).filter_map(|parameter| {
+            let (name, value) = parameter.split_once('=')?;
+            Some((name, percent_decode_str(value).decode_utf8_lossy()))
+        })
+    };
+    let target = parameters().find_map(|(name, value)| match name {
+        "page" => match value.parse::<usize>() {
+            Ok(page @ 1..) => Some(Target::Page(page - 1)),
             _ => None,
-        }
+        },
+        "nameddest" if !value.is_empty() => Some(Target::Named(value.into_owned())),
+        _ => None,
+    })?;
+    let at = parameters().find_map(|(name, value)| match name {
+        "at" => parse_location(&value),
+        _ => None,
+    });
+    Some(match (target, at) {
+        (Target::Page(page), Some(at)) => Target::Text { page, at },
+        (target, _) => target,
+    })
+}
+
+/// A part and a character in it, both from 0: `7.1234`.
+fn parse_location(text: &str) -> Option<Location> {
+    let (part, char) = text.split_once('.')?;
+    Some(Location {
+        part: part.parse().ok()?,
+        char: char.parse().ok()?,
     })
 }
 
@@ -102,6 +125,7 @@ pub fn to_fragment(target: &Target) -> String {
     match target {
         Target::Page(page) => format!("page={}", page + 1),
         Target::Named(name) => format!("nameddest={}", utf8_percent_encode(name, FRAGMENT_VALUE)),
+        Target::Text { page, at } => format!("page={}&at={}.{}", page + 1, at.part, at.char),
     }
 }
 
@@ -266,6 +290,101 @@ mod tests {
         }
     }
 
+    /// Where a link to text goes: page 51, part 7, character 1234.
+    fn in_text() -> Target {
+        Target::Text {
+            page: 50,
+            at: Location {
+                part: 7,
+                char: 1234,
+            },
+        }
+    }
+
+    #[test]
+    fn a_place_in_text_is_read_in_any_order() {
+        use Target::{Named, Page};
+        let text = |page, part, char| {
+            Some(Target::Text {
+                page,
+                at: Location { part, char },
+            })
+        };
+        for (fragment, expected) in [
+            ("page=51&at=7.1234", text(50, 7, 1234)),
+            ("at=7.1234&page=51", text(50, 7, 1234)),
+            ("page=51&zoom=2&at=0.0", text(50, 0, 0)),
+            ("page=51&at=7%2E1234", text(50, 7, 1234)),
+            // Twice: the last that parses.
+            ("page=2&at=1.2&at=3.4", text(1, 3, 4)),
+            ("page=2&at=1.2&at=x", text(1, 1, 2)),
+            ("page=2&at=1.2&page=5", text(4, 1, 2)),
+            // A named place replaces the page, and what belongs to it.
+            ("page=2&at=1.2&nameddest=a", Some(Named("a".into()))),
+            ("nameddest=a&page=2&at=1.2", text(1, 1, 2)),
+            // Without a page there is nothing to fall back on.
+            ("at=7.1234", None),
+            ("page=0&at=7.1234", None),
+            ("page=51&at=18446744073709551615.18446744073709551615", {
+                let huge = usize::try_from(u64::MAX).ok();
+                huge.map_or(Some(Page(50)), |huge| text(50, huge, huge))
+            }),
+        ] {
+            assert_eq!(parse_fragment(fragment), expected, "{fragment}");
+        }
+    }
+
+    #[test]
+    fn junk_for_a_place_in_text_leaves_the_page() {
+        for at in [
+            "",
+            ".",
+            "7",
+            "7.",
+            ".1234",
+            "7.1234.5",
+            "-7.1234",
+            "7.-1234",
+            "7,1234",
+            "7. 1234",
+            "x.y",
+            "99999999999999999999999.0",
+            "0.99999999999999999999999",
+            "%FF.1",
+        ] {
+            let fragment = format!("page=51&at={at}");
+            let read = parse_fragment(&fragment);
+            assert_eq!(read, Some(Target::Page(50)), "{fragment}");
+        }
+    }
+
+    /// How noido read a fragment before it knew `at`: noidos that do are
+    /// still around, and must get the page.
+    fn read_by_an_older_noido(fragment: &str) -> Option<Target> {
+        fragment.rsplit(['&', '#']).find_map(|parameter| {
+            let (name, value) = parameter.split_once('=')?;
+            let value = percent_decode_str(value).decode_utf8_lossy();
+            match name {
+                "page" => match value.parse::<usize>() {
+                    Ok(page @ 1..) => Some(Target::Page(page - 1)),
+                    _ => None,
+                },
+                "nameddest" if !value.is_empty() => Some(Target::Named(value.into_owned())),
+                _ => None,
+            }
+        })
+    }
+
+    #[test]
+    fn an_older_noido_reads_a_place_in_text_as_its_page() {
+        let written = to_fragment(&in_text());
+        assert_eq!(written, "page=51&at=7.1234");
+        for fragment in [&written, "at=7.1234&page=51"] {
+            let read = read_by_an_older_noido(fragment);
+            assert_eq!(read, Some(Target::Page(50)), "{fragment}");
+        }
+    }
+
     #[test]
     fn fragment_round_trip() {
         for target in [
@@ -273,6 +392,7 @@ mod tests {
             Target::Page(51),
             Target::Named("a b&c#d%=e".into()),
             Target::Named("Smörgås".into()),
+            in_text(),
         ] {
             assert_eq!(parse_fragment(&to_fragment(&target)), Some(target.clone()));
         }
@@ -292,7 +412,11 @@ mod tests {
     #[test]
     fn a_link_goes_to_a_named_place_too() {
         let path = "/b/Some Book.pdf";
-        for target in [Target::Page(0), Target::Named("chapter (1)#%2".into())] {
+        for target in [
+            Target::Page(0),
+            Target::Named("chapter (1)#%2".into()),
+            in_text(),
+        ] {
             let link = place_link(Path::new(path), &target).unwrap();
             assert!(!link.contains(['(', ')']), "{link}");
             assert_eq!(parse(&link), Ok(opening(path, Some(target))), "{link}");

@@ -194,6 +194,13 @@ mod tests {
             Some(Target::Page(3)),
             Some(Target::Page(usize::MAX - 1)),
             Some(Target::Named("sec 2.1&page=9".into())),
+            Some(Target::Text {
+                page: 50,
+                at: noido_core::Location {
+                    part: 7,
+                    char: 1234,
+                },
+            }),
         ];
         for path in ["/books/x.pdf", "/books/a#b (1)?%20.pdf"] {
             for place in &places {
