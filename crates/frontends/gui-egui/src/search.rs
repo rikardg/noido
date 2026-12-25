@@ -363,6 +363,11 @@ impl Search {
         true
     }
 
+    /// Whether the text thread has ended, so that no answer comes.
+    pub fn is_gone(&self) -> bool {
+        self.searcher.as_ref().is_none_or(TextSearcher::is_gone)
+    }
+
     /// The anchoring answers that arrived since last asked, each with the
     /// list that was asked about.
     pub fn take_anchored(&mut self) -> Vec<(Vec<Annotation>, Anchored)> {

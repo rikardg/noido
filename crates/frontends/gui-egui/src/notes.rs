@@ -277,19 +277,27 @@ impl Cards {
             .map(|(index, _)| *index)
     }
 
-    /// `items` with the draft written in: what a save keeps, so text
-    /// being written isn't lost to a quit. Only the items are copied, not
-    /// the history to undo.
-    pub fn written(&self, items: &[Annotation]) -> Vec<Annotation> {
-        let Some(draft) = &self.draft else {
-            return items.to_vec();
+    /// What a save keeps of `annotations`: with the draft written in, so
+    /// text being written isn't lost to a quit, and with a highlight put
+    /// back that a step of Undo or Redo brought where its text may not be,
+    /// or a quit before that is known could leave it hidden. The history to
+    /// undo is only copied in that case.
+    pub fn written(&self, annotations: &Annotations) -> Vec<Annotation> {
+        let unsure = annotations.is_unsure();
+        if self.draft.is_none() && !unsure {
+            return annotations.items().to_vec();
+        }
+        let mut list = if unsure {
+            annotations.clone()
+        } else {
+            Annotations::from_items(annotations.items().to_vec())
         };
-        let mut list = Annotations::from_items(items.to_vec());
         let mut cards = Cards {
-            draft: Some(draft.clone()),
+            draft: self.draft.clone(),
             ..Cards::default()
         };
         cards.commit(&mut list);
+        list.put_back();
         list.items().to_vec()
     }
 
@@ -816,7 +824,7 @@ mod tests {
             ..Cards::default()
         };
         // From the items alone: the undo history isn't copied for a save.
-        let kept = cards.written(list.items());
+        let kept = cards.written(&list);
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[0].note.as_ref().unwrap().text, "0");
         assert_eq!(kept[1].note.as_ref().unwrap().text, "being written");
