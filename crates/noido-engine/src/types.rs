@@ -162,6 +162,9 @@ pub enum Target {
     Page(usize),
     /// A named destination.
     Named(String),
+    /// A character in text that reflows, and the page (from 0) it was on
+    /// when the link was made: where to go when the text hasn't got it.
+    Text { page: usize, at: Location },
 }
 
 /// A place in the document: a page, and optionally a point on it in page

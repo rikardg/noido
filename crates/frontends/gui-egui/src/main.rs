@@ -830,6 +830,8 @@ fn at(target: Option<&Target>) -> String {
     match target {
         Some(Target::Page(page)) => format!(" at page {}", page + 1),
         Some(Target::Named(name)) => format!(" at {name:?}"),
+        // The page is where it was once, and may not be where it opens.
+        Some(Target::Text { .. }) => " at a place in the text".to_owned(),
         None => String::new(),
     }
 }
@@ -1177,6 +1179,12 @@ mod tests {
         assert_eq!(
             handed_over(Path::new("a.pdf"), Some(&Target::Named("x".into()))),
             "noido: a.pdf is already open; asked its window to come forward at \"x\""
+        );
+        // Its page may be another there.
+        let at = noido_core::Location { part: 7, char: 1 };
+        assert_eq!(
+            handed_over(Path::new("a.epub"), Some(&Target::Text { page: 50, at })),
+            "noido: a.epub is already open; asked its window to come forward at a place in the text"
         );
     }
 

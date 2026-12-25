@@ -1,6 +1,6 @@
 //! The view across a reflow, on a fake reflowable document.
 
-use noido_engine::{Location, LocationMap, Run, Size};
+use noido_engine::{Destination, Location, LocationMap, Run, Size};
 
 use crate::{
     Action, Defaults, DocPoint, Place, StartZoom, Stop, View, ViewAnchor, ViewState, ZoomMode,
@@ -658,4 +658,242 @@ fn the_anchor_is_the_first_character_in_view() {
         })
     );
     assert_eq!(v.anchor(&LocationMap::identity(), None), None);
+}
+
+// Links to a place in text.
+
+/// The arrangements a link can arrive in: one column and two, scrolling
+/// and paged.
+fn arrangements(sizes: &[Size]) -> Vec<View> {
+    [(true, false), (true, true), (false, false), (false, true)]
+        .into_iter()
+        .map(|(continuous, dual)| {
+            view_with(
+                sizes.to_vec(),
+                Defaults {
+                    continuous,
+                    dual,
+                    ..Defaults::default()
+                },
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_link_to_a_page_s_first_character_shows_the_page() {
+    let (sizes, map) = wide();
+    for (mut v, mut by_page) in arrangements(&sizes).into_iter().zip(arrangements(&sizes)) {
+        for page in [0, 5, 6, 15] {
+            by_page.go_to_page(page);
+            let start = map.page_start(page).unwrap();
+            assert_eq!(v.go_to_text(page, start, &map), Some(page));
+            assert_eq!(v.offset(), by_page.offset(), "page {page}");
+            assert_eq!(v.current_spread(), by_page.current_spread());
+        }
+    }
+}
+
+/// The pictures on the first three pages share a character with the text on
+/// the fourth.
+#[test]
+fn a_link_from_a_page_that_shares_its_character_shows_that_page() {
+    let (sizes, map) = pictures();
+    let mut v = view(sizes.clone());
+    let mut by_page = view(sizes);
+    for page in 0..map_pages(&map) {
+        by_page.go_to_page(page);
+        let start = map.page_start(page).unwrap();
+        assert_eq!(v.go_to_text(page, start, &map), Some(page));
+        assert_eq!(v.offset(), by_page.offset(), "page {page}");
+    }
+}
+
+fn map_pages(map: &LocationMap) -> usize {
+    (0..).take_while(|&p| map.page_start(p).is_some()).count()
+}
+
+#[test]
+fn a_link_from_another_layout_shows_its_line_at_the_top() {
+    let (_, from) = wide();
+    let (sizes, map) = narrow();
+    for mut v in arrangements(&sizes) {
+        for page in [1, 7, 14] {
+            let linked = from.page_start(page).unwrap();
+            let on = map.page_char(linked).unwrap().0;
+            assert_eq!(v.go_to_text(page, linked, &map), Some(on));
+            let height = height_of(&v, &map, linked);
+            assert!((0.0..600.0).contains(&height), "{height}");
+            if v.continuous() {
+                assert!(height < 1.0, "{height}");
+            } else {
+                assert_eq!(v.current_spread(), Some(v.layout().spread_of(on)));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_link_to_text_that_is_not_there_goes_to_its_page() {
+    let (sizes, map) = wide();
+    let huge = usize::MAX;
+    let nowhere = [
+        at(TEXT + 1),
+        at(huge),
+        Location { part: 1, char: 0 },
+        Location {
+            part: huge,
+            char: huge,
+        },
+    ];
+    for linked in nowhere {
+        for (page, shown) in [(3, 3), (99, 15), (huge, 15)] {
+            let mut v = view(sizes.clone());
+            let mut by_page = view(sizes.clone());
+            by_page.go_to_page(shown);
+            assert_eq!(v.go_to_text(page, linked, &map), Some(shown));
+            assert_eq!(v.offset(), by_page.offset(), "{linked:?}");
+        }
+    }
+    // Fixed pages have no such places.
+    let mut v = view(sizes);
+    assert_eq!(v.go_to_text(3, at(5), &LocationMap::identity()), Some(3));
+    let mut none = view(Vec::new());
+    assert_eq!(none.go_to_text(3, at(5), &map), None);
+}
+
+/// The last character of a page: in a paged mode with the page in the window,
+/// the first in view is another, far before it on narrower pages.
+#[test]
+fn a_new_layout_right_after_keeps_the_linked_character() {
+    let (narrow_sizes, narrow) = narrow();
+    let (wide_sizes, wide) = wide();
+    let linked = at(wide.page_start(6).unwrap().char - 1);
+    let (from, _) = wide.page_char(linked).unwrap();
+    for mut v in arrangements(&wide_sizes) {
+        v.apply(Action::FitPage);
+        v.go_to_text(from, linked, &wide);
+        v.reflow(narrow_sizes.clone(), &wide, &narrow);
+        let shown = |v: &View, map: &LocationMap| {
+            let on = map.page_char(linked).unwrap().0;
+            assert!(v.layout().page_rect(on).is_some(), "page {on} isn't shown");
+            let height = height_of(v, map, linked);
+            assert!((0.0..600.0).contains(&height), "{height}");
+        };
+        shown(&v, &narrow);
+        v.reflow(wide_sizes.clone(), &narrow, &wide);
+        shown(&v, &wide);
+    }
+}
+
+fn go_to_the_page_s_text(v: &mut View) {
+    let (_, map) = wide();
+    v.go_to_place(&Place::Text(map.page_start(5).unwrap()), &map);
+}
+
+/// Going to the page that the link's text is on shows what following the
+/// link did, but it is the page's start that the reader asked for then.
+#[test]
+fn going_somewhere_after_a_link_lets_go_of_its_character() {
+    type Go = fn(&mut View);
+    let (narrow_sizes, narrow) = narrow();
+    let (wide_sizes, wide) = wide();
+    let linked = at(wide.page_start(6).unwrap().char - 1);
+    let defaults = Defaults {
+        zoom: StartZoom::FitPage,
+        continuous: false,
+        ..Defaults::default()
+    };
+    let goes: [(&str, Go); 7] = [
+        ("the page", |v| v.go_to_page(5)),
+        ("a heading", |v| {
+            v.go_to_target(&Destination {
+                page: 5,
+                x: None,
+                y: Some(MARGIN_Y),
+            })
+        }),
+        ("a hit in view", |v| {
+            let hit = noido_text::Rect {
+                x: 50.0,
+                y: 50.0,
+                width: 20.0,
+                height: 10.0,
+            };
+            v.reveal(5, &[hit]);
+        }),
+        ("a place", |v| {
+            v.restore_place(&DocPoint {
+                page: 5,
+                x: 0.0,
+                y: 300.0,
+            })
+        }),
+        ("a character", go_to_the_page_s_text),
+        ("there and back", |v| {
+            v.apply(Action::ScrollScreenUp);
+            v.apply(Action::ScrollScreenDown);
+        }),
+        ("the wheel", |v| {
+            v.wheel_flip(true);
+            v.wheel_flip(false);
+        }),
+    ];
+    for (what, go) in goes {
+        let mut v = view_with(wide_sizes.clone(), defaults);
+        v.go_to_text(5, linked, &wide);
+        let (offset, spread) = (v.offset(), v.current_spread());
+        go(&mut v);
+        assert_eq!((v.offset(), v.current_spread()), (offset, spread), "{what}");
+        v.reflow(narrow_sizes.clone(), &wide, &narrow);
+        let start = narrow.page_char(wide.page_start(5).unwrap()).unwrap().0;
+        assert_eq!(v.current_spread(), Some(start), "{what}");
+    }
+}
+
+/// In one strip too, where the page or the place gone to is where the view
+/// already is, so that nothing scrolls.
+#[test]
+fn going_where_the_view_is_lets_go_of_a_link_s_character_in_one_strip() {
+    let (wide_sizes, wide) = wide();
+    let linked = wide.page_start(5).unwrap();
+    let mut v = view(wide_sizes);
+    let follow = |v: &mut View| {
+        v.go_to_text(5, linked, &wide);
+        assert!(v.continuous());
+        assert_eq!(v.held_character(), Some(linked));
+        v.offset()
+    };
+    let there = follow(&mut v);
+    v.go_to_page(5);
+    assert_eq!(v.offset(), there);
+    assert_eq!(v.held_character(), None, "the page");
+    let there = follow(&mut v);
+    let middle = there.1 + v.viewport_size().1 / 2.0;
+    let place = v.layout().doc_point(there.0, middle).unwrap();
+    v.go_to_target(&Destination {
+        page: place.page,
+        x: None,
+        y: Some(place.y),
+    });
+    assert!((v.offset().1 - there.1).abs() < 0.1, "{:?}", v.offset());
+    assert_eq!(v.held_character(), None, "a heading");
+}
+
+/// The same after a scroll away and back, and after a new layout, which
+/// holds its place too.
+#[test]
+fn scrolling_away_and_back_lets_go_of_the_held_character() {
+    let ((narrow_sizes, narrow), (wide_sizes, wide)) = (narrow(), wide());
+    let mut v = view(wide_sizes.clone());
+    scroll_to(&mut v, 5, MARGIN_Y + 10.0 * LINE, 100.0);
+    let held = v.first_in_view(&wide).unwrap().0;
+    v.reflow(narrow_sizes, &wide, &narrow);
+    let there = v.offset();
+    // What the frontend hands back unasked, on its own grid.
+    v.scrolled_to(there.0, there.1 + 1.0 / 32.0);
+    assert_eq!(v.held_character(), Some(held));
+    v.scrolled_to(there.0, there.1 + 400.0);
+    v.scrolled_to(there.0, there.1);
+    assert_eq!(v.held_character(), None);
 }

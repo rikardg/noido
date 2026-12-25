@@ -110,14 +110,16 @@ struct Pending {
     saved: Option<(DocPoint, Option<ViewAnchor>)>,
 }
 
-/// The place kept by the last [`View::reflow`].
+/// The place kept by the last [`View::reflow`], or gone to by
+/// [`View::go_to_text`]. The reader going anywhere lets go of it, also where
+/// that moves nothing: it is another place that they want then.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Held {
     at: Location,
     /// How far below the viewport's top its line was.
     height: f32,
-    /// The first character in view once it was placed: while that is so,
-    /// the reader hasn't gone anywhere since.
+    /// The first character in view once it was placed. Another one there
+    /// means that the view shows something else since, by a zoom, say.
     first: Location,
 }
 
@@ -479,6 +481,7 @@ impl View {
         let Some(centre) = self.clamped_point(point) else {
             return;
         };
+        self.held = None;
         if let Some(spread) = (!self.continuous()).then(|| self.layout.spread_of(centre.page)) {
             self.layout.set_mode(LayoutMode {
                 paged: Some(spread),
@@ -654,6 +657,53 @@ impl View {
         }
     }
 
+    /// Goes where a link to the character `at` goes, `page` being the page
+    /// it was on when the link was made. If it is the first on that page
+    /// here too, the page is shown as [`View::go_to_page`] shows it, also
+    /// when a page before it has the same character (a picture has none of
+    /// its own). Otherwise its line goes to the top of the view, or without
+    /// such a character, the view to `page`. Returns the page gone to;
+    /// `None` with zero pages.
+    ///
+    /// The next [`View::reflow`] keeps this character if the reader hasn't
+    /// moved by then, whatever is first in view.
+    pub fn go_to_text(&mut self, page: usize, at: Location, map: &LocationMap) -> Option<usize> {
+        let last = self.layout.page_count().checked_sub(1)?;
+        let first_on_page = map.runs_on(page).next().map(|(_, run)| run);
+        let to = match first_on_page.filter(|run| run.start == at) {
+            Some(run) => {
+                self.go_to_page(page);
+                Some((page, run.top))
+            }
+            None => {
+                let line = map.line(at).map(|(page, run)| (page, run.top));
+                if line.is_some() {
+                    self.go_to_place(&Place::Text(at), map);
+                }
+                line
+            }
+        };
+        let Some((page, y)) = to else {
+            let page = page.min(last);
+            self.go_to_page(page);
+            return Some(page);
+        };
+        let height = (self.layout)
+            .content_point(DocPoint { page, x: 0.0, y })
+            .map(|(_, y)| y - self.offset.1);
+        self.held = height
+            .zip(self.first_in_view(map))
+            .map(|(height, (first, _))| Held { at, height, first });
+        Some(page)
+    }
+
+    /// The character the next [`View::reflow`] keeps, if the reader hasn't
+    /// gone anywhere by then.
+    #[cfg(test)]
+    pub(crate) fn held_character(&self) -> Option<Location> {
+        self.held.map(|held| held.at)
+    }
+
     /// Puts `point` at `height` below the viewport's top (centred for
     /// `None`), showing its spread in paged mode: now, or on the first
     /// non-empty viewport.
@@ -665,6 +715,7 @@ impl View {
 
     /// As [`View::wait_for`], for a point that needs no clamping.
     fn place_at(&mut self, point: DocPoint, height: Option<f32>) {
+        self.held = None;
         if !self.continuous() {
             self.layout.set_mode(LayoutMode {
                 paged: Some(self.layout.spread_of(point.page)),
@@ -795,8 +846,15 @@ impl View {
 
     /// Records a scroll the frontend performed itself.
     pub fn scrolled_to(&mut self, x: f32, y: f32) {
+        let old = self.offset;
         self.offset = (x, y);
         self.clamp_offset();
+        let by = (self.offset.0 - old.0)
+            .abs()
+            .max((self.offset.1 - old.1).abs());
+        if by > OFFSET_EPSILON {
+            self.held = None;
+        }
     }
 
     pub fn apply(&mut self, action: Action) {
@@ -1069,6 +1127,7 @@ impl View {
 
     /// Shows `spread` in paged mode, refitted, from the top or the bottom.
     fn show_spread(&mut self, spread: usize, from_top: bool) {
+        self.held = None;
         self.layout.set_mode(LayoutMode {
             paged: Some(spread),
             ..self.layout.mode()
@@ -1084,6 +1143,7 @@ impl View {
     /// viewport, as far as scrolling allows; in paged mode its spread is
     /// shown from the top.
     pub fn go_to_page(&mut self, page: usize) {
+        self.held = None;
         let Some(last) = self.layout.page_count().checked_sub(1) else {
             return;
         };
@@ -1118,6 +1178,7 @@ impl View {
     /// page's top goes to the top. In paged mode its spread is shown from
     /// the top, then the point brought into view if it isn't.
     pub fn go_to_target(&mut self, target: &Destination) {
+        self.held = None;
         let Some(last) = self.layout.page_count().checked_sub(1) else {
             return;
         };
@@ -1161,6 +1222,7 @@ impl View {
         if page >= self.layout.page_count() || rects.is_empty() {
             return;
         }
+        self.held = None;
         if self.layout.page_rect(page).is_none() {
             self.show_spread(self.layout.spread_of(page), true);
         }

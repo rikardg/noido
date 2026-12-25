@@ -349,7 +349,8 @@ pub fn shown_file(file: &str, place: Option<&Target>) -> String {
     let cut = if end.len() < file.len() { "…" } else { "" };
     match place {
         Some(Target::Page(page)) => format!("{cut}{end}, page {}", page.saturating_add(1)),
-        Some(Target::Named(_)) | None => format!("{cut}{end}"),
+        // The page of a place in text is only where it was once.
+        Some(Target::Named(_) | Target::Text { .. }) | None => format!("{cut}{end}"),
     }
 }
 
