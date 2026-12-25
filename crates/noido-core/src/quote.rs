@@ -67,11 +67,8 @@ pub fn check_in_flow<'a>(
                 None => FlowCheck::Unknown,
             }
         }
-        // The map finds a place only among runs that are in order.
-        Read::Nothing if in_order((0..page_count).flat_map(|page| map.runs_on(page))) => {
-            FlowCheck::Gone
-        }
-        Read::Nothing | Read::Unknown => FlowCheck::Unknown,
+        Read::Nothing => FlowCheck::Gone,
+        Read::Unknown => FlowCheck::Unknown,
     })
 }
 
@@ -180,16 +177,6 @@ fn read_in_flow<'a>(
     }
 }
 
-/// Whether each of `runs` comes after the one before it in the source too.
-fn in_order(runs: impl Iterator<Item = (usize, Run)>) -> bool {
-    let mut end = None;
-    runs.into_iter().all(|(_, run)| {
-        let ordered = end.is_none_or(|end| end <= run.start);
-        end = Some(run.end());
-        ordered
-    })
-}
-
 /// The text of consecutive pages without what their layout added.
 #[derive(Default)]
 struct Flow {
@@ -200,8 +187,9 @@ struct Flow {
     joined: bool,
     /// Where the runs so far end in the source.
     end: Option<Location>,
-    /// A run came before one that it goes after in the source, as on a line
-    /// with words from right to left. What a place covers can't be told then.
+    /// A run came before one that it goes after in the source. No layout has
+    /// that, right-to-left text included; if one had, what a place covers
+    /// couldn't be told.
     disordered: bool,
 }
 
@@ -466,8 +454,8 @@ mod tests {
         assert_eq!(quote_of(&on(4, 6), pages), None);
     }
 
-    /// "אב 12" is drawn, and so read, from the 12 on. No map is made of it: a
-    /// debug build stops at runs in another order than the source's.
+    /// As if "אב 12" were read from the 12 on. No map is made of it: a debug
+    /// build stops at runs in another order than the source's.
     #[test]
     fn text_that_is_not_in_the_sources_order_has_no_quote() {
         let run = |start, chars| Run {
@@ -681,21 +669,5 @@ mod tests {
         };
         let told = check_in_flow(&bare, &map, 2, |page| texts.get(page), |_| false);
         assert_eq!(told, Ok(FlowCheck::Unknown));
-    }
-
-    /// No map can be made of runs in another order here, see above.
-    #[test]
-    fn runs_are_in_order_or_not() {
-        let run = |start, chars| {
-            let run = Run {
-                start: at(start),
-                chars,
-                top: 0.0,
-                bottom: 10.0,
-            };
-            (0, run)
-        };
-        assert!(in_order([run(0, 5), run(5, 2), run(9, 1)].into_iter()));
-        assert!(!in_order([run(0, 5), run(7, 2), run(5, 2)].into_iter()));
     }
 }
