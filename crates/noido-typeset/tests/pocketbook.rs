@@ -7,7 +7,9 @@ use noido_text::PageText;
 use noido_typeset::TypesetEngine;
 
 #[test]
-fn words_too_long_for_a_line_break_as_they_did() {
+fn words_too_long_for_a_line_have_their_places_to_break() {
+    // Until the key had `code-breaks`, the first line of the first item was
+    // too long and the first of the second was short.
     let source = "\
 A paragraph over the list.
 
@@ -18,18 +20,22 @@ have in the keymap's own table.
 ";
     let bytes = PdfBytes::from(source.as_bytes().to_vec());
     let document = TypesetEngine::default().open(bytes).unwrap();
+    assert!(document.layout_key().unwrap().ends_with(" code-breaks"));
     let text = PageText::new(document.text(0).unwrap()).text().to_owned();
-    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|line| line.trim_end_matches(['\u{ad}', ' ']))
+        .collect();
     assert_eq!(
         lines,
         [
             "A paragraph over the list.",
-            "• noido-core/keymap.rs: Key::ArrowUp/Down/Left/Right,",
-            "and the names they have in the keymap’s own",
-            "table.",
-            "• Then frontends/gui-egui/src/app.rs,",
-            "Harness::press_with_modifiers, crates/noido-",
-            "core/src/keymap.rs and more of them.",
+            "• noido-core/keymap.rs: Key::ArrowUp/Down/Left/",
+            "Right, and the names they have in the keymap’s",
+            "own table.",
+            "• Then frontends/gui-egui/src/app.rs, Harness::",
+            "press_with_modifiers, crates/noido-core/src/",
+            "keymap.rs and more of them.",
         ]
     );
 }

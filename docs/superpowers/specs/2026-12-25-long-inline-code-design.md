@@ -36,8 +36,9 @@ paragraph broken again, so all that is set well keeps its breaks.
 - after a `.`, a name of six characters or more is next, so that a file
   keeps its extension.
 
-Before a `\`, as it may start an escape (`\s`); but after it in a word with
-a Windows path that has its drive (`C:\Users\name`).
+Before a `\`, as it may start an escape (`\s`), unless a quote is before it;
+but after it in a word with a Windows path that has its drive
+(`C:\Users\name`).
 
 A break after `.`, `_`, `+` or `@` costs more than one after the others, so
 that a path breaks at its `/` where it can. A `-` works as before, after
@@ -56,8 +57,13 @@ several stretched or short lines. In ragged text (cells, headings) nothing
 is stretched, so there only the other two count.
 
 **A line may be short.** In a paragraph broken again, in every preset, a line
-whose spaces would be more than three times their width is left short. In
-such text that reads better than a wide gap or two.
+is stretched while none of its gaps gets wider than 1.4 times the text size,
+and left short otherwise; narrower gaps read better than a short line. A
+line with spaces only in code is never stretched. A space in the code font is
+wider than one in the text. It stretches only once those in the text are half
+as wide again, and by as much as they do where the gaps get wide. The same
+goes for lines kept from the usual breaks, where the new ones were no better
+and one of them has a wider gap.
 
 **Text without code** is broken again where a line is too long, with short
 lines too. A word wider than the line breaks at any character, as before, and

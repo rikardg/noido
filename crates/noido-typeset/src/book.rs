@@ -47,6 +47,8 @@ pub struct Book {
     pub(crate) images: Images,
     /// [`Shaper::reordered`].
     pub(crate) reordered: bool,
+    /// [`Shaper::broken_again`].
+    pub(crate) broken_again: bool,
 }
 
 /// A figure is not made less tall than this for the headings over it: a
@@ -100,6 +102,7 @@ pub(crate) struct SetBook {
     map: LocationMap,
     ink: Vec<PageInk>,
     reordered: bool,
+    broken_again: bool,
     pub parts: Vec<SetPart>,
 }
 
@@ -149,6 +152,7 @@ pub(crate) fn typeset_styled(source: &str, mut images: Images, style: &Style) ->
         outlines: Outlines::default(),
         images,
         reordered: set.reordered,
+        broken_again: set.broken_again,
     }
 }
 
@@ -213,6 +217,7 @@ pub(crate) fn typeset_epub_styled(epub: &Epub, bytes: PdfBytes, style: &Style) -
         outlines: Outlines::default(),
         images,
         reordered: set.reordered,
+        broken_again: set.broken_again,
     }
 }
 
@@ -602,6 +607,7 @@ pub(crate) fn set_parts(
         map: LocationMap::from_placed(map_pages),
         ink,
         reordered: shaper.reordered(),
+        broken_again: shaper.broken_again(),
         parts: out,
     }
 }

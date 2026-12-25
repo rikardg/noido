@@ -17,6 +17,7 @@ mod pages;
 mod paragraphs;
 mod patience;
 mod runs;
+mod signs;
 mod tables;
 
 pub use book::{Book, typeset, typeset_epub, typeset_in, typeset_with};

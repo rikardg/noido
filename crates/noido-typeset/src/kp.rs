@@ -3,6 +3,13 @@
 
 pub(crate) const INFINITY: i32 = 10_000;
 
+/// The widest finite tolerance. A stretch of the measure's share of one in
+/// this many takes any short line within it.
+pub(crate) const LOOSEST: f32 = 20.0;
+/// How far a line that is left short counts as stretched: about as far as
+/// one with the widest gaps that a line is stretched to.
+pub(crate) const SHORT: f32 = 9.5;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Item {
     /// Something that is set as is: `cluster` indexes the caller's clusters
@@ -49,6 +56,9 @@ pub(crate) struct Params {
     /// Whether a line of justified text may be short where its neighbours
     /// are too wide to share it, rather than one too long being taken.
     pub(crate) short_lines: bool,
+    /// The largest tolerance that is tried before lines may be short, by
+    /// their `right_stretch`.
+    pub(crate) own_stretch: f32,
 }
 
 impl Default for Params {
@@ -60,6 +70,7 @@ impl Default for Params {
             fitness_demerits: 100.0,
             right_stretch: 0.0,
             short_lines: false,
+            own_stretch: LOOSEST,
         }
     }
 }
@@ -80,6 +91,8 @@ impl Default for Params {
 /// the measure instead, and the glue is not squeezed past its shrink. Large
 /// positive ratios are returned as they are; only the demerits cap them.
 pub(crate) fn breaks(items: &[Item], line_width: f32, params: &Params) -> Vec<(usize, f32)> {
+    #[cfg(test)]
+    RUNS.set(RUNS.get() + 1);
     if items.is_empty() {
         return Vec::new();
     }
@@ -87,17 +100,18 @@ pub(crate) fn breaks(items: &[Item], line_width: f32, params: &Params) -> Vec<(u
         matches!(items[items.len() - 1], Item::Penalty { penalty, .. } if penalty == -INFINITY),
         "a paragraph ends with a forced break"
     );
-    let tolerances = [params.tolerance, 4.0, 20.0];
+    let tolerances = [params.tolerance, 4.0, LOOSEST];
     let right = params.right_stretch;
-    let own = tolerances.map(|t| (t, 0.0));
+    let own = (tolerances.into_iter())
+        .filter(|&t| t <= params.own_stretch)
+        .map(|t| (t, 0.0));
     let ragged = tolerances.map(|t| (t, right));
     let passes = own
-        .into_iter()
         .chain(ragged.into_iter().filter(|_| right > 0.0))
         // Justified: a line may be short, as a word alone on it is when
         // its neighbours are too wide to share it.
         .chain(
-            [(20.0, line_width / 20.0)]
+            [(LOOSEST, line_width / LOOSEST)]
                 .into_iter()
                 .filter(|_| params.short_lines && right == 0.0),
         )
@@ -110,6 +124,13 @@ pub(crate) fn breaks(items: &[Item], line_width: f32, params: &Params) -> Vec<(u
     // Even the last pass found nothing: the paragraph has no forced end.
     let end = items.len() - 1;
     vec![(end, ratio_of(items, 0, end, line_width))]
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many lines were weighed, and paragraphs broken.
+    pub(crate) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn try_breaks(
@@ -148,6 +169,8 @@ fn try_breaks(
             let mut best: [Option<(f64, usize)>; 4] = [None; 4];
             let mut keep = Vec::with_capacity(active.len());
             for &a in &active {
+                #[cfg(test)]
+                STEPS.set(STEPS.get() + 1);
                 let node = nodes[a];
                 let length = w - node.width + pwidth;
                 let ratio = if length < line_width {
@@ -285,6 +308,94 @@ fn try_breaks(
     Some(out)
 }
 
+/// How bad the lines are that end at `breaks`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Flaws {
+    /// How far the lines go past the measure, their spaces shrunk, in all.
+    pub(crate) over: f32,
+    /// How far they are stretched past the first tolerance, in all.
+    pub(crate) loose: f32,
+}
+
+/// A line is past the measure if it is by more than this: widths are added
+/// up along the whole paragraph, and lose some of their precision.
+pub(crate) const PAST: f32 = 0.1;
+
+/// The flaws of the lines that end at `breaks`, as [`breaks`] gives them. One
+/// that is left `short` counts as one stretched to [`SHORT`] at least, and
+/// where lines may be short, by an `own_stretch` below the usual, none counts
+/// for more; nor does one with no space.
+pub(crate) fn flaws(
+    items: &[Item],
+    breaks: &[(usize, f32)],
+    line_width: f32,
+    params: &Params,
+    short: &[bool],
+) -> Flaws {
+    let tolerance = params.tolerance;
+    let most = if params.own_stretch < LOOSEST {
+        SHORT
+    } else {
+        f32::INFINITY
+    };
+    let mut flaws = Flaws::default();
+    let mut from = 0;
+    for (&(to, ratio), &is_short) in breaks.iter().zip(short) {
+        let start = line_start(items, from).min(to);
+        let (width, _, shrink) = measured(&items[start..to], items[to]);
+        let over = width - shrink - line_width;
+        let space = |i: &Item| {
+            matches!(
+                i,
+                Item::Glue {
+                    cluster: Some(_),
+                    ..
+                }
+            )
+        };
+        if over > PAST {
+            flaws.over += over;
+        } else if !items[start..to].iter().any(space) {
+            let left = (line_width - width) / (line_width / LOOSEST);
+            // The last line's end stretches.
+            if to + 1 < items.len() {
+                flaws.loose += (left.min(SHORT) - tolerance).max(0.0);
+            }
+        } else {
+            let ratio = if is_short { ratio.max(SHORT) } else { ratio };
+            flaws.loose += (ratio.min(most) - tolerance).max(0.0);
+        }
+        from = to;
+    }
+    flaws
+}
+
+/// The width of a line of `items` that ends at the break `end`, and how far
+/// it may stretch and shrink.
+fn measured(items: &[Item], end: Item) -> (f32, f32, f32) {
+    let (mut w, mut y, mut z) = (0.0, 0.0, 0.0);
+    for item in items {
+        match *item {
+            Item::Box { width, .. } => w += width,
+            Item::Glue {
+                width,
+                stretch,
+                shrink,
+                ..
+            } => {
+                w += width;
+                y += stretch;
+                z += shrink;
+            }
+            Item::Penalty { .. } => {}
+        }
+    }
+    if let Item::Penalty { width, .. } = end {
+        w += width;
+    }
+    (w, y, z)
+}
+
 fn was_flagged(items: &[Item], position: usize) -> bool {
     matches!(
         items.get(position),
@@ -306,28 +417,9 @@ pub(crate) fn line_start(items: &[Item], position: usize) -> usize {
 
 /// The adjustment ratio of the line from a break at `from` to one at `to`.
 fn ratio_of(items: &[Item], from: usize, to: usize, line_width: f32) -> f32 {
-    let (mut w, mut y, mut z) = (0.0, 0.0, 0.0);
     // A break just before the end can leave nothing for the line.
     let start = line_start(items, from).min(to);
-    for item in &items[start..to] {
-        match *item {
-            Item::Box { width, .. } => w += width,
-            Item::Glue {
-                width,
-                stretch,
-                shrink,
-                ..
-            } => {
-                w += width;
-                y += stretch;
-                z += shrink;
-            }
-            Item::Penalty { .. } => {}
-        }
-    }
-    if let Item::Penalty { width, .. } = items[to] {
-        w += width;
-    }
+    let (w, y, z) = measured(&items[start..to], items[to]);
     if w < line_width {
         if y > 0.0 { (line_width - w) / y } else { 0.0 }
     } else if z > 0.0 {
@@ -335,6 +427,23 @@ fn ratio_of(items: &[Item], from: usize, to: usize, line_width: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// The ratio at which only the spaces that are set stretch a short `line`,
+/// which ends at the break `end`, to `line_width`; the glue with no cluster
+/// has no part in it. `None` if no space could.
+pub(crate) fn ratio_of_set(line: &[Item], end: Item, line_width: f32) -> Option<f32> {
+    let (width, ..) = measured(line, end);
+    let stretches = line.iter().map(|item| match *item {
+        Item::Glue {
+            stretch,
+            cluster: Some(_),
+            ..
+        } => stretch,
+        _ => 0.0,
+    });
+    let stretch: f32 = stretches.sum();
+    (stretch > 0.0).then(|| (line_width - width) / stretch)
 }
 
 #[cfg(test)]
@@ -622,5 +731,25 @@ mod tests {
         let last = try_breaks(&items, 60.0, &ragged, f32::INFINITY, 10.0).unwrap();
         assert_eq!(at(last), [4]);
         assert_eq!(at(breaks(&items, 60.0, &ragged)), [1, 4]);
+    }
+
+    #[test]
+    fn a_line_with_no_space_is_as_bad_as_it_is_short() {
+        let params = Params::default();
+        let loose = |first: f32| {
+            let mut items = vec![b(first), pen(0.0, 100, false), b(10.0)];
+            end(&mut items);
+            let last = items.len() - 1;
+            let breaks = [(1, 0.0), (last, 0.0)];
+            let flaws = flaws(&items, &breaks, 100.0, &params, &[false; 2]);
+            assert_eq!(flaws.over, 0.0);
+            flaws.loose
+        };
+        // The tolerance is of stretches of a twentieth of the measure.
+        assert_eq!(loose(100.0), 0.0);
+        assert_eq!(loose(100.0 - 5.0 * params.tolerance), 0.0);
+        assert!((loose(85.0) - (3.0 - params.tolerance)).abs() < 1e-4);
+        // It counts for no more than one with a space that is left short.
+        assert_eq!(loose(20.0), SHORT - params.tolerance);
     }
 }

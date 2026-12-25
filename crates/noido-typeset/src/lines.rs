@@ -1,5 +1,6 @@
 //! Shaping paragraphs with parley and setting their lines.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -16,6 +17,7 @@ use crate::house::{CODE_SCALE, INDENT_EM, Style as House};
 use crate::images::{ImageId, fit};
 use crate::kp::{self, INFINITY, Item};
 use crate::paragraphs::{Notes, Para, Role};
+use crate::signs;
 use crate::tables::{Want, spacing};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -81,6 +83,7 @@ pub(crate) struct Shaper {
     layout_cx: LayoutContext<()>,
     style: House,
     reordered: bool,
+    broken_again: bool,
 }
 
 impl Shaper {
@@ -96,6 +99,7 @@ impl Shaper {
             layout_cx: LayoutContext::new(),
             style,
             reordered: false,
+            broken_again: false,
         }
     }
 
@@ -104,6 +108,12 @@ impl Shaper {
     /// lines in that order.
     pub(crate) fn reordered(&self) -> bool {
         self.reordered
+    }
+
+    /// Whether any text so far was broken at more places than usual, as its
+    /// lines were too long or, for the code in them, poor.
+    pub(crate) fn broken_again(&self) -> bool {
+        self.broken_again
     }
 
     /// The style it sets by.
@@ -349,6 +359,7 @@ impl Shaper {
                 Role::Heading(_) | Role::Code => HashSet::new(),
                 _ => soft_points(&shape, lang),
             },
+            broken_again: Cell::new(false),
         };
         let mut lines = Vec::new();
         for (n, segment) in segments(&atoms).into_iter().enumerate() {
@@ -370,6 +381,7 @@ impl Shaper {
             line.ascent = metrics.ascent;
         }
         ctx.decorate(&mut lines);
+        self.broken_again |= ctx.broken_again.get();
         lines
     }
 
@@ -1174,12 +1186,20 @@ impl Metrics {
 /// `ratio`: the width its hung edges gained. The prose spaces stretch or
 /// shrink first, up to their full stretch or shrink; the code spaces take
 /// what is left, and beyond that all spaces alike, so that a prose space
-/// never gets more than when code spaces were as any other. A line with
-/// only code spaces to stretch is `None`, as is one with no space that
-/// could. Only spaces that are set count, not the slack an overlong word
-/// is judged by.
-fn refill(line: &[Item], fixed: &[bool], ratio: f32, extra: f32) -> Option<(f32, f32)> {
+/// never gets more than when code spaces were as any other; or, if they are
+/// to stretch `evenly`, by as much as a prose space, not in proportion to
+/// their greater width. A line with only code spaces to stretch is `None`,
+/// as is one with no space that could. Only spaces that are set count, not
+/// the slack an overlong word is judged by.
+fn refill(
+    line: &[Item],
+    fixed: &[bool],
+    ratio: f32,
+    extra: f32,
+    evenly: bool,
+) -> Option<(f32, f32)> {
     let (mut width, mut stretch, mut shrink) = (0.0, [0.0; 2], [0.0; 2]);
+    let mut widest = [0.0f32; 2];
     for (item, &fixed) in line.iter().zip(fixed) {
         if let Item::Glue {
             width: w,
@@ -1190,6 +1210,7 @@ fn refill(line: &[Item], fixed: &[bool], ratio: f32, extra: f32) -> Option<(f32,
         {
             width += w;
             stretch[usize::from(fixed)] += st;
+            widest[usize::from(fixed)] = widest[usize::from(fixed)].max(st);
             shrink[usize::from(fixed)] += sh;
         }
     }
@@ -1204,7 +1225,16 @@ fn refill(line: &[Item], fixed: &[bool], ratio: f32, extra: f32) -> Option<(f32,
             };
     let gap = filled + extra - width;
     if gap >= 0.0 {
-        (prose_stretch > 0.0).then(|| share(gap, prose_stretch, code_stretch))
+        // How much of its stretch a code space takes where a prose one takes
+        // all of its own.
+        let part = if evenly && code_stretch > 0.0 {
+            widest[0] / widest[1]
+        } else {
+            1.0
+        };
+        (prose_stretch > 0.0)
+            .then(|| share(gap, prose_stretch, code_stretch * part))
+            .map(|(p, c)| (p, c * part))
     } else {
         (prose_shrink + code_shrink > 0.0)
             .then(|| share(-gap, prose_shrink, code_shrink))
@@ -1226,13 +1256,92 @@ fn share(gap: f32, prose: f32, code: f32) -> (f32, f32) {
     }
 }
 
+/// The widest space of a line whose prose spaces and `fixed` ones are
+/// stretched at these ratios.
+fn widest_gap(line: &[Item], fixed: &[bool], (prose, code): (f32, f32)) -> f32 {
+    let gaps = line.iter().zip(fixed).filter_map(|(item, &fixed)| {
+        let Item::Glue {
+            width,
+            stretch,
+            cluster: Some(_),
+            ..
+        } = *item
+        else {
+            return None;
+        };
+        Some(width + stretch * if fixed { code } else { prose })
+    });
+    gaps.fold(0.0, f32::max)
+}
+
 /// What a line broken at a penalty ends with.
 #[derive(Clone, Copy)]
 enum LineEnd {
     /// An added hyphen (glyph id, advance) after atom `n`.
     Hyphen(u16, f32, usize),
-    /// A break mark after atom `n`.
+    /// A break mark after atom `n`, at just any place in a word.
     Mark(usize),
+    /// A break mark after atom `n`, at a sign in inline code where the
+    /// line may end: it hangs as at any line's end.
+    Sign(usize),
+}
+
+/// Where a line may also end in text that is broken again: before the atoms
+/// here, at a sign in code, each at its cost.
+type Signs = HashMap<usize, i32>;
+
+/// A paragraph's text broken into lines.
+struct Broken {
+    items: Vec<Item>,
+    /// What a line broken at each item ends with.
+    ends: Vec<Option<LineEnd>>,
+    /// Which items are spaces in inline code: the breaker counts them as any
+    /// space, but they are set at their own width while the others can fill
+    /// the line.
+    fixed: Vec<bool>,
+    /// As [`kp::breaks`] gives them.
+    breaks: Vec<(usize, f32)>,
+    /// Which of its lines are left short if it is set as one broken `again`:
+    /// a gap in them would be wider than [`WIDEST_GAP`].
+    short: Vec<bool>,
+    /// How far its lines go past the measure, in all.
+    over: f32,
+    /// How far its lines are stretched past what is good, in all, and how
+    /// many end inside code at just any character.
+    poor: f32,
+    /// Whether it was broken at more places than usual, or has a line that is
+    /// left short.
+    again: bool,
+}
+
+/// What a line that ends inside code at just any character counts for,
+/// beside stretched ones: more than one that is short by most of its width.
+const CODE_CUT: f32 = 10.0;
+/// How much better other lines must be to be taken, in what [`Broken::poor`]
+/// counts.
+const BETTER: f32 = 0.5;
+/// How far lines are stretched in a paragraph broken again before they may be
+/// short: the breaker's tolerance below its widest.
+const AGAIN_STRETCH: f32 = 4.0;
+
+/// The widest gap a line is stretched to in a paragraph broken again, in ems
+/// of its text; a line that would need a wider one is left short. A matter of
+/// taste: the reader who compared pages preferred a line with gaps of 1.34 to
+/// a short one, but not one with gaps of 3.
+const WIDEST_GAP: f32 = 1.4;
+
+impl Broken {
+    /// The items of the line that ends at the break `k`.
+    fn line(&self, k: usize) -> Range<usize> {
+        let to = self.breaks[k].0;
+        let from = k.checked_sub(1).map_or(0, |k| self.breaks[k].0);
+        kp::line_start(&self.items, from).min(to)..to
+    }
+
+    fn is_better_than(&self, other: &Broken) -> bool {
+        self.over + kp::PAST < other.over
+            || (self.over <= other.over && self.poor < other.poor - BETTER)
+    }
 }
 
 /// A break inside a word that has no hyphen to show (R17, and a wrapped
@@ -1252,6 +1361,38 @@ fn break_mark(atom: &Atom, x: f32) -> Option<SetGlyph> {
         drawn: None,
         image: None,
     })
+}
+
+/// Where a line may end at a sign in inline code: before these atoms, and
+/// the cost.
+fn sign_breaks(shape: &Shape, atoms: &[Atom]) -> Signs {
+    let mut out = Signs::new();
+    if shape.code.0.is_empty() {
+        return out;
+    }
+    let mut from = 0;
+    for end in 0..=atoms.len() {
+        if atoms.get(end).is_some_and(|a| a.kind != Kind::Space) {
+            continue;
+        }
+        let word = &atoms[from..end];
+        if let (Some(first), Some(last)) = (word.first(), word.last()) {
+            let start = first.range.start;
+            for (at, cost) in signs::breaks(&shape.text[start..last.range.end]) {
+                let at = start + at;
+                // The sign and what follows it are both of one code span,
+                // and no glyph has parts of both.
+                let within = shape.code_at(at).is_some_and(|c| c.start < at);
+                if let Ok(n) = word.binary_search_by_key(&at, |a| a.range.start)
+                    && within
+                {
+                    out.insert(from + n, cost);
+                }
+            }
+        }
+        from = end + 1;
+    }
+    out
 }
 
 /// The hyphen of a font at a size: its glyph and advance.
@@ -1317,6 +1458,8 @@ struct Ctx<'a> {
     lowered: Spans,
     /// Where a hyphen may go, in all of the paragraph.
     soft: HashSet<usize>,
+    /// Whether any of it was broken at more places than usual.
+    broken_again: Cell<bool>,
 }
 
 impl Ctx<'_> {
@@ -1378,18 +1521,22 @@ impl Ctx<'_> {
     }
 
     /// The atoms (by index) that continue a word wider than the measure:
-    /// the places an emergency break may go. With `at_dashes`, a word
-    /// also ends where it may break after a dash, so a hyphenated word
-    /// breaks anywhere only within a piece wider than the measure. The
-    /// first word or piece starts `lead` in (the paragraph's indent).
-    fn overlong_boundaries(&self, atoms: &[Atom], lead: f32, at_dashes: bool) -> HashSet<usize> {
-        let text = &self.shape.text;
+    /// the places an emergency break may go. A word also ends before the
+    /// atoms that `parts` names, where it may break after a dash or a sign
+    /// in code, so such a word breaks anywhere only within a piece wider
+    /// than the measure. The first word or piece starts `lead` in (the
+    /// paragraph's indent).
+    fn overlong_boundaries(
+        &self,
+        atoms: &[Atom],
+        lead: f32,
+        parts: impl Fn(usize) -> bool,
+    ) -> HashSet<usize> {
         let mut out = HashSet::new();
         let mut from = 0;
         for end in 0..=atoms.len() {
             let space = end < atoms.len() && atoms[end].kind == Kind::Space;
-            let dash = at_dashes && end < atoms.len() && breaks_after_dash(text, atoms, end);
-            if end < atoms.len() && !space && !dash {
+            if end < atoms.len() && !space && !parts(end) {
                 continue;
             }
             let width: f32 = atoms[from..end].iter().map(|a| a.advance).sum();
@@ -1402,7 +1549,8 @@ impl Ctx<'_> {
         out
     }
 
-    /// How far an atom hangs past a line's start and its end. A prefix
+    /// How far an atom hangs past a line's start and its end: by its first
+    /// and its last character. A prefix
     /// (a note's number), an image, an emoji (a keycap starts with a digit,
     /// but isn't shaped as one), a raised or lowered mark (a note
     /// reference, superscript or subscript, which LaTeX sets in a box), a
@@ -1421,7 +1569,17 @@ impl Ctx<'_> {
         let text = &self.shape.text[atom.range.clone()];
         let start = text.chars().next().map_or(0.0, |c| hang::shares(c).0);
         let end = text.chars().next_back().map_or(0.0, |c| hang::shares(c).1);
-        (start * atom.advance, end * atom.advance)
+        // Signs shaped as one, as `...` is in the code font, share its width;
+        // marks on a letter have none.
+        let mark = |c: &char| {
+            matches!(
+                get_general_category(*c),
+                GeneralCategory::NonspacingMark | GeneralCategory::EnclosingMark
+            )
+        };
+        let shared = text.chars().filter(|c| !mark(c)).count().max(1);
+        let advance = atom.advance / shared as f32;
+        (start * advance, end * advance)
     }
 
     /// How far a line's first glyph hangs past its start: not after the
@@ -1439,38 +1597,132 @@ impl Ctx<'_> {
     }
 
     /// How far a line's last glyph hangs past its end: the added hyphen if
-    /// it has one, nothing at a break mark.
+    /// it has one, nothing at a break at just any place.
     fn end_hang(&self, atoms: &[Atom], line: &[Item], end: Option<LineEnd>) -> f32 {
         match end {
             Some(LineEnd::Hyphen(_, advance, _)) => hang::shares('-').1 * advance,
             Some(LineEnd::Mark(_)) => 0.0,
-            None => match line.iter().rev().find(|i| matches!(i, Item::Box { .. })) {
-                Some(Item::Box {
-                    cluster: Some(n), ..
-                }) => self.hang_of(&atoms[*n]).1,
-                _ => 0.0,
-            },
+            Some(LineEnd::Sign(_)) | None => {
+                match line.iter().rev().find(|i| matches!(i, Item::Box { .. })) {
+                    Some(Item::Box {
+                        cluster: Some(n), ..
+                    }) => self.hang_of(&atoms[*n]).1,
+                    _ => 0.0,
+                }
+            }
         }
     }
 
-    /// Justified (or ragged) Knuth–Plass lines of one run of atoms.
-    fn set_text(&self, atoms: &[Atom], indent: bool, ragged: bool, lines: &mut Vec<SetLine>) {
-        let text = &self.shape.text;
-        // Trailing spaces hang: they are set, with no width, after the
-        // last word.
-        let end = atoms
-            .iter()
-            .rposition(|a| a.kind != Kind::Space)
-            .map_or(0, |i| i + 1);
+    /// The lines of one run of atoms, broken as usual; or, where a line is
+    /// too long or, for the code in it, poor, broken again at more places.
+    /// `first` if no line of the paragraph is before them.
+    fn broken(&self, atoms: &[Atom], lead: f32, ragged: bool, first: bool) -> Broken {
+        let mut usual = self.broken_at(None, atoms, lead, ragged, first);
+        if usual.over == 0.0 && (usual.poor == 0.0 || self.shape.code.0.is_empty()) {
+            return usual;
+        }
+        let signs = sign_breaks(self.shape, atoms);
+        let again = self.broken_at(Some(&signs), atoms, lead, ragged, first);
+        let mut broken = if again.is_better_than(&usual) {
+            again
+        } else {
+            // A line with too wide a gap is short in these too, or its gaps
+            // are made even.
+            let mut lines = 0..usual.breaks.len() - 1;
+            let too_wide = |k| self.is_too_wide(atoms, &usual, k, first, false);
+            usual.again = !ragged && lines.any(too_wide);
+            usual
+        };
+        if broken.again && !ragged && !self.shape.code.0.is_empty() {
+            self.leave_out_slack(atoms, &mut broken, first);
+        }
+        broken
+    }
 
+    /// Makes the spaces of each line fill all of it. The breaker counts on
+    /// the slack in a word wider than the measure too, which isn't set: its
+    /// share would be left at the margin, with the spaces widened all the
+    /// same. Only once the lines are chosen, as it judges them by the slack.
+    fn leave_out_slack(&self, atoms: &[Atom], broken: &mut Broken, first: bool) {
+        for k in 0..broken.breaks.len() - 1 {
+            let (to, ratio) = broken.breaks[k];
+            if ratio <= 0.0 {
+                continue;
+            }
+            let line = &broken.items[broken.line(k)];
+            if let Some(own) = kp::ratio_of_set(line, broken.items[to], self.width) {
+                broken.breaks[k].1 = own;
+                broken.short[k] = self.is_too_wide(atoms, broken, k, first, true);
+            }
+        }
+    }
+
+    /// How the line that ends at the break `k` is stretched to the measure:
+    /// how far its start hangs, and the ratios for its prose spaces and for
+    /// its code ones, which are stretched as much as the others if `evenly`.
+    fn stretched(
+        &self,
+        atoms: &[Atom],
+        broken: &Broken,
+        k: usize,
+        first: bool,
+        evenly: bool,
+    ) -> (f32, (f32, f32)) {
+        let (to, ratio) = broken.breaks[k];
+        let line = &broken.items[broken.line(k)];
+        let fixed = &broken.fixed[broken.line(k)];
+        // The edge glyphs hang into the margins; the line gains what they
+        // hang by, and its spaces fill it again.
+        let start_hang = self.start_hang(atoms, line, first && k == 0);
+        let end_hang = self.end_hang(atoms, line, broken.ends[to]);
+        let hung = refill(line, fixed, ratio, start_hang + end_hang, evenly);
+        if let Some(ratios) = hung {
+            return (start_hang, ratios);
+        }
+        // Nothing to stretch: the line stays where it is, or short of the
+        // measure when only code could have stretched, its start still hung.
+        let in_code = fixed.contains(&true);
+        let ratios = refill(line, fixed, ratio, 0.0, evenly).unwrap_or((0.0, 0.0));
+        (if in_code { start_hang } else { 0.0 }, ratios)
+    }
+
+    /// Whether the line that ends at the break `k` would have a gap wider than
+    /// [`WIDEST_GAP`].
+    fn is_too_wide(
+        &self,
+        atoms: &[Atom],
+        broken: &Broken,
+        k: usize,
+        first: bool,
+        evenly: bool,
+    ) -> bool {
+        let (_, ratios) = self.stretched(atoms, broken, k, first, evenly);
+        let line = broken.line(k);
+        let gap = widest_gap(&broken.items[line.clone()], &broken.fixed[line], ratios);
+        gap > WIDEST_GAP * self.size
+    }
+
+    /// The best lines of one run of atoms, the first starting `lead` in: with
+    /// `signs`, broken again, also after those, and wherever a word wider
+    /// than the measure needs it, and a line may be short.
+    fn broken_at(
+        &self,
+        signs: Option<&Signs>,
+        atoms: &[Atom],
+        lead: f32,
+        ragged: bool,
+        first: bool,
+    ) -> Broken {
+        let text = &self.shape.text;
+        let again = signs.is_some();
+        let sign = |n: usize| signs.and_then(|signs| signs.get(&n).copied());
         let mut items: Vec<Item> = Vec::new();
         let mut ends: Vec<Option<LineEnd>> = Vec::new();
         let mut push = |item: Item, end: Option<LineEnd>| {
             items.push(item);
             ends.push(end);
         };
-        let lead = if indent { INDENT_EM * self.size } else { 0.0 };
-        if indent {
+        if lead > 0.0 {
             push(
                 Item::Box {
                     width: lead,
@@ -1486,11 +1738,22 @@ impl Ctx<'_> {
         let overlong = if ragged {
             HashSet::new()
         } else {
-            self.overlong_boundaries(&atoms[..end], lead, false)
+            self.overlong_boundaries(atoms, lead, |_| false)
         };
-        let emergency = self.overlong_boundaries(&atoms[..end], lead, true);
+        // Not after the dash of an arrow, where there are better places.
+        let after_dash = |n: usize| {
+            breaks_after_dash(text, atoms, n)
+                && !(again && text[atoms[n].range.start..].starts_with('>'))
+        };
+        let parts = |n: usize| after_dash(n) || sign(n).is_some();
+        let emergency = self.overlong_boundaries(atoms, lead, parts);
+        let anywhere = Item::Penalty {
+            width: 0.0,
+            penalty: EMERGENCY_PENALTY,
+            flagged: false,
+        };
         let mut hyphen_cache: HashMap<(u16, u32, u32), Option<(u16, f32)>> = HashMap::new();
-        for (n, atom) in atoms[..end].iter().enumerate() {
+        for (n, atom) in atoms.iter().enumerate() {
             if n > 0 && atoms[n - 1].kind != Kind::Space && atom.kind != Kind::Space {
                 let previous = &atoms[n - 1];
                 let start = atom.range.start;
@@ -1513,26 +1776,35 @@ impl Ctx<'_> {
                             Some(LineEnd::Hyphen(id, advance, n - 1)),
                         );
                     }
-                } else if breaks_after_dash(text, atoms, n) {
+                    if again && emergency.contains(&n) {
+                        // There may be no room for the hyphen.
+                        push(anywhere, Some(LineEnd::Mark(n - 1)));
+                    }
+                } else if after_dash(n) {
+                    // In code, a line that ends after its own dash is joined
+                    // to the next as it is, whatever is before the dash.
+                    let in_code = self.shape.code_at(start).is_some_and(|c| c.start < start);
                     push(
                         Item::Penalty {
                             width: 0.0,
                             penalty: 0,
                             flagged: false,
                         },
-                        None,
+                        in_code.then_some(LineEnd::Sign(n - 1)),
+                    );
+                } else if let Some(penalty) = sign(n) {
+                    push(
+                        Item::Penalty {
+                            width: 0.0,
+                            penalty,
+                            flagged: false,
+                        },
+                        Some(LineEnd::Sign(n - 1)),
                     );
                 } else if emergency.contains(&n) {
                     // Inside a word wider than the measure: break at any
                     // cluster, at a price no ordinary break comes near.
-                    push(
-                        Item::Penalty {
-                            width: 0.0,
-                            penalty: EMERGENCY_PENALTY,
-                            flagged: false,
-                        },
-                        Some(LineEnd::Mark(n - 1)),
-                    );
+                    push(anywhere, Some(LineEnd::Mark(n - 1)));
                 }
                 if overlong.contains(&n) {
                     // Slack for the breaker to judge such a line by; it is
@@ -1603,59 +1875,101 @@ impl Ctx<'_> {
             // widest tolerance takes a line however short, and a line
             // overflows only when it cannot be broken.
             right_stretch: if ragged {
-                (RAGGED_EM * self.size).max(self.width / 20.0)
+                (RAGGED_EM * self.size).max(self.width / kp::LOOSEST)
+            } else if again {
+                self.width / kp::LOOSEST
             } else {
                 0.0
             },
             short_lines: self.short_lines,
+            own_stretch: if again && !ragged {
+                AGAIN_STRETCH
+            } else {
+                kp::LOOSEST
+            },
             ..kp::Params::default()
         };
         let breaks = kp::breaks(&items, self.width, &params);
-        // The spaces in inline code: the breaker counts them as any
-        // space, but they are set at their own width.
         let code = &self.shape.code;
-        let fixed: Vec<bool> = items
+        let is_fixed = |item: &Item| match *item {
+            Item::Glue {
+                cluster: Some(n), ..
+            } => {
+                let r = &atoms[n].range;
+                code.at(r.start).is_some_and(|c| r.end <= c.end)
+            }
+            _ => false,
+        };
+        let mut broken = Broken {
+            fixed: items.iter().map(is_fixed).collect(),
+            short: vec![false; breaks.len()],
+            items,
+            ends,
+            breaks,
+            over: 0.0,
+            poor: 0.0,
+            again,
+        };
+        // Ragged lines are not stretched, nor is the last.
+        if !ragged {
+            for k in 0..broken.breaks.len() - 1 {
+                broken.short[k] = self.is_too_wide(atoms, &broken, k, first, true);
+            }
+        }
+        let Broken {
+            items,
+            ends,
+            breaks,
+            short,
+            ..
+        } = &broken;
+        let flaws = kp::flaws(items, breaks, self.width, &params, short);
+        let in_code = |n: usize| self.shape.code_at(atoms[n].range.start).is_some();
+        let cut =
+            |&&(to, _): &&(usize, f32)| matches!(ends[to], Some(LineEnd::Mark(n)) if in_code(n));
+        let cuts = breaks.iter().filter(cut).count();
+        let loose = if ragged { 0.0 } else { flaws.loose };
+        broken.over = flaws.over;
+        broken.poor = loose + CODE_CUT * cuts as f32;
+        broken
+    }
+
+    /// Justified (or ragged) Knuth–Plass lines of one run of atoms.
+    fn set_text(&self, atoms: &[Atom], indent: bool, ragged: bool, lines: &mut Vec<SetLine>) {
+        // Trailing spaces hang: they are set, with no width, after the
+        // last word.
+        let end = atoms
             .iter()
-            .map(|item| match *item {
-                Item::Glue {
-                    cluster: Some(n), ..
-                } => {
-                    let r = &atoms[n].range;
-                    code.at(r.start).is_some_and(|c| r.end <= c.end)
-                }
-                _ => false,
-            })
-            .collect();
-        let mut from = 0;
+            .rposition(|a| a.kind != Kind::Space)
+            .map_or(0, |i| i + 1);
+        let lead = if indent { INDENT_EM * self.size } else { 0.0 };
+        let first = lines.is_empty();
+        let broken = self.broken(&atoms[..end], lead, ragged, first);
+        let Broken {
+            items,
+            ends,
+            breaks,
+            again,
+            ..
+        } = &broken;
+        if *again {
+            self.broken_again.set(true);
+        }
         for (k, &(to, ratio)) in breaks.iter().enumerate() {
             let last = k + 1 == breaks.len();
-            // A last or ragged line is not stretched; shrinking is allowed
+            // A last or ragged line is not stretched, nor one much too
+            // short in a paragraph broken again; shrinking is allowed
             // so that it still fits.
-            let ratio = if last || ragged {
-                ratio.min(0.0)
-            } else {
-                ratio
-            };
-            let start = kp::line_start(&items, from).min(to);
-            let line = &items[start..to];
-            // The edge glyphs hang into the margins; a justified line
-            // gains what they hang by, and its spaces fill it again.
-            let mut start_hang = self.start_hang(atoms, line, lines.is_empty());
-            let line_fixed = &fixed[start..to];
+            let unstretched = last || ragged || *again && broken.short[k];
+            let line = &items[broken.line(k)];
+            let line_fixed = &broken.fixed[broken.line(k)];
             // The ratio for the line's prose spaces and for its code ones.
-            let (ratio, code_ratio) = if last || ragged {
-                (ratio, ratio)
+            let (start_hang, (ratio, code_ratio)) = if unstretched {
+                let ratio = ratio.min(0.0);
+                let hang = self.start_hang(atoms, line, first && k == 0);
+                (hang, (ratio, ratio))
             } else {
-                let end_hang = self.end_hang(atoms, line, ends.get(to).copied().flatten());
-                refill(line, line_fixed, ratio, start_hang + end_hang).unwrap_or_else(|| {
-                    // Nothing to stretch: the line stays where it is, or
-                    // short of the measure when only code could have
-                    // stretched, its start still hung.
-                    if !line_fixed.contains(&true) {
-                        start_hang = 0.0;
-                    }
-                    refill(line, line_fixed, ratio, 0.0).unwrap_or((0.0, 0.0))
-                })
+                self.stretched(atoms, &broken, k, first, *again)
             };
             let mut glyphs = Vec::new();
             let mut x = -start_hang;
@@ -1698,11 +2012,13 @@ impl Ctx<'_> {
                         image: None,
                     });
                 }
-                Some(LineEnd::Mark(n)) => glyphs.extend(break_mark(&atoms[n], x)),
+                Some(LineEnd::Mark(n) | LineEnd::Sign(n)) => {
+                    glyphs.extend(break_mark(&atoms[n], x));
+                }
                 None => {}
             }
             // The spaces the break swallowed hang at the end of the line.
-            let next = kp::line_start(&items, to).max(to);
+            let next = kp::line_start(items, to).max(to);
             for item in &items[to..next.min(items.len())] {
                 if let Item::Glue {
                     cluster: Some(n), ..
@@ -1720,7 +2036,6 @@ impl Ctx<'_> {
                 glyphs,
                 ..SetLine::default()
             });
-            from = to;
         }
     }
 
@@ -2356,6 +2671,255 @@ mod tests {
         }
     }
 
+    /// The presets a paragraph is set by, as far as its breaks go: lines
+    /// may be short in all but Pocketbook's.
+    fn shapers() -> [Shaper; 2] {
+        let a4 = House::from(&noido_core::Typography::a4());
+        [Shaper::new(), Shaper::with_style(a4)]
+    }
+
+    /// How far past the measure a line's ink goes, its last glyph's hang
+    /// left out: it is the last with a width, before a mark of none.
+    fn past(line: &SetLine, width: f32) -> f32 {
+        let last = line.glyphs.iter().rev().find(|g| g.advance > 0.0);
+        last.map_or(0.0, |g| g.x + g.advance - end_hang(g) - width)
+    }
+
+    /// The lines of a paragraph in each of `widths` and both presets, with
+    /// their shaper's style.
+    fn at_widths(
+        para: &Para,
+        notes: &Notes,
+        widths: Range<usize>,
+        check: impl Fn(&[SetLine], f32),
+    ) {
+        for mut shaper in shapers() {
+            for width in widths.clone().step_by(3) {
+                let lines = shaper.set_at(para, notes, Lang::English, width as f32);
+                check(&lines, width as f32);
+            }
+        }
+    }
+
+    const PATHS: &str = "Here `docs/superpowers/specs/settings-design.md` and \
+        `crates/noido-core/src/settings.rs`: the values. `Info.plist`: \
+        `CFBundleExecutable=noido`, `CFBundleIdentifier=org.example.noido`, \
+        `std::collections::HashMap::<String, usize>` and a word.";
+
+    #[test]
+    fn a_line_with_long_inline_code_is_never_too_long() {
+        let (paras, notes) = paragraphs(&parse(PATHS), &mut no_images, &mut Shaper::new());
+        at_widths(&paras[0], &notes, 30..500, |lines, width| {
+            for line in lines {
+                assert!(past(line, width) < 0.11, "at {width}: {}", text_of(line));
+            }
+            // Code breaks only where that reads well, where there is room.
+            for line in lines.iter().filter(|_| width >= 150.0) {
+                let [.., last, mark] = &line.glyphs[..] else {
+                    continue;
+                };
+                if mark.text == "\u{ad}" && mark.advance == 0.0 {
+                    let sign = "/.=:_,-".contains(&last.text);
+                    assert!(sign, "at {width}: {}", text_of(line));
+                }
+            }
+            let text: String = lines.iter().map(text_of).collect();
+            assert_eq!(text.replace('\u{ad}', ""), paras[0].text.string);
+        });
+    }
+
+    #[test]
+    fn code_breaks_at_a_sign_only_with_code_on_both_sides() {
+        let (para, notes) = only(
+            "`left`/`right` `left/`right left/`right` left/right **`left/`**`right` `left/right`",
+        );
+        let shape = Shape::new(&para, &notes);
+        let layout = Shaper::new().shape(&shape, &para, Face::of(&para.role, &House::pocketbook()));
+        let atoms = atoms_of(&layout, &shape, &para.role);
+        let breaks: Vec<_> = (sign_breaks(&shape, &atoms).into_keys())
+            .map(|n| &shape.text[atoms[n].range.start..])
+            .collect();
+        assert_eq!(breaks, ["right"]);
+    }
+
+    #[test]
+    fn a_paragraph_broken_again_keeps_its_arrows_whole() {
+        let md = "Then `Shaper::broken_again(atoms)->Option<Broken>` and \
+            `Shaper::overlong(atoms)->HashSet<usize>` and `kp::flaws(items)->Flaws` too.";
+        let (para, notes) = only(md);
+        let mut again = 0;
+        for width in 180..400 {
+            let mut shaper = Shaper::new();
+            let lines = shaper.set_at(&para, &notes, Lang::English, width as f32);
+            if shaper.broken_again() {
+                again += 1;
+                let cut = lines.iter().map(text_of).find(|l| l.starts_with('>'));
+                assert_eq!(cut, None, "at {width}");
+            }
+        }
+        assert!(again > 0);
+    }
+
+    #[test]
+    fn spaces_beside_long_inline_code_are_not_stretched_wide() {
+        let widest = |lines: &[SetLine]| {
+            let glyphs = lines.iter().flat_map(|l| &l.glyphs);
+            let spaces = glyphs.filter(|g| g.text == " " && g.size > 10.5);
+            spaces.map(|g| g.advance / g.size).fold(0.0, f32::max)
+        };
+        let (paras, notes) = paragraphs(&parse(PATHS), &mut no_images, &mut Shaper::new());
+        at_widths(&paras[0], &notes, 240..400, |lines, width| {
+            let text: Vec<_> = lines.iter().map(text_of).collect();
+            assert!(
+                widest(lines) < 1.5,
+                "at {width}: {} {text:#?}",
+                widest(lines)
+            );
+        });
+    }
+
+    #[test]
+    fn text_that_cannot_be_broken_well_is_broken_at_the_margin() {
+        let long = "x".repeat(70);
+        for md in [
+            "See the https://example.org/a/long/path/that/ends?at=the&margin=yes page.".to_string(),
+            format!("a {long} b"),
+            format!("a `{long}` b `{long}`"),
+            "i internationalization\u{a0}representation\u{a0}documentation i".to_string(),
+            "a \u{5e9}\u{5dc}\u{5d5}\u{5dd}/\u{5e2}\u{5d5}\u{5dc}\u{5dd}/\u{5e1}\u{5e4}\u{5e8} b"
+                .to_string(),
+            format!("i {} i", "e\u{301}\u{323}".repeat(40)),
+            format!(
+                "i {} i",
+                "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}".repeat(20)
+            ),
+            format!("i `{}` i", "\u{915}\u{94d}\u{937}\u{93f}".repeat(20)),
+            format!("i {} i", "\u{1112}\u{1161}\u{11ab}".repeat(20)),
+            format!("i {} i", "\u{1f1f8}\u{1f1ea}".repeat(20)),
+        ] {
+            for source in [md.clone(), format!("# {md}")] {
+                let (paras, notes) =
+                    paragraphs(&parse(&source), &mut no_images, &mut Shaper::new());
+                let para = &paras[0];
+                at_widths(para, &notes, 45..320, |lines, width| {
+                    for line in lines {
+                        assert!(past(line, width) < 0.11, "at {width}: {}", text_of(line));
+                        // No line starts inside a cluster.
+                        let first = line.glyphs[0].text.chars().next();
+                        assert!(
+                            !first.is_some_and(continues),
+                            "at {width}: {}",
+                            text_of(line)
+                        );
+                    }
+                    let text: String = lines.iter().map(text_of).collect();
+                    assert_eq!(text.replace('\u{ad}', ""), para.text.string, "at {width}");
+                });
+            }
+        }
+    }
+
+    /// Whether `c` goes on with the character before it, in the tests' text.
+    fn continues(c: char) -> bool {
+        use icu_properties::CodePointMapData;
+        use icu_properties::props::GraphemeClusterBreak as Break;
+        let class = CodePointMapData::<Break>::new().get(c);
+        let goes_on = [
+            Break::Extend,
+            Break::ZWJ,
+            Break::SpacingMark,
+            Break::V,
+            Break::T,
+        ];
+        goes_on.contains(&class)
+    }
+
+    #[test]
+    fn a_narrow_cell_breaks_its_code_where_it_reads_best() {
+        let (paras, notes) = paragraphs(
+            &parse("`crates/noido-core/src/settings.rs`"),
+            &mut no_images,
+            &mut Shaper::new(),
+        );
+        let para = Para {
+            role: Role::Cell {
+                header: false,
+                size: 9.0,
+            },
+            ..paras[0].clone()
+        };
+        for mut shaper in shapers() {
+            let lines = shaper.set_cell(&para, &notes, Lang::English, 62.0);
+            let lines: Vec<_> = lines.iter().map(text_of).collect();
+            let expected = ["crates/noido-\u{ad}", "core/src/\u{ad}", "settings.rs"];
+            assert_eq!(lines, expected);
+        }
+    }
+
+    #[test]
+    fn a_column_as_narrow_as_a_letter_keeps_its_text() {
+        let word = "internationalization";
+        for md in [word.to_string(), format!("a {word}/{word} `{word}`")] {
+            let (paras, notes) = paragraphs(&parse(&md), &mut no_images, &mut Shaper::new());
+            let para = Para {
+                role: Role::Cell {
+                    header: false,
+                    size: 9.0,
+                },
+                ..paras[0].clone()
+            };
+            for mut shaper in shapers() {
+                let whole = shaper.set_cell(&para, &notes, Lang::English, 10_000.0);
+                let widest = (whole[0].glyphs.iter()).fold(0.0, |w, g| g.advance.max(w));
+                for n in 0..60 {
+                    let width = widest + 0.01 + 0.25 * n as f32;
+                    for line in shaper.set_cell(&para, &notes, Lang::English, width) {
+                        assert!(end_of(&line) < width + 0.11, "at {width}: {line:#?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn code_whose_lines_are_good_keeps_its_breaks() {
+        // The code has signs to break after, and none is used.
+        let md = "To be or not to be, in a text of `ab/cd/ef` too, and so on. ".repeat(9);
+        for line in &set_md(&md) {
+            assert!(!text_of(line).contains('\u{ad}'), "{}", text_of(line));
+        }
+    }
+
+    #[test]
+    fn breaking_again_takes_steps_by_the_paragraph_s_length() {
+        // Not Pocketbook's: its last pass, as before, weighs all the lines
+        // that could end at each place.
+        for mut shaper in shapers().into_iter().skip(1) {
+            let mut steps = |n: usize| {
+                let md = "Short `docs/superpowers/specs/settings-design.md` words ".repeat(n);
+                let (paras, notes) = paragraphs(&parse(&md), &mut no_images, &mut shaper);
+                kp::STEPS.set(0);
+                shaper.set_at(&paras[0], &notes, Lang::English, 150.0);
+                kp::STEPS.get()
+            };
+            let (once, twice) = (steps(40), steps(80));
+            assert!(once > 0 && twice < once * 5 / 2, "{once}, {twice}");
+        }
+    }
+
+    #[test]
+    fn a_paragraph_set_well_is_broken_once() {
+        let runs = |md: &str| {
+            let (paras, notes) = paragraphs(&parse(md), &mut no_images, &mut Shaper::new());
+            kp::RUNS.set(0);
+            Shaper::new().set(&paras[0], &notes, Lang::English);
+            kp::RUNS.get()
+        };
+        assert_eq!(runs(LONG), 1);
+        let short = "To be or not to be, in a text of `a/bc` too. ".repeat(9);
+        assert_eq!(runs(&short), 1);
+    }
+
     #[test]
     fn refill_takes_prose_spaces_to_their_limit_before_code_ones() {
         // A prose space, then two code spaces, each of 4: stretch 2,
@@ -2370,7 +2934,7 @@ mod tests {
         let fixed = [false, true, true];
         let near =
             |(a, b): (f32, f32), (c, d): (f32, f32)| (a - c).abs() < 1e-4 && (b - d).abs() < 1e-4;
-        let r = |ratio| refill(&line, &fixed, ratio, 0.0).unwrap();
+        let r = |ratio| refill(&line, &fixed, ratio, 0.0, false).unwrap();
         // The prose space alone fills a gap of 1.2.
         assert!(near(r(0.2), (0.6, 0.0)), "{:?}", r(0.2));
         // A gap of 3: the prose space stretches fully, the code ones
@@ -2396,9 +2960,7 @@ mod tests {
                 .unwrap()
                 .advance
         };
-        let (prose, code) = (natural(11.0), natural(code_size));
-        // How far a space stretched: 1 is its full stretch, half its width.
-        let ratio = |g: &SetGlyph, natural: f32| (g.advance / natural - 1.0) * 2.0;
+        let prose = natural(11.0);
         let md = "Run `cargo install --path frontends/gui-egui --locked --force \
                   --root some/where/else` then `noido --install --yes` and \
                   `noido book.md` to read a book in the new window.";
@@ -2409,21 +2971,213 @@ mod tests {
                     .glyphs
                     .iter()
                     .filter(|g| g.text == " " && g.advance > 0.0);
-                let code_ratio = spaces
+                let code = spaces
                     .clone()
                     .filter(|g| (g.size - code_size).abs() < 1e-3)
-                    .map(|g| ratio(g, code))
+                    .map(|g| g.advance)
                     .fold(0.0, f32::max);
-                // A prose space goes past its full stretch only as far
-                // as the code spaces beside it do.
+                // A prose space goes past its full stretch, half its width,
+                // only by as much as the code spaces beside it do.
+                let most = (code - natural(code_size)).max(prose * 0.5);
                 for g in spaces.filter(|g| g.size == 11.0) {
                     assert!(
-                        ratio(g, prose) <= code_ratio.max(1.0) + 0.02,
-                        "at {width}: {} ({code_ratio}) in {}",
-                        ratio(g, prose),
+                        g.advance - prose <= most + 0.02,
+                        "at {width}: {} ({code}) in {}",
+                        g.advance,
                         text_of(line)
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn signs_shaped_as_one_hang_by_one_of_them() {
+        // The code font makes one cluster of `...` and of `//`.
+        for (md, end, share) in [
+            (
+                "a word and then `git log origin/main...feature/branch-name` shows it, \
+                 with the others that were there before.",
+                "origin/main...",
+                0.7,
+            ),
+            (
+                "a word and then `see the https://example.org/feature/branch` page, \
+                 with the others that were there before.",
+                "https://",
+                0.2,
+            ),
+        ] {
+            let mut seen = 0;
+            for width in 100..300 {
+                for line in &set_md_at(md, width as f32) {
+                    if !text_of(line).trim_end_matches('\u{ad}').ends_with(end) {
+                        continue;
+                    }
+                    seen += 1;
+                    let last = line.glyphs.iter().rev().find(|g| g.advance > 0.0).unwrap();
+                    let past = last.x + last.advance - width as f32;
+                    let most = share * last.advance;
+                    assert!(past < most + 0.05, "at {width}: {past} of {most}");
+                }
+            }
+            assert!(seen > 0, "{end}");
+        }
+    }
+
+    /// A justified line's widest gap and how many it has, and how far it ends
+    /// from the measure.
+    fn gaps(line: &SetLine, width: f32) -> (f32, usize, f32) {
+        let set = |g: &&SetGlyph| g.text == " " && g.advance > 0.0;
+        let gaps = line.glyphs.iter().filter(set).map(|g| g.advance);
+        let widest = gaps.clone().fold(0.0, f32::max);
+        (widest, gaps.count(), -past(line, width))
+    }
+
+    #[test]
+    fn a_line_with_the_widest_gaps_that_read_well_is_stretched() {
+        // The reader who compared pages liked this line stretched.
+        let md = "The single-instance hand-over: the running noido's answer to \
+            \"activate\" carries its pid, and the process that found the file open \
+            calls `activateWithOptions:` on that pid's `NSRunningApplication` before \
+            it exits. On macOS this replaces relying on the receiver's `Focus`, which \
+            stays for the other platforms.";
+        let lines = set_md_at(md, 259.9);
+        let line = (lines.iter().find(|l| text_of(l).contains("answer"))).unwrap();
+        assert!(text_of(line).ends_with("its "), "{}", text_of(line));
+        let (widest, _, left) = gaps(line, 259.9);
+        assert!(left.abs() < 0.1, "{left}");
+        assert!(widest > 1.3 * BODY, "{widest}");
+    }
+
+    #[test]
+    fn a_line_is_stretched_until_a_gap_would_be_too_wide() {
+        let name = "x".repeat(30);
+        // A line of text, and one with spaces in code, which are wider.
+        for (start, in_code) in [
+            ("Then we read all of the", false),
+            ("Therefore we use `let a = b` as", true),
+            ("Now `if a { b } else c` is", true),
+        ] {
+            let md = format!("{start} `{name}` and more.");
+            let mut outcomes = Vec::new();
+            for size in [11.0, 16.0] {
+                let mut t = noido_core::Typography::pocketbook();
+                t.size = size;
+                let size = size as f32;
+                let (paras, notes) = paragraphs(&parse(&md), &mut no_images, &mut Shaper::new());
+                let mut outcome = Vec::new();
+                let mut most = 0.0f32;
+                let mut within_the_ratio = 0;
+                for tenths in 156..240 {
+                    let width = tenths as f32 * 0.1 * size;
+                    let mut shaper = Shaper::with_style(House::from(&t));
+                    let lines = shaper.set_at(&paras[0], &notes, Lang::English, width);
+                    if text_of(&lines[0]).trim_end() != start.replace('`', "") {
+                        outcome.push(None);
+                        continue;
+                    }
+                    let (widest, count, left) = gaps(&lines[0], width);
+                    let short = left > 0.1;
+                    outcome.push(Some(short));
+                    assert!(widest < 1.401 * size, "at {width}: {widest} in {start}");
+                    if !short {
+                        most = most.max(widest);
+                        continue;
+                    }
+                    // Its widest gap would have been too wide, were the rest
+                    // of the line shared by all of them.
+                    let filled = widest + left / count as f32;
+                    assert!(filled > 1.39 * size, "at {width}: {filled} in {start}");
+                    // What each space stretches by at ratio 1.
+                    let stretch: f32 = (lines[0].glyphs.iter())
+                        .filter(|g| g.text == " ")
+                        .map(|g| g.advance * 0.5)
+                        .sum();
+                    within_the_ratio += usize::from(left / stretch < 9.0);
+                }
+                assert!(most > 1.3 * size, "{most} in {start}");
+                assert!(outcome.contains(&Some(true)), "{start}");
+                // A limit to how far spaces stretch, in their own widths,
+                // would let code spaces get wider.
+                assert_eq!(within_the_ratio > 0, in_code, "{start}");
+                outcomes.push(outcome);
+            }
+            assert_eq!(outcomes[0], outcomes[1], "{start}");
+        }
+    }
+
+    #[test]
+    fn gaps_in_code_stretch_as_much_as_those_in_the_text() {
+        let name = "x".repeat(30);
+        let natural = |md: &str| gaps(&set_md(md)[0], 0.0).0;
+        let wider = natural("`a b`") - natural("a b");
+        let md = format!("Therefore we use `let a = b` as `{name}` and more.");
+        let (para, notes) = only(&md);
+        let mut wide = 0;
+        for width in 172..260 {
+            let width = width as f32;
+            let mut shaper = Shaper::new();
+            let lines = shaper.set_at(&para, &notes, Lang::English, width);
+            let (widest, _, left) = gaps(&lines[0], width);
+            if !shaper.broken_again() || left > 0.1 || widest < BODY {
+                continue;
+            }
+            wide += 1;
+            let spaces = (lines[0].glyphs.iter()).filter(|g| g.text == " " && g.size == BODY);
+            let prose = spaces.map(|g| g.advance).fold(0.0, f32::max);
+            assert!((widest - prose - wider).abs() < 0.05, "at {width}");
+        }
+        assert!(wide > 0);
+    }
+
+    #[test]
+    fn a_line_left_short_does_not_have_its_spaces_widened() {
+        // Also where a word is wider than the line.
+        let window = "Closed with a placeless one. Tests: \
+            `a_window_without_a_place_opens_where_the_last_one_was_closed`, \
+            `a_place_past_the_end` (rotations on pages 1 and 5 of a file), and \
+            `extract()` is called the first time.";
+        for md in [
+            PATHS,
+            window,
+            "Of `internationalization` and - `internationalization` and - \
+             `internationalization` and - `internationalization` here.",
+        ] {
+            let (para, notes) = only(md);
+            let (plain, _) = only("a b");
+            for shaper in 0..2 {
+                let shaper = || shapers().into_iter().nth(shaper).unwrap();
+                let space = &shaper().set(&plain, &notes, Lang::English)[0].glyphs[1];
+                let (natural, size) = (space.advance, space.size);
+                let (mut short, mut full) = (0, 0);
+                for width in (60..400).step_by(3) {
+                    let width = width as f32;
+                    let mut shaper = shaper();
+                    let lines = shaper.set_at(&para, &notes, Lang::English, width);
+                    if !shaper.broken_again() {
+                        continue;
+                    }
+                    for line in &lines[..lines.len() - 1] {
+                        let spaces = (line.glyphs.iter())
+                            .filter(|g| g.text == " " && g.size == size && g.advance > 0.0);
+                        let widest = spaces.map(|g| g.advance).fold(0.0, f32::max);
+                        if widest < natural + 0.01 {
+                            short += usize::from(widest > 0.0);
+                            continue;
+                        }
+                        full += 1;
+                        // No last glyph hangs where a word is cut.
+                        let last = line.glyphs.iter().rev().find(|g| g.advance > 0.0).unwrap();
+                        let left = width - last.x - last.advance;
+                        assert!(
+                            left.abs() < 0.11 || past(line, width).abs() < 0.11,
+                            "at {width}: {left} left, with gaps of {widest} in {}",
+                            text_of(line)
+                        );
+                    }
+                }
+                assert!(short > 0 && full > 0, "{short}, {full} in {md}");
             }
         }
     }
@@ -3365,6 +4119,8 @@ mod tests {
             );
             let text = text_of(line);
             let last = text.split_whitespace().last().unwrap_or("");
+            // The mark that joins code to the next line.
+            let last = last.trim_end_matches('\u{ad}');
             assert!(
                 last.ends_with('-')
                     || md
