@@ -41,6 +41,46 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    /// These, but for each that `from` and `to` have otherwise: that is as in
+    /// `to`.
+    #[must_use]
+    pub fn with_changes(self, from: &Self, to: &Self) -> Self {
+        fn pick<T: PartialEq>(now: T, from: T, to: T) -> T {
+            if from == to { now } else { to }
+        }
+        // By name, so that a new setting can't be left out.
+        let Self {
+            new_documents:
+                Defaults {
+                    zoom,
+                    zoom_percent,
+                    continuous,
+                    dual,
+                    odd_left,
+                    gapless,
+                    sidebar,
+                },
+            paper,
+            show_notes,
+        } = self;
+        let (a, b) = (&from.new_documents, &to.new_documents);
+        Self {
+            new_documents: Defaults {
+                zoom: pick(zoom, a.zoom, b.zoom),
+                zoom_percent: pick(zoom_percent, a.zoom_percent, b.zoom_percent),
+                continuous: pick(continuous, a.continuous, b.continuous),
+                dual: pick(dual, a.dual, b.dual),
+                odd_left: pick(odd_left, a.odd_left, b.odd_left),
+                gapless: pick(gapless, a.gapless, b.gapless),
+                sidebar: pick(sidebar, a.sidebar, b.sidebar),
+            },
+            paper: pick(paper, from.paper, to.paper),
+            show_notes: pick(show_notes, from.show_notes, to.show_notes),
+        }
+    }
+}
+
 /// `noido` under the `XDG_CONFIG_HOME` value if it is an absolute path;
 /// unset, empty or relative values (which the XDG spec says to ignore)
 /// give whatever `fallback` does.
@@ -140,6 +180,27 @@ impl SettingsFile {
             eprintln!("noido: settings {}: {note}", self.path.display());
         }
         Ok(settings)
+    }
+
+    /// Writes those of `settings` that differ from `base`, which is what they
+    /// were before the reader changed them here, to the file as it is now:
+    /// another noido may have saved others since. Gives all that the file
+    /// holds after. Where there is no file, or none that can be read, all of
+    /// `settings` is written; another version's is left alone.
+    pub fn save_changes(
+        &self,
+        base: &Settings,
+        settings: &Settings,
+    ) -> Result<Settings, SaveError> {
+        let now = match self.load() {
+            // The defaults of a missing file are nobody's choice.
+            Ok(_) if !self.path.exists() => *settings,
+            Ok(now) => now.with_changes(base, settings),
+            Err(error @ LoadError::Version(_)) => return Err(SaveError::Load(error)),
+            Err(LoadError::Io(_) | LoadError::Syntax(_)) => *settings,
+        };
+        self.save(&now).map_err(SaveError::Write)?;
+        Ok(now)
     }
 
     /// Writes the settings; the file is replaced atomically.
@@ -419,6 +480,98 @@ mod tests {
         };
         file(&dir).save(&settings).unwrap();
         assert_eq!(file(&dir).load().unwrap(), settings);
+    }
+
+    /// Every field with a value other than the default.
+    fn all_changed() -> Settings {
+        Settings {
+            new_documents: Defaults {
+                zoom: StartZoom::Fixed,
+                zoom_percent: 150,
+                continuous: false,
+                dual: true,
+                odd_left: false,
+                gapless: true,
+                sidebar: true,
+            },
+            paper: Paper::Sepia,
+            show_notes: false,
+        }
+    }
+
+    #[test]
+    fn each_noido_saves_only_what_it_changed() {
+        type Change = fn(&mut Settings, &Settings);
+        let changes: [Change; 9] = [
+            |s, to| s.new_documents.zoom = to.new_documents.zoom,
+            |s, to| s.new_documents.zoom_percent = to.new_documents.zoom_percent,
+            |s, to| s.new_documents.continuous = to.new_documents.continuous,
+            |s, to| s.new_documents.dual = to.new_documents.dual,
+            |s, to| s.new_documents.odd_left = to.new_documents.odd_left,
+            |s, to| s.new_documents.gapless = to.new_documents.gapless,
+            |s, to| s.new_documents.sidebar = to.new_documents.sidebar,
+            |s, to| s.paper = to.paper,
+            |s, to| s.show_notes = to.show_notes,
+        ];
+        let base = Settings::default();
+        let all = all_changed();
+        for (i, change) in changes.iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            // The other one changed all the others.
+            let mut other = all;
+            change(&mut other, &base);
+            file(&dir).save(&other).unwrap();
+            let mut own = base;
+            change(&mut own, &all);
+            assert_ne!(own, base, "{i}");
+            assert_eq!(file(&dir).save_changes(&base, &own).unwrap(), all, "{i}");
+            assert_eq!(file(&dir).load().unwrap(), all, "{i}");
+        }
+    }
+
+    #[test]
+    fn of_two_changes_of_one_setting_the_one_saved_last_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let on = |paper| Settings {
+            paper,
+            ..Settings::default()
+        };
+        file(&dir).save(&on(Paper::Sepia)).unwrap();
+        let saved = file(&dir).save_changes(&on(Paper::White), &on(Paper::Grey));
+        assert_eq!(saved.unwrap(), on(Paper::Grey));
+        assert_eq!(file(&dir).load().unwrap(), on(Paper::Grey));
+    }
+
+    /// There is nothing of another noido's in it: all that this one has is
+    /// written.
+    #[test]
+    fn changes_are_saved_with_all_the_rest_where_there_is_no_file_to_read() {
+        for text in [None, Some("not toml [")] {
+            let dir = tempfile::tempdir().unwrap();
+            if let Some(text) = text {
+                write(&dir, text);
+            }
+            let base = Settings {
+                show_notes: true,
+                ..all_changed()
+            };
+            let saved = file(&dir).save_changes(&base, &all_changed()).unwrap();
+            assert_eq!(saved, all_changed(), "{text:?}");
+            assert_eq!(file(&dir).load().unwrap(), all_changed(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn changes_are_not_saved_over_another_versions_file() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "version = 2\n");
+        let error = file(&dir).save_changes(&Settings::default(), &all_changed());
+        assert!(
+            matches!(error, Err(SaveError::Load(LoadError::Version(2)))),
+            "{error:?}"
+        );
+        let text = fs::read_to_string(file(&dir).path()).unwrap();
+        assert_eq!(text, "version = 2\n");
     }
 
     #[test]

@@ -13,7 +13,7 @@ use noido_core::{
     fit_page, page_point, render_bytes, render_scale, render_side_limit, window_keep, window_order,
 };
 use noido_render::{DocumentInfo, RenderRequest, Renderer, TextSearcher, Thumbnailer};
-use noido_settings::{LoadError, Settings, SettingsFile};
+use noido_settings::{LoadError, SaveError, Settings, SettingsFile};
 use noido_state::{DocState, Frame, Pagelet, Slot, Store};
 
 use crate::failure::Notice;
@@ -406,6 +406,11 @@ pub struct NoidoApp {
     /// [`NoidoApp::refit`] keeps the second where the reader is.
     clamped: Option<(Wanted, ViewState)>,
     settings: Settings,
+    /// What `settings` are held against to tell which of them the reader
+    /// changed here: as last read or saved, but for one changed since, whose
+    /// value before the last change it is. So one changed and changed back
+    /// counts as changed.
+    settings_base: Settings,
     /// Where settings changes are saved; `None` without a config directory.
     settings_file: Option<SettingsFile>,
     /// The settings page, while it is open.
@@ -655,6 +660,7 @@ impl NoidoApp {
             named_leaves: false,
             clamped: None,
             settings: Settings::default(),
+            settings_base: Settings::default(),
             settings_file: None,
             settings_page: None,
             typesetting_page: None,
@@ -1469,14 +1475,70 @@ impl NoidoApp {
         self
     }
 
-    /// Takes settings saved in another window, or as they are in the file.
-    pub fn set_settings(&mut self, settings: Settings) {
+    /// Takes `settings`, as saved or as they are in the file, whole.
+    fn set_settings(&mut self, settings: Settings) {
         // Shift+N in another window: here too, every card shown or none.
         if settings.show_notes != self.settings.show_notes {
             self.cards_afresh();
         }
         self.settings = settings;
+        self.settings_base = settings;
         self.settings_unsaved = false;
+    }
+
+    /// Takes the settings a window of this process saved, but for the
+    /// changes made here that are still to be saved: those that failed to,
+    /// and a fixed zoom still being typed. Those stay, and stay unsaved, but
+    /// where they are what was saved. A change made on a page blocked by a
+    /// newer noido's file isn't waiting to be saved, and alone gives way.
+    pub fn take_saved_settings(&mut self, saved: Settings) {
+        let failed = self.settings_unsaved;
+        let typing = self.settings_page.as_ref().is_some_and(|p| p.unsaved);
+        if !failed && !typing {
+            self.set_settings(saved);
+            return;
+        }
+        let settings = saved.with_changes(&self.settings_base, &self.settings);
+        let differ = settings != saved;
+        self.set_settings(settings);
+        self.settings_base = saved;
+        self.settings_unsaved = failed && differ;
+        if let Some(page) = &mut self.settings_page {
+            page.unsaved = typing && differ;
+            // The file is this version's now. Coming back to the window
+            // doesn't free the page while a change is unsaved.
+            if page.blocked {
+                page.blocked = false;
+                page.error = None;
+            }
+        }
+    }
+
+    /// The reader changed the settings, which were `before`.
+    fn settings_changed(&mut self, before: Settings) {
+        self.settings_base = self.settings_base.with_changes(&self.settings, &before);
+    }
+
+    /// Takes the settings as the settings page opens, `in_file`. A change on
+    /// the page that failed to save is dropped: the page shows what is saved.
+    /// Show notes isn't on it, so if that failed to save it stays unsaved.
+    fn reread_for_page(&mut self, in_file: Settings) {
+        let mut settings = in_file;
+        if self.settings_unsaved && self.settings.show_notes != self.settings_base.show_notes {
+            settings.show_notes = self.settings.show_notes;
+        }
+        self.set_settings(settings);
+        self.settings_base = in_file;
+        self.settings_unsaved = settings != in_file;
+    }
+
+    /// The settings were saved, as `saved`, with what another noido had
+    /// changed: shown here too, and in the other windows.
+    fn settings_landed(&mut self, saved: Settings) {
+        self.set_settings(saved);
+        if let Some(requests) = &self.requests {
+            requests.send(crate::shell::Request::SettingsSaved(saved));
+        }
     }
 
     /// The recently opened files the menu offers, newest first.
@@ -2038,6 +2100,7 @@ impl NoidoApp {
         self.view.set_viewport_size(width, height);
         self.sidebar.open = settings.new_documents.sidebar;
         self.settings = settings;
+        self.settings_base = settings;
         self.settings_file = file;
         self
     }
@@ -2737,15 +2800,9 @@ impl NoidoApp {
                 if let Some(file) = &self.settings_file {
                     match file.load() {
                         Ok(settings) => {
-                            self.set_settings(settings);
+                            self.reread_for_page(settings);
                         }
-                        Err(error @ LoadError::Version(_)) => {
-                            page.blocked = true;
-                            page.error = Some(format!(
-                                "{error}. Its values are not used, and a change here does \
-                                 not save over it unless you press Replace."
-                            ));
-                        }
+                        Err(error @ LoadError::Version(_)) => page.block(&error),
                         // The defaults stand, and the file is written afresh
                         // when a setting changes, as it always has been.
                         Err(LoadError::Io(_) | LoadError::Syntax(_)) => {}
@@ -4101,25 +4158,16 @@ impl NoidoApp {
     /// unless the file is a newer noido's.
     fn toggle_notes(&mut self) {
         self.cards_afresh();
-        let on = !self.settings.show_notes;
-        self.settings.show_notes = on;
+        let before = self.settings;
+        self.settings.show_notes = !before.show_notes;
+        self.settings_changed(before);
         let Some(file) = &self.settings_file else {
             return;
         };
-        // Another window may have saved since: keep what it saved. But a
-        // change of this window's that failed to save goes along now.
-        let mut saved = match file.load() {
-            Ok(settings) if !self.settings_unsaved => settings,
-            Ok(_) => self.settings,
-            Err(LoadError::Version(_)) => return,
-            Err(LoadError::Io(_) | LoadError::Syntax(_)) => self.settings,
-        };
-        saved.show_notes = on;
-        self.settings_unsaved = file.save(&saved).is_err();
-        if !self.settings_unsaved
-            && let Some(requests) = &self.requests
-        {
-            requests.send(crate::shell::Request::SettingsSaved(saved));
+        match file.save_changes(&self.settings_base, &self.settings) {
+            Ok(saved) => self.settings_landed(saved),
+            Err(SaveError::Load(_)) => {}
+            Err(SaveError::Write(_)) => self.settings_unsaved = true,
         }
     }
 
@@ -5985,9 +6033,14 @@ impl NoidoApp {
             .view
             .state()
             .map(|state| Defaults::from_view(&state, sidebar));
+        let before = self.settings;
         let output = settings::show(page, ctx, &mut self.settings, current);
         page.unsaved |= output.changed && !page.blocked;
-        if output.replace || (page.unsaved && (!output.editing || output.close)) {
+        let unsaved = page.unsaved;
+        if output.changed {
+            self.settings_changed(before);
+        }
+        if output.replace || (unsaved && (!output.editing || output.close)) {
             self.save_settings(output.replace);
         }
         if output.close {
@@ -6052,24 +6105,35 @@ impl NoidoApp {
         (!said).then(|| unsaved_presets(error))
     }
 
-    /// Saves the settings from the open page, and tells the other windows;
-    /// `replace` saves over another version's file.
+    /// Saves the changes made on the open page, and tells the other windows;
+    /// `replace` saves all the settings over another version's file.
     fn save_settings(&mut self, replace: bool) {
         let (Some(page), Some(file)) = (&mut self.settings_page, &self.settings_file) else {
             return;
         };
         page.unsaved = false;
-        let saved = file.save(&self.settings);
-        self.settings_unsaved = saved.is_err();
-        if saved.is_ok() {
-            if replace {
-                page.blocked = false;
+        let saved = if replace {
+            file.save(&self.settings)
+                .map(|()| self.settings)
+                .map_err(SaveError::Write)
+        } else {
+            file.save_changes(&self.settings_base, &self.settings)
+        };
+        match saved {
+            Ok(saved) => {
+                page.error = None;
+                if replace {
+                    page.blocked = false;
+                }
+                self.settings_landed(saved);
             }
-            if let Some(requests) = &self.requests {
-                requests.send(crate::shell::Request::SettingsSaved(self.settings));
+            // A newer noido's, since the page opened.
+            Err(SaveError::Load(error)) => page.block(&error),
+            Err(SaveError::Write(error)) => {
+                page.error = Some(format!("Couldn't save settings: {error}"));
+                self.settings_unsaved = true;
             }
         }
-        page.error = saved.err().map(|e| format!("Couldn't save settings: {e}"));
     }
 }
 
@@ -11809,13 +11873,180 @@ pub(crate) mod tests {
     fn coming_back_after_a_failed_save_then_settings_from_elsewhere_rereads_again() {
         let dir = tempfile::TempDir::new().unwrap();
         let mut h = failed_save_in(dir.path());
-        // As the macOS shell hands over another window's save.
-        h.app
-            .set_settings(SettingsFile::at(dir.path()).load().unwrap());
+        // The other window saved the same change: none is left to keep.
+        let mut other = SettingsFile::at(dir.path()).load().unwrap();
+        other.new_documents.dual = true;
+        SettingsFile::at(dir.path()).save(&other).unwrap();
+        h.app.take_saved_settings(other);
         h.focus(false);
         save_paper_elsewhere(dir.path(), noido_core::Paper::Sepia);
         h.focus(true);
         assert_eq!(h.app.settings.paper, noido_core::Paper::Sepia);
+    }
+
+    /// Two windows of one process, as on macOS, with their settings in
+    /// `dir`, and where their saves are announced.
+    fn two_windows(
+        dir: &std::path::Path,
+    ) -> (
+        [Harness; 2],
+        std::sync::mpsc::Receiver<crate::shell::Request>,
+    ) {
+        let file = SettingsFile::at(dir);
+        file.save(&Settings::default()).unwrap();
+        let (requests, rx, _) = shell_end();
+        let windows = [(); 2].map(|()| {
+            let (file, requests) = (file.clone(), requests.clone());
+            Harness::build(|app| {
+                app.with_requests(requests)
+                    .with_settings(Some(file), Settings::default())
+            })
+        });
+        (windows, rx)
+    }
+
+    /// Hands the saves announced to both windows, as the shell does, until
+    /// there are none, and gives how many there were.
+    fn hand_over(
+        windows: &mut [Harness; 2],
+        rx: &std::sync::mpsc::Receiver<crate::shell::Request>,
+    ) -> usize {
+        let mut handed = 0;
+        while let Ok(request) = rx.try_recv() {
+            if let crate::shell::Request::SettingsSaved(saved) = request {
+                handed += 1;
+                assert!(handed < 10, "the windows keep telling each other");
+                for h in windows.iter_mut() {
+                    h.app.take_saved_settings(saved);
+                    h.frames(1, vec![]);
+                }
+            }
+        }
+        handed
+    }
+
+    #[test]
+    fn show_notes_that_failed_to_save_outlives_another_windows_save() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = SettingsFile::at(dir.path());
+        let (mut windows, rx) = two_windows(dir.path());
+        failed_show_notes(&mut windows[0], dir.path());
+        open_settings(&mut windows[1]);
+        windows[1].click_text("Gapless mode (default: off)");
+        windows[1].frames(2, vec![]);
+        assert_eq!(hand_over(&mut windows, &rx), 1);
+        let a = &mut windows[0];
+        assert!(!a.app.settings.show_notes, "the unsaved change was undone");
+        assert!(a.app.settings.new_documents.gapless, "not shown here");
+        switch_away_and_back(a);
+        assert!(!a.app.settings.show_notes, "undone on coming back");
+        // The next save here writes both, and the other window shows them.
+        open_settings(a);
+        a.click_text("Dual page (default: off)");
+        a.frames(2, vec![]);
+        assert_eq!(hand_over(&mut windows, &rx), 1);
+        let saved = file.load().unwrap();
+        assert!(!saved.show_notes, "still not saved");
+        assert!(saved.new_documents.gapless, "undone in the file");
+        assert!(saved.new_documents.dual);
+        for h in &windows {
+            assert_eq!(h.app.settings, saved);
+            assert!(!h.app.settings_unsaved);
+        }
+        // Nothing is unsaved now: the file is reread as before.
+        let a = &mut windows[0];
+        a.focus(false);
+        save_paper_elsewhere(dir.path(), noido_core::Paper::Sepia);
+        a.focus(true);
+        assert_eq!(a.app.settings.paper, noido_core::Paper::Sepia);
+    }
+
+    #[test]
+    fn a_zoom_being_typed_outlives_another_windows_save() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = SettingsFile::at(dir.path());
+        let (mut windows, rx) = two_windows(dir.path());
+        open_settings(&mut windows[0]);
+        windows[0].click_text("Fixed");
+        windows[0].frames(2, vec![]);
+        assert_eq!(hand_over(&mut windows, &rx), 1);
+        type_zoom(&mut windows[0], "15");
+        windows[1].press(egui::Key::N, Modifiers::SHIFT);
+        windows[1].frames(2, vec![]);
+        assert_eq!(hand_over(&mut windows, &rx), 1);
+        let a = &mut windows[0];
+        assert_eq!(a.app.settings.new_documents.zoom_percent, 15, "undone");
+        assert!(!a.app.settings.show_notes, "not shown here");
+        // Not a save that failed: only the typing holds rereads off.
+        assert!(!a.app.settings_unsaved);
+        a.typed("0");
+        a.press(egui::Key::Enter, Modifiers::NONE);
+        a.frames(2, vec![]);
+        assert_eq!(hand_over(&mut windows, &rx), 1);
+        let saved = file.load().unwrap();
+        assert_eq!(saved.new_documents.zoom_percent, 150);
+        assert!(!saved.show_notes, "undone in the file");
+        for h in &windows {
+            assert_eq!(h.app.settings, saved);
+        }
+    }
+
+    /// With no other change unsaved, a zoom typed as far as what the other
+    /// window saved is saved already.
+    #[test]
+    fn a_typed_zoom_another_window_saved_does_not_hold_off_rereads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, _rx) = fixed_zoom_page(dir.path());
+        type_zoom(&mut h, "150");
+        let saved = h.app.settings;
+        SettingsFile::at(dir.path()).save(&saved).unwrap();
+        h.app.take_saved_settings(saved);
+        assert!(!h.app.settings_page.as_ref().unwrap().unsaved);
+        save_paper_elsewhere(dir.path(), noido_core::Paper::Sepia);
+        h.frames(
+            1,
+            vec![Event::WindowFocused(false), Event::WindowFocused(true)],
+        );
+        assert_eq!(h.app.settings.paper, noido_core::Paper::Sepia);
+    }
+
+    /// The other window replaced the newer noido's file. Coming back doesn't
+    /// reread over an unsaved change, so it can't be what frees the page.
+    #[test]
+    fn a_blocked_page_with_an_unsaved_change_is_freed_by_another_windows_save() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = SettingsFile::at(dir.path());
+        file.save(&Settings::default()).unwrap();
+        let mut h = settings_in(dir.path());
+        failed_show_notes(&mut h, dir.path());
+        std::fs::write(file.path(), "version = 2\n").unwrap();
+        open_settings(&mut h);
+        assert!(h.app.settings_page.as_ref().unwrap().blocked);
+        file.save(&Settings::default()).unwrap();
+        h.app.take_saved_settings(Settings::default());
+        let page = h.app.settings_page.as_ref().unwrap();
+        assert!(!page.blocked, "still blocked");
+        assert!(page.error.is_none(), "{:?}", page.error);
+        h.click_text("Gapless mode (default: off)");
+        h.frames(2, vec![]);
+        let saved = file.load().unwrap();
+        assert!(saved.new_documents.gapless);
+        assert!(!saved.show_notes);
+    }
+
+    #[test]
+    fn a_change_on_a_blocked_page_gives_way_to_another_windows_save() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = SettingsFile::at(dir.path());
+        std::fs::write(file.path(), "version = 2\n").unwrap();
+        let mut h = settings_in(dir.path());
+        open_settings(&mut h);
+        h.click_text("Gapless mode (default: off)");
+        h.frames(2, vec![]);
+        assert!(h.app.settings.new_documents.gapless);
+        h.app.take_saved_settings(Settings::default());
+        assert_eq!(h.app.settings, Settings::default());
+        assert!(!h.app.settings_unsaved);
     }
 
     #[test]
@@ -11877,6 +12108,106 @@ pub(crate) mod tests {
         assert!(saved.new_documents.dual, "still not saved");
         switch_away_and_back(&mut h);
         assert!(h.app.settings.new_documents.dual, "undone");
+    }
+
+    /// Shift+N in `h`, whose settings are in `dir`, that fails to save.
+    fn failed_show_notes(h: &mut Harness, dir: &std::path::Path) {
+        let _read_only = ReadOnly::new(dir);
+        h.press(egui::Key::N, Modifiers::SHIFT);
+        h.frames(2, vec![]);
+        assert!(h.app.settings_unsaved, "the save did not fail");
+    }
+
+    #[test]
+    fn switching_show_notes_after_a_failed_save_keeps_what_was_saved_elsewhere() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = SettingsFile::at(dir.path());
+        file.save(&Settings::default()).unwrap();
+        let mut h = settings_in(dir.path());
+        failed_show_notes(&mut h, dir.path());
+        assert!(!h.app.settings.show_notes);
+        h.focus(false);
+        // Switched there too: this window's next switch is the newer choice,
+        // also where it is back to what it was here before.
+        let other = Settings {
+            paper: noido_core::Paper::Sepia,
+            show_notes: false,
+            ..Settings::default()
+        };
+        file.save(&other).unwrap();
+        h.focus(true);
+        h.press(egui::Key::N, Modifiers::SHIFT);
+        h.frames(2, vec![]);
+        let both = Settings {
+            show_notes: true,
+            ..other
+        };
+        assert_eq!(file.load().unwrap(), both);
+        assert_eq!(h.app.settings, both, "not shown here");
+    }
+
+    #[test]
+    fn a_change_on_the_open_settings_page_keeps_what_was_saved_elsewhere() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = failed_save_in(dir.path());
+        let file = SettingsFile::at(dir.path());
+        // Dual page is on there too, and is switched off again here.
+        let mut other = file.load().unwrap();
+        other.paper = noido_core::Paper::Sepia;
+        other.new_documents.dual = true;
+        file.save(&other).unwrap();
+        h.click_text("Dual page (default: off)");
+        h.frames(2, vec![]);
+        other.new_documents.dual = false;
+        assert_eq!(file.load().unwrap(), other);
+        assert_eq!(h.app.settings, other, "not shown here");
+        assert!(h.app.settings_page.as_ref().unwrap().error.is_none());
+    }
+
+    #[test]
+    fn a_change_is_not_saved_over_a_newer_file_that_came_with_the_page_open() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("settings.toml");
+        let mut h = settings_in(dir.path());
+        open_settings(&mut h);
+        std::fs::write(&path, "version = 2\n").unwrap();
+        h.click_text("Gapless mode (default: off)");
+        h.frames(2, vec![]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "version = 2\n");
+        assert!(h.app.settings.new_documents.gapless, "kept for this run");
+        let page = h.app.settings_page.as_ref().unwrap();
+        assert!(page.blocked);
+        let error = page.error.as_deref().unwrap_or_default();
+        assert!(error.contains("version 2"), "{error}");
+        h.click_text("Replace it with these settings");
+        h.frames(2, vec![]);
+        let saved = SettingsFile::at(dir.path()).load().unwrap();
+        assert!(saved.new_documents.gapless);
+    }
+
+    /// The page doesn't show it, so it opens on the rest of the file.
+    #[test]
+    fn opening_settings_keeps_show_notes_that_failed_to_save() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = failed_save_in(dir.path());
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(2, vec![]);
+        failed_show_notes(&mut h, dir.path());
+        save_paper_elsewhere(dir.path(), noido_core::Paper::Sepia);
+        open_settings(&mut h);
+        assert_eq!(h.app.settings.paper, noido_core::Paper::Sepia);
+        assert!(!h.app.settings.new_documents.dual, "not reread");
+        assert!(!h.app.settings.show_notes, "the unsaved change was undone");
+        switch_away_and_back(&mut h);
+        assert!(!h.app.settings.show_notes, "undone on coming back");
+        // It goes along with the page's next change.
+        h.click_text("Gapless mode (default: off)");
+        h.frames(2, vec![]);
+        let saved = SettingsFile::at(dir.path()).load().unwrap();
+        assert_eq!(saved, h.app.settings);
+        assert!(!saved.show_notes, "still not saved");
+        assert!(saved.new_documents.gapless);
+        assert!(!h.app.settings_unsaved);
     }
 
     #[test]
@@ -33112,26 +33443,58 @@ pub(crate) mod tests {
         assert!(h.app.cards.hidden.contains(&2));
         let mut off = h.app.settings;
         off.show_notes = false;
-        h.app.set_settings(off);
+        h.app.take_saved_settings(off);
         h.frames(1, vec![]);
         let mut on = off;
         on.show_notes = true;
-        h.app.set_settings(on);
+        h.app.take_saved_settings(on);
         h.frames(2, vec![]);
         assert!(h.app.cards.hidden.is_empty(), "{:?}", h.app.cards.hidden);
         assert_eq!(cards_drawn(&h).len(), 3);
         // Off hides every card, those opened by hand too.
         let mut off = h.app.settings;
         off.show_notes = false;
-        h.app.set_settings(off);
+        h.app.take_saved_settings(off);
         open_card(&mut h, 0);
-        h.app.set_settings(on);
+        h.app.take_saved_settings(on);
         h.frames(1, vec![]);
-        h.app.set_settings(off);
+        h.app.take_saved_settings(off);
         let at = away(&h);
         hover(&mut h, at);
         h.frames(30, vec![]);
         assert!(cards_drawn(&h).is_empty(), "{:?}", cards_drawn(&h));
+    }
+
+    /// Unsaved here, Show notes stays, and so do the cards; switched there
+    /// too, or saved there as it is here, they follow it.
+    #[test]
+    fn show_notes_kept_over_another_windows_save_leaves_the_cards_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = SettingsFile::at(dir.path());
+        let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+        let mut none = h.app.settings;
+        none.show_notes = false;
+        file.save(&none).unwrap();
+        h.app.settings_file = Some(file);
+        h.app.set_settings(none);
+        failed_show_notes(&mut h, dir.path());
+        h.frames(2, vec![]);
+        h.click(controls_of(&h, 2).close.center());
+        h.frames(1, vec![]);
+        assert!(h.app.cards.hidden.contains(&2));
+        none.paper = noido_core::Paper::Sepia;
+        h.app.take_saved_settings(none);
+        assert_eq!(h.app.settings.paper, none.paper);
+        assert!(h.app.settings.show_notes, "undone");
+        assert!(h.app.cards.hidden.contains(&2), "started afresh");
+        let mut all = none;
+        all.show_notes = true;
+        h.app.take_saved_settings(all);
+        assert!(h.app.cards.hidden.contains(&2), "started afresh");
+        // Saved by now: the other window's next switch counts here.
+        h.app.take_saved_settings(none);
+        assert!(!h.app.settings.show_notes);
+        assert!(h.app.cards.hidden.is_empty(), "not started afresh");
     }
 
     /// Off macOS another window's change comes by way of the file.
