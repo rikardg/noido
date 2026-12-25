@@ -32,6 +32,14 @@ written into the document to follow the text through the reload.
 The same holds when the document is laid out anew by another preset while a
 note is written: a preset can be changed in another window.
 
+And it holds without a reload, when the window is resized, the sidebar opens
+or closes, or the zoom, the arrangement of the pages or Show notes changes: a
+card that has no place in view then stays on the screen until it has one, or
+the reader is done with it. One that was in a margin goes to its page with the
+others. The reader's own scrolling still takes a card out of view, and so does
+going to another page, whatever that does to the scale and the scroll bars.
+Starting to write changes no layout: the card stays under the pointer.
+
 ## How
 
 **The draft stays a draft.** Nothing is written at the reload. A draft on an

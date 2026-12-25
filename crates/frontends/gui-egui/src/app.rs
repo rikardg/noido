@@ -125,6 +125,8 @@ struct ScrollState {
     id: egui::Id,
     /// The visible area, in screen coordinates.
     inner: Rect,
+    /// The visible area with the room that solid bars take from it.
+    outer: Rect,
     offset: Vec2,
 }
 
@@ -471,6 +473,8 @@ pub struct NoidoApp {
     menu_point: Option<noido_core::DocPoint>,
     /// The note cards: peeked, open, and the text being written.
     cards: notes::Cards,
+    /// How many times pages were turned or scaled.
+    reshaped: usize,
     /// Picks a PDF when asked, in the desktop's own dialog, handing it to
     /// [`NoidoApp::open`] with the window as the dialog's parent and the
     /// open document's directory as the dialog's starting point: the real
@@ -682,6 +686,7 @@ impl NoidoApp {
             last_colour: HighlightColour::Yellow,
             menu_point: None,
             cards: notes::Cards::default(),
+            reshaped: 0,
             pick: Box::new(open::pick_document),
             requests: None,
             question: None,
@@ -1290,7 +1295,9 @@ impl NoidoApp {
                 continue;
             }
             // What is found may take its icon out of view.
+            let held = self.cards.held().is_some();
             self.hold_card(ctx);
+            let before = self.held_at();
             let Anchoring { relocate, step, .. } = std::mem::take(&mut self.anchoring);
             if asked == self.to_anchor() {
                 let mut items = answer.items;
@@ -1337,6 +1344,11 @@ impl NoidoApp {
                 // Changed in a way that sent nothing, a colour or a removal.
                 self.anchor(relocate);
                 self.anchoring.step = step;
+            }
+            if !held && self.held_at() == before {
+                // It is where it was: if it is cut off, the reader has
+                // scrolled it there.
+                self.cards.held = None;
             }
         }
         if self.may_hide() {
@@ -1599,13 +1611,13 @@ impl NoidoApp {
 
     /// Takes the settings as another window or another noido has changed
     /// them, but for a change here that is still being typed.
-    fn take_settings(&mut self) {
+    fn take_settings(&mut self, ctx: &egui::Context) {
         let Some(settings) = self.choices.take(&self.settings) else {
             return;
         };
         // Shift+N elsewhere: here too, every card shown or none.
         if settings.show_notes != self.settings.show_notes {
-            self.cards_afresh();
+            self.cards_afresh(ctx);
         }
         self.settings = settings;
     }
@@ -1925,6 +1937,7 @@ impl NoidoApp {
         if changed.is_empty() {
             return;
         }
+        self.reshaped += 1;
         let remap = |page: usize, p: noido_core::DocPoint| {
             let q = noido_core::PageTransform::remap(
                 noido_engine::Point { x: p.x, y: p.y },
@@ -2910,7 +2923,7 @@ impl NoidoApp {
                     self.reader_moved();
                 }
             }
-            Action::ToggleNotes => self.toggle_notes(),
+            Action::ToggleNotes => self.toggle_notes(ctx),
             Action::AddNote => {
                 // Behind a settings or info page there are no pages to
                 // place it on.
@@ -4024,7 +4037,8 @@ impl NoidoApp {
     /// Keeps the card being written on the screen where it is, for as long as
     /// its icon has no place there: egui takes the focus from a field that
     /// one frame doesn't draw, and the next key is then a shortcut. For
-    /// before the text of the pages goes, or the notes get new places. One
+    /// before the text of the pages goes, or the notes get new places, and for
+    /// a frame that has the pages laid out another way. One
     /// that nobody writes in has no focus to lose: held, it would stay for
     /// good, as nothing closes it then.
     fn hold_card(&mut self, ctx: &egui::Context) {
@@ -4032,14 +4046,7 @@ impl NoidoApp {
             let mut controls = cards.controls.iter();
             controls.find(|(i, _)| *i == index).map(|(_, c)| *c)
         };
-        // Its field got the focus in the last frame: the draft is to start
-        // in this one.
-        let shown: Vec<usize> = self.cards.controls.iter().map(|(i, _)| *i).collect();
-        let begun = shown.into_iter().find(|&index| {
-            let field = self.cards.field_id(index);
-            !self.cards.draft_is(index) && ctx.memory(|m| m.has_focus(field))
-        });
-        if let Some(index) = begun.filter(|&index| index != notes::NEW) {
+        if let Some(index) = self.begun(ctx) {
             let stand = drawn(&self.cards, index).map(|c| c.stand);
             let index = self.cards.write(index, &mut self.annotations);
             self.cards.held = index.zip(stand);
@@ -4057,6 +4064,28 @@ impl NoidoApp {
             };
             Some((index, stand?))
         });
+    }
+
+    /// The card whose field got the focus in the last frame: its draft is to
+    /// start in this one.
+    fn begun(&mut self, ctx: &egui::Context) -> Option<usize> {
+        let shown: Vec<usize> = self.cards.controls.iter().map(|(i, _)| *i).collect();
+        let begun = shown.into_iter().find(|&index| {
+            let field = self.cards.field_id(index);
+            !self.cards.draft_is(index) && ctx.memory(|m| m.has_focus(field))
+        });
+        begun.filter(|&index| index != notes::NEW)
+    }
+
+    /// Where the note of the held card is in the document, and whether its
+    /// text is gone.
+    fn held_at(&self) -> Option<(noido_core::Location, bool)> {
+        let (index, _) = self.cards.held()?;
+        let note = match index {
+            notes::NEW => self.cards.draft.as_ref()?.spot()?,
+            _ => self.annotations.get(index)?.clone(),
+        };
+        Some((note.span().1, note.orphaned))
     }
 
     /// Where the card of `index` hangs when it is first drawn: from its icon
@@ -4091,9 +4120,8 @@ impl NoidoApp {
     }
 
     /// Where a card held at `stand` is drawn, if the layout had placed it:
-    /// as high as its text needs by now, and where it can be written in, also
-    /// in what is left of the view. That is with all of its width in view, and
-    /// all of its height if too little shows for its buttons and two lines.
+    /// as high as its text needs by now, and [where it can be written
+    /// in](Self::writable_place).
     fn held_place(&self, ctx: &egui::Context, stand: notes::Stand, view: Rect) -> Option<Rect> {
         let place = stand.place?;
         let draft = self.cards.draft.as_ref()?;
@@ -4112,11 +4140,92 @@ impl NoidoApp {
             None => notes::card_height(ctx, &draft.text, width, with_auto),
         };
         let place = Rect::from_min_size(place.min, vec2(width, height));
+        Some(Self::writable_place(ctx, place, with_auto, view))
+    }
+
+    /// `place` moved to where a card can be written in: with all of its width
+    /// in `view`, and all of its height if too little shows there for its
+    /// buttons and two lines.
+    fn writable_place(ctx: &egui::Context, place: Rect, with_auto: bool, view: Rect) -> Rect {
         let inside = notes::card_rect(place, place.size(), Some(Vec2::ZERO), view);
-        let least = notes::card_least_height(ctx, width, with_auto).min(height);
-        let shows = view.y_range().intersection(place.y_range()).span() >= least;
+        let least = notes::card_least_height(ctx, place.width(), with_auto).min(place.height());
+        let shows = view.y_range().intersection(place.y_range()).span() + 1.0 >= least;
         let y = if shows { place.min.y } else { inside.min.y };
-        Some(Rect::from_min_size(pos2(inside.min.x, y), place.size()))
+        Rect::from_min_size(pos2(inside.min.x, y), place.size())
+    }
+
+    /// Whether `index`'s icon is drawn, and its card, where `places` has it,
+    /// can be written in there.
+    fn has_place(
+        &self,
+        ctx: &egui::Context,
+        index: usize,
+        places: &[(usize, Rect, bool)],
+        view: Rect,
+    ) -> bool {
+        let Some((_, icon)) = self.note_icons.iter().find(|(i, _)| *i == index) else {
+            return false;
+        };
+        match places.iter().find(|(i, ..)| *i == index) {
+            Some(&(_, place, in_margin)) => {
+                let at = Self::whole_place(ctx, place, !in_margin, view);
+                (at.min - place.min).abs().max_elem() < 0.5
+            }
+            // Hanging from it, all of the card is in view.
+            None => view.intersects(*icon),
+        }
+    }
+
+    /// As [`writable_place`](Self::writable_place), and with its top in view:
+    /// the line being written can be the first, and above the first page
+    /// nothing can be scrolled to.
+    fn whole_place(ctx: &egui::Context, place: Rect, with_auto: bool, view: Rect) -> Rect {
+        let to = Self::writable_place(ctx, place, with_auto, view);
+        if to.min.y >= view.min.y - 0.5 {
+            return to;
+        }
+        notes::card_rect(place, place.size(), Some(Vec2::ZERO), view)
+    }
+
+    /// Pins the card being written where it can be written in, nearest to
+    /// where `places` has it: it goes with its icon from there. Says whether
+    /// it was pinned.
+    fn pin_writable(
+        &mut self,
+        ctx: &egui::Context,
+        places: &[(usize, Rect, bool)],
+        view: Rect,
+    ) -> bool {
+        let Some(index) = self.cards.draft_card() else {
+            return false;
+        };
+        let place = places.iter().find(|(i, ..)| *i == index);
+        let icon = self.note_icons.iter().find(|(i, _)| *i == index);
+        let (Some(&(_, place, in_margin)), Some(&(_, icon))) = (place, icon) else {
+            return false;
+        };
+        let to = Self::whole_place(ctx, place, !in_margin, view);
+        self.cards.pinned = Some((index, to.min - icon.min));
+        true
+    }
+
+    /// How the pages are laid out in `view`.
+    fn arranged(&self, view: Rect) -> notes::Arranged {
+        // Without the room that solid bars take from it.
+        let area = self.last_scroll.map_or(view, |last| last.outer);
+        let mode = self.view.mode();
+        notes::Arranged {
+            area,
+            view,
+            zoom: mode,
+            scale: (mode == noido_core::ZoomMode::Custom).then_some(self.view.scale()),
+            mode: self.view.view_mode(),
+            odd_left: self.view.odd_left(),
+            gapless: self.view.gapless(),
+            reshaped: self.reshaped,
+            page: self.view.centre_page(),
+            all_shown: self.settings.show_notes,
+        }
     }
 
     /// The note cards: a click on an icon opens or closes its card,
@@ -4206,13 +4315,14 @@ impl NoidoApp {
                 }
             }
         }
-        self.cards.controls.clear();
         if self.page_open() {
+            self.cards.controls.clear();
             // The card isn't drawn under it, and its field lets go.
             self.cards.held = None;
             return;
         }
         let Some(view) = self.last_scroll.map(|last| last.inner) else {
+            self.cards.controls.clear();
             return;
         };
         self.settle_cards();
@@ -4225,20 +4335,60 @@ impl NoidoApp {
         }
         // The layout places every card shown, or with only some shown,
         // those beside a margin; the rest are drawn by their icons.
-        let places = self.card_places(ctx, view);
-        // The card being written is let go of once it has a place in view.
-        if let Some((index, _)) = self.cards.held() {
+        let mut places = self.card_places(ctx, view);
+        let arranged = self.arranged(view);
+        let rearranged = self.cards.rearranged(arranged);
+        // The card being written is let go of once it has a place in view, and
+        // held where another layout leaves it none. The reader's own scrolling
+        // takes it out of view.
+        let answered = self.anchoring.sent.is_none();
+        if let Some(index) = self.cards.draft_card()
+            && (rearranged || self.cards.held().is_some())
+        {
+            let mut there = self.has_place(ctx, index, &places, view);
             let icon = self.note_icons.iter().find(|(i, _)| *i == index);
+            let icon_shows = icon.is_some_and(|(_, icon)| view.intersects(*icon));
+            // Where it was from its icon is no place in this layout.
+            if !there && icon_shows && answered && self.cards.pinned.take().is_some() {
+                places = self.card_places(ctx, view);
+                there = self.has_place(ctx, index, &places, view);
+            }
+            // The layout can put it partly out of view, above the first page
+            // or with its icon: it goes as near to that as it can be written
+            // in.
             let place = places.iter().find(|(i, ..)| *i == index);
-            let there = icon.is_some_and(|(_, icon)| {
-                view.intersects(place.map_or(*icon, |(_, place, _)| *place))
-            });
-            if there && self.anchoring.sent.is_none() {
+            let near = icon_shows
+                || place.is_some_and(|&(_, place, in_margin)| {
+                    let to = Self::writable_place(ctx, place, !in_margin, view);
+                    (to.min - place.min).abs().max_elem() < 0.5
+                });
+            if !there && near && answered && self.pin_writable(ctx, &places, view) {
+                places = self.card_places(ctx, view);
+                there = self.has_place(ctx, index, &places, view);
+            }
+            if there && answered {
                 self.cards.held = None;
             }
-        } else {
+        }
+        if rearranged {
+            let written = self.begun(ctx).or(self.cards.draft_card());
+            if written.is_some_and(|index| !self.has_place(ctx, index, &places, view)) {
+                self.hold_card(ctx);
+            }
+            // Another note, emptied, went as this one is begun. The icons just
+            // drawn have the indices from before: the other cards are drawn
+            // next frame.
+            if !self.cards.gone.is_empty() {
+                self.settle_cards();
+                self.note_icons.clear();
+                self.note_icon_pages.clear();
+                ctx.request_repaint();
+            }
+        }
+        if self.cards.held().is_none() {
             self.cards.held = None;
         }
+        self.cards.controls.clear();
         let margins = notes::margins(ctx, view);
         let mut shown: Vec<usize> = places.iter().map(|(i, ..)| *i).collect();
         for index in self.cards.shown() {
@@ -4350,20 +4500,30 @@ impl NoidoApp {
         }
     }
 
-    /// The cards opened by hand and hidden one by one, forgotten, what is
-    /// being written written first: Show notes was switched.
-    fn cards_afresh(&mut self) {
-        self.cards.commit(&mut self.annotations);
+    /// The cards opened by hand and hidden one by one, forgotten: Show notes
+    /// was switched. The one being written stays, as its field has the keys;
+    /// one that nobody writes in any more is written first.
+    fn cards_afresh(&mut self, ctx: &egui::Context) {
+        let written = match self.begun(ctx) {
+            Some(index) => self.cards.write(index, &mut self.annotations),
+            None => self.cards.draft_card().filter(|&index| {
+                let mut controls = self.cards.controls.iter();
+                controls.any(|(i, c)| *i == index && c.focused)
+            }),
+        };
+        if written.is_none() {
+            self.cards.commit(&mut self.annotations);
+        }
         self.settle_cards();
-        self.cards.open.clear();
+        self.cards.open.retain(|&index| Some(index) == written);
         self.cards.hidden.clear();
         self.cards.peek = None;
     }
 
     /// Shift+N: every card shown, or none. Either way the cards open by
     /// hand and hidden one by one start afresh. Remembered in the settings.
-    fn toggle_notes(&mut self) {
-        self.cards_afresh();
+    fn toggle_notes(&mut self, ctx: &egui::Context) {
+        self.cards_afresh(ctx);
         let before = self.settings;
         self.settings.show_notes = !before.show_notes;
         self.choices.change(before, self.settings);
@@ -5728,7 +5888,7 @@ impl NoidoApp {
         // Here, not in `show`: a minimized window must still un-minimize.
         self.come_forward(ctx);
         self.reread_settings_on_focus(ctx);
-        self.take_settings();
+        self.take_settings(ctx);
     }
 
     /// Has the settings read again when the window gains the desktop's
@@ -6160,6 +6320,7 @@ impl NoidoApp {
             self.last_scroll = Some(ScrollState {
                 id: output.id,
                 inner: output.inner_rect,
+                outer: area,
                 offset: output.state.clamped_offset(),
             });
         });
@@ -33598,7 +33759,10 @@ pub(crate) mod tests {
 
     /// Opens `index`'s card with a click on its icon.
     fn open_card(h: &mut Harness, index: usize) {
-        let icon = icon_of(h, index);
+        // Where it shows: the title bar can be over the rest.
+        let view = h.app.last_scroll.unwrap().inner;
+        let icon = icon_of(h, index).intersect(view);
+        assert!(icon.is_positive(), "the icon is out of view");
         h.click(icon.center());
         h.frames(1, vec![]);
         assert!(h.app.cards.open.contains(&index), "not opened");
@@ -35532,6 +35696,674 @@ pub(crate) mod tests {
             let moved = card_rect_of(&h, index).min - c.card.min;
             assert!((moved - by).length() < 1.0, "shown {shown}: {moved:?}");
         }
+    }
+
+    /// Scrolls so that `card` ends `left` below the top of the pages.
+    fn scroll_to_leave(h: &mut Harness, card: usize, left: f32) {
+        let view = h.app.last_scroll.unwrap().inner;
+        let by = card_rect_of(h, card).max.y - view.min.y - left;
+        hover(h, pos2(view.max.x - 30.0, view.center().y));
+        let (unit, source) = (egui::MouseWheelUnit::Point, MouseWheelSource::Wheel);
+        h.frames(30, vec![wheel(unit, -by, source)]);
+        let now = card_rect_of(h, card).max.y - view.min.y;
+        assert!((now - left).abs() <= 1.0, "{now}, not {left}");
+    }
+
+    /// The quote of a new note is asked for as it is begun.
+    #[test]
+    fn a_new_note_scrolled_away_before_its_answer_is_not_pulled_back() {
+        let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"], &["one more"]])
+            .gated_pages(&[2]);
+        let mut h = searching(&engine);
+        h.size = vec2(700.0, 1000.0);
+        h.until(|h| matches!(h.app.texts.get(1), PageTextState::Known(_)));
+        h.press(egui::Key::W, Modifiers::NONE);
+        h.frames(2, vec![]);
+        let at = noido_engine::Location { part: 1, char: 2 };
+        let app = &mut h.app;
+        app.cards.write_new(at, &mut app.annotations);
+        go_to(&mut h, 1);
+        h.frames(3, vec![]);
+        let card = crate::notes::NEW;
+        assert!(h.app.anchoring.sent.is_some(), "answered already");
+        scroll_to_leave(&mut h, card, 30.0);
+        let before = card_rect_of(&h, card);
+        assert!(h.app.anchoring.sent.is_some(), "answered already");
+        engine.open_gate();
+        answered(&mut h);
+        h.frames(2, vec![]);
+        assert_eq!(h.app.cards.held, None);
+        assert_eq!(card_rect_of(&h, card), before);
+    }
+
+    // A note being written while the pages are laid out another way.
+
+    /// Says that `card` shows enough to be written in.
+    #[track_caller]
+    fn can_be_written_in(h: &Harness, card: usize, name: &str) {
+        let view = h.app.last_scroll.unwrap().inner;
+        let c = controls_of(h, card);
+        let lines = view.intersect(c.text);
+        assert!(
+            lines.height() >= c.text.height().min(24.0) && lines.width() >= 100.0,
+            "{name}: {:?} in {view:?}",
+            c.card
+        );
+    }
+
+    type Change = fn(&mut Harness);
+
+    /// Makes each of `changes`, by name, to each of [`written_cards`], and
+    /// types on in the frame that shows it and those after it.
+    fn typed_through(changes: &[(&str, Change)]) {
+        for (change, make) in changes {
+            for (name, mut h, card) in written_cards() {
+                let name = format!("{change}, {name}");
+                println!("{name}");
+                make(&mut h);
+                keep_typing(&mut h, card, 6);
+                can_be_written_in(&h, card, &name);
+                h.press(egui::Key::Escape, Modifiers::NONE);
+                h.frames(2, vec![]);
+                assert_eq!(h.app.cards.draft, None, "{name}");
+                assert!(note_text(&h, 0).unwrap().ends_with("dddddd"), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_is_written_in_through_another_size_of_the_window() {
+        typed_through(&[
+            ("wide", |h| h.size = vec2(1600.0, 1000.0)),
+            ("wide and low", |h| h.size = vec2(1600.0, 400.0)),
+            ("narrow", |h| h.size = vec2(700.0, 1000.0)),
+            ("narrow and low", |h| h.size = vec2(500.0, 300.0)),
+            ("fullscreen", |h| {
+                h.size = vec2(1920.0, 1200.0);
+                h.fullscreen = true;
+            }),
+            ("in steps", |h| {
+                let card = h.app.cards.draft_card().unwrap();
+                let by = if h.size.x < 1000.0 { 30.0 } else { -30.0 };
+                for _ in 0..30 {
+                    h.size.x += by;
+                    keep_typing(h, card, 1);
+                    can_be_written_in(h, card, "in steps");
+                }
+            }),
+        ]);
+    }
+
+    /// The keys are the field's: these come from the native menu, or another
+    /// window.
+    #[test]
+    fn a_card_is_written_in_through_another_arrangement_of_the_pages() {
+        typed_through(&[
+            ("sidebar", |h| h.app.queue(Action::ToggleSidebar)),
+            ("sidebar and back", |h| {
+                let card = h.app.cards.draft_card().unwrap();
+                h.app.queue(Action::ToggleSidebar);
+                keep_typing(h, card, 2);
+                h.app.queue(Action::ToggleSidebar);
+            }),
+            ("notes", |h| h.app.queue(Action::ToggleNotes)),
+            ("notes twice", |h| {
+                h.app.queue(Action::ToggleNotes);
+                h.app.queue(Action::ToggleNotes);
+            }),
+            ("notes elsewhere", |h| {
+                let mut settings = h.app.settings;
+                settings.show_notes = !settings.show_notes;
+                change_elsewhere(h, settings);
+            }),
+            ("width", |h| h.app.queue(Action::FitWidth)),
+            ("page", |h| h.app.queue(Action::FitPage)),
+            // Now, not in the frame that is to tell what D does.
+            ("dual", |h| at_once(h, &[Action::ToggleDual])),
+            ("continuous", |h| h.app.queue(Action::ToggleContinuous)),
+            ("gapless", |h| h.app.queue(Action::ToggleGapless)),
+            ("scale to fit", |h| h.app.queue(Action::ToggleScaleToFit)),
+            ("window to page", |h| h.app.queue(Action::FitWindowPage)),
+            ("turned", |h| {
+                h.app.set_rotation(0, noido_core::Rotation::R180);
+            }),
+        ]);
+    }
+
+    #[test]
+    fn a_card_is_written_in_through_a_zoom() {
+        typed_through(&[
+            ("in", |h| {
+                for _ in 0..8 {
+                    h.app.queue(Action::ZoomIn);
+                }
+            }),
+            ("in by steps", |h| {
+                let card = h.app.cards.draft_card().unwrap();
+                for _ in 0..12 {
+                    h.app.queue(Action::ZoomIn);
+                    keep_typing(h, card, 1);
+                }
+            }),
+            ("out", |h| {
+                for _ in 0..8 {
+                    h.app.queue(Action::ZoomOut);
+                }
+            }),
+        ]);
+    }
+
+    /// Its field has the focus and no draft yet.
+    #[test]
+    fn a_change_of_the_layout_just_as_writing_begins_leaves_the_card() {
+        let wide: Change = |h| h.size = vec2(1600.0, 1000.0);
+        let switched: Change = |h| h.app.queue(Action::ToggleNotes);
+        for (shown, change, gone_at) in [
+            (false, wide, 2),
+            (true, wide, 2),
+            (false, wide, 14),
+            (false, switched, 2),
+            (true, switched, 2),
+        ] {
+            // The second line stays in view in a wide window.
+            let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"]])
+                .placed(|line| (72.0, 100.0 + 330.0 * line as f32));
+            let mut h = searching(&engine);
+            h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+            h.size = vec2(700.0, 1000.0);
+            h.press(egui::Key::W, Modifiers::NONE);
+            // Emptied, it goes as the other card is written in.
+            let emptied = add_spot(&mut h, 0, gone_at, "gone");
+            let index = add_spot(&mut h, 0, 7, "old");
+            let others = [12, 20].map(|char| add_spot(&mut h, 0, char, "other"));
+            h.app.anchor(false);
+            answered(&mut h);
+            if shown {
+                showing(&mut h);
+            } else {
+                h.app.cards.open = vec![others[0], others[1], index, emptied];
+                h.frames(1, vec![]);
+            }
+            let app = &mut h.app;
+            app.cards.write(emptied, &mut app.annotations);
+            app.cards.draft.as_mut().unwrap().text.clear();
+            let field = h.app.cards.field_id(index);
+            h.ctx.memory_mut(|m| m.request_focus(field));
+            change(&mut h);
+            assert!(!d_is_a_shortcut(&mut h));
+            assert_eq!(h.app.annotations.items().len(), 3);
+            assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "oldd");
+            assert_eq!(h.app.cards.draft_on(), Some(0));
+            // None of the others has the place of another meanwhile.
+            for (index, c) in &h.app.cards.controls {
+                let char = [7, 12, 20][*index];
+                let icon = crate::notes::icon_rect(caret_on_screen(&h, 0, char));
+                let off = (c.stand.icon.min - icon.min).length();
+                assert!(*index == 0 || off < 1.0, "{shown}, {index}: {off}");
+            }
+            keep_typing(&mut h, 0, 4);
+        }
+    }
+
+    /// In paged mode only the page in the middle shows, or its spread.
+    #[test]
+    fn a_card_is_written_in_when_its_page_is_not_the_one_shown() {
+        let changes: [(Action, bool); 2] = [
+            (Action::ToggleContinuous, false),
+            (Action::ToggleOddLeft, true),
+        ];
+        for (action, dual) in changes {
+            let (mut h, _) = selecting();
+            h.size = vec2(700.0, 900.0);
+            if dual {
+                h.app.queue(Action::ToggleDual);
+                h.app.queue(Action::ToggleContinuous);
+                h.app.queue(Action::FitPage);
+            } else {
+                h.app.queue(Action::FitWidth);
+                for _ in 0..4 {
+                    h.app.queue(Action::ZoomOut);
+                }
+            }
+            h.frames(3, vec![]);
+            let index = add_spot(&mut h, 0, 14, "old");
+            h.app.anchor(false);
+            answered(&mut h);
+            if !dual {
+                let at = away(&h);
+                hover(&mut h, at);
+                while h.app.view.centre_page() == Some(0) {
+                    let (unit, source) = (egui::MouseWheelUnit::Point, MouseWheelSource::Wheel);
+                    h.frames(10, vec![wheel(unit, -10.0, source)]);
+                }
+            }
+            open_card(&mut h, index);
+            type_in(&mut h, index, "x");
+            h.app.queue(action);
+            keep_typing(&mut h, index, 4);
+            assert!(h.app.note_icons.is_empty(), "{action:?}: still shown");
+            can_be_written_in(&h, index, &format!("{action:?}"));
+            h.app.queue(action);
+            keep_typing(&mut h, index, 4);
+        }
+    }
+
+    /// A card that every card shown has on the page may be in view without
+    /// its icon, and hang from that when they are hidden.
+    #[test]
+    fn a_card_is_written_in_when_the_others_are_hidden_and_its_icon_is_not_in_view() {
+        let mut h = three_notes(vec2(700.0, 700.0), egui::Key::W);
+        assert!(h.app.annotations.set_card(0, None, Some([20.0, 300.0])));
+        showing(&mut h);
+        type_in(&mut h, 0, "x");
+        let view = h.app.last_scroll.unwrap().inner;
+        let by = icon_of(&h, 0).max.y - view.min.y + 40.0;
+        let at = pos2(view.max.x - 30.0, view.center().y);
+        hover(&mut h, at);
+        let (unit, source) = (egui::MouseWheelUnit::Point, MouseWheelSource::Wheel);
+        h.frames(30, vec![wheel(unit, -by, source)]);
+        assert!(!view.intersects(icon_of(&h, 0)));
+        keep_typing(&mut h, 0, 1);
+        h.app.queue(Action::ToggleNotes);
+        keep_typing(&mut h, 0, 4);
+        assert!(!h.app.settings.show_notes);
+        assert_eq!(cards_drawn(&h).len(), 1);
+    }
+
+    /// As those not written in go there.
+    #[test]
+    fn a_card_written_in_goes_to_its_page_when_the_margin_goes() {
+        for size in [11.0, 14.67, 20.0] {
+            let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+            text_size(&mut h, size);
+            showing(&mut h);
+            type_in(&mut h, 1, "x");
+            assert!(in_the_margin(&h, 1));
+            h.size = vec2(700.0, 1000.0);
+            keep_typing(&mut h, 1, 3);
+            assert_eq!(h.app.cards.held, None);
+            let card = card_rect_of(&h, 1);
+            assert!(!in_the_margin(&h, 1), "{card:?}");
+            can_be_written_in(&h, 1, &format!("{size}"));
+            let icon = icon_of(&h, 1);
+            assert!((card.min - icon.min).length() < 150.0, "{card:?} {icon:?}");
+            assert!(line_from(&h, icon_of(&h, 1).center()), "no line");
+            h.size = vec2(1600.0, 1000.0);
+            keep_typing(&mut h, 1, 3);
+            assert!(in_the_margin(&h, 1));
+        }
+    }
+
+    /// A window `size` large, its text at `points`, with the note `text` near
+    /// the top of `page`, its icon `y` points below the top of the view. Its
+    /// card is moved to `offset`.
+    fn long_note(
+        (size, points): (Vec2, f32),
+        (page, y): (usize, f32),
+        text: &str,
+        offset: Option<[f32; 2]>,
+    ) -> (Harness, usize) {
+        let line = "x".repeat(80);
+        let lines: &[&str] = &[&line];
+        let engine = TextEngine::new(&[lines, lines, lines]).placed(|_| (72.0, 100.0));
+        let mut h = searching(&engine);
+        text_size(&mut h, points);
+        h.size = size;
+        h.press(egui::Key::W, Modifiers::NONE);
+        go_to(&mut h, page);
+        h.until(|h| matches!(h.app.texts.get(page), PageTextState::Known(_)));
+        let index = add_spot(&mut h, page, 20, text);
+        h.app.annotations.set_card(index, None, offset);
+        h.app.anchor(false);
+        answered(&mut h);
+        h.frames(2, vec![]);
+        let from_top =
+            |h: &Harness| icon_of(h, index).min.y - h.app.last_scroll.unwrap().inner.min.y;
+        let by = from_top(&h) - y;
+        scroll_from_the_corner(&mut h, by);
+        let off = from_top(&h) - y;
+        assert!(off.abs() <= 1.0, "{off} from {y}");
+        (h, index)
+    }
+
+    /// Scrolls the pages by `by` points, down for a positive one, with the
+    /// pointer in the lower right corner of the view.
+    fn scroll_from_the_corner(h: &mut Harness, by: f32) {
+        let view = h.app.last_scroll.unwrap().inner;
+        hover(h, view.max - vec2(5.0, 5.0));
+        let (unit, source) = (egui::MouseWheelUnit::Point, MouseWheelSource::Trackpad);
+        h.frames(30, vec![wheel(unit, -by, source)]);
+    }
+
+    /// Clicks into `index`'s text, of which some can be out of view, and goes
+    /// to its start.
+    fn write_at_the_top(h: &mut Harness, index: usize) {
+        let c = controls_of(h, index);
+        let view = h.app.last_scroll.unwrap().inner;
+        let shown = c.text.intersect(c.card.shrink(10.0)).intersect(view);
+        h.click(shown.center());
+        h.frames(2, vec![]);
+        h.press(egui::Key::ArrowUp, Modifiers::COMMAND);
+        assert!(focused_on(h, index), "not written in");
+    }
+
+    /// Where the reader moved it is past both the left edge and the top of the
+    /// view.
+    #[test]
+    fn a_card_written_in_isnt_cut_off_by_the_top_when_all_are_shown() {
+        for points in [11.0, 14.67, 20.0] {
+            for offset in [[-199.0, -117.0], [20.0, -117.0], [-199.0, -40.0]] {
+                let window = (vec2(891.0, 748.0), points);
+                let text = vec!["line"; 30].join("\n");
+                let (mut h, index) = long_note(window, (0, 4.0), &text, Some(offset));
+                open_card(&mut h, index);
+                write_at_the_top(&mut h, index);
+                h.app.queue(Action::ToggleNotes);
+                keep_typing(&mut h, index, 3);
+                h.frames(10, vec![]);
+                let view = h.app.last_scroll.unwrap().inner;
+                let name = format!("{points}, {offset:?}");
+                let card = card_rect_of(&h, index);
+                assert!(
+                    view.expand(0.5).contains_rect(card),
+                    "{name}: {card:?} in {view:?}"
+                );
+                assert_eq!(h.app.cards.held, None, "{name}");
+                assert!(
+                    h.app.cards.draft.as_ref().unwrap().text.starts_with("ddd"),
+                    "{name}"
+                );
+                // It goes with its page.
+                scroll_from_the_corner(&mut h, 20.0);
+                let by = card_rect_of(&h, index).min - card.min;
+                assert!((by - vec2(0.0, -20.0)).length() < 1.0, "{name}: {by:?}");
+            }
+        }
+    }
+
+    /// The reader's place stays in the middle of the view, so that the icon
+    /// above it goes out as the view gets lower, and the card halfway.
+    #[test]
+    fn a_card_written_in_isnt_cut_off_by_the_top_without_its_icon() {
+        for points in [11.0, 14.67, 20.0] {
+            for offset in [[0.0, 30.0], [-100.0, 40.0]] {
+                let window = (vec2(700.0, 1000.0), points);
+                let text = vec!["line"; 30].join("\n");
+                let (mut h, index) = long_note(window, (1, 120.0), &text, Some(offset));
+                showing(&mut h);
+                write_at_the_top(&mut h, index);
+                h.size.y = 580.0;
+                keep_typing(&mut h, index, 3);
+                h.frames(10, vec![]);
+                let view = h.app.last_scroll.unwrap().inner;
+                let name = format!("{points}, {offset:?}");
+                assert!(
+                    !view.intersects(icon_of(&h, index)),
+                    "{name}: the icon shows"
+                );
+                let card = card_rect_of(&h, index);
+                assert!(
+                    view.expand(0.5).contains_rect(card),
+                    "{name}: {card:?} in {view:?}"
+                );
+                assert_eq!(h.app.cards.held, None, "{name}");
+                scroll_from_the_corner(&mut h, 20.0);
+                let by = card_rect_of(&h, index).min - card.min;
+                assert!((by - vec2(0.0, -20.0)).length() < 1.0, "{name}: {by:?}");
+            }
+        }
+    }
+
+    /// The sidebar, or a window that is made smaller for a moment.
+    #[test]
+    fn a_card_is_back_at_its_icon_when_the_window_is_as_it_was() {
+        let mut h = three_notes(vec2(700.0, 1000.0), egui::Key::W);
+        open_card(&mut h, 0);
+        type_in(&mut h, 0, "x");
+        let before = card_rect_of(&h, 0).min;
+        h.size = vec2(1600.0, 1000.0);
+        keep_typing(&mut h, 0, 3);
+        assert!(h.app.cards.held.is_some());
+        h.size = vec2(700.0, 1000.0);
+        keep_typing(&mut h, 0, 3);
+        assert_eq!(h.app.cards.held, None);
+        let now = card_rect_of(&h, 0).min;
+        assert!((now - before).length() < 1.0, "{now:?}, not {before:?}");
+    }
+
+    /// In paged mode another page has another scale, too.
+    #[test]
+    fn the_readers_own_moves_take_a_card_out_of_view() {
+        fn wheel_away(h: &mut Harness) {
+            let at = away(h);
+            hover(h, at);
+            let (unit, source) = (egui::MouseWheelUnit::Point, MouseWheelSource::Wheel);
+            for _ in 0..9 {
+                h.frames(10, vec![wheel(unit, -100.0, source)]);
+            }
+        }
+        fn flip(h: &mut Harness) {
+            h.press(egui::Key::PageDown, Modifiers::NONE);
+            h.frames(3, vec![]);
+        }
+        fn jump(h: &mut Harness) {
+            h.app.arrival = Some((Target::Page(2), true));
+            h.frames(3, vec![]);
+        }
+        let sizes = [(612.0, 792.0), (300.0, 300.0), (900.0, 1400.0)];
+        let sizes = sizes.map(|(width, height)| Size { width, height });
+        let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"], &["one more"]])
+            .with_sizes(sizes.to_vec());
+        let moves: [Change; 3] = [wheel_away, flip, jump];
+        for (paged, away) in [false, true]
+            .into_iter()
+            .flat_map(|paged| moves.map(|away| (paged, away)))
+        {
+            for shown in [false, true] {
+                let mut h = searching(&engine);
+                h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+                h.size = vec2(700.0, 700.0);
+                if paged {
+                    h.app.queue(Action::ToggleContinuous);
+                    h.app.queue(Action::FitPage);
+                }
+                h.frames(3, vec![]);
+                let index = add_spot(&mut h, 0, 4, "old");
+                h.app.anchor(false);
+                answered(&mut h);
+                if shown {
+                    showing(&mut h);
+                } else {
+                    open_card(&mut h, index);
+                }
+                type_in(&mut h, index, "x");
+                away(&mut h);
+                assert_eq!(h.app.cards.held, None, "{paged} {shown}");
+                assert!(cards_drawn(&h).is_empty(), "{paged} {shown}");
+                assert!(h.app.cards.draft_is(index), "{paged} {shown}");
+            }
+        }
+    }
+
+    /// With solid bars a short page and a long one leave the pages another
+    /// width.
+    #[test]
+    fn a_page_turn_takes_a_card_out_of_view_beside_solid_bars() {
+        let sizes = [700.0, 300.0, 700.0].map(|height| Size {
+            width: 612.0,
+            height,
+        });
+        let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"], &["one more"]])
+            .with_sizes(sizes.to_vec());
+        for shown in [false, true] {
+            let mut h = searching(&engine).solid_bars();
+            h.size = vec2(700.0, 700.0);
+            h.app.queue(Action::ToggleContinuous);
+            h.app.queue(Action::FitWidth);
+            h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+            h.frames(3, vec![]);
+            let index = add_spot(&mut h, 0, 4, "old");
+            h.app.anchor(false);
+            answered(&mut h);
+            if shown {
+                showing(&mut h);
+            } else {
+                open_card(&mut h, index);
+            }
+            type_in(&mut h, index, "x");
+            let width = |h: &Harness| h.app.last_scroll.unwrap().inner.width();
+            let before = width(&h);
+            for page in 1..3 {
+                h.press(egui::Key::PageDown, Modifiers::NONE);
+                h.frames(3, vec![]);
+                while h.app.view.current_spread() != Some(page) {
+                    h.press(egui::Key::PageDown, Modifiers::NONE);
+                    h.frames(3, vec![]);
+                }
+                assert_eq!(width(&h) == before, page == 2, "no other width");
+                assert_eq!(h.app.cards.held, None, "{shown}, {page}");
+                assert!(cards_drawn(&h).is_empty(), "{shown}, {page}");
+            }
+        }
+    }
+
+    /// Fitted, each page has its own scale, and one that is wider than the
+    /// view at that of the page in the middle needs a bar.
+    #[test]
+    fn a_jump_to_a_page_of_another_scale_takes_a_card_out_of_view() {
+        let sizes = [(612.0, 792.0), (300.0, 300.0), (900.0, 1400.0)];
+        let sizes = sizes.map(|(width, height)| Size { width, height });
+        let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"], &["one more"]])
+            .with_sizes(sizes.to_vec());
+        for shown in [false, true] {
+            let mut h = searching(&engine).solid_bars();
+            h.size = vec2(700.0, 700.0);
+            h.app.queue(Action::FitPage);
+            h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+            h.frames(3, vec![]);
+            let index = add_spot(&mut h, 0, 4, "old");
+            h.app.anchor(false);
+            answered(&mut h);
+            if shown {
+                showing(&mut h);
+            } else {
+                open_card(&mut h, index);
+            }
+            type_in(&mut h, index, "x");
+            let before = h.app.last_scroll.unwrap().inner;
+            h.app.arrival = Some((Target::Page(1), true));
+            for _ in 0..30 {
+                h.frames(1, vec![]);
+                assert_eq!(h.app.cards.held, None, "{shown}");
+            }
+            assert_ne!(h.app.last_scroll.unwrap().inner, before, "no other bars");
+        }
+    }
+
+    fn primary(at: egui::Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// The card would move under the pointer, and select what comes there.
+    #[test]
+    fn a_press_in_a_card_that_is_cut_off_leaves_it_where_it_is() {
+        const TEXT: &str = "first\nsecond\nthird\nfourth";
+        for left in [45.0, 60.0, 75.0] {
+            let (mut h, _) = selecting();
+            h.size = vec2(700.0, 1000.0);
+            h.press(egui::Key::W, Modifiers::NONE);
+            h.frames(2, vec![]);
+            let index = add_spot(&mut h, 0, 4, TEXT);
+            h.app.anchor(false);
+            answered(&mut h);
+            showing(&mut h);
+            scroll_to_leave(&mut h, index, left);
+            let before = card_rect_of(&h, index);
+            let view = h.app.last_scroll.unwrap().inner;
+            let at = view.intersect(controls_of(&h, index).text).center();
+            hover(&mut h, at);
+            h.frames(1, vec![primary(at, true)]);
+            for _ in 0..6 {
+                h.frames(1, vec![]);
+                assert_eq!(card_rect_of(&h, index), before, "{left}");
+            }
+            h.frames(1, vec![primary(at, false)]);
+            h.typed("Z");
+            assert_eq!(h.app.cards.held, None, "{left}");
+            let text = h.app.cards.draft.as_ref().unwrap().text.clone();
+            assert_eq!(text.replacen('Z', "", 1), TEXT, "{left}: {text}");
+            assert_eq!(text.len(), TEXT.len() + 1, "{left}: {text}");
+        }
+    }
+
+    /// Only the pages after the one written on get another scale, or it alone
+    /// keeps its own.
+    #[test]
+    fn a_card_is_written_in_through_scale_to_fit_among_pages_of_other_sizes() {
+        let sizes = [(612.0, 792.0), (300.0, 300.0), (900.0, 1400.0)];
+        let sizes = sizes.map(|(width, height)| Size { width, height });
+        let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"], &["one more"]])
+            .with_sizes(sizes.to_vec());
+        for shown in [false, true] {
+            let mut h = searching(&engine);
+            h.size = vec2(700.0, 700.0);
+            h.app.queue(Action::FitWidth);
+            h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+            h.frames(3, vec![]);
+            let index = add_spot(&mut h, 0, 4, "old");
+            h.app.anchor(false);
+            answered(&mut h);
+            if shown {
+                showing(&mut h);
+            } else {
+                open_card(&mut h, index);
+            }
+            type_in(&mut h, index, "x");
+            for _ in 0..2 {
+                h.app.queue(Action::ToggleScaleToFit);
+                keep_typing(&mut h, index, 6);
+                can_be_written_in(&h, index, &format!("{shown}"));
+            }
+        }
+    }
+
+    /// The spot in the middle of the view stays, with a gap more for each of
+    /// the low pages above it.
+    #[test]
+    fn a_card_is_written_in_when_gaps_move_its_page_out_of_view() {
+        let mut pages: Vec<&[&str]> = vec![&["another"]; 40];
+        pages[20] = &["the cat sat"];
+        let low = Size {
+            width: 612.0,
+            height: 120.0,
+        };
+        let engine = TextEngine::new(&pages).with_sizes(vec![low; pages.len()]);
+        let mut h = searching(&engine);
+        h.size = vec2(700.0, 1000.0);
+        h.app.queue(Action::FitWidth);
+        h.app.queue(Action::ToggleGapless);
+        go_to(&mut h, 20);
+        h.until(|h| matches!(h.app.texts.get(20), PageTextState::Known(_)));
+        h.frames(2, vec![]);
+        let index = add_spot(&mut h, 20, 4, "old");
+        open_card(&mut h, index);
+        type_in(&mut h, index, "x");
+        assert!(h.app.view.gapless());
+        let view = h.app.last_scroll.unwrap().inner;
+        let by = icon_of(&h, index).max.y - view.min.y - 6.0;
+        hover(&mut h, pos2(view.max.x - 30.0, view.center().y));
+        let (unit, source) = (egui::MouseWheelUnit::Point, MouseWheelSource::Wheel);
+        h.frames(30, vec![wheel(unit, -by, source)]);
+        assert!(focused_on(&h, index), "scrolled out");
+        h.app.queue(Action::ToggleGapless);
+        keep_typing(&mut h, index, 4);
+        assert!(!view.intersects(icon_of(&h, index)), "in view");
+        can_be_written_in(&h, index, "gaps");
     }
 
     #[test]
