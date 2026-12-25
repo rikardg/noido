@@ -294,7 +294,7 @@ impl Shaper {
         }
         let face = Face::of(&para.role, &self.style);
         let size = face.size;
-        let shape = Shape::new(para, notes);
+        let mut shape = Shape::new(para, notes);
         let layout = self.shape(&shape, para, face);
         let extent = extent(&layout, face.family, self.style.faces, &shape);
         let metrics = match para.role {
@@ -307,6 +307,7 @@ impl Shaper {
             _ => Metrics::of(extent, size, &self.style),
         };
         let mut atoms = atoms_of(&layout, &shape, &para.role);
+        shape.place_stand_ins(&atoms);
         // An image in the line: one glyph at the text's height at most.
         for inline in &shape.inline {
             let at = atoms.binary_search_by_key(&inline.at, |a| a.range.start);
@@ -450,6 +451,10 @@ impl Shaper {
 struct Replacement {
     drawn: Range<usize>,
     shape: Range<usize>,
+    /// Where the glyph that has the whole of `drawn` is: the first that
+    /// starts in `shape`. The one before it may reach into `shape`, as `x`
+    /// does with a description that starts with a loose accent.
+    first: usize,
     /// A footnote's number, set small and raised.
     raised: bool,
 }
@@ -595,6 +600,7 @@ impl Shape {
             reps.push(Replacement {
                 drawn: range.clone(),
                 shape: start..text.len(),
+                first: start,
                 raised,
             });
             at = range.end;
@@ -647,25 +653,35 @@ impl Shape {
         }
     }
 
-    /// The drawn text a stretch of the shaped string stands for.
-    fn drawn(&self, shaped: &Range<usize>) -> Option<Range<usize>> {
-        if shaped.start < self.prefix {
+    /// Finds the first of the `atoms` in each stand-in: shaping may have
+    /// made its start one with what is before it.
+    fn place_stand_ins(&mut self, atoms: &[Atom]) {
+        for r in &mut self.reps {
+            let n = until(atoms, |a| a.range.start < r.shape.start);
+            r.first = atoms.get(n).map_or(r.shape.end, |a| a.range.start);
+        }
+    }
+
+    /// The drawn text an atom stands for: up to where the next one's
+    /// starts, whichever stand-ins it starts, ends or goes over.
+    fn drawn(&self, atom: &Range<usize>) -> Option<Range<usize>> {
+        if atom.start < self.prefix {
             return None;
         }
-        let after = |p: usize| until(&self.reps, |r| r.shape.end <= p);
-        if let Some(r) = self
-            .reps
-            .get(after(shaped.start))
-            .filter(|r| r.shape.start <= shaped.start)
-        {
-            // The stand-in's first glyph carries the whole of it.
-            return (shaped.start == r.shape.start).then(|| r.drawn.clone());
-        }
-        let back = |p: usize| match self.reps[..after(p)].last() {
-            Some(r) => r.drawn.end + (p - r.shape.end),
-            None => p - self.prefix,
+        let drawn = |p: usize| {
+            let after = until(&self.reps, |r| r.shape.end <= p);
+            match self.reps.get(after).filter(|r| r.shape.start <= p) {
+                Some(r) if p <= r.first => r.drawn.start,
+                Some(r) => r.drawn.end,
+                None => match self.reps[..after].last() {
+                    Some(r) => r.drawn.end + (p - r.shape.end),
+                    None => p - self.prefix,
+                },
+            }
         };
-        Some(back(shaped.start)..back(shaped.end))
+        let range = drawn(atom.start)..drawn(atom.end);
+        // The rest of a stand-in, after the first.
+        (!range.is_empty()).then_some(range)
     }
 }
 
@@ -3654,6 +3670,99 @@ mod tests {
                         para.text.string
                     );
                 }
+            }
+        }
+    }
+
+    /// An image that isn't shown stands there as its description, which may
+    /// be shaped as one with the text before it or after it: a loose accent,
+    /// a ligature.
+    #[test]
+    fn a_stand_in_shaped_with_the_text_beside_it_keeps_the_text_s_places() {
+        let before = [
+            "",
+            "x",
+            "x f",
+            "*f",
+            "\u{5d0}",
+            "\u{1f469}",
+            "\u{600}",
+            "1",
+            "`x`",
+        ];
+        let alts = [
+            "\u{301}a",
+            "\u{301}",
+            "fi b",
+            "i",
+            "\u{5b0}\u{5d1} c",
+            "\u{200d}\u{1f467} d",
+            "\u{fe0f}\u{20e3} e",
+            "\u{fe0f}",
+            "\u{1f3fd} f",
+            "\u{93f}\u{915}",
+            "\u{600}",
+            "ab\u{200d}",
+        ];
+        let after = [
+            "",
+            " y",
+            "\u{301}z",
+            "i w",
+            "\u{200d}\u{1f467}",
+            "\u{fe0f} v",
+        ];
+        let mut shaper = Shaper::new();
+        for (before, alt, after) in before.iter().flat_map(|b| {
+            let of = move |a| after.map(move |after| (*b, a, after));
+            alts.into_iter().flat_map(of)
+        }) {
+            let close = if before.starts_with('*') { "*" } else { "" };
+            let md = format!("{before}[![{alt}](none.png)](http://u.org){close}{after}");
+            let (paras, notes) = paragraphs(&parse(&md), &mut no_images, &mut shaper);
+            let string = &paras[0].text.string;
+            for width in [20.0, MEASURE] {
+                let lines = shaper.set_at(&paras[0], &notes, Lang::English, width);
+                let mut end = 0;
+                for g in lines.iter().flat_map(|l| &l.glyphs) {
+                    let Some(r) = &g.drawn else { continue };
+                    assert_eq!(r.start, end, "{md:?}: {lines:#?}");
+                    assert!(string.get(r.clone()).is_some(), "{r:?} of {md:?}");
+                    end = r.end;
+                }
+                assert_eq!(end, string.len(), "{md:?}: {lines:#?}");
+                // The image's link is there, if the image has a glyph that
+                // is of nothing else.
+                let part = |c| "\u{301}\u{fe0f}\u{200d}\u{600}i".contains(c);
+                if !alt.chars().all(part) && !after.starts_with(part) {
+                    let linked = lines.iter().any(|l| !l.links.is_empty());
+                    assert!(linked, "{md:?}: {lines:#?}");
+                }
+            }
+        }
+    }
+
+    /// An image in the line is one glyph, whatever the text before it would
+    /// be shaped as one with.
+    #[test]
+    fn an_image_beside_loose_marks_is_drawn() {
+        let mut shaper = Shaper::new();
+        for before in [
+            "",
+            "x",
+            "\u{600}",
+            "x\u{200d}",
+            "\u{1f469}\u{200d}",
+            "\u{5d0}",
+        ] {
+            for after in ["", "\u{301}", "\u{200d}\u{1f467}", "\u{fe0f}", "\u{20e3}"] {
+                let md = format!("{before}![a](a.png){after} y");
+                let mut found = |_: &str, _, _| Some((ImageId::test(1), (8.0, 8.0)));
+                let (paras, notes) = paragraphs(&parse(&md), &mut found, &mut shaper);
+                let lines = shaper.set(&paras[0], &notes, Lang::English);
+                let glyphs = lines.iter().flat_map(|l| &l.glyphs);
+                let images = glyphs.filter(|g| g.image.is_some()).count();
+                assert_eq!(images, 1, "{md:?}: {lines:#?}");
             }
         }
     }
