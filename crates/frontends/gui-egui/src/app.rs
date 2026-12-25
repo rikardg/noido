@@ -35506,6 +35506,138 @@ pub(crate) mod tests {
         assert!(h.text_rect("Add note here").is_none(), "still open");
     }
 
+    // The document changes twice, the second time before the text thread has
+    // answered for the first version, with something open in the window.
+
+    /// "the cat" three characters on, and five more in the version after it.
+    /// The first is given with its gate shut.
+    fn two_versions() -> (TextEngine, TextEngine) {
+        let first = TextEngine::new(&[&["so the cat sat", "on the mat"], &["a dog"]]).gated();
+        let second = TextEngine::new(&[&["and so the cat sat", "on the mat"], &["a dog"]]);
+        (first, second)
+    }
+
+    /// Has both versions come, with `between` while the first is unread.
+    fn change_twice(h: &mut Harness, between: impl FnOnce(&mut Harness)) {
+        let (first, second) = two_versions();
+        h.reload(Arc::new(first.clone()), recompiled_key());
+        h.frames(2, vec![]);
+        between(h);
+        h.reload(Arc::new(second), new_version());
+        first.open_gate();
+        h.until(|h| h.app.anchoring.sent.is_none());
+        h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+        h.frames(5, vec![]);
+    }
+
+    #[test]
+    fn a_highlight_follows_its_text_through_two_changes_in_a_row() {
+        let (mut h, _) = selecting();
+        highlight_the_cat(&mut h);
+        h.until(|h| h.app.annotations.items()[0].quote.is_some());
+        change_twice(&mut h, |_| {});
+        assert_eq!(places(&h), [((0, 7), false)]);
+        assert_eq!(quotes(&h), [Some("the cat".to_owned())]);
+    }
+
+    #[test]
+    fn a_selection_is_let_go_by_each_of_two_changes_in_a_row() {
+        let (mut h, _) = selecting();
+        select_the_cat(&mut h);
+        assert!(h.app.select.bar_rect.is_some());
+        // Asked for again in the first version, whose text isn't known.
+        change_twice(&mut h, |h| {
+            assert_eq!(h.app.select.selection, None);
+            let (from, to) = (screen_pos(h, 0, 73.0, 95.0), screen_pos(h, 0, 112.0, 95.0));
+            h.modifiers = Modifiers::SHIFT;
+            h.drag(from, to - from);
+            h.modifiers = Modifiers::NONE;
+            h.frames(1, vec![Event::Copy]);
+        });
+        assert_eq!(h.app.select.selection, None);
+        assert_eq!(h.app.select.copy_pending, None);
+        assert!(h.app.select.bar_rect.is_none(), "the bar is still there");
+        assert!(h.copied.is_empty(), "{:?}", h.copied);
+    }
+
+    #[test]
+    fn a_menu_opened_between_two_changes_closes() {
+        let (mut h, _) = selecting();
+        h.right_click(screen_pos(&h, 0, 112.0, 95.0));
+        change_twice(&mut h, |h| {
+            assert!(h.text_rect("Add note here").is_none(), "still open");
+            h.right_click(screen_pos(h, 0, 112.0, 95.0));
+            assert!(h.text_rect("Add note here").is_some());
+        });
+        assert!(h.text_rect("Add note here").is_none(), "still open");
+        assert_eq!(h.app.menu_point, None);
+    }
+
+    #[test]
+    fn a_card_stays_open_on_its_note_through_two_changes_in_a_row() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "old");
+        h.app.anchor(false);
+        h.until(|h| h.app.annotations.items()[index].quote.is_some());
+        open_card(&mut h, index);
+        type_in(&mut h, index, "one");
+        change_twice(&mut h, |_| {});
+        // The card is there again, and is written on in.
+        assert_eq!(h.app.cards.open, [index]);
+        type_in(&mut h, index, "two");
+        let at = away(&h);
+        h.click(at);
+        h.frames(1, vec![]);
+        let text = note_text(&h, index).unwrap();
+        for part in ["old", "one", "two"] {
+            assert!(text.contains(part), "no {part} in {text}");
+        }
+        assert_eq!(places(&h), [((0, 14), false)]);
+    }
+
+    #[test]
+    fn a_new_note_being_written_is_kept_through_two_changes_in_a_row() {
+        let (mut h, _) = selecting();
+        select_the_cat(&mut h);
+        h.until(|h| matches!(h.app.texts.get(1), PageTextState::Known(_)));
+        h.press(egui::Key::N, Modifiers::NONE);
+        let at = screen_pos(&h, 0, 112.0, 95.0);
+        h.click(at);
+        h.frames(1, vec![]);
+        h.typed("one");
+        h.frames(1, vec![]);
+        change_twice(&mut h, |_| {});
+        assert_eq!(h.app.cards.draft, None);
+        assert_eq!(note_text(&h, 0).as_deref(), Some("one"));
+        assert_eq!(h.app.annotations.items().len(), 1);
+        assert_eq!(places(&h), [((0, 14), false)]);
+    }
+
+    /// Shown smaller by one version and as before by the next.
+    #[test]
+    fn the_spot_and_the_pagelet_stand_through_two_changes_in_a_row() {
+        let (a4, a5) = (page_of(595.0, 842.0), page_of(420.0, 595.0));
+        let mut h = fitting(&usual_engine(a4, 10));
+        toggle_scale_to_fit(&mut h);
+        go_to(&mut h, 5);
+        h.app.pending_pagelet = Some(5);
+        h.frames(3, vec![]);
+        let before = h.centre();
+        let pagelet = h.app.pagelet_page_rect().unwrap();
+        let first = usual_engine(a5, 10).gated();
+        h.reload(Arc::new(first.clone()), recompiled_key());
+        assert!(shown(&h, 5).height < 600.0);
+        h.reload(Arc::new(usual_engine(a4, 10)), new_version());
+        first.open_gate();
+        h.frames(5, vec![]);
+        assert_eq!(h.centre().page, 5);
+        assert!((h.centre().y - before.y).abs() < 1.0, "{:?}", h.centre());
+        assert!(pagelet_on(&h, 5));
+        let now = h.app.pagelet_page_rect().unwrap();
+        assert!((now.min - pagelet.min).length() < 1.0, "{now:?}");
+        assert!((now.size() - pagelet.size()).length() < 1.0, "{now:?}");
+    }
+
     /// A card's menu is about its page, which has other text now.
     #[test]
     fn a_reload_closes_a_thumbnails_menu() {
