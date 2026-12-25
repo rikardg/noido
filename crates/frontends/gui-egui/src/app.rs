@@ -4047,6 +4047,7 @@ impl NoidoApp {
             controls.find(|(i, _)| *i == index).map(|(_, c)| *c)
         };
         if let Some(index) = self.begun(ctx) {
+            self.cards.pin(index);
             let stand = drawn(&self.cards, index).map(|c| c.stand);
             let index = self.cards.write(index, &mut self.annotations);
             self.cards.held = index.zip(stand);
@@ -4332,6 +4333,11 @@ impl NoidoApp {
             .is_some_and(|(i, _)| !self.cards.draft_is(i))
         {
             self.cards.pinned = None;
+        }
+        if let Some(index) = self.begun(ctx) {
+            // Before its draft is there: from here on the one written until
+            // now is laid out as the others are, and may make room.
+            self.cards.pin(index);
         }
         // The layout places every card shown, or with only some shown,
         // those beside a margin; the rest are drawn by their icons.
@@ -5088,19 +5094,18 @@ impl NoidoApp {
                 },
             ));
         }
-        if let Some(field) = &field
-            && place.is_some()
-            && field.has_focus()
-            && self.cards.draft_is(index)
-            && self.cards.pinned.is_none_or(|(i, _)| i != index)
-        {
-            // Writing began: the layout keeps the card where it is.
-            self.cards.pinned = Some((index, card.min - icon.min));
-        }
         if let Some(field) = field {
             if self.cards.focus == Some(index) {
                 self.cards.focus = None;
                 field.request_focus();
+            }
+            if place.is_some()
+                && field.has_focus()
+                && self.cards.draft_is(index)
+                && self.cards.pinned.is_none_or(|(i, _)| i != index)
+            {
+                // Writing began: the layout keeps the card where it is.
+                self.cards.pinned = Some((index, card.min - icon.min));
             }
             if let Some((_, controls)) = self.cards.controls.last_mut() {
                 controls.focused = field.has_focus();
@@ -35698,6 +35703,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// Its place is kept from the frame that it is first drawn in.
+    #[test]
+    fn a_page_turn_right_after_a_note_is_begun_takes_its_card_away() {
+        let (mut h, _) = selecting();
+        h.size = vec2(700.0, 700.0);
+        h.press(egui::Key::W, Modifiers::NONE);
+        h.frames(2, vec![]);
+        let at = noido_engine::Location { part: 0, char: 4 };
+        let app = &mut h.app;
+        app.cards.write_new(at, &mut app.annotations);
+        h.frames(1, vec![]);
+        assert_eq!(cards_drawn(&h).len(), 1);
+        h.press(egui::Key::PageDown, Modifiers::NONE);
+        h.frames(1, vec![]);
+        assert_eq!(cards_drawn(&h), []);
+    }
+
     /// Scrolls so that `card` ends `left` below the top of the pages.
     fn scroll_to_leave(h: &mut Harness, card: usize, left: f32) {
         let view = h.app.last_scroll.unwrap().inner;
@@ -36364,6 +36386,83 @@ pub(crate) mod tests {
         keep_typing(&mut h, index, 4);
         assert!(!view.intersects(icon_of(&h, index)), "in view");
         can_be_written_in(&h, index, "gaps");
+    }
+
+    /// Where the layout puts a card depends on the others, and on which of
+    /// them is written in.
+    #[test]
+    fn a_card_stays_under_the_pointer_when_another_is_written_in() {
+        for size in [vec2(1600.0, 1000.0), vec2(700.0, 1000.0)] {
+            for (first, second) in [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)] {
+                for emptied in [false, true] {
+                    let name = format!("{size:?}, {first} then {second}, {emptied}");
+                    let mut h = three_notes(size, egui::Key::W);
+                    if size.x > 1000.0 {
+                        h.press(egui::Key::F, Modifiers::NONE);
+                    }
+                    showing(&mut h);
+                    type_in(&mut h, first, &"line\n".repeat(6));
+                    if emptied {
+                        h.press(egui::Key::A, Modifiers::COMMAND);
+                        h.press(egui::Key::Backspace, Modifiers::NONE);
+                    }
+                    h.frames(1, vec![]);
+                    let before = card_rect_of(&h, second);
+                    let at = controls_of(&h, second).text.center();
+                    hover(&mut h, at);
+                    h.frames(1, vec![primary(at, true)]);
+                    for _ in 0..4 {
+                        h.frames(1, vec![]);
+                        let mut cards = cards_drawn(&h).into_iter();
+                        let there = cards.any(|(_, card)| card.min == before.min);
+                        assert!(there, "{name}: {before:?} {:?}", cards_drawn(&h));
+                    }
+                    h.frames(1, vec![primary(at, false)]);
+                    h.typed("Z");
+                    let left = h.app.annotations.items().len();
+                    assert_eq!(left, if emptied { 2 } else { 3 }, "{name}");
+                    let draft = h.app.cards.draft.as_ref().unwrap();
+                    let old = ["one", "two", "three"][second];
+                    assert_eq!(draft.text.replacen('Z', "", 1), old, "{name}");
+                }
+            }
+        }
+    }
+
+    /// The quote of a new note may be there in the frame after the press.
+    #[test]
+    fn a_card_stays_under_the_pointer_when_an_answer_comes() {
+        let deadline = std::time::Instant::now() + Harness::UNTIL;
+        loop {
+            assert!(std::time::Instant::now() < deadline, "never in that frame");
+            let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"], &["last"]])
+                .gated_pages(&[1]);
+            let mut h = searching(&engine);
+            h.size = vec2(700.0, 1000.0);
+            h.press(egui::Key::W, Modifiers::NONE);
+            h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+            let index = add_spot(&mut h, 0, 4, "old");
+            showing(&mut h);
+            let app = &mut h.app;
+            let at = noido_engine::Location { part: 0, char: 4 };
+            app.cards.write_new(at, &mut app.annotations);
+            h.frames(1, vec![]);
+            h.typed("line\nline\nline\nline");
+            h.frames(3, vec![]);
+            let before = card_rect_of(&h, index);
+            let at = controls_of(&h, index).text.center();
+            hover(&mut h, at);
+            h.frames(1, vec![primary(at, true)]);
+            let waits = h.app.anchoring.sent.is_some();
+            engine.open_gate();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            h.frames(1, vec![]);
+            if waits && h.app.anchoring.sent.is_none() {
+                h.frames(2, vec![]);
+                assert_eq!(card_rect_of(&h, index).min, before.min);
+                return;
+            }
+        }
     }
 
     #[test]
