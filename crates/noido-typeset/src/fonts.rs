@@ -10,7 +10,9 @@ use icu_properties::props::EmojiPresentation;
 use parley::FontContext;
 use parley::fontique::{Blob, Collection, CollectionOptions};
 use skrifa::instance::{LocationRef, Size};
-use skrifa::{FontRef, MetadataProvider};
+use skrifa::outline::DrawSettings;
+use skrifa::outline::pen::ControlBoundsPen;
+use skrifa::{FontRef, GlyphId, MetadataProvider};
 
 /// The families offered for text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,9 +20,12 @@ pub(crate) enum TextFace {
     Libron,
     LibertinusSerif,
     NewComputerModern,
+    LibertinusSans,
+    AlegreyaSans,
 }
 
-/// The families offered for headings.
+/// The families offered for headings. The layout key has these names, so
+/// that a sans has one of its own here too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HeadingFace {
     LibertinusSans,
@@ -49,6 +54,8 @@ impl Faces {
             "Libron" => Some(TextFace::Libron),
             "Libertinus Serif" => Some(TextFace::LibertinusSerif),
             "New Computer Modern" => Some(TextFace::NewComputerModern),
+            "Libertinus Sans" => Some(TextFace::LibertinusSans),
+            "Alegreya Sans" => Some(TextFace::AlegreyaSans),
             _ => None,
         };
         let heading_face = match headings {
@@ -76,7 +83,23 @@ impl TextFace {
             TextFace::NewComputerModern => {
                 "NewComputerModern, Libertinus Serif, Monaspace Neon, Noto Emoji"
             }
+            TextFace::LibertinusSans => {
+                "Libertinus Sans, Libertinus Serif, NewComputerModern, Monaspace Neon, \
+                 Noto Emoji"
+            }
+            TextFace::AlegreyaSans => {
+                "Alegreya Sans, Libertinus Serif, NewComputerModern, Monaspace Neon, \
+                 Noto Emoji"
+            }
         }
+    }
+}
+
+impl Faces {
+    /// The family of the bullets in lists, where the text font has them too
+    /// small to see well.
+    pub(crate) fn bullets(self) -> Option<&'static str> {
+        (self.text == TextFace::AlegreyaSans).then_some(LIBERTINUS_SANS)
     }
 }
 
@@ -98,14 +121,8 @@ impl Family {
         match self {
             Family::Body => faces.text.stack(),
             Family::Heading => match faces.headings {
-                HeadingFace::LibertinusSans => {
-                    "Libertinus Sans, Libertinus Serif, NewComputerModern, Monaspace Neon, \
-                     Noto Emoji"
-                }
-                HeadingFace::AlegreyaSans => {
-                    "Alegreya Sans, Libertinus Serif, NewComputerModern, Monaspace Neon, \
-                     Noto Emoji"
-                }
+                HeadingFace::LibertinusSans => TextFace::LibertinusSans.stack(),
+                HeadingFace::AlegreyaSans => TextFace::AlegreyaSans.stack(),
                 HeadingFace::Text(face) => face.stack(),
             },
             Family::Code => "Monaspace Neon, NewComputerModern, Noto Emoji",
@@ -119,8 +136,10 @@ impl Family {
     }
 
     /// Whether this stack takes only signs from `face`, not text.
-    pub(crate) fn only_signs_from(self, face: FaceId) -> bool {
-        is_emoji(face) || (self != Family::Code && family_of(face) == CODE)
+    pub(crate) fn only_signs_from(self, face: FaceId, faces: Faces) -> bool {
+        is_emoji(face)
+            || (self != Family::Code && family_of(face) == CODE)
+            || (self == Family::Body && faces.bullets() == Some(family_of(face)))
     }
 }
 
@@ -134,9 +153,24 @@ pub(crate) const EMOJI: &str = "Noto Emoji";
 /// The family code is set in.
 const CODE: &str = "Monaspace Neon";
 
+/// The family the bullets are from, where not from the text font.
+const LIBERTINUS_SANS: &str = "Libertinus Sans";
+
+/// The family whose box stands for a character that no font has, where the
+/// text font has nothing to show for one.
+const BOXES: &str = "Libertinus Serif";
+
 /// The name of a face's family.
 fn family_of(face: FaceId) -> &'static str {
     noido_fonts::faces()[usize::from(face.0)].family
+}
+
+/// Whether `face` is the italic of a family that has no bold italic, as
+/// the sans ones don't.
+pub(crate) fn is_italic_for_bold(face: FaceId) -> bool {
+    let own = &noido_fonts::faces()[usize::from(face.0)];
+    let bold_too = |f: &noido_fonts::Face| f.family == own.family && f.italic && f.weight >= 700;
+    own.italic && !noido_fonts::faces().iter().any(bold_too)
 }
 
 /// The width of `c` in the first face of `family`, in ems.
@@ -231,6 +265,42 @@ impl Fonts {
     /// The font file's bytes.
     pub(crate) fn data(&self, face: FaceId) -> &[u8] {
         &self.faces[usize::from(face.0)]
+    }
+
+    /// The face that has a box for a character that no font has, and the
+    /// width of the box at `size`, if `face`, which stands for it, shows
+    /// nothing, as Alegreya Sans does. Only with a sans-serif text font: a
+    /// box is wider than the gap there is without one, and the layout with
+    /// the other text fonts has to stay as it is, headings in Alegreya
+    /// Sans included.
+    pub(crate) fn box_for(&self, face: FaceId, faces: Faces, size: f32) -> Option<(FaceId, f32)> {
+        let sans = matches!(
+            faces.text,
+            TextFace::AlegreyaSans | TextFace::LibertinusSans
+        );
+        if !sans || self.has_box(face) {
+            return None;
+        }
+        let plain = |f: &noido_fonts::Face| f.family == BOXES && !f.italic && f.weight == 400;
+        let at = noido_fonts::faces().iter().position(plain)?;
+        let font = FontRef::new(&self.faces[at]).ok()?;
+        let width = font
+            .glyph_metrics(Size::new(size), LocationRef::default())
+            .advance_width(GlyphId::NOTDEF)?;
+        Some((FaceId(at as u16), width))
+    }
+
+    /// Whether `face` shows something for a character it doesn't have.
+    fn has_box(&self, face: FaceId) -> bool {
+        let mut bounds = ControlBoundsPen::new();
+        FontRef::new(self.data(face))
+            .ok()
+            .and_then(|font| font.outline_glyphs().get(GlyphId::NOTDEF))
+            .and_then(|glyph| {
+                let settings = DrawSettings::unhinted(Size::new(1.0), LocationRef::default());
+                glyph.draw(settings, &mut bounds).ok()
+            });
+        bounds.bounding_box().is_some()
     }
 
     /// The emoji font, if `c` is asked for from it although another font
@@ -459,8 +529,8 @@ mod tests {
     fn a_font_that_is_not_bundled_gives_pocketbooks() {
         assert_eq!(Faces::named("Papyrus", "Comic Sans"), Faces::POCKETBOOK);
         assert_eq!(Faces::named("", ""), Faces::POCKETBOOK);
-        // One that is only offered for headings.
-        assert_eq!(Faces::named("Alegreya Sans", "").text, TextFace::Libron);
+        // One that is only used for code.
+        assert_eq!(Faces::named("Monaspace Neon", ""), Faces::POCKETBOOK);
     }
 
     #[test]

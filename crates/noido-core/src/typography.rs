@@ -6,11 +6,17 @@ use std::ops::RangeInclusive;
 pub const POINTS_PER_MM: f64 = 72.0 / 25.4;
 
 /// The bundled families for text, by the names the reader sees.
-pub const TEXT_FONTS: [&str; 3] = ["Libron", "Libertinus Serif", "New Computer Modern"];
-/// The bundled families for headings.
-pub const HEADING_FONTS: [&str; 5] = [
+pub const TEXT_FONTS: [&str; 5] = [
+    "Libron",
+    "Libertinus Serif",
+    "New Computer Modern",
     "Libertinus Sans",
     "Alegreya Sans",
+];
+/// The bundled families for headings.
+pub const HEADING_FONTS: [&str; 5] = [
+    TEXT_FONTS[3],
+    TEXT_FONTS[4],
     TEXT_FONTS[0],
     TEXT_FONTS[1],
     TEXT_FONTS[2],

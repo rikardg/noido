@@ -9,7 +9,8 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use tiny_skia::{
-    FillRule, Paint, Path, PathBuilder, Pixmap, PixmapPaint, PixmapRef, Rect, Transform,
+    FillRule, LineJoin, Paint, Path, PathBuilder, Pixmap, PixmapPaint, PixmapRef, Rect, Stroke,
+    Transform,
 };
 
 use crate::book::{ASCENT, Book, DESCENT};
@@ -27,6 +28,9 @@ const HAIRLINE: f32 = 0.5;
 /// far above it, in ems of the line's text.
 const UNDERLINE: f32 = 0.1;
 const STRIKE: f32 = 0.3;
+/// How much thicker the strokes are, in ems, of a bold glyph drawn from a
+/// face that isn't bold.
+pub(crate) const THICKER: f32 = 0.035;
 /// The grey of the frame drawn for an image that cannot be, #999999.
 const FRAME: u8 = 0x99;
 /// The pixels drawn beyond a tile on every side, and cut off.
@@ -35,6 +39,8 @@ const PAD: u32 = 2;
 /// A glyph placed on a page: its baseline origin in points.
 struct Ink {
     face: FaceId,
+    /// Drawn with [`THICKER`] around it.
+    thick: bool,
     id: u16,
     size: f32,
     x: f32,
@@ -109,6 +115,7 @@ impl PageInk {
         for g in line.glyphs.iter().filter(|g| g.image.is_none()) {
             self.glyphs.push(Ink {
                 face: g.face,
+                thick: g.thick,
                 id: g.id,
                 size: g.size,
                 x: style.left + g.x,
@@ -181,6 +188,7 @@ impl PageInk {
             let (x, y) = style.turn(style.left + g.x, y);
             self.glyphs.push(Ink {
                 face: g.face,
+                thick: g.thick,
                 id: g.id,
                 size: g.size,
                 x,
@@ -221,18 +229,24 @@ impl PageInk {
     }
 }
 
-/// The outlines drawn so far, at one em with y down; `None` for a glyph
-/// without an outline. Shared by the threads that draw.
+/// The outlines drawn so far, by face, glyph and whether it is thick, at
+/// one em with y down; `None` for a glyph without an outline. Shared by
+/// the threads that draw.
 #[derive(Default)]
-pub(crate) struct Outlines(Mutex<HashMap<(u16, u16), Cached>>);
+pub(crate) struct Outlines(Mutex<HashMap<(u16, u16, bool), Cached>>);
 
-type Cached = Option<Arc<Path>>;
+/// The outline, and for a thick glyph what is filled around it.
+type Cached = Option<Arc<(Path, Option<Path>)>>;
 
 impl Outlines {
-    fn get(&self, face: FaceId, id: u16) -> Option<Arc<Path>> {
+    fn get(&self, face: FaceId, id: u16, thick: bool) -> Cached {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry((face.0, id))
-            .or_insert_with(|| outline(face, id).map(Arc::new))
+        map.entry((face.0, id, thick))
+            .or_insert_with(|| {
+                let path = outline(face, id)?;
+                let around = if thick { around(&path) } else { None };
+                Some(Arc::new((path, around)))
+            })
             .clone()
     }
 }
@@ -264,6 +278,18 @@ fn outline(face: FaceId, id: u16) -> Option<Path> {
     let settings = DrawSettings::unhinted(Size::new(1.0), LocationRef::default());
     glyph.draw(settings, &mut pen).ok()?;
     pen.0.finish()
+}
+
+/// The band along the edge of `path`, half of it outside, that makes its
+/// strokes [`THICKER`].
+fn around(path: &Path) -> Option<Path> {
+    let stroke = Stroke {
+        width: THICKER,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    // As fine as a page may need: it is made at one em, and drawn larger.
+    path.stroke(&stroke, 400.0)
 }
 
 impl Book {
@@ -310,7 +336,7 @@ impl Book {
         }
 
         for g in &ink.glyphs {
-            let Some(path) = self.outlines.get(g.face, g.id) else {
+            let Some(paths) = self.outlines.get(g.face, g.id, g.thick) else {
                 continue;
             };
             let k = g.size * scale;
@@ -322,21 +348,25 @@ impl Book {
             } else {
                 Transform::from_row(k, 0.0, 0.0, k, g.x * scale, g.y * scale)
             };
-            let Some(placed) = Path::clone(&path)
-                .transform(on_page)
-                .and_then(|p| p.transform(Transform::from_translate(-dx, -dy)))
-            else {
-                continue;
-            };
-            // Skip what is wholly outside the tile.
-            if view.is_none_or(|v| placed.bounds().intersect(&v).is_some()) {
-                pixmap.fill_path(
-                    &placed,
-                    &paint,
-                    FillRule::Winding,
-                    Transform::identity(),
-                    None,
-                );
+            // One after the other: as one path the band could cancel out
+            // what it covers of the glyph.
+            for path in std::iter::once(&paths.0).chain(&paths.1) {
+                let Some(placed) = Path::clone(path)
+                    .transform(on_page)
+                    .and_then(|p| p.transform(Transform::from_translate(-dx, -dy)))
+                else {
+                    continue;
+                };
+                // Skip what is wholly outside the tile.
+                if view.is_none_or(|v| placed.bounds().intersect(&v).is_some()) {
+                    pixmap.fill_path(
+                        &placed,
+                        &paint,
+                        FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
+                }
             }
         }
 
@@ -819,6 +849,71 @@ mod tests {
         let (small, large) = (underline_rows(11.0), underline_rows(33.0));
         assert!((1..=3).contains(&small), "{small}");
         assert!((5..=7).contains(&large), "{large}");
+    }
+
+    /// How dark the first line of `md` is, set with `text` as its text font.
+    fn ink_of(md: &str, text: &str) -> u64 {
+        let headings = noido_core::Typography::a4().headings;
+        ink_with(md, text, &headings)
+    }
+
+    /// The same, with `headings` as its heading font.
+    fn ink_with(md: &str, text: &str, headings: &str) -> u64 {
+        let t = noido_core::Typography {
+            text: text.to_owned(),
+            headings: headings.to_owned(),
+            ..noido_core::Typography::a4()
+        };
+        let book = crate::book::typeset_with(md, &t);
+        let rect = PixelRect {
+            x: 200,
+            y: 160,
+            width: 1000,
+            height: 80,
+        };
+        let image = book.render_tile(0, 2.0, rect).unwrap();
+        let dark = |px: &[u8]| u64::from(255 - px[0]);
+        image.pixels().chunks(4).map(dark).sum()
+    }
+
+    #[test]
+    fn emphasis_and_strong_text_show_in_every_text_font() {
+        for font in noido_core::TEXT_FONTS {
+            let [plain, italic, bold, both] =
+                ["hanuman", "*hanuman*", "**hanuman**", "***hanuman***"].map(|md| ink_of(md, font));
+            assert!(plain > 0, "{font}: no text");
+            assert_ne!(plain, italic, "{font}: italic looks as plain text does");
+            assert!(bold * 100 > plain * 115, "{font}: {bold}, plain {plain}");
+            assert!(both * 100 > italic * 115, "{font}: {both}, italic {italic}");
+            assert_ne!(bold, both, "{font}: italic is lost in bold");
+        }
+    }
+
+    #[test]
+    fn a_character_no_font_has_shows_as_a_box_in_alegreya_sans() {
+        for md in [
+            "灯",
+            "*灯*",
+            "**灯**",
+            "***灯***",
+            "# 灯",
+            "- 灯",
+            "[灯](a)",
+        ] {
+            let serif = ink_of(md, "Libertinus Serif");
+            let alegreya = ink_of(md, "Alegreya Sans");
+            // All of the box, whatever the bullet or the slant differ by.
+            assert!(alegreya * 100 > serif * 75, "{md}: {alegreya}, {serif}");
+        }
+    }
+
+    #[test]
+    fn a_character_no_font_has_shows_as_a_box_in_headings_in_alegreya_sans() {
+        let whole = ink_with("# 灯", "Libertinus Sans", "Libertinus Sans");
+        for text in ["Libertinus Sans", "Alegreya Sans"] {
+            let ink = ink_with("# 灯", text, "Alegreya Sans");
+            assert!(ink * 100 > whole * 75, "{text}: {ink}, {whole}");
+        }
     }
 
     #[test]
@@ -1322,6 +1417,7 @@ mod tests {
         let mut ink = PageInk::default();
         ink.glyphs.push(Ink {
             face: FaceId(0),
+            thick: false,
             id: 1,
             size: 9.0,
             x: 0.0,
@@ -1336,6 +1432,7 @@ mod tests {
         let mut ink = PageInk::default();
         ink.glyphs.push(Ink {
             face: FaceId(0),
+            thick: false,
             id: 1,
             size: 9.0,
             x: 0.0,
