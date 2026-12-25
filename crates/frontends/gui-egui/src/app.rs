@@ -5026,6 +5026,7 @@ impl NoidoApp {
         };
         let mut chosen = None;
         let (mut delete, mut close, mut to_auto) = (false, false, false);
+        let mut delete_at = None;
         let mut parts = None;
         let mut field = None;
         let mut scrolls = false;
@@ -5085,6 +5086,7 @@ impl NoidoApp {
                                     close_rect = response.rect;
                                     let response = ui.button("Delete");
                                     delete = response.clicked();
+                                    delete_at = response.interact_pointer_pos();
                                     delete_rect = response.rect;
                                     if with_auto {
                                         let response = ui
@@ -5346,6 +5348,17 @@ impl NoidoApp {
                     self.cards.commit_later = true;
                 }
             }
+        }
+        // Where the reader put Delete over the note's own icon, a click may be
+        // meant for that: it is taken as one, as it takes no text away.
+        if delete
+            && let Some(at) = delete_at
+            && (self.note_icons.iter()).any(|(i, icon)| *i == index && icon.contains(at))
+        {
+            if !new {
+                self.icon_clicked(index);
+            }
+            return;
         }
         if new {
             // Its colour waits in the draft; Delete drops it, × writes it.

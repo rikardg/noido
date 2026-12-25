@@ -343,6 +343,40 @@ fn the_line_written_low_in_the_view_shows_with_every_card_shown() {
     }
 }
 
+/// The reader can put the card so that Delete lies over its icon.
+#[test]
+fn a_click_on_delete_over_its_own_icon_deletes_nothing() {
+    for shown in [false, true] {
+        let begin = || {
+            let (mut h, index) = noted_at(vec2(700.0, 900.0), 400.0, 40, "kept");
+            open_card(&mut h, index);
+            let c = controls_of(&h, index);
+            let offset = vec2(11.0, 11.0) - (c.delete.center() - c.card.min);
+            (h.app.annotations).set_card(index, None, Some(offset.into()));
+            if shown {
+                showing(&mut h);
+            }
+            scroll_in_the_corner(&mut h, 3.0);
+            h.time += 1.0;
+            let delete = controls_of(&h, index).delete;
+            assert!(delete.contains(icon_of(&h, index).center()));
+            (h, index, delete)
+        };
+        let (mut h, index, delete) = begin();
+        h.click(delete.center());
+        assert_eq!(note_text(&h, index).as_deref(), Some("kept"), "{shown}");
+        // As a click on the icon.
+        assert!(!h.app.cards.open.contains(&index), "{shown}");
+        assert_eq!(h.app.cards.hidden.contains(&index), shown);
+        // Beside the icon it is a click on Delete.
+        let (mut h, index, delete) = begin();
+        let beside = pos2(delete.min.x + 2.0, delete.center().y);
+        assert!(!icon_of(&h, index).contains(beside));
+        h.click(beside);
+        assert!(h.app.annotations.items().is_empty(), "{shown}");
+    }
+}
+
 /// The icon at the end of a line as long as its page is wide stands past
 /// the page's edge, where the cards of the margin are.
 #[test]
