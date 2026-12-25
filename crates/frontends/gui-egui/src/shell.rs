@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, ViewportBuilder, ViewportCommand, ViewportId};
 use noido_core::Target;
-use noido_settings::Settings;
 use noido_state::Frame;
 
 use crate::app::{Incoming, NoidoApp, RETRY_WAIT};
@@ -42,8 +41,6 @@ pub enum Request {
     QuitAnyway,
     /// Quit without asking: nobody may be there to answer.
     QuitNow,
-    /// The settings were saved in a window; the others take them.
-    SettingsSaved(Settings),
     /// The window was asked to close (its close button, Mod+W).
     Closed(ViewportId),
     /// Close the window, though the reader was told that it isn't saved.
@@ -564,17 +561,6 @@ impl Shell {
                 self.quit(ctx);
             }
             Request::QuitNow => self.quit(ctx),
-            Request::SettingsSaved(settings) => {
-                for (_, window) in self.windows.iter() {
-                    if let Some(app) = lock(&window.pane).app() {
-                        app.take_saved_settings(settings);
-                    }
-                }
-                // A window not in focus paints only when asked.
-                for (id, _) in self.windows.iter() {
-                    ctx.request_repaint_of(id);
-                }
-            }
             Request::ClearRecent => {
                 if let Some(store) = &self.open_list
                     && let Err(e) = store.clear_recent()
@@ -1588,7 +1574,10 @@ mod tests {
     use noido_state::{DocKey, DocState, Frame, Store};
 
     use super::*;
+    use noido_settings::Settings;
+
     use crate::app::tests::{blank_app, pin_first_page, settings_of};
+    use crate::settings::{Change, Choices, SettingsFeed};
 
     fn fixture(name: &str) -> PathBuf {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures");
@@ -2110,7 +2099,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_and_the_menu_pass_an_opening_window_by() {
+    fn the_menu_passes_an_opening_window_by() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = Store::at(dir.path());
         let ctx = egui::Context::default();
@@ -2120,7 +2109,6 @@ mod tests {
         shell.open(&ctx, &path, None, None);
         focus(&ctx, Some(id_of(&path)));
         shell.menu(&ctx, MenuCommand::Settings);
-        shell.handle(&ctx, Request::SettingsSaved(Settings::default()));
         finish(&jobs, 0);
         shell.receive(&ctx);
         let window = window_of(&shell, &path).unwrap();
@@ -2983,64 +2971,19 @@ mod tests {
         store.flush();
     }
 
+    /// Of a shell's windows, only the one in focus paints unasked.
     #[test]
-    fn saved_settings_reach_every_window() {
-        let ctx = egui::Context::default();
-        let mut shell = shell_with(&ctx, None);
-        handle_now(&mut shell, &ctx, open(fixture("text.pdf"), None));
-        handle_now(&mut shell, &ctx, open(fixture("two-pages.pdf"), None));
-        let mut settings = Settings::default();
-        settings.new_documents.gapless = !settings.new_documents.gapless;
-        shell.handle(&ctx, Request::SettingsSaved(settings));
-        assert_eq!(shell.windows.iter().count(), 2);
-        for (_, window) in shell.windows.iter() {
-            assert_eq!(settings_of(lock(&window.pane).app().unwrap()), settings);
-        }
-    }
-
-    #[test]
-    fn saved_settings_leave_a_change_another_window_could_not_save() {
-        let dir = tempfile::TempDir::new().unwrap();
-        // A file is where the settings' folder belongs: no save succeeds.
-        let blocker = dir.path().join("blocker");
-        std::fs::write(&blocker, "").unwrap();
-        let file = noido_settings::SettingsFile::at(&blocker.join("noido"));
-        let open_doc: OpenDoc = Arc::new(move |_, _, _, _| {
-            Ok(blank_app().with_settings(Some(file.clone()), Settings::default()))
-        });
-        let ctx = egui::Context::default();
-        crate::configure(&ctx);
-        let mut shell =
-            Shell::new(&ctx, open_doc, mpsc::channel()).with_spawn(Box::new(|job| job()));
-        handle_now(&mut shell, &ctx, open(fixture("text.pdf"), None));
-        handle_now(&mut shell, &ctx, open(fixture("two-pages.pdf"), None));
-        let shown = |shell: &Shell, at: usize| {
-            let (_, window) = shell.windows.iter().nth(at).unwrap();
-            settings_of(lock(&window.pane).app().unwrap())
-        };
-        {
-            let (_, window) = shell.windows.iter().next().unwrap();
-            let mut pane = lock(&window.pane);
-            pane.app().unwrap().queue(noido_core::Action::ToggleNotes);
-        }
-        window_texts(&shell, &ctx, id_at(&shell, 0));
-        assert!(!shown(&shell, 0).show_notes, "not switched");
-        let mut saved = Settings::default();
-        saved.new_documents.gapless = true;
-        shell.handle(&ctx, Request::SettingsSaved(saved));
-        let both = Settings {
-            show_notes: false,
-            ..saved
-        };
-        assert_eq!(shown(&shell, 0), both);
-        assert_eq!(shown(&shell, 1), saved);
-    }
-
-    #[test]
-    fn saved_settings_repaint_every_window() {
+    fn a_changed_setting_reaches_every_window_and_repaints_it() {
         let ctx = egui::Context::default();
         let _ = ctx.run_logic(&RawInput::default(), |_| {});
-        let mut shell = shell_with(&ctx, None);
+        let feed = SettingsFeed::load(None);
+        let (settings, waking) = (feed.clone(), ctx.clone());
+        let open_doc: OpenDoc = Arc::new(move |_, _, _, id| {
+            let waker = crate::document::shared_waker(&waking, id);
+            Ok(blank_app().with_settings(Choices::new(settings.clone(), waker)))
+        });
+        let mut shell =
+            Shell::new(&ctx, open_doc, mpsc::channel()).with_spawn(Box::new(|job| job()));
         handle_now(&mut shell, &ctx, open(fixture("text.pdf"), None));
         handle_now(&mut shell, &ctx, open(fixture("two-pages.pdf"), None));
         let ids: Vec<_> = shell.windows.iter().map(|(id, _)| id).collect();
@@ -3056,9 +2999,15 @@ mod tests {
         for id in &ids {
             assert!(!ctx.has_requested_repaint_for(id), "{id:?} before");
         }
-        shell.handle(&ctx, Request::SettingsSaved(Settings::default()));
-        for id in &ids {
-            assert!(ctx.has_requested_repaint_for(id), "{id:?} after");
+        let from = Settings::default();
+        let mut to = from;
+        to.new_documents.gapless = !from.new_documents.gapless;
+        feed.change(Change { from, to });
+        for (id, window) in shell.windows.iter() {
+            assert!(ctx.has_requested_repaint_for(&id), "{id:?} after");
+            let mut pane = lock(&window.pane);
+            pane.logic_pass(&ctx);
+            assert_eq!(settings_of(pane.app().unwrap()), to);
         }
     }
 

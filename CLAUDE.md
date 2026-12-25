@@ -50,6 +50,8 @@ is the daily driver; macOS and Windows build but are unchecked.
 - `frontends/gui-egui`: the `noido` binary (eframe/egui 0.37). `app.rs`
   has a headless test harness (`Harness`: real app, fake engine, key
   presses and window sizes via `RawInput`); GUI behaviour is tested there.
+  `feed.rs` owns `settings.toml` and `presets.toml`: windows change them
+  through a feed, whose thread alone reads and writes the file.
 
 ## Build and check
 
