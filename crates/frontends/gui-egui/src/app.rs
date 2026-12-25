@@ -804,6 +804,7 @@ impl NoidoApp {
     /// Shows the same contents laid out anew, at the same place. No change
     /// of the document: highlights, Undo and the file's key stay.
     fn relaid(&mut self, version: Version, ctx: &egui::Context) {
+        self.hold_card(ctx);
         let pagelet = self.pagelet_page().zip(self.pagelet_place());
         let old_sizes = self.view.layout().page_sizes().to_vec();
         let asked = std::mem::take(&mut self.anchoring);
@@ -1189,7 +1190,7 @@ impl NoidoApp {
     /// [`anchor`](Self::anchor), where the pages `unread` could not be read
     /// when all of the highlights were last looked for in this very text.
     fn anchor_with(&mut self, relocate: bool, unread: Vec<usize>) {
-        if self.annotations.items().is_empty() {
+        if self.to_anchor().is_empty() {
             // Nothing to find: those made from here on are in this text.
             if let Some(persistence) = &mut self.persistence {
                 persistence.slot.set_anchored();
@@ -1200,7 +1201,7 @@ impl NoidoApp {
         let pending = self.anchoring.sent.is_some();
         let relocate = relocate || (pending && self.anchoring.relocate);
         let step = pending && self.anchoring.step;
-        let items = self.annotations.items();
+        let items = self.to_anchor();
         // In text that reflows a quote is only compared with the text at its
         // place. Without one there is nothing to compare, and nothing to ask
         // where none is to be taken either.
@@ -1211,7 +1212,6 @@ impl NoidoApp {
         if self.locations.reflows() && !items.iter().any(asks) {
             return;
         }
-        let items = items.to_vec();
         let sent = if unread.is_empty() {
             self.search_state.anchor(items.clone(), relocate)
         } else {
@@ -1232,11 +1232,12 @@ impl NoidoApp {
     fn quote_at_hand(&mut self) {
         let page_count = self.view.layout().page_count();
         let (texts, locations) = (&self.texts, &self.locations);
+        let mut new_spot = self.cards.draft.as_ref().and_then(notes::Draft::spot);
         let known = |page| match texts.get(page) {
             PageTextState::Known(text) => Some(text),
             PageTextState::Unknown => None,
         };
-        self.annotations.fill_quotes(|highlight| {
+        let quote = |highlight: &Annotation| {
             if locations.reflows() {
                 let quote = noido_core::quote_in_flow(highlight, locations, page_count, known);
                 return quote.ok().flatten();
@@ -1245,12 +1246,41 @@ impl NoidoApp {
             let first = *pages.start();
             let pages: Option<Vec<_>> = pages.map(known).collect();
             highlight.quote_in(&noido_text::Joined::new(first, &pages?))
-        });
+        };
+        self.annotations.fill_quotes(quote);
+        if let Some(spot) = &mut new_spot
+            && spot.quote.is_none()
+            && !spot.old_place
+        {
+            spot.quote = quote(spot);
+        }
+        if let (Some(draft), Some(spot)) = (&mut self.cards.draft, new_spot) {
+            draft.found(spot);
+        }
+    }
+
+    /// What is looked for in the text: the annotations, and after them the
+    /// new note being written, which isn't one yet.
+    fn to_anchor(&self) -> Vec<Annotation> {
+        let new_spot = self.cards.draft.as_ref().and_then(notes::Draft::spot);
+        let items = self.annotations.items().iter().cloned();
+        items.chain(new_spot).collect()
+    }
+
+    /// Has `change` made to what is known of the new note being written, if
+    /// one is.
+    fn with_new_spot(&mut self, change: impl FnOnce(&mut Annotation)) {
+        if let Some(draft) = &mut self.cards.draft
+            && let Some(mut spot) = draft.spot()
+        {
+            change(&mut spot);
+            draft.found(spot);
+        }
     }
 
     /// Asks for anchoring after a highlight was resized, and takes in the
     /// answers.
-    fn update_anchoring(&mut self) {
+    fn update_anchoring(&mut self, ctx: &egui::Context) {
         if self.select.take_resized() {
             self.anchor(false);
         }
@@ -1259,13 +1289,21 @@ impl NoidoApp {
                 // A newer answer is coming.
                 continue;
             }
+            // What is found may take its icon out of view.
+            self.hold_card(ctx);
             let Anchoring { relocate, step, .. } = std::mem::take(&mut self.anchoring);
-            if asked == self.annotations.items() {
+            if asked == self.to_anchor() {
+                let mut items = answer.items;
+                self.with_new_spot(|spot| {
+                    if let Some(found) = items.pop() {
+                        *spot = found;
+                    }
+                });
                 // The other lists stay after a step: the next one has its
                 // list looked for as this one was. And they do in text that
                 // reflows, where highlights are hidden but not moved.
                 let moved = answer.relocated && !self.locations.reflows();
-                self.annotations.anchored(answer.items, moved && !step);
+                self.annotations.anchored(items, moved && !step);
                 if answer.relocated {
                     // The selection and the edited highlight are at the old place.
                     self.select.clear();
@@ -1306,6 +1344,11 @@ impl NoidoApp {
         }
         // Answered, or nothing is to be asked, or no one answers.
         self.annotations.settle();
+        if self.anchoring.sent.is_none() && self.draft_is_hidden() && self.cards.held().is_none() {
+            // Out of view, its card has no icon to be drawn at again: it is
+            // as any other note whose text is gone.
+            self.cards.commit(&mut self.annotations);
+        }
         if self.cards.draft.is_some() {
             // A note begun after the presses, also with nothing typed yet:
             // a step would close its card under the cursor.
@@ -1315,6 +1358,19 @@ impl NoidoApp {
             && let Some(back) = self.annotations.release()
         {
             self.step_changes(back);
+        }
+    }
+
+    /// Whether the note being written is on text that is no longer there.
+    fn draft_is_hidden(&self) -> bool {
+        let Some(draft) = &self.cards.draft else {
+            return false;
+        };
+        match draft.target {
+            notes::DraftTarget::Note(index) => {
+                self.annotations.get(index).is_some_and(|a| a.orphaned)
+            }
+            notes::DraftTarget::NewSpot(_) => draft.spot().is_some_and(|spot| spot.orphaned),
         }
     }
 
@@ -1926,8 +1982,7 @@ impl NoidoApp {
 
     /// Shows `reload`, a new version of the document, at the same place.
     fn reload(&mut self, reload: Reload, ctx: &egui::Context) {
-        // Text being written goes in before the text it hangs on moves.
-        self.cards.commit(&mut self.annotations);
+        self.hold_card(ctx);
         // While the text they were made in is at hand.
         self.quote_at_hand();
         let Reload { version, key } = reload;
@@ -2007,6 +2062,7 @@ impl NoidoApp {
         self.old_steps = true;
         // Also under the same key: a sampled one doesn't see every change.
         self.annotations.contents_changed();
+        self.with_new_spot(|spot| spot.old_place = spot.quote.is_none());
         // Before the highlights are looked for: they are for the new key.
         if let Some(persistence) = &mut self.persistence {
             persistence.store.rekey(&mut persistence.slot, key);
@@ -3955,16 +4011,112 @@ impl NoidoApp {
             notes::DraftTarget::Note(index) => self
                 .annotations
                 .get(index)
-                .filter(|a| a.note.is_none())
+                .filter(|a| a.note.is_none() && !a.orphaned)
                 .map(|a| (index, a.clone())),
-            notes::DraftTarget::NewSpot(at) => Some((
-                notes::NEW,
-                Annotation {
-                    colour: draft.colour,
-                    ..Annotation::spot(at, noido_core::Note::new(""))
-                },
-            )),
+            notes::DraftTarget::NewSpot(_) => {
+                let spot = draft.spot().filter(|spot| !spot.orphaned)?;
+                let colour = draft.colour;
+                Some((notes::NEW, Annotation { colour, ..spot }))
+            }
         }
+    }
+
+    /// Keeps the card being written on the screen where it is, for as long as
+    /// its icon has no place there: egui takes the focus from a field that
+    /// one frame doesn't draw, and the next key is then a shortcut. For
+    /// before the text of the pages goes, or the notes get new places. One
+    /// that nobody writes in has no focus to lose: held, it would stay for
+    /// good, as nothing closes it then.
+    fn hold_card(&mut self, ctx: &egui::Context) {
+        let drawn = |cards: &notes::Cards, index: usize| {
+            let mut controls = cards.controls.iter();
+            controls.find(|(i, _)| *i == index).map(|(_, c)| *c)
+        };
+        // Its field got the focus in the last frame: the draft is to start
+        // in this one.
+        let shown: Vec<usize> = self.cards.controls.iter().map(|(i, _)| *i).collect();
+        let begun = shown.into_iter().find(|&index| {
+            let field = self.cards.field_id(index);
+            !self.cards.draft_is(index) && ctx.memory(|m| m.has_focus(field))
+        });
+        if let Some(index) = begun.filter(|&index| index != notes::NEW) {
+            let stand = drawn(&self.cards, index).map(|c| c.stand);
+            let index = self.cards.write(index, &mut self.annotations);
+            self.cards.held = index.zip(stand);
+            return;
+        }
+        if self.cards.held().is_some() {
+            return;
+        }
+        self.cards.held = self.cards.draft_card().and_then(|index| {
+            let to_focus = self.cards.focus == Some(index);
+            let stand = match drawn(&self.cards, index) {
+                Some(card) => (card.focused || to_focus).then_some(card.stand),
+                // To be drawn first in this frame, with the focus.
+                None => to_focus.then(|| self.first_stand(index)).flatten(),
+            };
+            Some((index, stand?))
+        });
+    }
+
+    /// Where the card of `index` hangs when it is first drawn: from its icon
+    /// on the pages as they are, or in the middle of the view.
+    fn first_stand(&self, index: usize) -> Option<notes::Stand> {
+        let last = self.last_scroll?;
+        let on_page = || {
+            let item = self.annotations.get(index)?;
+            let page = item.caret(&self.locations)?.page;
+            let PageTextState::Known(text) = self.texts.get(page) else {
+                return None;
+            };
+            let at = notes::icon_anchor(item, page, text, &self.locations)?;
+            let (x, y) = self.view.layout().content_point(noido_core::DocPoint {
+                page,
+                x: at.x,
+                y: at.y,
+            })?;
+            let min = last.inner.min - last.offset + vec2(x, y);
+            let height = at.height * self.view.scale();
+            Some(notes::icon_rect(Rect::from_min_size(
+                min,
+                vec2(0.0, height),
+            )))
+        };
+        let icon = on_page().unwrap_or(Rect::from_center_size(last.inner.center(), Vec2::ZERO));
+        Some(notes::Stand {
+            icon,
+            place: None,
+            in_margin: false,
+        })
+    }
+
+    /// Where a card held at `stand` is drawn, if the layout had placed it:
+    /// as high as its text needs by now, and where it can be written in, also
+    /// in what is left of the view. That is with all of its width in view, and
+    /// all of its height if too little shows for its buttons and two lines.
+    fn held_place(&self, ctx: &egui::Context, stand: notes::Stand, view: Rect) -> Option<Rect> {
+        let place = stand.place?;
+        let draft = self.cards.draft.as_ref()?;
+        let note = (self.cards.draft_on())
+            .and_then(|index| self.annotations.get(index))
+            .and_then(|annotation| annotation.note.as_ref());
+        let given = note.and_then(|note| note.size);
+        let width = given
+            .filter(|_| !stand.in_margin)
+            .map_or(place.width(), |[width, _]| {
+                width.max(notes::card_min(ctx).x)
+            });
+        let with_auto = !stand.in_margin;
+        let height = match given {
+            Some([_, height]) => height.max(notes::card_least_height(ctx, width, with_auto)),
+            None => notes::card_height(ctx, &draft.text, width, with_auto),
+        };
+        let place = Rect::from_min_size(place.min, vec2(width, height));
+        let inside = notes::card_rect(place, place.size(), Some(Vec2::ZERO), view);
+        let least = notes::card_least_height(ctx, width, with_auto).min(height);
+        let shows = view.y_range().intersection(place.y_range()).span() >= least;
+        let y = if shows { place.min.y } else { inside.min.y };
+        Some(Rect::from_min_size(pos2(inside.min.x, y), place.size()))
     }
 
     /// The note cards: a click on an icon opens or closes its card,
@@ -4056,6 +4208,8 @@ impl NoidoApp {
         }
         self.cards.controls.clear();
         if self.page_open() {
+            // The card isn't drawn under it, and its field lets go.
+            self.cards.held = None;
             return;
         }
         let Some(view) = self.last_scroll.map(|last| last.inner) else {
@@ -4072,6 +4226,19 @@ impl NoidoApp {
         // The layout places every card shown, or with only some shown,
         // those beside a margin; the rest are drawn by their icons.
         let places = self.card_places(ctx, view);
+        // The card being written is let go of once it has a place in view.
+        if let Some((index, _)) = self.cards.held() {
+            let icon = self.note_icons.iter().find(|(i, _)| *i == index);
+            let place = places.iter().find(|(i, ..)| *i == index);
+            let there = icon.is_some_and(|(_, icon)| {
+                view.intersects(place.map_or(*icon, |(_, place, _)| *place))
+            });
+            if there && self.anchoring.sent.is_none() {
+                self.cards.held = None;
+            }
+        } else {
+            self.cards.held = None;
+        }
         let margins = notes::margins(ctx, view);
         let mut shown: Vec<usize> = places.iter().map(|(i, ..)| *i).collect();
         for index in self.cards.shown() {
@@ -4085,11 +4252,14 @@ impl NoidoApp {
         }
         for index in shown {
             let place = places.iter().find(|(i, ..)| *i == index);
-            let in_margin = match place {
-                Some((.., margin)) => *margin,
-                None => self.beside_a_margin(index, &margins),
+            let (place, in_margin) = match (self.cards.held(), place) {
+                (Some((held, stand)), _) if held == index => {
+                    (self.held_place(ctx, stand, view), stand.in_margin)
+                }
+                (_, Some((_, place, margin))) => (Some(*place), *margin),
+                (_, None) => (None, self.beside_a_margin(index, &margins)),
             };
-            self.note_card(ctx, index, view, place.map(|(_, r, _)| *r), in_margin);
+            self.note_card(ctx, index, view, place, in_margin);
             // The indices after a removed spot have moved: the rest are
             // drawn next frame, where they are then.
             if !self.cards.gone.is_empty() {
@@ -4390,12 +4560,11 @@ impl NoidoApp {
         place: Option<Rect>,
         in_margin: bool,
     ) {
-        let Some(icon) = self
-            .note_icons
-            .iter()
-            .find(|(i, _)| *i == index)
-            .map(|(_, r)| *r)
-        else {
+        let held = (self.cards.held())
+            .filter(|(i, _)| *i == index)
+            .map(|(_, stand)| stand);
+        let drawn = self.note_icons.iter().find(|(i, _)| *i == index);
+        let Some(icon) = held.map(|h| h.icon).or(drawn.map(|(_, r)| *r)) else {
             return;
         };
         // A note being made has no annotation yet: its draft stands in.
@@ -4479,7 +4648,7 @@ impl NoidoApp {
         };
         // Out of view with its icon, rather than held at the edge; a laid
         // out card shows while it is in view itself.
-        if !view.intersects(place.unwrap_or(icon)) {
+        if held.is_none() && !view.intersects(place.unwrap_or(icon)) {
             return;
         }
         // Moved from where it stands, and kept in view while moving; a laid
@@ -4676,8 +4845,9 @@ impl NoidoApp {
                 .interact_pointer_pos()
                 .is_some_and(|at| !grip_rect.contains(at));
         // A moved or laid-out card is tied to its icon by a line; a note
-        // being made hangs from it.
-        if (place.is_some() && !new) || offset.is_some() || moved != Vec2::ZERO {
+        // being made hangs from it. One held for good has no icon to point at.
+        let points = held.is_none() || self.anchoring.sent.is_some();
+        if points && ((place.is_some() && !new) || offset.is_some() || moved != Vec2::ZERO) {
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Middle,
                 egui::Id::unique("note-lines"),
@@ -4720,6 +4890,11 @@ impl NoidoApp {
                 match drag {
                     _ if still => {}
                     notes::Drag::Move => {
+                        if let Some((_, stand)) = &mut self.cards.held
+                            && let Some(place) = &mut stand.place
+                        {
+                            *place = place.translate(at.min - stands);
+                        }
                         let offset = at.min - icon.min;
                         self.annotations
                             .set_card(index, stored_size, Some([offset.x, offset.y]));
@@ -4737,6 +4912,11 @@ impl NoidoApp {
                 notes::Controls {
                     card,
                     text: field.rect,
+                    stand: notes::Stand {
+                        icon,
+                        place,
+                        in_margin,
+                    },
                     delete: delete_rect,
                     close: close_rect,
                     swatches,
@@ -4744,6 +4924,7 @@ impl NoidoApp {
                     scrolls,
                     auto,
                     layer: shown.response.layer_id,
+                    focused: false,
                 },
             ));
         }
@@ -4760,6 +4941,9 @@ impl NoidoApp {
             if self.cards.focus == Some(index) {
                 self.cards.focus = None;
                 field.request_focus();
+            }
+            if let Some((_, controls)) = self.cards.controls.last_mut() {
+                controls.focused = field.has_focus();
             }
             if field.changed() {
                 // Typed before its draft started: start it now, keeping
@@ -5656,7 +5840,7 @@ impl NoidoApp {
         let margin = if tight { 0.0 } else { noido_core::MARGIN };
         self.refit(|view| view.set_margin(margin));
         self.update_search(&ctx);
-        self.update_anchoring();
+        self.update_anchoring(&ctx);
         for (page, text, transform) in self.search_state.take_texts() {
             // Read before the page last turned.
             if transform == self.transforms.get(page) {
@@ -7298,6 +7482,12 @@ pub(crate) mod tests {
 
         /// [`Harness::reload`] with the new version's `bytes`.
         fn reload_as(&mut self, engine: Arc<dyn PdfEngine>, bytes: PdfBytes, key: DocKey) {
+            self.bring(engine, bytes, key);
+            self.frames(1, vec![]);
+        }
+
+        /// Hands the app a new version, which the next frame takes in.
+        fn bring(&mut self, engine: Arc<dyn PdfEngine>, bytes: PdfBytes, key: DocKey) {
             let (renderer, info) = Renderer::start(
                 engine.clone(),
                 bytes.clone(),
@@ -7342,7 +7532,6 @@ pub(crate) mod tests {
                 },
                 key,
             );
-            self.frames(1, vec![]);
         }
 
         /// Like [`Harness::reload`], with the sidebar's renders from `sidebar`.
@@ -34501,43 +34690,848 @@ pub(crate) mod tests {
         assert!(!h.texts().iter().any(|t| t == "on the cat"));
     }
 
-    #[test]
-    fn a_draft_survives_a_reload() {
-        let (mut h, _) = selecting();
-        let index = add_spot(&mut h, 0, 7, "old");
-        open_card(&mut h, index);
-        type_in(&mut h, index, "typed");
-        let moved =
-            TextEngine::new(&[&["so the cat sat", "on the mat"], &["a dog"], &["one more"]]);
-        h.reload(Arc::new(moved), recompiled_key());
-        // Written as the new version comes in, not whenever focus goes.
-        assert!(note_text(&h, index).unwrap().contains("typed"));
-        assert_eq!(h.app.cards.draft, None);
+    /// Starts a note before "cat" with N, with nothing selected, and types
+    /// `text`. Its quote is there then.
+    fn begin_note_at_the_cat(h: &mut Harness, text: &str) {
+        begin_note_unread(h, text);
+        answered(h);
     }
 
-    /// It is written while the text it was made in is at hand, and follows
-    /// that by its quote.
-    #[test]
-    fn a_new_note_being_written_follows_its_text_through_a_reload() {
-        let (mut h, _) = selecting();
-        // The text beside the page is read for a selection.
-        select_the_cat(&mut h);
-        h.until(|h| matches!(h.app.texts.get(1), PageTextState::Known(_)));
+    /// [`begin_note_at_the_cat`], not waiting for the quote.
+    fn begin_note_unread(h: &mut Harness, text: &str) {
         h.press(egui::Key::N, Modifiers::NONE);
-        let at = screen_pos(&h, 0, 112.0, 95.0);
+        let at = screen_pos(h, 0, 95.0, 95.0);
         h.click(at);
         h.frames(1, vec![]);
-        h.typed("here");
+        if !text.is_empty() {
+            h.typed(text);
+        }
         h.frames(1, vec![]);
-        assert!(h.app.annotations.items().is_empty(), "written already");
+        assert!(h.app.cards.draft_is(crate::notes::NEW));
+    }
+
+    /// The page beside it was never in view, so the window hasn't its text.
+    #[test]
+    fn a_new_note_has_its_quote_while_it_is_written() {
+        for from_menu in [false, true] {
+            let (mut h, _) = selecting();
+            assert!(!matches!(h.app.texts.get(1), PageTextState::Known(_)));
+            if from_menu {
+                h.right_click(screen_pos(&h, 0, 95.0, 95.0));
+                h.click_text("Add note here");
+                h.frames(2, vec![]);
+            } else {
+                begin_note_unread(&mut h, "x");
+            }
+            let quoted = |h: &Harness| {
+                let draft = h.app.cards.draft.as_ref().expect("no draft");
+                draft.spot().unwrap().quote.is_some()
+            };
+            h.until(quoted);
+        }
+    }
+
+    /// Its page was shown while it could still be read.
+    #[test]
+    fn text_that_can_not_be_read_is_asked_for_once_for_a_new_note() {
+        let (mut h, _) = selecting();
+        let pages: [&[&str]; 3] = [&["the cat sat", "on the mat"], &["a dog"], &["one more"]];
+        let gone = TextEngine::new(&pages).unreadable(&[0, 1, 2]);
+        h.app.search_state.set_searcher(TextSearcher::start(
+            Arc::new(gone.clone()),
+            PdfBytes::default(),
+            noido_render::Transforms::default(),
+            Box::new(|| {}),
+        ));
+        begin_note_at_the_cat(&mut h, "x");
+        let calls = gone.calls();
+        assert!(calls > 0, "never asked");
+        for _ in 0..20 {
+            keep_typing(&mut h, crate::notes::NEW, 1);
+            answered(&mut h);
+        }
+        assert_eq!(gone.calls(), calls, "asked again");
+        let draft = h.app.cards.draft.as_ref().unwrap();
+        assert_eq!(draft.spot().unwrap().quote, None);
+    }
+
+    /// The new version came before there was a quote: one taken from it could
+    /// be of any text.
+    #[test]
+    fn a_new_note_takes_no_quote_from_a_later_version() {
+        let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"]]);
+        let mut h = searching(&engine.clone().gated_pages(&[1]));
+        h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+        begin_note_unread(&mut h, "x");
+        let moved = TextEngine::new(&[&["so the cat sat", "on the mat"], &["a dog"]]);
+        h.reload(Arc::new(moved), recompiled_key());
+        answered(&mut h);
+        let spot = h.app.cards.draft.as_ref().unwrap().spot().unwrap();
+        assert_eq!((spot.quote, spot.old_place), (None, true));
+        write_and_leave(&mut h, "y");
+        answered(&mut h);
+        assert_eq!(quotes(&h), [None]);
+    }
+
+    fn drafted_at(h: &Harness) -> noido_core::Location {
+        let draft = h.app.cards.draft.as_ref().expect("no draft");
+        let crate::notes::DraftTarget::NewSpot(at) = draft.target else {
+            panic!("{:?}", draft.target);
+        };
+        at
+    }
+
+    #[test]
+    fn a_new_note_being_written_follows_its_text_through_a_reload() {
+        for typed in ["", "here"] {
+            let (mut h, _) = selecting();
+            begin_note_at_the_cat(&mut h, typed);
+            let from = drafted_at(&h);
+            let moved =
+                TextEngine::new(&[&["so the cat sat", "on the mat"], &["a dog"], &["one more"]]);
+            h.reload(Arc::new(moved), recompiled_key());
+            assert!(h.app.annotations.items().is_empty(), "written already");
+            // A window closed now loses nothing.
+            let saved = h.app.doc_state().unwrap().annotations;
+            assert_eq!(saved.len(), typed.len().min(1));
+            assert!(saved.iter().all(|note| note.quote.is_some()), "no quote");
+            answered(&mut h);
+            let at = drafted_at(&h);
+            assert_eq!((at.part, at.char), (0, from.char + 3), "{typed:?}");
+            let draft = h.app.cards.draft.as_ref().unwrap();
+            assert_eq!(draft.text, typed);
+            assert!(h.app.annotations.items().is_empty(), "written already");
+        }
+    }
+
+    #[test]
+    fn a_new_note_written_through_a_reload_is_one_step_to_undo() {
+        let (mut h, _) = selecting();
+        begin_note_at_the_cat(&mut h, "here");
+        let from = drafted_at(&h);
         let moved =
             TextEngine::new(&[&["so the cat sat", "on the mat"], &["a dog"], &["one more"]]);
         h.reload(Arc::new(moved), recompiled_key());
-        let note = &h.app.annotations.items()[0];
-        assert_eq!(note.note.as_ref().unwrap().text, "here");
-        assert!(note.quote.is_some(), "no quote");
-        h.until(|h| h.app.anchoring.sent.is_none());
-        assert_eq!(places(&h), [((0, 10), false)]);
+        answered(&mut h);
+        let app = &mut h.app;
+        assert!(app.cards.commit(&mut app.annotations));
+        h.frames(1, vec![]);
+        answered(&mut h);
+        assert_eq!(places(&h), [((0, from.char + 3), false)]);
+        assert_eq!(note_text(&h, 0).as_deref(), Some("here"));
+        assert!(h.app.annotations.undo());
+        assert!(h.app.annotations.items().is_empty());
+        assert!(!h.app.annotations.undo());
+    }
+
+    /// Written before the answer, it is looked for as any other.
+    #[test]
+    fn a_new_note_finished_before_the_answer_follows_its_text() {
+        let (mut h, _) = selecting();
+        begin_note_at_the_cat(&mut h, "here");
+        let from = drafted_at(&h);
+        let moved = TextEngine::new(&[&["so the cat sat", "on the mat"], &["a dog"]]).gated();
+        h.reload(Arc::new(moved.clone()), recompiled_key());
+        let app = &mut h.app;
+        assert!(app.cards.commit(&mut app.annotations));
+        moved.open_gate();
+        h.frames(1, vec![]);
+        answered(&mut h);
+        assert_eq!(places(&h), [((0, from.char + 3), false)]);
+    }
+
+    // A note being written while the document is read again (#460).
+
+    /// "the cat sat" on page 0, three characters further on than in
+    /// [`selecting`], unread until its gate opens.
+    fn cat_further_on() -> TextEngine {
+        TextEngine::new(&[&["so the cat sat", "on the mat"], &["a dog"], &["one more"]]).gated()
+    }
+
+    /// No cat anywhere.
+    fn no_cat() -> TextEngine {
+        TextEngine::new(&[&["nothing", "of it"], &["is"], &["left"]]).gated()
+    }
+
+    /// Has `card`'s field written in, D by D, a frame for each, and says that
+    /// none of them was a shortcut and that the card was always drawn.
+    #[track_caller]
+    fn keep_typing(h: &mut Harness, card: usize, presses: usize) {
+        for _ in 0..presses {
+            let before = h.app.cards.draft.as_ref().unwrap().text.len();
+            assert!(!d_is_a_shortcut(h), "D reached the shortcuts");
+            let draft = h.app.cards.draft.as_ref().expect("the card closed");
+            assert_eq!(draft.text.len(), before + 1, "a letter is lost");
+            assert!(cards_drawn(h).iter().any(|(i, _)| *i == card), "not drawn");
+        }
+    }
+
+    /// Has the new version come and read, with a letter typed in each frame.
+    fn reload_while_typing(h: &mut Harness, engine: &TextEngine, key: DocKey, card: usize) {
+        h.bring(Arc::new(engine.clone()), PdfBytes::from(vec![1]), key);
+        keep_typing(h, card, 4);
+        engine.open_gate();
+        let deadline = std::time::Instant::now() + Harness::UNTIL;
+        while h.app.anchoring.sent.is_some()
+            || !matches!(h.app.texts.get(0), PageTextState::Known(_))
+        {
+            assert!(std::time::Instant::now() < deadline, "never read");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            keep_typing(h, card, 1);
+        }
+        keep_typing(h, card, 4);
+    }
+
+    fn card_rect_of(h: &Harness, card: usize) -> Rect {
+        controls_of(h, card).card
+    }
+
+    /// A note at the cat whose card is written in: a new one or one there was,
+    /// in a window and with notes shown or not. Where the card is, by name.
+    fn written_cards() -> Vec<(String, Harness, usize)> {
+        let mut all = Vec::new();
+        for (size, fit) in [
+            (vec2(700.0, 1000.0), egui::Key::W),
+            (vec2(1600.0, 1000.0), egui::Key::F),
+        ] {
+            for shown in [false, true] {
+                for new in [false, true] {
+                    let (mut h, _) = selecting();
+                    h.size = size;
+                    h.press(fit, Modifiers::NONE);
+                    h.frames(2, vec![]);
+                    if shown {
+                        showing(&mut h);
+                    }
+                    let card = if new {
+                        begin_note_at_the_cat(&mut h, "new");
+                        crate::notes::NEW
+                    } else {
+                        let index = add_spot(&mut h, 0, 4, "old");
+                        h.app.anchor(false);
+                        answered(&mut h);
+                        if !shown {
+                            open_card(&mut h, index);
+                        }
+                        type_in(&mut h, index, "er");
+                        index
+                    };
+                    let name = format!("{size:?}, all shown: {shown}, new: {new}");
+                    all.push((name, h, card));
+                }
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn what_is_typed_through_a_reload_goes_into_the_note() {
+        for (name, mut h, card) in written_cards() {
+            let (before, icon) = (card_rect_of(&h, card), icon_of(&h, card));
+            let engine = cat_further_on();
+            h.bring(
+                Arc::new(engine.clone()),
+                PdfBytes::default(),
+                recompiled_key(),
+            );
+            keep_typing(&mut h, card, 3);
+            let unread = card_rect_of(&h, card);
+            assert_eq!(unread.min, before.min, "{name}: moved too early");
+            assert_eq!(unread.width(), before.width(), "{name}");
+            reload_while_typing(&mut h, &engine, new_version(), card);
+            // With its text, as far as that moved.
+            let by = icon_of(&h, card).min - icon.min;
+            assert!(by.x > 10.0, "{name}: {by:?}");
+            assert_eq!(h.app.cards.held, None, "{name}");
+            let moved = card_rect_of(&h, card).min - before.min;
+            // In a margin only the height on the page is the icon's.
+            let beside = before.min.x >= page_on_screen(&h, 0).max.x;
+            let expected = if beside { vec2(0.0, by.y) } else { by };
+            assert!((moved - expected).length() < 1.0, "{name}: {moved:?}");
+            // Esc writes it.
+            h.press(egui::Key::Escape, Modifiers::NONE);
+            h.frames(2, vec![]);
+            assert_eq!(h.app.cards.draft, None, "{name}");
+            let text = note_text(&h, 0).unwrap();
+            assert!(text.ends_with("ddd"), "{name}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_letter_typed_between_two_changes_in_a_row_is_kept() {
+        let (mut h, _) = selecting();
+        begin_note_at_the_cat(&mut h, "one");
+        let at = card_rect_of(&h, crate::notes::NEW).min;
+        change_twice(&mut h, |h| {
+            keep_typing(h, crate::notes::NEW, 2);
+            assert_eq!(card_rect_of(h, crate::notes::NEW).min, at);
+        });
+        keep_typing(&mut h, crate::notes::NEW, 1);
+        assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "oneddd");
+    }
+
+    #[test]
+    fn the_cursor_and_the_selection_stay_through_a_reload() {
+        let (mut h, _) = selecting();
+        begin_note_at_the_cat(&mut h, "abcd");
+        h.press(egui::Key::ArrowLeft, Modifiers::NONE);
+        h.press(egui::Key::ArrowLeft, Modifiers::SHIFT);
+        let engine = cat_further_on();
+        h.reload(Arc::new(engine.clone()), recompiled_key());
+        h.frames(3, vec![]);
+        engine.open_gate();
+        answered(&mut h);
+        h.frames(3, vec![]);
+        // C is selected, and D after it.
+        h.typed("x");
+        assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "abxd");
+    }
+
+    #[test]
+    fn half_composed_input_is_finished_after_a_reload() {
+        let preedit = |text: &str| {
+            Event::Ime(egui::ImeEvent::Preedit {
+                text: text.into(),
+                active_range_chars: None,
+            })
+        };
+        let (mut h, _) = selecting();
+        begin_note_at_the_cat(&mut h, "a");
+        h.frames(1, vec![preedit("n")]);
+        let engine = cat_further_on();
+        h.reload(Arc::new(engine.clone()), recompiled_key());
+        h.frames(1, vec![preedit("ni")]);
+        engine.open_gate();
+        answered(&mut h);
+        h.frames(3, vec![]);
+        h.frames(1, vec![Event::Ime(egui::ImeEvent::Commit("に".into()))]);
+        assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "aに");
+    }
+
+    /// Then the note is as any other whose text is gone.
+    #[test]
+    fn a_card_whose_text_is_gone_stays_until_the_note_is_done() {
+        for (name, mut h, card) in written_cards() {
+            let before = card_rect_of(&h, card).min;
+            reload_while_typing(&mut h, &no_cat(), recompiled_key(), card);
+            h.frames(30, vec![]);
+            keep_typing(&mut h, card, 2);
+            assert_eq!(card_rect_of(&h, card).min, before, "{name}");
+            // In what is left of a smaller window.
+            h.size = vec2(500.0, 400.0);
+            h.frames(2, vec![]);
+            keep_typing(&mut h, card, 2);
+            let window = Rect::from_min_size(egui::Pos2::ZERO, h.size);
+            assert!(window.contains(card_rect_of(&h, card).min), "{name}");
+            h.press(egui::Key::Escape, Modifiers::NONE);
+            h.frames(2, vec![]);
+            answered(&mut h);
+            assert_eq!(hidden(&h), [true], "{name}");
+            assert!(cards_drawn(&h).is_empty(), "{name}");
+            let text = note_text(&h, 0).unwrap();
+            assert!(text.ends_with("dd"), "{name}: {text}");
+            // The text is back, and the note with it.
+            let engine = cat_further_on();
+            engine.open_gate();
+            h.reload(Arc::new(engine), new_version());
+            answered(&mut h);
+            assert_eq!(places(&h), [((0, 7), false)], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_card_on_a_page_that_is_gone_stays_until_the_note_is_done() {
+        let (mut h, _) = selecting();
+        go_to(&mut h, 1);
+        h.until(|h| matches!(h.app.texts.get(1), PageTextState::Known(_)));
+        h.frames(2, vec![]);
+        let index = add_spot(&mut h, 1, 2, "on the dog");
+        h.app.anchor(false);
+        answered(&mut h);
+        open_card(&mut h, index);
+        type_in(&mut h, index, "x");
+        let shorter = TextEngine::new(&[&["the cat sat"]]).gated();
+        reload_while_typing(&mut h, &shorter, recompiled_key(), index);
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert_eq!(hidden(&h), [true]);
+        assert!(note_text(&h, index).unwrap().ends_with("dd"));
+    }
+
+    /// The reader didn't ask to go there.
+    #[test]
+    fn a_card_whose_text_moved_out_of_view_stays_until_that_is_in_view() {
+        let (mut h, _) = selecting();
+        begin_note_at_the_cat(&mut h, "x");
+        let card = crate::notes::NEW;
+        let before = card_rect_of(&h, card).min;
+        let mut pages: Vec<&[&str]> = vec![&["another"]; 6];
+        pages.push(&["the cat sat", "on the mat"]);
+        pages.push(&["a dog"]);
+        let engine = TextEngine::new(&pages).gated();
+        reload_while_typing(&mut h, &engine, recompiled_key(), card);
+        assert_eq!(drafted_at(&h).part, 6);
+        assert_eq!(h.app.view.centre_page(), Some(0));
+        assert_eq!(card_rect_of(&h, card).min, before);
+        h.app.arrival = Some((Target::Page(6), true));
+        h.until(|h| h.app.note_icons.len() == 1);
+        h.frames(2, vec![]);
+        assert_eq!(h.app.cards.held, None);
+        let (at, icon) = (card_rect_of(&h, card), icon_of(&h, card));
+        assert!((at.min.x - icon.min.x).abs() < 1.0, "{at:?} {icon:?}");
+        keep_typing(&mut h, card, 2);
+    }
+
+    /// With no field on the screen there is no focus to keep.
+    #[test]
+    fn a_note_left_out_of_view_is_written_if_its_text_is_gone() {
+        for new in [false, true] {
+            let (mut h, _) = selecting();
+            if new {
+                begin_note_at_the_cat(&mut h, "x");
+            } else {
+                let index = add_spot(&mut h, 0, 4, "old");
+                h.app.anchor(false);
+                answered(&mut h);
+                open_card(&mut h, index);
+                type_in(&mut h, index, "x");
+            }
+            go_to(&mut h, 2);
+            h.frames(3, vec![]);
+            assert!(cards_drawn(&h).is_empty());
+            let engine = no_cat();
+            engine.open_gate();
+            h.reload(Arc::new(engine), recompiled_key());
+            assert_eq!(h.app.cards.held, None);
+            answered(&mut h);
+            h.frames(2, vec![]);
+            answered(&mut h);
+            assert_eq!(h.app.cards.draft, None);
+            assert_eq!(hidden(&h), [true]);
+            assert!(note_text(&h, 0).unwrap().contains('x'));
+        }
+    }
+
+    /// The field has the focus and no draft yet, or is to get it when it is
+    /// first drawn.
+    #[test]
+    fn a_reload_just_as_writing_begins_leaves_the_card() {
+        for first_drawn in [false, true] {
+            let (mut h, _) = selecting();
+            if first_drawn {
+                highlight_the_cat(&mut h);
+                h.until(|h| h.app.annotations.items()[0].quote.is_some());
+                h.app.select.clear();
+                let app = &mut h.app;
+                app.cards.write(0, &mut app.annotations);
+                app.cards.focus = Some(0);
+            } else {
+                let index = add_spot(&mut h, 0, 4, "old");
+                h.app.anchor(false);
+                answered(&mut h);
+                open_card(&mut h, index);
+                let field = h.app.cards.field_id(index);
+                h.ctx.memory_mut(|m| m.request_focus(field));
+                assert_eq!(h.app.cards.draft, None, "begun already");
+            }
+            let engine = cat_further_on();
+            let bytes = PdfBytes::from(vec![1]);
+            h.bring(Arc::new(engine.clone()), bytes, recompiled_key());
+            if first_drawn {
+                h.frames(1, vec![]);
+                let icon = h.app.cards.held.unwrap().1.icon;
+                let cat = caret_was_at_the_cats_end(&h);
+                assert!((icon.min.x - cat).abs() < 1.0, "{icon:?} {cat}");
+            } else {
+                assert!(!d_is_a_shortcut(&mut h));
+                assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "oldd");
+            }
+            keep_typing(&mut h, 0, 3);
+            engine.open_gate();
+            answered(&mut h);
+            keep_typing(&mut h, 0, 3);
+        }
+    }
+
+    /// The page's text is there, and the rest is still being searched.
+    #[test]
+    fn a_card_opened_before_the_answer_stays_when_its_text_is_gone() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 4, "old");
+        h.app.anchor(false);
+        answered(&mut h);
+        let text = noido_text::testing::page(&["the cat sat", "on the mat"]);
+        let text = Arc::new(noido_text::PageText::new(text));
+        let engine = no_cat();
+        h.reload(Arc::new(engine.clone()), recompiled_key());
+        // As if that page had not been edited yet.
+        h.app.texts.insert(0, text);
+        h.frames(1, vec![]);
+        open_card(&mut h, index);
+        type_in(&mut h, index, "x");
+        assert!(h.app.anchoring.sent.is_some(), "answered already");
+        engine.open_gate();
+        let deadline = std::time::Instant::now() + Harness::UNTIL;
+        while h.app.anchoring.sent.is_some() {
+            assert!(std::time::Instant::now() < deadline, "never answered");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            keep_typing(&mut h, index, 1);
+        }
+        assert_eq!(hidden(&h), [true]);
+        keep_typing(&mut h, index, 3);
+    }
+
+    /// Where "the cat" ends on page 0 of [`selecting`], on screen.
+    fn caret_was_at_the_cats_end(h: &Harness) -> f32 {
+        screen_pos(h, 0, 72.0 + 7.0 * 6.0, 95.0).x
+    }
+
+    #[test]
+    fn a_note_finished_before_the_text_is_read_is_as_it_was_left() {
+        for emptied in [false, true] {
+            let (mut h, _) = selecting();
+            let index = add_spot(&mut h, 0, 4, "old");
+            h.app.anchor(false);
+            answered(&mut h);
+            open_card(&mut h, index);
+            type_in(&mut h, index, "x");
+            let engine = cat_further_on();
+            h.reload(Arc::new(engine.clone()), recompiled_key());
+            if emptied {
+                h.press(egui::Key::A, Modifiers::COMMAND);
+                h.press(egui::Key::Backspace, Modifiers::NONE);
+                assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "");
+            }
+            h.press(egui::Key::Escape, Modifiers::NONE);
+            h.frames(2, vec![]);
+            assert!(cards_drawn(&h).is_empty(), "still there");
+            engine.open_gate();
+            answered(&mut h);
+            h.frames(2, vec![]);
+            if emptied {
+                assert!(h.app.annotations.items().is_empty());
+            } else {
+                assert_eq!(places(&h), [((0, 7), false)]);
+                assert!(note_text(&h, 0).unwrap().contains('x'));
+            }
+        }
+    }
+
+    /// Text that only moved is taken for gone there. Typed in each frame.
+    #[test]
+    fn a_note_being_written_in_markdown_stays_through_edits_of_the_file() {
+        for (edited, gone) in [
+            (PARAGRAPHS.replace("are said", "are written"), false),
+            (format!("Added. {PARAGRAPHS}"), true),
+        ] {
+            let bytes = markdown_bytes(PARAGRAPHS);
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut h = quoted_in(&bytes, &["lazy dog"], dir.path());
+            h.app.annotations.set_note_text(0, "dog");
+            h.until(|h| h.app.note_icons.len() == 1);
+            open_card(&mut h, 0);
+            type_in(&mut h, 0, "x");
+            let before = card_rect_of(&h, 0).min;
+            let bytes = markdown_bytes(&edited);
+            let key = markdown_key(&bytes);
+            h.bring(Arc::new(crate::document::AnyEngine::new()), bytes, key);
+            keep_typing(&mut h, 0, 1);
+            let deadline = std::time::Instant::now() + Harness::UNTIL;
+            while h.app.anchoring.sent.is_some() || (!gone && h.app.cards.held.is_some()) {
+                assert!(std::time::Instant::now() < deadline, "never read");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                keep_typing(&mut h, 0, 1);
+            }
+            keep_typing(&mut h, 0, 3);
+            assert_eq!(hidden(&h), [gone]);
+            assert!((card_rect_of(&h, 0).min - before).length() < 1.0);
+            h.press(egui::Key::Escape, Modifiers::NONE);
+            h.frames(2, vec![]);
+            assert!(note_text(&h, 0).unwrap().ends_with("ddd"));
+            assert_eq!(h.app.note_icons.is_empty(), gone);
+        }
+    }
+
+    /// A preset can be changed in another window.
+    #[test]
+    fn a_note_being_written_stays_through_a_new_layout() {
+        let bytes = markdown_bytes(PARAGRAPHS);
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, engines) = typeset_harness(&bytes, &feed(), PresetId::pocketbook(), dir.path());
+        h.app.annotations.add(highlight_on(&bytes, "lazy dog"));
+        h.app.annotations.set_note_text(0, "dog");
+        h.app.anchor(false);
+        answered(&mut h);
+        h.until(|h| h.app.note_icons.len() == 1);
+        open_card(&mut h, 0);
+        type_in(&mut h, 0, "x");
+        engines.shut(false);
+        h.app.choose_preset(PresetId::a4());
+        let deadline = std::time::Instant::now() + Harness::UNTIL;
+        while !is_a4(&h) || h.app.cards.held.is_some() {
+            assert!(std::time::Instant::now() < deadline, "never laid out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            keep_typing(&mut h, 0, 1);
+        }
+        keep_typing(&mut h, 0, 3);
+        assert_eq!(h.app.note_icons.len(), 1);
+    }
+
+    /// The card was scrolled away and back: its field has let go.
+    #[test]
+    fn a_card_nobody_writes_in_is_not_held() {
+        for new in [false, true] {
+            let (mut h, _) = selecting();
+            let card = if new {
+                begin_note_at_the_cat(&mut h, "x");
+                crate::notes::NEW
+            } else {
+                let index = add_spot(&mut h, 0, 4, "old");
+                h.app.anchor(false);
+                answered(&mut h);
+                open_card(&mut h, index);
+                type_in(&mut h, index, "x");
+                index
+            };
+            go_to(&mut h, 2);
+            h.frames(3, vec![]);
+            assert!(cards_drawn(&h).is_empty());
+            h.press(egui::Key::Home, Modifiers::NONE);
+            h.frames(3, vec![]);
+            assert_eq!(cards_drawn(&h).len(), 1);
+            assert!(h.app.cards.draft_is(card) && !focused_on(&h, card));
+            let engine = no_cat();
+            engine.open_gate();
+            h.reload(Arc::new(engine), recompiled_key());
+            answered(&mut h);
+            h.frames(2, vec![]);
+            answered(&mut h);
+            assert!(cards_drawn(&h).is_empty(), "over the pages for good");
+            assert_eq!(hidden(&h), [true]);
+            assert!(note_text(&h, 0).unwrap().contains('x'));
+        }
+    }
+
+    /// Its field lets go behind the page: after that nothing would close it.
+    #[test]
+    fn a_held_card_is_let_go_of_by_a_page_over_the_document() {
+        for (name, mut h, card) in written_cards() {
+            reload_while_typing(&mut h, &no_cat(), recompiled_key(), card);
+            open_settings(&mut h);
+            h.press(egui::Key::Escape, Modifiers::NONE);
+            h.frames(3, vec![]);
+            answered(&mut h);
+            assert!(h.app.settings_page.is_none());
+            assert!(cards_drawn(&h).is_empty(), "{name}");
+            assert_eq!(h.app.cards.draft, None, "{name}");
+            assert_eq!(hidden(&h), [true], "{name}");
+            assert!(note_text(&h, 0).unwrap().ends_with("dddd"), "{name}");
+        }
+    }
+
+    /// Esc and the new version in the same frame.
+    #[test]
+    fn esc_closes_the_card_in_the_frame_of_a_reload() {
+        let (mut h, _) = selecting();
+        begin_note_at_the_cat(&mut h, "x");
+        let engine = cat_further_on();
+        let bytes = PdfBytes::from(vec![1]);
+        h.bring(Arc::new(engine.clone()), bytes, recompiled_key());
+        h.press(egui::Key::Escape, Modifiers::NONE);
+        h.frames(2, vec![]);
+        assert_eq!(h.app.cards.draft, None);
+        engine.open_gate();
+        answered(&mut h);
+        assert_eq!(places(&h), [((0, 7), false)]);
+    }
+
+    /// Whatever is left of the window: the colours, the buttons and two lines
+    /// of the text.
+    #[test]
+    fn a_held_card_stays_where_it_can_be_written_in() {
+        for (name, mut h, card) in written_cards() {
+            let before = card_rect_of(&h, card);
+            reload_while_typing(&mut h, &no_cat(), recompiled_key(), card);
+            let full = h.size;
+            let mut checked = |size: Vec2| {
+                h.size = size;
+                h.frames(3, vec![]);
+                let c = controls_of(&h, card);
+                let view = h.app.last_scroll.unwrap().inner;
+                let what = format!("{name}, {size:?}: {:?} in {view:?}", c.card);
+                assert!(c.card.min.x >= view.min.x, "{what}");
+                assert!(c.card.max.x <= view.max.x + 0.5, "{what}");
+                assert!(view.contains_rect(c.close), "{what}");
+                let lines = view.intersect(c.text).height();
+                assert!(lines >= c.text.height().min(24.0), "{what}");
+                keep_typing(&mut h, card, 1);
+            };
+            for step in 0..60 {
+                let less = step as f32 * 20.0;
+                checked(vec2((full.x - less).max(420.0), full.y));
+                checked(vec2(full.x, (full.y - less).max(240.0)));
+            }
+            checked(full);
+            assert_eq!(card_rect_of(&h, card).min, before.min, "{name}");
+        }
+    }
+
+    /// Scrolled half away it stays as it is; with a sliver left it comes back.
+    #[test]
+    fn a_held_card_cut_off_by_the_top_of_the_view_shows_enough_to_write_in() {
+        for enough in [true, false] {
+            let (mut h, _) = selecting();
+            h.size = vec2(700.0, 1000.0);
+            h.press(egui::Key::W, Modifiers::NONE);
+            h.press(egui::Key::Home, Modifiers::NONE);
+            // For its buttons and two lines, or not.
+            let least = crate::notes::card_least_height(&h.ctx, 330.0, true);
+            let left = if enough { least + 10.0 } else { 20.0 };
+            let index = add_spot(&mut h, 0, 4, "old");
+            assert!(
+                h.app
+                    .annotations
+                    .set_card(index, Some([330.0, 200.0]), None)
+            );
+            h.app.anchor(false);
+            answered(&mut h);
+            showing(&mut h);
+            type_in(&mut h, index, "x");
+            let view = h.app.last_scroll.unwrap().inner;
+            let by = card_rect_of(&h, index).max.y - view.min.y - left;
+            let at = away(&h);
+            hover(&mut h, at);
+            let (unit, source) = (egui::MouseWheelUnit::Point, MouseWheelSource::Wheel);
+            h.frames(30, vec![wheel(unit, -by, source)]);
+            assert!(focused_on(&h, index), "{left}: scrolled out");
+            let before = card_rect_of(&h, index);
+            assert!((before.max.y - view.min.y - left).abs() < 1.0, "{before:?}");
+            reload_while_typing(&mut h, &no_cat(), recompiled_key(), index);
+            let now = card_rect_of(&h, index);
+            if enough {
+                assert_eq!(now, before);
+            } else {
+                assert!(view.contains_rect(now), "{now:?}");
+            }
+        }
+    }
+
+    /// The new page is read before the rest of the text: its icon is at the
+    /// old place in it for a while.
+    #[test]
+    fn a_card_waits_for_the_answer_though_its_page_is_read() {
+        for (name, mut h, card) in written_cards() {
+            let before = card_rect_of(&h, card).min;
+            let page = ["at first", "the cat sat"];
+            let engine = TextEngine::new(&[&page, &["a dog"], &["one more"]]).gated();
+            h.bring(
+                Arc::new(engine.clone()),
+                PdfBytes::from(vec![1]),
+                recompiled_key(),
+            );
+            keep_typing(&mut h, card, 1);
+            let text = noido_text::testing::page(&page);
+            let text = Arc::new(noido_text::PageText::new(text));
+            h.app.texts.insert(0, text);
+            keep_typing(&mut h, card, 3);
+            assert_eq!(h.app.note_icons.len(), 1, "{name}");
+            assert!(h.app.anchoring.sent.is_some(), "{name}: answered");
+            assert!(h.app.cards.held.is_some(), "{name}");
+            assert_eq!(card_rect_of(&h, card).min, before, "{name}");
+            engine.open_gate();
+            answered(&mut h);
+            keep_typing(&mut h, card, 3);
+            assert_eq!(h.app.cards.held, None, "{name}");
+        }
+    }
+
+    /// A highlight's first note has an icon only while it is written.
+    #[test]
+    fn a_highlights_first_note_has_no_icon_once_its_text_is_gone() {
+        let (mut h, _) = selecting();
+        highlight_the_cat(&mut h);
+        h.until(|h| h.app.annotations.items()[0].quote.is_some());
+        press_note(&mut h);
+        h.typed("x");
+        assert_eq!(h.app.note_icons.len(), 1);
+        reload_while_typing(&mut h, &no_cat(), recompiled_key(), 0);
+        assert_eq!(hidden(&h), [true]);
+        assert!(h.app.note_icons.is_empty(), "{:?}", h.app.note_icons);
+    }
+
+    /// The line to the icon is there until the answer: then there is no icon.
+    #[test]
+    fn a_card_held_for_good_has_no_line() {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 4, "old");
+        h.app.anchor(false);
+        answered(&mut h);
+        open_card(&mut h, index);
+        let header = header_of(&h, index);
+        h.drag(header, vec2(60.0, 40.0));
+        type_in(&mut h, index, "x");
+        let icon = icon_of(&h, index).center();
+        assert!(line_from(&h, icon), "no line");
+        let engine = no_cat();
+        h.reload(Arc::new(engine.clone()), recompiled_key());
+        h.frames(2, vec![]);
+        assert!(line_from(&h, icon), "gone before the answer");
+        engine.open_gate();
+        answered(&mut h);
+        h.frames(2, vec![]);
+        assert!(cards_drawn(&h).len() == 1 && !line_from(&h, icon));
+    }
+
+    /// There the layout places a card: no A puts it back.
+    #[test]
+    fn a_held_card_in_a_margin_is_as_the_others_there() {
+        let (mut h, _) = selecting();
+        h.size = vec2(1600.0, 1000.0);
+        h.press(egui::Key::F, Modifiers::NONE);
+        let index = add_spot(&mut h, 0, 4, "old");
+        h.app.anchor(false);
+        answered(&mut h);
+        showing(&mut h);
+        type_in(&mut h, index, "x");
+        assert!(in_the_margin(&h, index));
+        assert_eq!(controls_of(&h, index).auto, None);
+        reload_while_typing(&mut h, &no_cat(), recompiled_key(), index);
+        let c = controls_of(&h, index);
+        assert!(c.stand.in_margin);
+        assert_eq!(c.auto, None);
+    }
+
+    #[test]
+    fn a_held_card_can_be_moved() {
+        for shown in [false, true] {
+            let (mut h, _) = selecting();
+            h.size = vec2(700.0, 1000.0);
+            h.press(egui::Key::W, Modifiers::NONE);
+            let index = add_spot(&mut h, 0, 4, "old");
+            h.app.anchor(false);
+            answered(&mut h);
+            if shown {
+                showing(&mut h);
+            } else {
+                open_card(&mut h, index);
+            }
+            type_in(&mut h, index, "x");
+            let engine = no_cat();
+            engine.open_gate();
+            h.reload(Arc::new(engine), recompiled_key());
+            answered(&mut h);
+            h.frames(2, vec![]);
+            let c = controls_of(&h, index);
+            let header = pos2(
+                (c.swatches[4].max.x + c.delete.min.x) / 2.0,
+                c.delete.center().y,
+            );
+            let by = vec2(40.0, 60.0);
+            h.drag(header, by);
+            h.frames(2, vec![]);
+            let moved = card_rect_of(&h, index).min - c.card.min;
+            assert!((moved - by).length() < 1.0, "shown {shown}: {moved:?}");
+        }
     }
 
     #[test]
@@ -35971,19 +36965,13 @@ pub(crate) mod tests {
     #[test]
     fn a_new_note_being_written_is_kept_through_two_changes_in_a_row() {
         let (mut h, _) = selecting();
-        select_the_cat(&mut h);
-        h.until(|h| matches!(h.app.texts.get(1), PageTextState::Known(_)));
-        h.press(egui::Key::N, Modifiers::NONE);
-        let at = screen_pos(&h, 0, 112.0, 95.0);
-        h.click(at);
-        h.frames(1, vec![]);
-        h.typed("one");
-        h.frames(1, vec![]);
+        begin_note_at_the_cat(&mut h, "one");
+        let from = drafted_at(&h);
         change_twice(&mut h, |_| {});
-        assert_eq!(h.app.cards.draft, None);
-        assert_eq!(note_text(&h, 0).as_deref(), Some("one"));
-        assert_eq!(h.app.annotations.items().len(), 1);
-        assert_eq!(places(&h), [((0, 14), false)]);
+        let draft = h.app.cards.draft.as_ref().unwrap();
+        assert_eq!(draft.text, "one");
+        assert!(h.app.annotations.items().is_empty());
+        assert_eq!(drafted_at(&h).char, from.char + 7);
     }
 
     /// Shown smaller by one version and as before by the next.

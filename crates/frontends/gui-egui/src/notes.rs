@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 use noido_core::note_layout::{MARGIN_MIN, Margins};
-use noido_core::{Annotation, Annotations, HighlightColour, Location, LocationMap, Note};
+use noido_core::{Annotation, Annotations, HighlightColour, Location, LocationMap, Note, Quote};
 use noido_text::PageText;
 
 /// A note icon's side, in points: the same at every zoom.
@@ -128,7 +128,8 @@ pub struct Cards {
     /// Annotations a commit (an emptied spot) or a card's Delete took
     /// away, in order, for the rest of the window to forget.
     pub gone: Vec<usize>,
-    /// A commit made a new note: it is to be anchored.
+    /// A new note was begun, or made by a commit: it is to be anchored. Once
+    /// for each, as text that can't be read would be asked for forever.
     pub added: bool,
     /// The draft's field let go: written once every card is drawn, so a
     /// spot it takes away moves no index under a card still to come.
@@ -146,6 +147,19 @@ pub struct Cards {
     /// from its icon when writing began. The layout keeps it there, so it
     /// doesn't move under the cursor.
     pub pinned: Option<(usize, Vec2)>,
+    /// The card being written, kept on the screen where it was while its
+    /// icon has no place in view: the document's text is being read again,
+    /// or its own is gone.
+    pub held: Option<(usize, Stand)>,
+}
+
+/// What places a card on the screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stand {
+    pub icon: Rect,
+    /// Where the layout put it; without one it is placed by its icon.
+    pub place: Option<Rect>,
+    pub in_margin: bool,
 }
 
 /// What dragging a card does.
@@ -207,6 +221,7 @@ pub struct Controls {
     pub delete: Rect,
     pub close: Rect,
     pub swatches: [Rect; 5],
+    pub stand: Stand,
     /// The corner that resizes the card.
     pub grip: Rect,
     /// Whether the text is longer than the card shows, so the wheel over the
@@ -217,6 +232,8 @@ pub struct Controls {
     /// The button putting the card back in its automatic place and size,
     /// and whether it is lit (the card is there); none in a margin.
     pub auto: Option<(Rect, bool)>,
+    /// Whether its field had the focus once it was drawn.
+    pub focused: bool,
 }
 
 /// Text being written in a card: what the document gets when writing ends.
@@ -225,6 +242,47 @@ pub struct Draft {
     pub target: DraftTarget,
     pub text: String,
     pub colour: Option<HighlightColour>,
+    /// A new spot's quote, and what is known of its place, as the annotation
+    /// made of it gets them.
+    quote: Option<Quote>,
+    orphaned: bool,
+    old_place: bool,
+}
+
+impl Draft {
+    pub fn new(target: DraftTarget, text: String) -> Self {
+        Self {
+            target,
+            text,
+            colour: None,
+            quote: None,
+            orphaned: false,
+            old_place: false,
+        }
+    }
+
+    /// The new spot this is for, to be looked for in the document's text with
+    /// the annotations there are. Without the text and the colour, which can
+    /// change while the answer is on its way.
+    pub fn spot(&self) -> Option<Annotation> {
+        let DraftTarget::NewSpot(at) = self.target else {
+            return None;
+        };
+        Some(Annotation {
+            quote: self.quote.clone(),
+            orphaned: self.orphaned,
+            old_place: self.old_place,
+            ..Annotation::spot(at, Note::new(""))
+        })
+    }
+
+    /// Takes in where [`spot`](Self::spot) was found.
+    pub fn found(&mut self, spot: Annotation) {
+        self.target = DraftTarget::NewSpot(spot.span().0);
+        self.quote = spot.quote;
+        self.orphaned = spot.orphaned;
+        self.old_place = spot.old_place;
+    }
 }
 
 /// Where a draft goes.
@@ -328,11 +386,20 @@ impl Cards {
     /// Whether the draft is what `index`'s card writes; [`NEW`]'s is a
     /// note being made.
     pub fn draft_is(&self, index: usize) -> bool {
-        match self.draft.as_ref().map(|d| d.target) {
-            Some(DraftTarget::Note(i)) => i == index,
-            Some(DraftTarget::NewSpot(_)) => index == NEW,
-            None => false,
-        }
+        self.draft_card() == Some(index)
+    }
+
+    /// The card that the draft is written in; [`NEW`]'s for a note being made.
+    pub fn draft_card(&self) -> Option<usize> {
+        self.draft.as_ref().map(|draft| match draft.target {
+            DraftTarget::Note(index) => index,
+            DraftTarget::NewSpot(_) => NEW,
+        })
+    }
+
+    /// Where the card being written is held, if it is.
+    pub fn held(&self) -> Option<(usize, Stand)> {
+        self.held.filter(|(index, _)| self.draft_is(*index))
     }
 
     /// Starts writing annotation `index`'s note, its card open: the draft
@@ -361,11 +428,7 @@ impl Cards {
                 .as_ref()
                 .map(|n| n.text.clone())
                 .unwrap_or_default();
-            self.draft = Some(Draft {
-                target: DraftTarget::Note(index),
-                text,
-                colour: None,
-            });
+            self.draft = Some(Draft::new(DraftTarget::Note(index), text));
         }
         if !self.open.contains(&index) {
             self.open.push(index);
@@ -377,14 +440,12 @@ impl Cards {
     }
 
     /// Starts a new note at `at`, its card open and its field to take
-    /// focus; a draft on another note is written first.
+    /// focus; a draft on another note is written first. Its quote is asked for
+    /// now: the text can change while it is written.
     pub fn write_new(&mut self, at: Location, annotations: &mut Annotations) {
         self.commit(annotations);
-        self.draft = Some(Draft {
-            target: DraftTarget::NewSpot(at),
-            text: String::new(),
-            colour: None,
-        });
+        self.added = true;
+        self.draft = Some(Draft::new(DraftTarget::NewSpot(at), String::new()));
         self.focus = Some(NEW);
     }
 
@@ -454,6 +515,7 @@ impl Cards {
         let Some(draft) = self.draft.take() else {
             return false;
         };
+        let spot = draft.spot();
         match draft.target {
             DraftTarget::Note(index) => {
                 let before = annotations.items().len();
@@ -464,16 +526,18 @@ impl Cards {
                 }
                 changed
             }
-            DraftTarget::NewSpot(at) if !draft.text.is_empty() => {
-                let spot = Annotation {
-                    colour: draft.colour,
-                    ..Annotation::spot(at, Note::new(draft.text))
+            DraftTarget::NewSpot(_) => {
+                let Some(spot) = spot.filter(|_| !draft.text.is_empty()) else {
+                    return false;
                 };
-                let added = annotations.add(spot).is_some();
-                self.added |= added;
-                added
+                let added = annotations.add(Annotation {
+                    colour: draft.colour,
+                    note: Some(Note::new(draft.text)),
+                    ..spot
+                });
+                self.added |= added.is_some();
+                added.is_some()
             }
-            DraftTarget::NewSpot(_) => false,
         }
     }
 
@@ -485,6 +549,10 @@ impl Cards {
         self.open = self.open.iter().filter_map(|&i| shift(i)).collect();
         self.hidden = self.hidden.iter().filter_map(|&i| shift(i)).collect();
         self.pinned = self.pinned.and_then(|(i, at)| shift(i).map(|i| (i, at)));
+        self.held = self.held.and_then(|(i, stand)| {
+            let i = if i == NEW { Some(NEW) } else { shift(i) };
+            i.map(|i| (i, stand))
+        });
         self.pressed = self.pressed.and_then(shift);
         self.focus = self
             .focus
@@ -763,9 +831,8 @@ mod tests {
             open: vec![0, 2, 3],
             peek: Some(3),
             draft: Some(Draft {
-                target: DraftTarget::Note(3),
-                text: "x".into(),
                 colour: None,
+                ..Draft::new(DraftTarget::Note(3), "x".into())
             }),
             ..Cards::default()
         };
@@ -785,9 +852,8 @@ mod tests {
         let mut cards = Cards {
             open: vec![1, 2],
             draft: Some(Draft {
-                target: DraftTarget::Note(1),
-                text: String::new(),
                 colour: None,
+                ..Draft::new(DraftTarget::Note(1), String::new())
             }),
             ..Cards::default()
         };
@@ -801,9 +867,11 @@ mod tests {
         let mut list = list_of(0);
         let mut cards = Cards {
             draft: Some(Draft {
-                target: DraftTarget::NewSpot(Location { part: 0, char: 3 }),
-                text: String::new(),
                 colour: None,
+                ..Draft::new(
+                    DraftTarget::NewSpot(Location { part: 0, char: 3 }),
+                    String::new(),
+                )
             }),
             ..Cards::default()
         };
@@ -817,9 +885,8 @@ mod tests {
         let list = list_of(2);
         let cards = Cards {
             draft: Some(Draft {
-                target: DraftTarget::Note(1),
-                text: "being written".into(),
                 colour: None,
+                ..Draft::new(DraftTarget::Note(1), "being written".into())
             }),
             ..Cards::default()
         };
