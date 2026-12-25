@@ -807,7 +807,7 @@ impl NoidoApp {
     /// Shows the same contents laid out anew, at the same place. No change
     /// of the document: highlights, Undo and the file's key stay.
     fn relaid(&mut self, version: Version, ctx: &egui::Context) {
-        let pagelet = self.pagelet_place();
+        let pagelet = self.pagelet_page().zip(self.pagelet_place());
         let old_sizes = self.view.layout().page_sizes().to_vec();
         let asked = std::mem::take(&mut self.anchoring);
         self.replace_version(version, |app, page_sizes, old| {
@@ -815,21 +815,23 @@ impl NoidoApp {
             // A page of the old layout.
             app.clamped = None;
         });
-        // A page of another size would be drawn stretched until its render
-        // is there.
-        let sizes = self.view.layout().page_sizes();
-        self.textures
-            .retain(|&page, _| sizes.get(page) == old_sizes.get(page));
-        // The pagelet goes with its text, at its place and width.
-        if let Some(text) = pagelet {
-            self.close_pagelet();
-            self.pending_pagelet = text.page(&self.locations);
-            self.pagelet_text = self.pending_pagelet.map(|page| (page, text));
+        self.drop_reshaped_images(&old_sizes);
+        if let Some((page, text)) = pagelet {
+            self.move_pagelet(page, text);
         }
         // What was asked of the old pages' text thread went with it.
         self.anchor(asked.relocate);
         self.anchoring.step = asked.step;
         self.settle_version(ctx);
+    }
+
+    /// Drops the images of pages that have another size than in
+    /// `old_sizes`: they would be drawn stretched until the new renders are
+    /// there.
+    fn drop_reshaped_images(&mut self, old_sizes: &[noido_engine::Size]) {
+        let sizes = self.view.layout().page_sizes();
+        self.textures
+            .retain(|&page, _| sizes.get(page) == old_sizes.get(page));
     }
 
     /// Reads the document's info from `source` when asked.
@@ -1992,6 +1994,11 @@ impl NoidoApp {
         });
         // In text that reflows the anchor says where the place went.
         let anchored = matches!(waiting, Some(Some(_)));
+        // The pagelet goes with its text where the place does.
+        let pagelet = (other_preset || waiting.is_some())
+            .then(|| self.pagelet_page().zip(self.pagelet_place()))
+            .flatten();
+        let old_sizes = self.view.layout().page_sizes().to_vec();
         let (width, height) = self.view.viewport_size();
         self.replace_version(version, |app, page_sizes, old| {
             if other_preset {
@@ -2021,6 +2028,12 @@ impl NoidoApp {
                 .and_then(|wanted| moved_from(wanted, &view));
             app.view = view;
         });
+        if other_preset {
+            self.drop_reshaped_images(&old_sizes);
+        }
+        if let Some((page, text)) = pagelet {
+            self.move_pagelet(page, text);
+        }
         self.old_steps = true;
         // Also under the same key: a sampled one doesn't see every change.
         self.annotations.contents_changed();
@@ -5029,6 +5042,16 @@ impl NoidoApp {
             || noido_core::Place::of_page(page, &self.locations),
             |(_, text)| text,
         ))
+    }
+
+    /// Has the pagelet, on `page` until now, go with its `text` in a new
+    /// layout, at its place and width. It stays on the page of that number
+    /// where the text is gone.
+    fn move_pagelet(&mut self, page: usize, text: noido_core::Place) {
+        self.close_pagelet();
+        let now = text.page(&self.locations);
+        self.pending_pagelet = now.or(Some(page));
+        self.pagelet_text = now.map(|page| (page, text));
     }
 
     /// Closes the pagelet, remembering where it was for the next one.
@@ -17683,6 +17706,33 @@ pub(crate) mod tests {
         assert_eq!(h.app.doc_state().unwrap().pagelet, state.pagelet);
     }
 
+    /// The file changes before the window first shows, into the same layout
+    /// and into another.
+    #[test]
+    fn a_reload_before_the_window_is_shown_keeps_the_pagelets_text() {
+        for (key, chars, page) in [("paper-b", 50, 4), ("paper-c", 25, 9)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let opened = Arc::new(KeyedFlowEngine {
+                key: "paper-b",
+                chars: 50,
+            });
+            let mut h = Harness::build_unshown(opened, |app| {
+                app.with_persistence(
+                    Store::at(dir.path()),
+                    test_slot(dir.path()),
+                    Some(pagelet_at_230()),
+                )
+            });
+            h.reload(Arc::new(KeyedFlowEngine { key, chars }), recompiled_key());
+            h.frames(3, vec![]);
+            assert_eq!(
+                h.app.pin_preview.as_ref().map(|p| p.page),
+                Some(page),
+                "into {key}"
+            );
+        }
+    }
+
     #[test]
     fn a_pagelet_saved_over_the_title_bar_is_restored_below_it() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -25311,6 +25361,10 @@ pub(crate) mod tests {
         let (mut h, engines) = typeset_harness(&old, &feed(), PresetId::pocketbook(), dir.path());
         go_to(&mut h, 20);
         let place = first_in_view(&h);
+        h.app.pending_pagelet = Some(9);
+        h.frames(3, vec![]);
+        let pinned = h.app.locations.page_start(9).unwrap();
+        h.until(|h| h.app.textures.contains_key(&9));
         let pocketbook = h.app.source_engine().unwrap();
         let waker: crate::watch::Waker = Arc::new(|| {});
         let transforms = h.app.transforms.clone();
@@ -25318,6 +25372,7 @@ pub(crate) mod tests {
             h.app.choose_preset(PresetId::a4());
             h.until(is_a4);
             h.frames(3, vec![]);
+            h.until(|h| !h.app.textures.is_empty());
             pocketbook
         } else {
             engines.shut(true);
@@ -25329,9 +25384,14 @@ pub(crate) mod tests {
         let version = crate::watch::open_bytes(&engine, &transforms, new, &waker).ok();
         h.put(version.unwrap(), recompiled_key());
         h.frames(1, vec![]);
+        assert!(images_fit(&h), "an image of the old layout is shown");
+        let page = h.app.pin_preview.as_ref().map(|p| p.page);
+        assert_eq!(page, Some(page_with(&h, pinned)));
         h.until(is_a4);
         h.frames(20, vec![]);
         h.until(is_a4);
+        let page = h.app.pin_preview.as_ref().map(|p| p.page);
+        assert_eq!(page, Some(page_with(&h, pinned)));
         let first = first_in_view(&h);
         assert!(
             first.char.abs_diff(place.char) < 1500,
@@ -25340,9 +25400,44 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_place_is_kept_when_the_file_and_the_preset_change_at_once() {
+    fn the_places_are_kept_when_the_file_and_the_preset_change_at_once() {
         both_changed(false);
         both_changed(true);
+    }
+
+    /// Its text is past the end of what the file has now.
+    #[test]
+    fn a_pagelet_whose_text_is_gone_stays_at_its_page_number() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut h, engines) = typeset_harness(
+            &numbered_markdown(1500),
+            &feed(),
+            PresetId::pocketbook(),
+            dir.path(),
+        );
+        h.app.pending_pagelet = Some(20);
+        h.frames(3, vec![]);
+        let text = h.app.locations.page_start(20).unwrap();
+        engines.shut(true);
+        h.app.choose_preset(PresetId::a4());
+        h.frames(3, vec![]);
+        engines.shut(false);
+        let short: String = (0..1500).map(|n| format!("Line {n}.\n\n")).collect();
+        let engine = h.app.watcher.as_ref().unwrap().engine();
+        h.reload_as(engine, markdown_bytes(&short), recompiled_key());
+        assert!(is_a4(&h));
+        h.frames(3, vec![]);
+        assert_eq!(h.app.locations.page_char(text), None, "not gone");
+        assert!(pagelet_on(&h, 20));
+    }
+
+    /// Whether every page image shown is of the page's shape.
+    fn images_fit(h: &Harness) -> bool {
+        h.app.textures.iter().all(|(page, image)| {
+            let page = h.app.view.layout().page_size(*page).unwrap();
+            let size = image.texture.size_vec2();
+            (size.x / size.y - page.width / page.height).abs() < 0.01
+        })
     }
 
     #[test]
@@ -25378,12 +25473,7 @@ pub(crate) mod tests {
         h.until(|h| h.app.textures.contains_key(&0));
         h.app.choose_preset(PresetId::a4());
         h.until(is_a4);
-        for (page, image) in &h.app.textures {
-            let page = h.app.view.layout().page_size(*page).unwrap();
-            let size = image.texture.size_vec2();
-            let (drawn, wanted) = (size.x / size.y, page.width / page.height);
-            assert!((drawn - wanted).abs() < 0.01, "{drawn} for {wanted}");
-        }
+        assert!(images_fit(&h));
     }
 
     #[test]
