@@ -1488,6 +1488,9 @@ impl NoidoApp {
             Named::Unknown(name) => {
                 eprintln!("noido: no place named {name:?} in the document");
             }
+            Named::Unreadable(name) => {
+                eprintln!("noido: place {name:?} not looked up: the file can't be read right now");
+            }
         }
     }
 

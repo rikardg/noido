@@ -260,13 +260,18 @@ fn panicking_named_destination_is_none() {
     linker.request_named("boom".into());
     assert!(matches!(
         recv(&linker),
-        LinkReply::Named { target: None, .. }
+        LinkReply::Named {
+            target: Ok(None),
+            ..
+        }
     ));
 
     // The thread lives: the next name is answered.
     linker.request_named("a".into());
     match recv(&linker) {
-        LinkReply::Named { target: t, .. } => assert_eq!(t, Some(target(1, Some(50.0)))),
+        LinkReply::Named { target: t, .. } => {
+            assert_eq!(t.unwrap(), Some(target(1, Some(50.0))));
+        }
         other => panic!("{other:?}, not a name"),
     }
 }
@@ -319,14 +324,17 @@ fn answers_a_named_place() {
     match recv(&linker) {
         LinkReply::Named { name, target: t } => {
             assert_eq!(name, "a");
-            assert_eq!(t, Some(target(1, Some(50.0))));
+            assert_eq!(t.unwrap(), Some(target(1, Some(50.0))));
         }
         other => panic!("{other:?}"),
     }
     linker.request_named("b".into());
     assert!(matches!(
         recv(&linker),
-        LinkReply::Named { target: None, .. }
+        LinkReply::Named {
+            target: Ok(None),
+            ..
+        }
     ));
 }
 
@@ -390,7 +398,7 @@ fn labels_reply_comes_back() {
     });
     linker.request_labels();
     match recv(&linker) {
-        LinkReply::Labels(got) => assert_eq!(got, labels),
+        LinkReply::Labels(got) => assert_eq!(got.unwrap(), labels),
         other => panic!("unexpected reply: {other:?}"),
     }
 }
@@ -403,7 +411,7 @@ fn panicking_labels_give_none() {
     });
     linker.request_labels();
     match recv(&linker) {
-        LinkReply::Labels(got) => assert!(got.is_empty()),
+        LinkReply::Labels(got) => assert!(got.unwrap().is_empty()),
         other => panic!("unexpected reply: {other:?}"),
     }
 }
@@ -422,7 +430,7 @@ fn outline_reply_comes_back() {
     });
     linker.request_outline();
     match recv(&linker) {
-        LinkReply::Outline(got) => assert_eq!(got, outline),
+        LinkReply::Outline(got) => assert_eq!(got.unwrap(), outline),
         other => panic!("unexpected reply: {other:?}"),
     }
 }
@@ -435,8 +443,60 @@ fn panicking_outline_gives_none() {
     });
     linker.request_outline();
     match recv(&linker) {
-        LinkReply::Outline(got) => assert!(got.is_empty()),
+        LinkReply::Outline(got) => assert!(got.unwrap().is_empty()),
         other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+#[test]
+fn an_answer_from_a_file_that_cannot_be_read_says_so() {
+    for panicking in [false, true] {
+        let (bytes, breaker) = PdfBytes::breakable(vec![0; 16]);
+        let engine = WholeDocument {
+            panicking_labels: panicking,
+            panicking_outline: panicking,
+            ..WholeDocument::default()
+        };
+        let linker = Linker::start(
+            Arc::new(engine),
+            bytes,
+            noido_render::Transforms::default(),
+            Box::new(|| {}),
+        );
+        // The document is open, and answers while the file can be read.
+        linker.request_named("a".into());
+        assert!(matches!(
+            recv(&linker),
+            LinkReply::Named {
+                target: Ok(None),
+                ..
+            }
+        ));
+        breaker.break_now();
+        linker.request_named("a".into());
+        linker.request_labels();
+        linker.request_outline();
+        let named = recv(&linker);
+        assert!(
+            matches!(
+                named,
+                LinkReply::Named {
+                    target: Err(EngineError::Unreadable),
+                    ..
+                }
+            ),
+            "{named:?}"
+        );
+        let labels = recv(&linker);
+        assert!(
+            matches!(labels, LinkReply::Labels(Err(EngineError::Unreadable))),
+            "{labels:?}"
+        );
+        let outline = recv(&linker);
+        assert!(
+            matches!(outline, LinkReply::Outline(Err(EngineError::Unreadable))),
+            "{outline:?}"
+        );
     }
 }
 
