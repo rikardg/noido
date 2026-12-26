@@ -1351,6 +1351,37 @@ mod tests {
     }
 
     #[test]
+    fn a_date_is_no_number() {
+        assert_eq!(number_column(&["2026-12-25"]), None);
+        assert_eq!(number_column(&["12", "2026-12-25"]), None);
+        // As text, dates start at the column's left.
+        let t = upright("| Name | Day |\n|---|---|\n| a | 2026-12-25 |\n| b | 2026-1-5 |\n");
+        let left = |row: usize| t.lines[t.units[row].lines[1].0].glyphs[0].x;
+        near(left(1), left(2));
+    }
+
+    /// A number with only one kind of mark, before three digits or more than
+    /// once, may have it between its thousands. The others in the column
+    /// tell, and the point is the decimal mark where none does.
+    #[test]
+    fn a_number_that_can_be_whole_settles_no_decimal_mark() {
+        for whole in ["300", "1,234", "1.234", "1,234,567", "1.234.567"] {
+            assert_eq!(number_column(&[whole]), Some('.'), "{whole}");
+            assert_eq!(number_column(&[whole, "3.75"]), Some('.'), "{whole}");
+            assert_eq!(number_column(&[whole, "3,75"]), Some(','), "{whole}");
+        }
+    }
+
+    #[test]
+    fn the_last_of_a_comma_and_a_point_is_the_decimal_mark() {
+        assert_eq!(number_column(&["1,234.567"]), Some('.'));
+        assert_eq!(number_column(&["1.234,567"]), Some(','));
+        assert_eq!(number_column(&["1,234,567.8"]), Some('.'));
+        assert_eq!(number_column(&["1.234.567,8"]), Some(','));
+        assert_eq!(number_column(&["1.234,5", "1,234.5"]), None);
+    }
+
+    #[test]
     fn mark_at_finds_the_decimal_mark_or_the_end() {
         assert_eq!(mark_at("12.25", '.'), 2);
         assert_eq!(mark_at("6 650", '.'), 5);
