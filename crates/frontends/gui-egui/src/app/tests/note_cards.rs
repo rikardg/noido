@@ -1935,6 +1935,55 @@ fn the_toggle_is_saved_and_shared() {
     assert!(!other.show_notes, "other windows not told");
 }
 
+/// Three notes at one word near the top of the first page or the bottom
+/// of the last.
+#[test]
+fn with_every_card_shown_each_can_be_scrolled_to() {
+    let line = "x".repeat(80);
+    let page: &[&str] = &[&line];
+    let places: [fn(usize) -> (f32, f32); 2] = [|_| (72.0, 80.0), |_| (72.0, 770.0)];
+    for size in [11.0, 14.67, 20.0] {
+        for lines in [1, 3, 12] {
+            for paged in [false, true] {
+                for (at_end, place) in [false, true].into_iter().zip(places) {
+                    let engine = TextEngine::new(&[page, page]).placed(place);
+                    let mut h = searching(&engine);
+                    text_size(&mut h, size);
+                    h.size = vec2(700.0, 900.0);
+                    h.app.queue(Action::FitWidth);
+                    if paged {
+                        h.app.queue(Action::ToggleContinuous);
+                    }
+                    let (on, key) = [(0, egui::Key::Home), (1, egui::Key::End)][at_end as usize];
+                    go_to(&mut h, on);
+                    h.until(|h| matches!(h.app.texts.get(on), PageTextState::Known(_)));
+                    for char in [30, 34, 38] {
+                        add_spot(&mut h, on, char, &vec!["line"; lines].join("\n"));
+                    }
+                    h.app.anchor(false);
+                    answered(&mut h);
+                    showing(&mut h);
+                    h.press(key, Modifiers::NONE);
+                    h.frames(30, vec![]);
+                    let view = h.app.last_scroll.unwrap().inner;
+                    let cards = cards_drawn(&h);
+                    let name = format!("{size}, {lines} lines, paged: {paged}, {on}");
+                    assert_eq!(cards.len(), 3, "{name}");
+                    for (_, card) in &cards {
+                        let within = if at_end {
+                            card.max.y <= view.max.y + 0.5
+                        } else {
+                            card.min.y >= view.min.y - 0.5
+                        };
+                        assert!(within, "{name}: {card:?} in {view:?}");
+                    }
+                    assert!(none_overlap(&cards), "{name}: {cards:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_moved_card_on_the_page_stays_where_it_was_put() {
     let mut h = three_notes(vec2(700.0, 1000.0), egui::Key::W);

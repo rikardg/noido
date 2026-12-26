@@ -458,9 +458,9 @@ pub struct NoidoApp {
     /// The pages drawn this frame, on screen, and whether each is the left
     /// page of a spread: where notes' cards go round.
     drawn_pages: Vec<(usize, Rect, bool)>,
-    /// The content's horizontal extent on screen this frame: the
-    /// document's width, which cards on a page stay within.
-    content_x: (f32, f32),
+    /// The scroll content on screen this frame: all that can be scrolled
+    /// to, which cards on a page stay within.
+    content: Rect,
     /// Add note was asked for: the next click on a page's text places one.
     placing_note: bool,
     /// The pass Add note was asked in: a click in it (on the menu entry)
@@ -680,7 +680,7 @@ impl NoidoApp {
             note_icons: Vec::new(),
             note_icon_pages: Vec::new(),
             drawn_pages: Vec::new(),
-            content_x: (0.0, 0.0),
+            content: Rect::ZERO,
             placing_note: false,
             placing_from: 0,
             last_colour: HighlightColour::Yellow,
@@ -3489,7 +3489,10 @@ impl NoidoApp {
         self.note_icons.clear();
         self.note_icon_pages.clear();
         self.drawn_pages.clear();
-        self.content_x = (content.min.x, content.min.x + layout.content_width());
+        self.content = Rect::from_min_size(
+            content.min,
+            vec2(layout.content_width(), layout.content_height()),
+        );
         let drafted = self.drafted();
         for page in visible {
             let Some(r) = layout.page_rect(page) else {
@@ -4812,7 +4815,7 @@ impl NoidoApp {
                     }
                 })
                 .collect();
-            placed = lay_out(&pages, &round, &margins, self.content_x, height);
+            placed = lay_out(&pages, &round, &margins, &area(self.content), height);
         }
         placed
             .into_iter()
