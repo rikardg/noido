@@ -2554,6 +2554,50 @@ mod tests {
         assert_eq!(view.offset(), (0.0, 0.0));
     }
 
+    /// Zoomed and scrolled both ways, on a page away from the content's top
+    /// left.
+    ///
+    /// The view stays where it is while `rects` are inside its edges, if
+    /// only by a point. Once they are a point past an edge, they are
+    /// centred, along that axis alone.
+    #[test]
+    fn reveal_moves_a_scrolled_view_only_for_what_is_past_its_edge() {
+        let (width, height) = (636.0, 800.0);
+        let hit = rect(250.0, 300.0, 50.0, 12.0);
+        for dual in [false, true] {
+            let mut view = letter_view();
+            view.restore(&saved(ZoomMode::Custom, 3.0, true, dual, 3));
+            assert_eq!(view.scale(), 3.0);
+            let corner = |x, y| {
+                let layout = view.layout();
+                layout.content_point(DocPoint { page: 3, x, y }).unwrap()
+            };
+            let (left, top) = corner(250.0, 300.0);
+            let (right, bottom) = corner(300.0, 312.0);
+            let middle = ((left + right - width) / 2.0, (top + bottom - height) / 2.0);
+            let beside = (middle.0 + 40.0, middle.1 + 40.0);
+            // The offset, and where the view goes from there.
+            for (from, to) in [
+                ((left - 1.0, beside.1), None),
+                ((right - width + 1.0, beside.1), None),
+                ((beside.0, top - 1.0), None),
+                ((beside.0, bottom - height + 1.0), None),
+                ((left + 1.0, beside.1), Some((middle.0, beside.1))),
+                ((right - width - 1.0, beside.1), Some((middle.0, beside.1))),
+                ((beside.0, top + 1.0), Some((beside.0, middle.1))),
+                (
+                    (beside.0, bottom - height - 1.0),
+                    Some((beside.0, middle.1)),
+                ),
+            ] {
+                view.scrolled_to(from.0, from.1);
+                assert_near(view.offset(), from, 0.01);
+                view.reveal(3, &[hit]);
+                assert_near(view.offset(), to.unwrap_or(from), 0.1);
+            }
+        }
+    }
+
     #[test]
     fn reveal_centres_hit_vertically() {
         let mut view = letter_view();
@@ -3045,6 +3089,91 @@ mod tests {
         assert!(rect.y - oy < 800.0 && rect.y + rect.height - oy > 0.0);
         view.apply(Action::ToggleOddLeft);
         assert_near(view.offset(), before, 0.5);
+    }
+
+    /// Ten Letter pages at one and a half times their size, with `at` in the
+    /// middle of the view.
+    fn zoomed_on(at: DocPoint, dual: bool) -> View {
+        let mut view = letter_view();
+        view.restore(&ViewState {
+            centre: at,
+            ..saved(ZoomMode::Custom, 1.5, true, dual, at.page)
+        });
+        assert_on(&view, at);
+        assert!(view.offset().0 > 1.0 && view.offset().1 > 1.0);
+        view
+    }
+
+    /// `at` is in the middle of the view.
+    fn assert_on(view: &View, at: DocPoint) {
+        let middle = doc_at(view, (318.0, 400.0));
+        assert_eq!(middle.page, at.page);
+        assert_near((middle.x, middle.y), (at.x, at.y), 0.1);
+    }
+
+    /// On either page of a spread.
+    #[test]
+    fn a_new_arrangement_keeps_the_middle_of_a_zoomed_view() {
+        for page in [2, 3] {
+            let at = DocPoint {
+                page,
+                x: 300.0,
+                y: 250.0,
+            };
+            for (dual, action) in [
+                (true, Action::ToggleGapless),
+                (true, Action::ToggleDual),
+                (false, Action::ToggleDual),
+            ] {
+                let mut view = zoomed_on(at, dual);
+                view.apply(action);
+                assert_eq!(view.scale(), 1.5);
+                assert_on(&view, at);
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_page_shown_from_a_spread_is_the_one_in_the_middle() {
+        for page in [2, 3] {
+            let at = DocPoint {
+                page,
+                x: 300.0,
+                y: 250.0,
+            };
+            let mut view = zoomed_on(at, true);
+            view.set_view_mode(ViewMode {
+                dual: false,
+                continuous: false,
+            });
+            assert_eq!(view.current_spread(), Some(page));
+            assert_near((view.offset().1, 0.0), (0.0, 0.0), 0.01);
+        }
+    }
+
+    /// Page index 3 is on the right with one pairing and on the left with
+    /// the other. It keeps its place; looked at from the page beside it, it
+    /// keeps the height, and is the page in view.
+    #[test]
+    fn another_pairing_keeps_the_place_in_a_zoomed_view() {
+        let at = |page| DocPoint {
+            page,
+            x: 300.0,
+            y: 250.0,
+        };
+        let mut view = zoomed_on(at(3), true);
+        let before = view.offset();
+        view.apply(Action::ToggleOddLeft);
+        assert_on(&view, at(3));
+        view.apply(Action::ToggleOddLeft);
+        assert_on(&view, at(3));
+        assert_near(view.offset(), before, 0.1);
+
+        let mut view = zoomed_on(at(2), true);
+        view.apply(Action::ToggleOddLeft);
+        let middle = doc_at(&view, (318.0, 400.0));
+        assert_eq!(middle.page, 3);
+        assert!((middle.y - 250.0).abs() < 0.1, "{middle:?}");
     }
 
     #[test]
