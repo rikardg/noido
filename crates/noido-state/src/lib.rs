@@ -2485,6 +2485,65 @@ mod writer_tests {
         assert_eq!(fs::read(copy).unwrap(), original);
     }
 
+    /// What a closed document knew of its file no longer counts once a load
+    /// couldn't read it: the next document takes the file along when its
+    /// contents change, and has it copied before replacing it.
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_documents_file_that_could_not_be_read_is_moved_and_copied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (first, _) = store.load(key("a"));
+        let noted = changed(|s| s.annotations = vec![a_note("one")]);
+        store.save(&first, &noted).unwrap();
+        store.flush();
+        let file = store.state_path(&first);
+        drop(first);
+        let original = fs::read(&file).unwrap();
+        let allow = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o000);
+        if fs::read(&file).is_ok() {
+            return; // Run as root, which reads anything.
+        }
+        let (mut second, given) = store.load(key("a"));
+        allow(0o600);
+        assert_eq!(given, None);
+        store.rekey(&mut second, key("b"));
+        store.flush();
+        assert!(!store.take_failure(&second), "the file was not moved");
+        assert!(!file.exists());
+        store.save(&second, &state(2)).unwrap();
+        store.flush();
+        let copy = format!("{}.damaged", store.state_path(&second).display());
+        assert_eq!(fs::read(copy).unwrap(), original);
+    }
+
+    /// A sync may take the file away and put it back. It is still the closed
+    /// document's then: the one that didn't find it leaves it where it is.
+    #[test]
+    fn a_file_that_was_gone_for_a_moment_stays_the_closed_documents() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (first, _) = store.load(key("a"));
+        let noted = changed(|s| s.annotations = vec![a_note("one")]);
+        store.save(&first, &noted).unwrap();
+        store.flush();
+        let file = store.state_path(&first);
+        drop(first);
+        let original = fs::read(&file).unwrap();
+        let taken = file.clone();
+        BEFORE_READ.set(Some(Box::new(move || fs::remove_file(taken).unwrap())));
+        let (mut second, given) = store.load(key("a"));
+        assert_eq!(given, None);
+        fs::write(&file, &original).unwrap();
+        store.rekey(&mut second, key("b"));
+        store.flush();
+        assert!(store.take_failure(&second), "moved");
+        assert_eq!(fs::read(&file).unwrap(), original);
+    }
+
     #[test]
     fn dropping_the_store_writes_what_was_queued() {
         let dir = TempDir::new().unwrap();
