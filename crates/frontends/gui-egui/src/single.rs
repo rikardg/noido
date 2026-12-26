@@ -560,7 +560,7 @@ mod tests {
         }));
         held.work();
         held.pass();
-        held.single.close();
+        eframe::App::on_exit(&mut held.single);
         assert!(store.load(key).1.is_some());
         assert!(!held.has_failed());
     }
