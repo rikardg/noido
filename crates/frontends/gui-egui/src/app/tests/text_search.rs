@@ -1516,6 +1516,47 @@ fn nudge(h: &mut Harness, at: usize) {
     assert!(h.app.hit_in_view(hit), "hit {at}");
 }
 
+/// Zoomed and scrolled both ways, a hit counts as in view while a point
+/// of it is, at each edge.
+#[test]
+fn a_hit_is_in_view_up_to_the_last_of_it_at_each_edge() {
+    let mut h = at_hit_in_columns(4);
+    while h.app.view.scale() < 4.0 {
+        h.app.view.apply(Action::ZoomIn);
+    }
+    let hit = h.app.search_state.hits.get(4).unwrap().clone();
+    let rect = hit.text.rects[0];
+    let corner = |x, y| {
+        let page = hit.page;
+        let layout = h.app.view.layout();
+        layout
+            .content_point(noido_core::DocPoint { page, x, y })
+            .unwrap()
+    };
+    let (left, top) = corner(rect.x, rect.y);
+    let (right, bottom) = corner(rect.x + rect.width, rect.y + rect.height);
+    let (width, height) = h.app.view.viewport_size();
+    let (x, y) = (left - width / 2.0, top - height / 2.0);
+    for (edge, offset, seen) in [
+        ("left", (right - 1.0, y), true),
+        ("left", (right + 1.0, y), false),
+        ("right", (left - width + 1.0, y), true),
+        ("right", (left - width - 1.0, y), false),
+        ("top", (x, bottom - 1.0), true),
+        ("top", (x, bottom + 1.0), false),
+        ("bottom", (x, top - height + 1.0), true),
+        ("bottom", (x, top - height - 1.0), false),
+    ] {
+        h.app.view.scrolled_to(offset.0, offset.1);
+        let now = h.app.view.offset();
+        assert!(
+            (now.0 - offset.0).abs() < 0.1 && (now.1 - offset.1).abs() < 0.1,
+            "{edge}: at {now:?}, not {offset:?}"
+        );
+        assert_eq!(h.app.hit_in_view(&hit), seen, "past the {edge} edge");
+    }
+}
+
 /// Also from the foot of the left column to the head of the right one,
 /// and back.
 #[test]
