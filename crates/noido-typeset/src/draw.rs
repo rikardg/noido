@@ -535,6 +535,59 @@ mod tests {
         assert_eq!(groups, 3, "{ruled:?}");
     }
 
+    /// The rules on `page`, each its top and thickness, and the baseline of
+    /// the last row there: every row says "Zed", and no other text has a Z.
+    fn rules_and_last_row(book: &Book, page: usize) -> (Vec<(f32, f32)>, f32) {
+        let rules = &book.ink[page].rules;
+        let mut rules: Vec<_> = rules.iter().map(|r| (r.y, r.height)).collect();
+        rules.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let glyphs = book.glyphs(page);
+        let row = glyphs.iter().filter(|g| g.text == "Z");
+        (rules, row.map(|g| g.origin.y).fold(0.0, f32::max))
+    }
+
+    #[test]
+    fn a_table_broken_over_pages_has_a_light_rule_under_each_part() {
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 0.01, "{a}, not {b}");
+        let rows = "| Zed | a |\n".repeat(70);
+        let book = typeset(&format!("| Head | B |\n|---|---|\n{rows}"));
+        let last = book.page_count() - 1;
+        assert!(last >= 2);
+        let (at_end, row) = rules_and_last_row(&book, last);
+        // Over and under the header, and under the last row.
+        assert_eq!(at_end.len(), 3, "{at_end:?}");
+        let below = at_end[2].0 - row;
+        for page in 0..last {
+            let (rules, row) = rules_and_last_row(&book, page);
+            assert_eq!(rules.len(), 3, "page {page}: {rules:?}");
+            // As far under its row as the table's last rule, and as light as
+            // the one under the header.
+            near(rules[2].0 - row, below);
+            near(rules[2].1, rules[1].1);
+            assert!(rules[2].1 < at_end[2].1, "page {page}: {rules:?}");
+        }
+    }
+
+    /// Wherever on the page it ends, the text after it going on to the next.
+    #[test]
+    fn a_table_that_ends_on_its_page_has_no_rule_for_a_break() {
+        let mut whole = 0;
+        for n in 1..30 {
+            let rows = "| Zed | a |\n".repeat(n);
+            let book = typeset(&format!("| Head | B |\n|---|---|\n{rows}\n{TEXT}"));
+            let pages: Vec<usize> = (0..book.page_count())
+                .filter(|&page| rules_and_last_row(&book, page).1 > 0.0)
+                .collect();
+            if pages == [0] {
+                whole += 1;
+                let (rules, _) = rules_and_last_row(&book, 0);
+                assert_eq!(rules.len(), 3, "{n} rows: {rules:?}");
+            }
+        }
+        // Up to a page of rows.
+        assert!(whole > 20, "{whole}");
+    }
+
     #[test]
     fn a_page_that_ends_under_a_tall_header_has_no_second_rule() {
         // The header leaves no room for a row under it.
