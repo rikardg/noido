@@ -1064,6 +1064,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn each_colours_button_has_a_colour_of_its_own_which_the_page_gets() {
+        for (i, colour) in HighlightColour::ALL.into_iter().enumerate() {
+            let (r, g, b) = hue(colour);
+            assert_eq!(swatch_colour(colour), Color32::from_rgb(r, g, b));
+            for other in &HighlightColour::ALL[..i] {
+                assert_ne!(
+                    swatch_colour(colour),
+                    swatch_colour(*other),
+                    "{colour:?} and {other:?}"
+                );
+                for dark in [false, true] {
+                    assert_ne!(
+                        highlight_fill(colour, dark),
+                        highlight_fill(*other, dark),
+                        "{colour:?} and {other:?}, dark {dark}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The highlight a drag resized, whose page's text is still to come, is
+    /// the same one after another was removed, and forgotten with its own.
+    #[test]
+    fn a_resized_highlight_that_waits_for_its_text_keeps_its_place() {
+        let mut state = State {
+            pending: Some(3),
+            ..State::default()
+        };
+        state.removed(4);
+        assert_eq!(state.pending, Some(3), "a later one");
+        state.removed(1);
+        assert_eq!(state.pending, Some(2), "an earlier one");
+        state.removed(2);
+        assert_eq!(state.pending, None, "its own");
+    }
+
+    #[test]
+    fn the_highlight_being_edited_keeps_its_place() {
+        let mut state = State {
+            editing: Some(3),
+            ..State::default()
+        };
+        state.removed(4);
+        assert_eq!(state.editing, Some(3), "a later one");
+        state.removed(1);
+        assert_eq!(state.editing, Some(2), "an earlier one");
+        state.removed(2);
+        assert_eq!(state.editing, None, "its own");
+    }
+
     /// A page turned or reshaped moves what waits for its text: a
     /// selection's waiting ends and a copy's, and no more. An end placed
     /// already is a caret in the text, which the page's shape doesn't move,

@@ -929,6 +929,38 @@ mod tests {
         assert_eq!(cards.open, vec![1]);
     }
 
+    /// A click on the icon of several notes goes on from the open one to the
+    /// next of them, also when the open one was emptied and is taken away.
+    #[test]
+    fn a_step_opens_the_next_note_after_an_emptied_one() {
+        let text =
+            |list: &Annotations, i: usize| list.items()[i].note.as_ref().unwrap().text.clone();
+        // The notes under the icon, the open one, what is written in it, and
+        // the one that opens. Each note's text is where it was in the list.
+        for (spot, open, written, next) in [
+            ([1, 3], 1, "", "3"),
+            ([1, 3], 1, "more", "3"),
+            ([1, 2], 1, "", "2"),
+            // One before it in the list doesn't move.
+            ([3, 1], 3, "", "1"),
+            ([3, 1], 3, "more", "1"),
+        ] {
+            let mut list = list_of(5);
+            let mut cards = Cards {
+                open: vec![open],
+                draft: Some(Draft {
+                    colour: None,
+                    ..Draft::new(DraftTarget::Note(open), written.into())
+                }),
+                ..Cards::default()
+            };
+            cards.step(&spot, &mut list);
+            assert_eq!(list.items().len(), if written.is_empty() { 4 } else { 5 });
+            let opened: Vec<_> = cards.open.iter().map(|&i| text(&list, i)).collect();
+            assert_eq!(opened, [next], "from {open} of {spot:?}, {written:?}");
+        }
+    }
+
     #[test]
     fn an_empty_new_spot_leaves_nothing() {
         let mut list = list_of(0);
