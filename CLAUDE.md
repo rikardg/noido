@@ -97,6 +97,11 @@ is the daily driver; macOS and Windows build but are unchecked.
   recommendation (backlog, drop, or a fix that needs the user's eye), and
   the user picks one of three for each: fix it now, put it on the backlog
   (the review-minors issue), or drop it.
+- The review also covers the commit messages and the PR text. The
+  reviewer checks them against the `writing-style` skill and the
+  "Commits" section: are they true, and would someone who uses noido but
+  hasn't seen the code understand them? Reword them before the PR is
+  pushed; commits in `main` can't be changed.
 - Rebuild release after anything the user will try, and tell them what to
   check by hand.
 
