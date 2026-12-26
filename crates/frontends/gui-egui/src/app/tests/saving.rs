@@ -280,6 +280,32 @@ fn unsaveable(dir: &tempfile::TempDir) -> (Harness, Store, std::path::PathBuf) {
     (h, store, blocked)
 }
 
+/// A pipe is where the document's file belongs: the write waits for
+/// somebody at its other end. No save has failed before, which would
+/// have a reason of its own.
+#[cfg(unix)]
+#[test]
+fn a_save_that_hangs_says_that_the_disk_does_not_answer() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = Store::at(dir.path());
+    let slot = test_slot(dir.path());
+    let pipe = store.state_path(&slot);
+    // Before the pipe is there: it looks for the last window's size.
+    let mut app = blank_app().with_persistence(store.clone(), slot, None);
+    pin_first_page(&mut app);
+    fs::create_dir_all(pipe.parent().unwrap()).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    let unsaved = app.save_again(Duration::ZERO);
+    // Before the test can fail: a write that hangs would hold it up.
+    let_go(&pipe);
+    store.flush();
+    let unsaved = unsaved.expect("said to be saved");
+    assert_eq!(unsaved.why, "the disk does not answer");
+    assert!(unsaved.lost, "the pin");
+    assert!(app.save_again(Duration::ZERO).is_none(), "it has landed");
+}
+
 #[test]
 fn a_save_that_fails_twice_says_why() {
     let dir = tempfile::TempDir::new().unwrap();
