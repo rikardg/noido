@@ -10,7 +10,7 @@ use noido_blocks::{Text, Tree};
 use noido_core::Typography;
 use noido_engine::{Glyph, Location, LocationMap, PdfBytes, Point, Quad, Run, Size};
 use noido_epub::{Epub, PartKind};
-use noido_text::{PageText, on_page};
+use noido_text::{PageText, is_on_page};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::draw::{Outlines, PageInk};
@@ -803,6 +803,19 @@ fn expand(
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many glyphs `page_runs` copied, to bound the work in tests.
+    static COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A copy of `glyph`, counted in tests.
+fn copy_of(glyph: &Glyph) -> Glyph {
+    #[cfg(test)]
+    COPIED.set(COPIED.get() + 1);
+    glyph.clone()
+}
+
 /// The runs of a page, read off the characters `PageText` makes of its
 /// glyphs, so that the two agree by construction: each character takes
 /// the next source of the glyph it came from. A character `PageText`
@@ -810,16 +823,13 @@ fn expand(
 /// (a mark it joined into the previous glyph leaves that one with more
 /// characters than were counted).
 ///
-/// The glyphs are those the window shows (`on_page`), the same set it makes
+/// The glyphs are those the window shows (`is_on_page`), the same set it makes
 /// its `PageText` of, so that they agree even if something overflows.
 fn page_runs(paper: &Size, page: &Page, part: usize) -> Vec<(usize, Run)> {
     let shown: Vec<usize> = (0..page.glyphs.len())
-        .filter(|&i| {
-            let one = vec![page.glyphs[i].clone()];
-            !on_page(one, paper.width, paper.height).is_empty()
-        })
+        .filter(|&i| is_on_page(&page.glyphs[i], paper.width, paper.height))
         .collect();
-    let text = PageText::new(shown.iter().map(|&i| page.glyphs[i].clone()).collect());
+    let text = PageText::new(shown.iter().map(|&i| copy_of(&page.glyphs[i])).collect());
     let mut next = vec![0; page.glyphs.len()];
     let mut out = Vec::new();
     let mut line: Vec<Option<usize>> = Vec::new();
@@ -1298,6 +1308,8 @@ fn one_to_one(text: &Text, i: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use noido_text::on_page;
+
     use super::*;
     use crate::fonts::FaceId;
     use crate::house::{FOLIO_BOTTOM, LEADING, LEFT, LINES, MEASURE, PAPER, TOP, TURNED_WIDTH};
@@ -2957,6 +2969,13 @@ mod tests {
         };
         let offsets: Vec<usize> = page_runs(&page, 0).iter().map(|(at, _)| *at).collect();
         assert_eq!(offsets, [0, 1]);
+    }
+
+    #[test]
+    fn finding_the_runs_of_a_page_copies_each_glyph_once() {
+        COPIED.set(0);
+        let book = typeset("Some words on a page.\n");
+        assert_eq!(COPIED.get(), book.glyphs(0).len());
     }
 
     #[test]

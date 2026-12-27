@@ -832,26 +832,19 @@ fn join_mark(cluster: &mut Cluster, mark: char) {
     }
     cluster.text.push(mark);
 }
+
 /// The glyphs that are at least partly on a page `width` by `height`
 /// points: text drawn wholly outside it, like a printer's slug above the
 /// trim, is never shown.
-pub fn on_page(glyphs: Vec<Glyph>, width: f32, height: f32) -> Vec<Glyph> {
+pub fn on_page(mut glyphs: Vec<Glyph>, width: f32, height: f32) -> Vec<Glyph> {
+    glyphs.retain(|g| is_on_page(g, width, height));
     glyphs
-        .into_iter()
-        .filter(|g| {
-            let xs = g.quad.corners.map(|p| p.x);
-            let ys = g.quad.corners.map(|p| p.y);
-            let (min_x, max_x) = (
-                xs.into_iter().fold(f32::MAX, f32::min),
-                xs.into_iter().fold(f32::MIN, f32::max),
-            );
-            let (min_y, max_y) = (
-                ys.into_iter().fold(f32::MAX, f32::min),
-                ys.into_iter().fold(f32::MIN, f32::max),
-            );
-            max_x >= 0.0 && min_x <= width && max_y >= 0.0 && min_y <= height
-        })
-        .collect()
+}
+
+/// Whether `glyph` is at least partly on a page `width` by `height` points.
+pub fn is_on_page(glyph: &Glyph, width: f32, height: f32) -> bool {
+    let (min, max) = glyph.quad.bounds();
+    max.x >= 0.0 && min.x <= width && max.y >= 0.0 && min.y <= height
 }
 
 /// Where a point is against its column's lines, top to bottom.
@@ -1628,6 +1621,29 @@ mod tests {
             .map(|g| g.text)
             .collect();
         assert_eq!(kept, "inedge");
+    }
+
+    #[test]
+    fn a_glyph_that_reaches_the_edge_is_on_the_page() {
+        let on = |x, y| is_on_page(&line("a", x, y, 10.0)[0], 612.0, 792.0);
+        assert!(on(72.0, 100.0));
+        assert!(on(72.0, 4.0), "partly above it");
+        assert!(!on(72.0, -30.0));
+        assert!(!on(-100.0, 300.0));
+        assert!(!on(700.0, 300.0));
+        assert!(!on(72.0, 900.0));
+        let boxed = |x0: f32, x1: f32, y0: f32, y1: f32| {
+            let corners = [(x0, y1), (x1, y1), (x1, y0), (x0, y0)].map(|(x, y)| Point { x, y });
+            let glyph = Glyph {
+                quad: noido_engine::Quad { corners },
+                ..line("a", 0.0, 0.0, 10.0).remove(0)
+            };
+            is_on_page(&glyph, 612.0, 792.0)
+        };
+        assert!(boxed(-5.0, 0.0, 10.0, 20.0), "ends at the left edge");
+        assert!(boxed(612.0, 617.0, 10.0, 20.0), "starts at the right edge");
+        assert!(boxed(10.0, 15.0, -10.0, 0.0), "ends at the top");
+        assert!(boxed(10.0, 15.0, 792.0, 802.0), "starts at the foot");
     }
 
     /// A paragraph with a short last line.
