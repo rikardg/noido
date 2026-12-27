@@ -16,7 +16,7 @@ fn text_that_can_not_be_read_is_asked_for_once_for_a_new_note() {
     let calls = gone.calls();
     assert!(calls > 0, "never asked");
     for _ in 0..20 {
-        keep_typing(&mut h, crate::notes::NEW, 1);
+        keep_typing(&mut h, CardId::New, 1);
         answered(&mut h);
     }
     assert_eq!(gone.calls(), calls, "asked again");
@@ -114,7 +114,7 @@ fn no_cat() -> TextEngine {
 }
 
 /// Has the new version come and read, with a letter typed in each frame.
-fn reload_while_typing(h: &mut Harness, engine: &TextEngine, key: DocKey, card: usize) {
+fn reload_while_typing(h: &mut Harness, engine: &TextEngine, key: DocKey, card: impl Which) {
     h.bring(Arc::new(engine.clone()), PdfBytes::from(vec![1]), key);
     keep_typing(h, card, 4);
     engine.open_gate();
@@ -129,7 +129,7 @@ fn reload_while_typing(h: &mut Harness, engine: &TextEngine, key: DocKey, card: 
 
 /// A note at the cat whose card is written in: a new one or one there was,
 /// in a window and with notes shown or not. Where the card is, by name.
-fn written_cards() -> Vec<(String, Harness, usize)> {
+fn written_cards() -> Vec<(String, Harness, CardId)> {
     let mut all = Vec::new();
     for (size, fit) in [
         (vec2(700.0, 1000.0), egui::Key::W),
@@ -146,7 +146,7 @@ fn written_cards() -> Vec<(String, Harness, usize)> {
                 }
                 let card = if new {
                     begin_note_at_the_cat(&mut h, "new");
-                    crate::notes::NEW
+                    CardId::New
                 } else {
                     let index = add_spot(&mut h, 0, 4, "old");
                     h.app.anchor(false);
@@ -155,7 +155,7 @@ fn written_cards() -> Vec<(String, Harness, usize)> {
                         open_card(&mut h, index);
                     }
                     type_in(&mut h, index, "er");
-                    index
+                    index.into()
                 };
                 let name = format!("{size:?}, all shown: {shown}, new: {new}");
                 all.push((name, h, card));
@@ -202,12 +202,12 @@ fn what_is_typed_through_a_reload_goes_into_the_note() {
 fn a_letter_typed_between_two_changes_in_a_row_is_kept() {
     let (mut h, _) = selecting();
     begin_note_at_the_cat(&mut h, "one");
-    let at = card_rect_of(&h, crate::notes::NEW).min;
+    let at = card_rect_of(&h, CardId::New).min;
     change_twice(&mut h, |h| {
-        keep_typing(h, crate::notes::NEW, 2);
-        assert_eq!(card_rect_of(h, crate::notes::NEW).min, at);
+        keep_typing(h, CardId::New, 2);
+        assert_eq!(card_rect_of(h, CardId::New).min, at);
     });
-    keep_typing(&mut h, crate::notes::NEW, 1);
+    keep_typing(&mut h, CardId::New, 1);
     assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "oneddd");
 }
 
@@ -304,7 +304,7 @@ fn a_card_on_a_page_that_is_gone_stays_until_the_note_is_done() {
 fn a_card_whose_text_moved_out_of_view_stays_until_that_is_in_view() {
     let (mut h, _) = selecting();
     begin_note_at_the_cat(&mut h, "x");
-    let card = crate::notes::NEW;
+    let card = CardId::New;
     let before = card_rect_of(&h, card).min;
     let mut pages: Vec<&[&str]> = vec![&["another"]; 6];
     pages.push(&["the cat sat", "on the mat"]);
@@ -364,14 +364,15 @@ fn a_reload_just_as_writing_begins_leaves_the_card() {
             h.until(|h| h.app.annotations.items()[0].quote.is_some());
             h.app.select.clear();
             let app = &mut h.app;
-            app.cards.write(0, &mut app.annotations);
-            app.cards.focus = Some(0);
+            app.cards
+                .write(app.annotations.ids()[0], &mut app.annotations);
+            app.cards.focus = Some(app.annotations.ids()[0].into());
         } else {
             let index = add_spot(&mut h, 0, 4, "old");
             h.app.anchor(false);
             answered(&mut h);
             open_card(&mut h, index);
-            let field = h.app.cards.field_id(index);
+            let field = crate::notes::field_id(index.into());
             h.ctx.memory_mut(|m| m.request_focus(field));
             assert_eq!(h.app.cards.draft, None, "begun already");
         }
@@ -468,7 +469,9 @@ fn a_note_being_written_in_markdown_stays_through_edits_of_the_file() {
         let bytes = markdown_bytes(PARAGRAPHS);
         let dir = tempfile::TempDir::new().unwrap();
         let mut h = quoted_in(&bytes, &["lazy dog"], dir.path());
-        h.app.annotations.set_note_text(0, "dog");
+        h.app
+            .annotations
+            .set_note_text(h.app.annotations.ids()[0], "dog");
         h.until(|h| h.app.note_icons.len() == 1);
         open_card(&mut h, 0);
         type_in(&mut h, 0, "x");
@@ -500,7 +503,9 @@ fn a_note_being_written_stays_through_a_new_layout() {
     let dir = tempfile::TempDir::new().unwrap();
     let (mut h, engines) = typeset_harness(&bytes, &feed(), PresetId::pocketbook(), dir.path());
     h.app.annotations.add(highlight_on(&bytes, "lazy dog"));
-    h.app.annotations.set_note_text(0, "dog");
+    h.app
+        .annotations
+        .set_note_text(h.app.annotations.ids()[0], "dog");
     h.app.anchor(false);
     answered(&mut h);
     h.until(|h| h.app.note_icons.len() == 1);
@@ -525,14 +530,14 @@ fn a_card_nobody_writes_in_is_not_held() {
         let (mut h, _) = selecting();
         let card = if new {
             begin_note_at_the_cat(&mut h, "x");
-            crate::notes::NEW
+            CardId::New
         } else {
             let index = add_spot(&mut h, 0, 4, "old");
             h.app.anchor(false);
             answered(&mut h);
             open_card(&mut h, index);
             type_in(&mut h, index, "x");
-            index
+            index.into()
         };
         go_to(&mut h, 2);
         h.frames(3, vec![]);
@@ -793,7 +798,7 @@ fn a_page_turn_right_after_a_note_is_begun_takes_its_card_away() {
 }
 
 /// Scrolls so that `card` ends `left` below the top of the pages.
-fn scroll_to_leave(h: &mut Harness, card: usize, left: f32) {
+fn scroll_to_leave(h: &mut Harness, card: impl Which, left: f32) {
     let view = h.app.last_scroll.unwrap().inner;
     let by = card_rect_of(h, card).max.y - view.min.y - left;
     hover(h, pos2(view.max.x - 30.0, view.center().y));
@@ -806,7 +811,7 @@ fn scroll_to_leave(h: &mut Harness, card: usize, left: f32) {
 /// Begins writing at the end of a note of nine lines, with every card
 /// shown on the page or `in_margin`, and scrolls until only `left`
 /// points of its card show at the top of the pages.
-fn written_cut_off(in_margin: bool, left: f32) -> (Harness, usize) {
+fn written_cut_off(in_margin: bool, left: f32) -> (Harness, AnnotationId) {
     let (mut h, _) = selecting();
     let (width, fit) = [(700.0, egui::Key::W), (1600.0, egui::Key::F)][in_margin as usize];
     h.size = vec2(width, 1000.0);
@@ -898,7 +903,7 @@ fn a_new_note_scrolled_away_before_its_answer_is_not_pulled_back() {
     app.cards.write_new(at, &mut app.annotations);
     go_to(&mut h, 1);
     h.frames(3, vec![]);
-    let card = crate::notes::NEW;
+    let card = CardId::New;
     assert!(h.app.anchoring.sent.is_some(), "answered already");
     scroll_to_leave(&mut h, card, 30.0);
     let before = card_rect_of(&h, card);
@@ -914,7 +919,7 @@ fn a_new_note_scrolled_away_before_its_answer_is_not_pulled_back() {
 
 /// Says that `card` shows enough to be written in.
 #[track_caller]
-fn can_be_written_in(h: &Harness, card: usize, name: &str) {
+fn can_be_written_in(h: &Harness, card: impl Which, name: &str) {
     let view = h.app.last_scroll.unwrap().inner;
     let c = controls_of(h, card);
     let lines = view.intersect(c.text);
@@ -1098,19 +1103,20 @@ fn a_change_of_the_layout_just_as_writing_begins_leaves_the_card() {
         let app = &mut h.app;
         app.cards.write(emptied, &mut app.annotations);
         app.cards.draft.as_mut().unwrap().text.clear();
-        let field = h.app.cards.field_id(index);
+        let field = crate::notes::field_id(index.into());
         h.ctx.memory_mut(|m| m.request_focus(field));
         change(&mut h);
         assert!(!d_is_a_shortcut(&mut h));
         assert_eq!(h.app.annotations.items().len(), 3);
         assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "oldd");
-        assert_eq!(h.app.cards.draft_on(), Some(0));
+        assert_eq!(h.app.cards.draft_on(), Some(h.id(0)));
         // None of the others has the place of another meanwhile.
-        for (index, c) in &h.app.cards.controls {
-            let char = [7, 12, 20][*index];
+        for (id, c) in &h.app.cards.controls {
+            let place = [index, others[0], others[1]].iter().position(|i| *id == *i);
+            let char = [7, 12, 20][place.unwrap()];
             let icon = crate::notes::icon_rect(caret_on_screen(&h, 0, char));
             let off = (c.stand.icon.min - icon.min).length();
-            assert!(*index == 0 || off < 1.0, "{shown}, {index}: {off}");
+            assert!(*id == index || off < 1.0, "{shown}, {id:?}: {off}");
         }
         keep_typing(&mut h, 0, 4);
     }
@@ -1164,7 +1170,11 @@ fn a_card_is_written_in_when_its_page_is_not_the_one_shown() {
 #[test]
 fn a_card_is_written_in_when_the_others_are_hidden_and_its_icon_is_not_in_view() {
     let mut h = three_notes(vec2(700.0, 700.0), egui::Key::W);
-    assert!(h.app.annotations.set_card(0, None, Some([20.0, 300.0])));
+    assert!(
+        h.app
+            .annotations
+            .set_card(h.app.annotations.ids()[0], None, Some([20.0, 300.0]))
+    );
     showing(&mut h);
     type_in(&mut h, 0, "x");
     let view = h.app.last_scroll.unwrap().inner;
@@ -1213,7 +1223,7 @@ fn long_note(
     (page, char, y): (usize, usize, f32),
     text: &str,
     offset: Option<[f32; 2]>,
-) -> (Harness, usize) {
+) -> (Harness, AnnotationId) {
     let line = "x".repeat(80);
     let lines: &[&str] = &[&line];
     let engine = TextEngine::new(&[lines, lines, lines]).placed(|_| (72.0, 100.0));
@@ -1247,7 +1257,7 @@ fn scroll_from_the_corner(h: &mut Harness, by: f32) {
 
 /// Clicks into `index`'s text, of which some can be out of view, and goes
 /// to its start.
-fn write_at_the_top(h: &mut Harness, index: usize) {
+fn write_at_the_top(h: &mut Harness, index: impl Which) {
     let c = controls_of(h, index);
     let view = h.app.last_scroll.unwrap().inner;
     let shown = c.text.intersect(c.card.shrink(10.0)).intersect(view);
@@ -1327,7 +1337,7 @@ fn a_card_written_in_isnt_cut_off_by_the_top_without_its_icon() {
 /// Says that none of the buttons and colours of `card` is on its icon, and
 /// that the line being written shows.
 #[track_caller]
-fn written_off_its_icon(h: &Harness, card: usize, name: &str) {
+fn written_off_its_icon(h: &Harness, card: impl Which, name: &str) {
     let view = h.app.last_scroll.unwrap().inner;
     let (at, icon) = (card_rect_of(h, card), icon_of(h, card));
     for part in buttons_of(h, card) {
@@ -1524,7 +1534,7 @@ fn the_readers_own_moves_take_a_card_out_of_view() {
             away(&mut h);
             assert_eq!(h.app.cards.held, None, "{paged} {shown}");
             assert!(cards_drawn(&h).is_empty(), "{paged} {shown}");
-            assert!(h.app.cards.draft_is(index), "{paged} {shown}");
+            assert!(h.app.cards.draft_is(index.into()), "{paged} {shown}");
         }
     }
 }
@@ -1588,11 +1598,11 @@ fn a_card_that_comes_into_view_takes_no_keys_from_another() {
         let (unit, source) = (egui::MouseWheelUnit::Point, MouseWheelSource::Wheel);
         h.frames(30, vec![wheel(unit, by, source)]);
     };
-    let shown = |h: &Harness, note| cards_drawn(h).iter().any(|(i, _)| *i == note);
+    let shown = |h: &Harness, note: AnnotationId| cards_drawn(h).iter().any(|(i, _)| *i == note);
     scroll(&mut h, -200.0);
     let app = &mut h.app;
     app.cards.write(above, &mut app.annotations);
-    app.cards.focus = Some(above);
+    app.cards.focus = Some(above.into());
     h.frames(2, vec![]);
     assert!(!shown(&h, above));
     type_in(&mut h, below, "x");
@@ -1734,7 +1744,11 @@ fn a_card_is_written_in_when_gaps_move_its_page_out_of_view() {
 #[test]
 fn a_double_click_in_a_card_selects_a_word() {
     let mut h = three_notes(vec2(700.0, 900.0), egui::Key::W);
-    assert!(h.app.annotations.set_note_text(0, "wonderful"));
+    assert!(
+        h.app
+            .annotations
+            .set_note_text(h.app.annotations.ids()[0], "wonderful")
+    );
     open_card(&mut h, 0);
     let field = controls_of(&h, 0).text;
     let at = field.min + vec2(20.0, 8.0);
@@ -1832,7 +1846,7 @@ fn a_card_stays_under_the_pointer_when_an_answer_comes() {
 #[test]
 fn a_pointer_that_is_still_selects_nothing_in_a_card() {
     let selected = |h: &Harness, index: usize| {
-        let id = h.app.cards.text_id(index).unwrap();
+        let id = crate::notes::field_id(index.card(h));
         let state = egui::TextEdit::load_state(&h.ctx, id).unwrap();
         let range = state.cursor.char_range().unwrap().as_sorted_char_range();
         range.end.0 - range.start.0
@@ -1840,7 +1854,11 @@ fn a_pointer_that_is_still_selects_nothing_in_a_card() {
     for shown in [false, true] {
         let mut h = three_notes(vec2(700.0, 900.0), egui::Key::W);
         let text = "one line\ntwo lines\nthree lines\nfour lines";
-        assert!(h.app.annotations.set_note_text(0, text));
+        assert!(
+            h.app
+                .annotations
+                .set_note_text(h.app.annotations.ids()[0], text)
+        );
         if shown {
             showing(&mut h);
         } else {
@@ -1876,21 +1894,19 @@ fn a_pointer_that_is_still_selects_nothing_in_a_card() {
 
 /// What a frame left on the screen and in the notes.
 struct Seen {
-    cards: Vec<(usize, crate::notes::Controls)>,
-    /// Their fields, in the same order.
-    fields: Vec<egui::Id>,
+    cards: Vec<(CardId, crate::notes::Controls)>,
     /// The card whose field has the keys.
-    written: Option<usize>,
+    written: Option<CardId>,
     /// The text there.
     text: String,
     /// What is selected in it, or where its cursor is.
     cursor: std::ops::Range<usize>,
     /// The text of every note, with what is being written, in order.
     texts: Vec<String>,
-    held: Option<usize>,
+    held: Option<CardId>,
     view: Rect,
     /// The notes whose icons were drawn.
-    icons: Vec<usize>,
+    icons: Vec<CardId>,
     /// The pages drawn, and where.
     pages: Vec<(usize, Rect)>,
     scale: f32,
@@ -1898,9 +1914,9 @@ struct Seen {
 }
 
 /// The text of note `index` with what is being written.
-fn text_with_draft(h: &Harness, index: usize) -> String {
+fn text_with_draft(h: &Harness, index: impl Which) -> String {
     match &h.app.cards.draft {
-        Some(draft) if h.app.cards.draft_is(index) => draft.text.clone(),
+        Some(draft) if h.app.cards.draft_is(index.card(h)) => draft.text.clone(),
         _ => note_text(h, index).unwrap_or_default(),
     }
 }
@@ -1916,21 +1932,18 @@ impl Seen {
     fn of(h: &Harness) -> Self {
         let cards = h.app.cards.controls.clone();
         let written = cards.iter().map(|(i, _)| *i).find(|&i| focused_on(h, i));
-        let id = written.and_then(|index| h.app.cards.text_id(index));
-        let range = id
-            .and_then(|id| egui::TextEdit::load_state(&h.ctx, id))
+        let range = written
+            .and_then(|id| egui::TextEdit::load_state(&h.ctx, crate::notes::field_id(id)))
             .and_then(|state| state.cursor.char_range())
             .map(|range| range.as_sorted_char_range());
         let mut texts: Vec<String> = (0..h.app.annotations.items().len())
             .map(|index| text_with_draft(h, index))
             .collect();
-        if h.app.cards.draft_is(crate::notes::NEW) {
-            texts.push(text_with_draft(h, crate::notes::NEW));
+        if h.app.cards.draft_is(CardId::New) {
+            texts.push(text_with_draft(h, CardId::New));
         }
         let last = h.app.last_scroll.unwrap();
-        let fields = cards.iter().filter_map(|(i, _)| h.app.cards.text_id(*i));
         Self {
-            fields: fields.collect(),
             cards,
             written,
             text: written.map_or_else(String::new, |index| text_with_draft(h, index)),
@@ -1956,16 +1969,8 @@ impl Seen {
         })
     }
 
-    fn card(&self, index: usize) -> Option<&crate::notes::Controls> {
-        self.cards.iter().find(|(i, _)| *i == index).map(|(_, c)| c)
-    }
-
-    /// The card that was `index`'s in `before`: a note emptied before it
-    /// may have gone meanwhile.
-    fn same_card(&self, before: &Self, index: usize) -> Option<(usize, crate::notes::Controls)> {
-        let at = before.cards.iter().position(|(i, _)| *i == index)?;
-        let now = self.fields.iter().position(|id| *id == before.fields[at])?;
-        Some(self.cards[now])
+    fn card(&self, id: CardId) -> Option<&crate::notes::Controls> {
+        self.cards.iter().find(|(i, _)| *i == id).map(|(_, c)| c)
     }
 
     /// Says that `card` can be written in: a large one may be cut off at
@@ -2054,7 +2059,7 @@ impl Writer {
             let size = [None, Some([330.0, 200.0])][dice.below(2)];
             let offset = [None, Some([dice.between(-60.0, 200.0), 60.0])][dice.below(2)];
             h.app.annotations.set_card(index, size, offset);
-            log.push(format!("note {index}: {size:?} {offset:?}"));
+            log.push(format!("note {index:?}: {size:?} {offset:?}"));
         }
         h.app.anchor(false);
         answered(&mut h);
@@ -2104,7 +2109,7 @@ impl Writer {
                 let text = match texts.iter().position(|t| *t == before.text) {
                     Some(at) => &mut texts[at],
                     None => {
-                        assert_eq!(before.text, "", "no note {index}");
+                        assert_eq!(before.text, "", "no note {index:?}");
                         texts.push(String::new());
                         texts.last_mut().unwrap()
                     }
@@ -2133,14 +2138,12 @@ impl Writer {
             return;
         };
         let was = before.card(index).unwrap();
-        let now = after.same_card(&before, index);
-        let writes = |now: Option<(usize, crate::notes::Controls)>| {
-            now.is_some_and(|(index, _)| after.written == Some(index))
-        };
+        let now = after.card(index).copied();
+        let writes = after.written == Some(index);
         if laying_out {
             if self.at_rest || !moved || before.held == Some(index) {
-                assert!(writes(now), "another layout took the keys");
-                let (_, card) = now.expect("another layout closed the card");
+                assert!(writes, "another layout took the keys");
+                let card = now.expect("another layout closed the card");
                 if after.view != before.view || after.scale != before.scale {
                     after.can_write_in(&card);
                 }
@@ -2162,7 +2165,7 @@ impl Writer {
         }
         // A new one hangs from its icon while that shows, and then goes
         // with its page.
-        let new = index == crate::notes::NEW;
+        let new = index == CardId::New;
         let icon = was.stand.icon.translate(by);
         let hangs = was.stand.place.is_none() || new && after.view.intersects(icon);
         let there = (was.stand.place.filter(|_| !hangs)).map_or(icon, |place| place.translate(by));
@@ -2171,8 +2174,8 @@ impl Writer {
             // A card goes with its page.
             assert!(now.is_none(), "drawn out of view");
         } else if after.view.shrink(1.5).intersects(there) {
-            assert!(writes(now), "it let go of the keys");
-            let (_, now) = now.expect("gone though in view");
+            assert!(writes, "it let go of the keys");
+            let now = now.expect("gone though in view");
             if now.card.height() < was.card.height() - 0.5 && now.card.min != was.card.min + by {
                 // It got lower with its text.
                 after.can_write_in(&now);
@@ -2474,9 +2477,10 @@ impl Writer {
             },
             22 if self.pressed.is_none() && !self.h.app.annotations.items().is_empty() => {
                 let count = self.h.app.annotations.items().len();
-                let index = self.dice.below(count);
+                let place = self.dice.below(count);
+                let index = self.h.id(place);
                 if !self.h.app.cards.open.contains(&index) {
-                    self.log.push(format!("open {index}"));
+                    self.log.push(format!("open {place}"));
                     self.h.app.cards.open.push(index);
                     self.idle(2);
                 }
@@ -2556,7 +2560,7 @@ fn a_draft_is_saved_with_the_document() {
     open_card(&mut h, index);
     type_in(&mut h, index, "typed");
     let state = h.app.doc_state().unwrap();
-    let text = &state.annotations[index].note.as_ref().unwrap().text;
+    let text = &state.annotations[0].note.as_ref().unwrap().text;
     assert!(text.contains("typed"), "{text}");
     assert_eq!(
         note_text(&h, index).as_deref(),
@@ -2570,14 +2574,18 @@ fn an_anchoring_answer_keeps_the_draft() {
     let (mut h, engine) = selecting_gated();
     highlight_the_cat(&mut h);
     h.app.select.clear();
-    assert!(h.app.annotations.set_note_text(0, "old"));
+    assert!(
+        h.app
+            .annotations
+            .set_note_text(h.app.annotations.ids()[0], "old")
+    );
     h.frames(1, vec![]);
     open_card(&mut h, 0);
     type_in(&mut h, 0, "typed");
     engine.open_gate();
     h.until(|h| h.app.annotations.items()[0].quote.is_some());
     h.frames(2, vec![]);
-    assert_eq!(h.app.cards.draft_on(), Some(0));
+    assert_eq!(h.app.cards.draft_on(), Some(h.id(0)));
     assert_eq!(note_text(&h, 0).as_deref(), Some("old"));
     assert!(h.app.cards.draft.as_ref().unwrap().text.contains("typed"));
 }

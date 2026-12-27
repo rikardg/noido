@@ -269,7 +269,10 @@ fn a_highlights_own_ends_make_the_same_highlight() {
                     };
                     let (from, to) = highlight.carets(&map).expect("on the text");
                     let mut list = Annotations::from_items(vec![highlight]);
-                    assert!(!list.set_range(0, from, to, &map, known), "{name} {to:?}");
+                    assert!(
+                        !list.set_range(list.ids()[0], from, to, &map, known),
+                        "{name} {to:?}"
+                    );
                     made += 1;
                 }
             }

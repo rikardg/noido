@@ -312,13 +312,18 @@ fn end_before<'a>(
     None
 }
 
+/// Which highlight or note of a list one is, whatever is added, removed or
+/// undone around it. One added later has a greater id. Not saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AnnotationId(u64);
+
 /// A document's highlights, with the steps that undo and redo its changes.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Annotations {
     items: Vec<Annotation>,
-    /// Which highlight each of `items` is, for its steps: ascending, and
-    /// never given to another. Not saved.
-    ids: Vec<u64>,
+    /// Which highlight each of `items` is: ascending, and never given to
+    /// another.
+    ids: Vec<AnnotationId>,
     /// The id of the next highlight made. It only goes up.
     next_id: u64,
     undo: Vec<Step>,
@@ -333,7 +338,7 @@ pub struct Annotations {
 /// can be undone while later ones of theirs are not.
 #[derive(Clone, Debug, PartialEq)]
 struct Step {
-    id: u64,
+    id: AnnotationId,
     /// The highlight on the other side of the change: before it in the steps
     /// to undo, after it in those to redo. `None` where there was none.
     other: Option<Annotation>,
@@ -356,11 +361,31 @@ impl Annotations {
     /// The highlights in `items`, less any whose end is not after its
     /// start; no history to undo.
     pub fn from_items(items: Vec<Annotation>) -> Self {
+        let mut list = Self::default();
+        list.replace(items);
+        list
+    }
+
+    /// Has the highlights in `items` instead, as
+    /// [`from_items`](Self::from_items) does. None of them gets the id of one
+    /// there was.
+    pub fn replace(&mut self, items: Vec<Annotation>) {
         let items: Vec<_> = items.into_iter().filter(Annotation::is_whole).collect();
-        Self {
-            ids: (0..items.len() as u64).collect(),
-            next_id: items.len() as u64,
+        let next_id = self.next_id + items.len() as u64;
+        *self = Self {
+            ids: (self.next_id..next_id).map(AnnotationId).collect(),
+            next_id,
             items,
+            ..Self::default()
+        };
+    }
+
+    /// These highlights, by the same ids, with nothing to undo.
+    pub fn without_steps(&self) -> Self {
+        Self {
+            items: self.items.clone(),
+            ids: self.ids.clone(),
+            next_id: self.next_id,
             ..Self::default()
         }
     }
@@ -369,8 +394,23 @@ impl Annotations {
         &self.items
     }
 
-    pub fn get(&self, index: usize) -> Option<&Annotation> {
-        self.items.get(index)
+    /// The ids of [`items`](Self::items), in the same order: the newest last.
+    pub fn ids(&self) -> &[AnnotationId] {
+        &self.ids
+    }
+
+    /// The highlights with their ids, the newest last.
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (AnnotationId, &Annotation)> {
+        self.ids.iter().copied().zip(&self.items)
+    }
+
+    /// The highlight `id`, if it is in the list.
+    pub fn get(&self, id: AnnotationId) -> Option<&Annotation> {
+        self.index_of(id).ok().map(|index| &self.items[index])
+    }
+
+    pub fn has(&self, id: AnnotationId) -> bool {
+        self.index_of(id).is_ok()
     }
 
     /// Replaces the list with `items`, the same annotations in the same
@@ -436,24 +476,27 @@ impl Annotations {
         self.items.iter_mut().chain(steps)
     }
 
-    /// Adds `highlight` as one change, keeping its index; `None`, and no
+    /// Adds `highlight` as one change, and returns its id; `None`, and no
     /// change, for an empty or backwards range, or a spot with no note.
-    pub fn add(&mut self, highlight: Annotation) -> Option<usize> {
+    pub fn add(&mut self, highlight: Annotation) -> Option<AnnotationId> {
         if !highlight.is_whole() {
             return None;
         }
-        let id = self.next_id;
+        let id = AnnotationId(self.next_id);
         self.next_id += 1;
         self.record(id, None);
         self.ids.push(id);
         self.items.push(highlight);
-        Some(self.items.len() - 1)
+        Some(id)
     }
 
-    /// Gives highlight `index` the colour `colour`; `false`, and no
+    /// Gives highlight `id` the colour `colour`; `false`, and no
     /// change, when it is missing or already that colour.
-    pub fn set_colour(&mut self, index: usize, colour: HighlightColour) -> bool {
-        if self.get(index).is_none_or(|h| h.colour == Some(colour)) {
+    pub fn set_colour(&mut self, id: AnnotationId, colour: HighlightColour) -> bool {
+        let Ok(index) = self.index_of(id) else {
+            return false;
+        };
+        if self.items[index].colour == Some(colour) {
             return false;
         }
         self.record_change(index);
@@ -461,22 +504,19 @@ impl Annotations {
         true
     }
 
-    /// Those with a note and a place, with their indices.
-    pub fn notes(&self) -> impl Iterator<Item = (usize, &Annotation)> {
-        self.items
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.note.is_some() && !a.orphaned)
+    /// Those with a note and a place, with their ids.
+    pub fn notes(&self) -> impl Iterator<Item = (AnnotationId, &Annotation)> {
+        self.iter().filter(|(_, a)| a.note.is_some() && !a.orphaned)
     }
 
-    /// Gives `index` the note `note`, as one change; `None` takes its
+    /// Gives `id` the note `note`, as one change; `None` takes its
     /// note away, and a spot with it. `false`, and no change, when it is
     /// missing or already has that note.
-    pub fn set_note(&mut self, index: usize, note: Option<Note>) -> bool {
-        let Some(item) = self.get(index) else {
+    pub fn set_note(&mut self, id: AnnotationId, note: Option<Note>) -> bool {
+        let Ok(index) = self.index_of(id) else {
             return false;
         };
-        if item.note == note {
+        if self.items[index].note == note {
             return false;
         }
         self.record_change(index);
@@ -488,29 +528,32 @@ impl Annotations {
         true
     }
 
-    /// Sets the text of `index`'s note, keeping its card; an empty text
+    /// Sets the text of `id`'s note, keeping its card; an empty text
     /// takes the note away (see [`Annotations::set_note`]).
-    pub fn set_note_text(&mut self, index: usize, text: &str) -> bool {
-        let Some(item) = self.get(index) else {
+    pub fn set_note_text(&mut self, id: AnnotationId, text: &str) -> bool {
+        let Some(item) = self.get(id) else {
             return false;
         };
         let note = (!text.is_empty()).then(|| Note {
             text: text.to_owned(),
             ..item.note.clone().unwrap_or_else(|| Note::new(""))
         });
-        self.set_note(index, note)
+        self.set_note(id, note)
     }
 
-    /// Sets where `index`'s card was left: its size and its offset from
+    /// Sets where `id`'s card was left: its size and its offset from
     /// the icon; `false` without a note, or with no change. Not an undo
     /// step: where a card sits is the reader's arrangement, not an edit.
     pub fn set_card(
         &mut self,
-        index: usize,
+        id: AnnotationId,
         size: Option<[f32; 2]>,
         offset: Option<[f32; 2]>,
     ) -> bool {
-        let Some(note) = self.items.get_mut(index).and_then(|a| a.note.as_mut()) else {
+        let Ok(index) = self.index_of(id) else {
+            return false;
+        };
+        let Some(note) = &mut self.items[index].note else {
             return false;
         };
         if note.size == size && note.offset == offset {
@@ -521,20 +564,24 @@ impl Annotations {
         true
     }
 
-    /// Resizes highlight `index` to the range between `a` and `b`, as
+    /// Resizes highlight `id` to the range between `a` and `b`, as
     /// [`Annotation::from_carets`] has it; `false`, and no change, when it
     /// is missing, already that range, or the range holds nothing.
     pub fn set_range<'a>(
         &mut self,
-        index: usize,
+        id: AnnotationId,
         a: Caret,
         b: Caret,
         map: &LocationMap,
         text: impl Fn(usize) -> PageTextState<'a>,
     ) -> bool {
-        let Some(current) = self.get(index).filter(|a| a.is_highlight()) else {
+        let Ok(index) = self.index_of(id) else {
             return false;
         };
+        let current = &self.items[index];
+        if !current.is_highlight() {
+            return false;
+        }
         let Some((start, end)) = span_between(a, b, map, &text).filter(|(a, b)| a < b) else {
             return false;
         };
@@ -545,7 +592,6 @@ impl Annotations {
             return false;
         }
         self.record_change(index);
-        let id = self.ids[index];
         // It is no longer where a step brought it.
         self.taken
             .take_if(|taken| matches!(taken, Taken::Before(step) if step.id == id));
@@ -556,12 +602,10 @@ impl Annotations {
         true
     }
 
-    /// Removes highlight `index`, returning it; `None` when there is no
+    /// Removes highlight `id`, returning it; `None` when there is no
     /// such highlight.
-    pub fn remove(&mut self, index: usize) -> Option<Annotation> {
-        if index >= self.items.len() {
-            return None;
-        }
+    pub fn remove(&mut self, id: AnnotationId) -> Option<Annotation> {
+        let index = self.index_of(id).ok()?;
         self.record_change(index);
         Some(self.take_out(index))
     }
@@ -619,7 +663,7 @@ impl Annotations {
                 step.id
             }
         };
-        (self.index_of(id)).is_ok_and(|index| self.items[index].orphaned)
+        self.get(id).is_some_and(|item| item.orphaned)
     }
 
     /// If the step taken last [brought a highlight to be
@@ -709,7 +753,7 @@ impl Annotations {
             if !shown {
                 return true;
             }
-            let there = self.index_of(step.id).ok().map(|index| &self.items[index]);
+            let there = self.get(step.id);
             let is_hidden = |a: Option<&Annotation>| a.is_some_and(|a| a.orphaned);
             let hidden = is_hidden(there) || is_hidden(step.other.as_ref());
             if hidden {
@@ -725,7 +769,7 @@ impl Annotations {
         // Where it was before the step, the reader saw it.
         let others = if back { &self.redo } else { &self.undo };
         let moved = others.last().is_some_and(|step| {
-            let now = self.index_of(step.id).ok().map(|i| self.items[i].target);
+            let now = self.get(step.id).map(|item| item.target);
             now.is_some() && now != step.other.as_ref().map(|before| before.target)
         });
         self.taken = (shown && moved).then_some(Taken::Last { back, from });
@@ -767,7 +811,7 @@ impl Annotations {
     }
 
     /// Where the highlight `id` is in the list, or would be.
-    fn index_of(&self, id: u64) -> Result<usize, usize> {
+    fn index_of(&self, id: AnnotationId) -> Result<usize, usize> {
         self.ids.binary_search(&id)
     }
 
@@ -781,10 +825,15 @@ impl Annotations {
         !(self.undo.is_empty() && self.redo.is_empty())
     }
 
-    /// The index of the highlight covering the point `p` on its page: of
+    /// The highlight covering the point `p` on its page: of
     /// those covering it, the one spanning fewest pages and then fewest
     /// characters, the newest of equals.
-    pub fn at_point(&self, p: DocPoint, text: &PageText, map: &LocationMap) -> Option<usize> {
+    pub fn at_point(
+        &self,
+        p: DocPoint,
+        text: &PageText,
+        map: &LocationMap,
+    ) -> Option<AnnotationId> {
         let covers = |h: &Annotation| {
             let Some(range) = h.on_page(p.page, text.char_count(), map) else {
                 return false;
@@ -802,12 +851,10 @@ impl Annotations {
             let (start, end) = h.span();
             (end.part - start.part, end.char.saturating_sub(start.char))
         };
-        self.items
-            .iter()
-            .enumerate()
+        self.iter()
             .filter(|(_, h)| covers(h))
-            .min_by_key(|&(index, h)| (span(h), Reverse(index)))
-            .map(|(index, _)| index)
+            .min_by_key(|&(id, h)| (span(h), Reverse(id)))
+            .map(|(id, _)| id)
     }
 
     /// Keeps highlight `index` as it is, for undo of the change to come.
@@ -818,7 +865,7 @@ impl Annotations {
     /// Keeps `before`, which the highlight `id` is, for undo, within
     /// [`UNDO_LIMIT`] steps, and drops what could have been redone, and the
     /// presses that wait.
-    fn record(&mut self, id: u64, before: Option<Annotation>) {
+    fn record(&mut self, id: AnnotationId, before: Option<Annotation>) {
         if let Some(Taken::Last { back, .. }) = self.taken {
             let steps = if back { &self.redo } else { &self.undo };
             self.taken = steps.last().cloned().map(Taken::Before);
@@ -917,7 +964,13 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(highlights.set_range(0, at(0, 100), at(1, 10), &two_pages(), unknown));
+        assert!(highlights.set_range(
+            highlights.ids()[0],
+            at(0, 100),
+            at(1, 10),
+            &two_pages(),
+            unknown
+        ));
         assert_eq!(
             highlights.items()[0].span().0,
             Location { part: 0, char: 100 }
@@ -1007,15 +1060,18 @@ mod tests {
         assert_eq!((start, end), (at(0, 1), at(0, 9)));
         // Its handles let go of where they were, or as near the words' end.
         for caret in [end, at(0, 8), at(0, 7)] {
-            assert!(!list.set_range(0, start, caret, &map, known), "{caret:?}");
+            assert!(
+                !list.set_range(list.ids()[0], start, caret, &map, known),
+                "{caret:?}"
+            );
         }
-        assert!(list.set_range(0, start, at(0, 3), &map, known));
-        assert!(list.set_range(0, start, end, &map, known));
+        assert!(list.set_range(list.ids()[0], start, at(0, 3), &map, known));
+        assert!(list.set_range(list.ids()[0], start, end, &map, known));
         assert_eq!(list.items()[0].span(), (place(1), place(7)));
         let (_, end) = list.items()[0].carets(&map).unwrap();
-        assert!(!list.set_range(0, start, end, &map, known));
+        assert!(!list.set_range(list.ids()[0], start, end, &map, known));
         // Not to a hanging space alone.
-        assert!(!list.set_range(0, at(0, 7), at(0, 9), &map, known));
+        assert!(!list.set_range(list.ids()[0], at(0, 7), at(0, 9), &map, known));
     }
 
     #[test]
@@ -1084,23 +1140,22 @@ mod tests {
         let yellow = HighlightColour::Yellow;
         let mut highlights = Annotations::from_items(vec![highlight((0, 2), (0, 5), yellow)]);
 
-        assert!(highlights.set_colour(0, HighlightColour::Green));
-        assert_eq!(
-            highlights.get(0).unwrap().colour,
-            Some(HighlightColour::Green)
-        );
-        assert!(!highlights.set_colour(0, HighlightColour::Green));
+        assert!(highlights.set_colour(highlights.ids()[0], HighlightColour::Green));
+        assert_eq!(highlights.items()[0].colour, Some(HighlightColour::Green));
+        assert!(!highlights.set_colour(highlights.ids()[0], HighlightColour::Green));
 
-        assert!(highlights.set_range(0, at(0, 9), at(0, 2), &fixed(), unknown));
+        assert!(highlights.set_range(highlights.ids()[0], at(0, 9), at(0, 2), &fixed(), unknown));
         let green = highlight((0, 2), (0, 9), HighlightColour::Green);
-        assert_eq!(highlights.get(0), Some(&green));
+        assert_eq!(highlights.items(), std::slice::from_ref(&green));
 
-        assert!(!highlights.set_range(0, at(0, 4), at(0, 4), &fixed(), unknown));
-        assert_eq!(highlights.get(0), Some(&green));
+        assert!(!highlights.set_range(highlights.ids()[0], at(0, 4), at(0, 4), &fixed(), unknown));
+        assert_eq!(highlights.items(), std::slice::from_ref(&green));
 
-        assert_eq!(highlights.remove(0), Some(green.clone()));
+        let id = highlights.ids()[0];
+        assert_eq!(highlights.remove(id), Some(green.clone()));
         assert!(highlights.items().is_empty());
-        assert_eq!(highlights.remove(0), None);
+        assert_eq!(highlights.remove(id), None);
+        assert!(!highlights.set_colour(id, HighlightColour::Pink));
     }
 
     #[test]
@@ -1112,10 +1167,13 @@ mod tests {
         let added = highlight((0, 0), (0, 5), HighlightColour::Yellow);
         let blue = highlight((0, 0), (0, 5), HighlightColour::Blue);
         let resized = highlight((0, 1), (0, 3), HighlightColour::Blue);
-        assert_eq!(highlights.add(added.clone()), Some(0));
-        assert!(highlights.set_colour(0, HighlightColour::Blue));
-        assert!(highlights.set_range(0, at(0, 1), at(0, 3), &fixed(), unknown));
-        assert_eq!(highlights.remove(0), Some(resized.clone()));
+        assert_eq!(highlights.add(added.clone()), Some(AnnotationId(0)));
+        assert!(highlights.set_colour(highlights.ids()[0], HighlightColour::Blue));
+        assert!(highlights.set_range(highlights.ids()[0], at(0, 1), at(0, 3), &fixed(), unknown));
+        assert_eq!(
+            highlights.remove(highlights.ids()[0]),
+            Some(resized.clone())
+        );
         assert!(highlights.items().is_empty());
 
         // Back through the remove, the resize, the recolour and the add.
@@ -1143,14 +1201,14 @@ mod tests {
         // A new change after an undo drops what could have been redone.
         assert!(highlights.undo());
         let pink = highlight((1, 0), (1, 2), HighlightColour::Pink);
-        assert_eq!(highlights.add(pink.clone()), Some(1));
+        assert_eq!(highlights.add(pink.clone()), Some(AnnotationId(1)));
         assert!(!highlights.redo());
         assert_eq!(highlights.items(), &[resized.clone(), pink.clone()]);
 
         // Changes that change nothing record no step.
         let mut highlights = Annotations::from_items(vec![blue.clone()]);
-        assert!(!highlights.set_colour(0, HighlightColour::Blue));
-        assert!(!highlights.set_range(0, at(0, 0), at(0, 5), &fixed(), unknown));
+        assert!(!highlights.set_colour(highlights.ids()[0], HighlightColour::Blue));
+        assert!(!highlights.set_range(highlights.ids()[0], at(0, 0), at(0, 5), &fixed(), unknown));
         assert!(!highlights.undo());
     }
 
@@ -1159,7 +1217,7 @@ mod tests {
         let mut highlights = Annotations::default();
         for char in 0..UNDO_LIMIT + 10 {
             let step = highlight((0, char), (0, char + 1), HighlightColour::Yellow);
-            assert_eq!(highlights.add(step), Some(char));
+            assert_eq!(highlights.add(step), Some(AnnotationId(char as u64)));
         }
         let mut steps = 0;
         while highlights.undo() {
@@ -1175,16 +1233,16 @@ mod tests {
         let mut highlights = Annotations::default();
         let line = highlight((0, 0), (0, 11), HighlightColour::Yellow);
         let word = highlight((0, 4), (0, 7), HighlightColour::Green);
-        assert_eq!(highlights.add(line.clone()), Some(0));
-        assert_eq!(highlights.add(word.clone()), Some(1));
+        assert_eq!(highlights.add(line.clone()), Some(AnnotationId(0)));
+        assert_eq!(highlights.add(word.clone()), Some(AnnotationId(1)));
 
         assert_eq!(
             highlights.at_point(point(95.0, 95.0), &text, &fixed()),
-            Some(1)
+            Some(AnnotationId(1))
         );
         assert_eq!(
             highlights.at_point(point(75.0, 95.0), &text, &fixed()),
-            Some(0)
+            Some(AnnotationId(0))
         );
         assert_eq!(
             highlights.at_point(point(300.0, 400.0), &text, &fixed()),
@@ -1193,7 +1251,10 @@ mod tests {
 
         // Two equal ranges: the newer wins.
         let twins = Annotations::from_items(vec![line.clone(), word.clone(), word.clone()]);
-        assert_eq!(twins.at_point(point(95.0, 95.0), &text, &fixed()), Some(2));
+        assert_eq!(
+            twins.at_point(point(95.0, 95.0), &text, &fixed()),
+            Some(AnnotationId(2))
+        );
     }
 
     #[test]
@@ -1245,7 +1306,7 @@ mod tests {
         let fill = |list: &mut Annotations| list.fill_quotes(|_| Some(quote("the cat")));
         fill(&mut list);
         assert_eq!(list.items()[0].quote, None, "in its old place");
-        assert!(list.set_range(0, at(0, 0), at(0, 7), &fixed(), unknown));
+        assert!(list.set_range(list.ids()[0], at(0, 0), at(0, 7), &fixed(), unknown));
         fill(&mut list);
         assert_eq!(list.items()[0].quote, Some(quote("the cat")));
     }
@@ -1255,8 +1316,8 @@ mod tests {
         let mut h = highlight((0, 2), (0, 5), HighlightColour::Yellow);
         h.quote = Some(quote("llo"));
         let mut highlights = Annotations::from_items(vec![h]);
-        assert!(highlights.set_range(0, at(0, 2), at(0, 9), &fixed(), unknown));
-        assert_eq!(highlights.get(0).unwrap().quote, None);
+        assert!(highlights.set_range(highlights.ids()[0], at(0, 2), at(0, 9), &fixed(), unknown));
+        assert_eq!(highlights.items()[0].quote, None);
     }
 
     #[test]
@@ -1291,7 +1352,7 @@ mod tests {
         let mut highlights = Annotations::default();
         highlights.add(cat.clone());
         highlights.add(bare.clone());
-        highlights.set_colour(0, HighlightColour::Blue);
+        highlights.set_colour(highlights.ids()[0], HighlightColour::Blue);
         highlights.add(dog.clone());
         assert!(highlights.undo());
 
@@ -1313,7 +1374,7 @@ mod tests {
         let mut highlights = Annotations::default();
         highlights.add(bare.clone());
         highlights.contents_changed();
-        highlights.remove(0);
+        highlights.remove(highlights.ids()[0]);
         highlights.add(bare.clone());
         let filled = Annotation {
             quote: Some(quote("cow")),
@@ -1345,9 +1406,9 @@ mod tests {
         use HighlightColour::{Blue, Green, Pink, Purple, Yellow};
         let mut list = Annotations::from_items(vec![highlight((0, 0), (0, 3), Yellow)]);
         list.add(highlight((1, 0), (1, 3), Yellow));
-        list.set_colour(0, Blue);
-        list.set_colour(1, Green);
-        list.set_note_text(1, "kept");
+        list.set_colour(list.ids()[0], Blue);
+        list.set_colour(list.ids()[1], Green);
+        list.set_note_text(list.ids()[1], "kept");
         hide(&mut list, |a| a.span().0.part == 1);
         assert!(list.undo_shown());
         assert_eq!(colours(&list), [Yellow, Green]);
@@ -1371,7 +1432,7 @@ mod tests {
             assert!(list.redo_shown());
         }
         hide(&mut list, |a| a.span().0.part == 1);
-        assert!(list.set_colour(0, Pink));
+        assert!(list.set_colour(list.ids()[0], Pink));
         assert!(!list.redo_shown());
         assert_eq!(colours(&list), [Pink, Green]);
         assert_eq!(list.items()[1].note.as_ref().unwrap().text, "kept");
@@ -1387,7 +1448,7 @@ mod tests {
         use HighlightColour::{Blue, Green, Yellow};
         let one = |part, colour| highlight((part, 0), (part, 3), colour);
         let mut list = Annotations::from_items(vec![one(0, Yellow), one(1, Green)]);
-        list.remove(0);
+        list.remove(list.ids()[0]);
         list.add(one(2, Blue));
         hide(&mut list, |a| a.span().0.part == 2);
         assert!(list.undo_shown());
@@ -1407,9 +1468,9 @@ mod tests {
             highlight((0, 0), (0, 3), Yellow),
             highlight((1, 0), (1, 3), Yellow),
         ]);
-        list.set_colour(0, Blue);
-        list.set_colour(1, Green);
-        list.remove(1);
+        list.set_colour(list.ids()[0], Blue);
+        list.set_colour(list.ids()[1], Green);
+        list.remove(list.ids()[1]);
         list.contents_changed();
         assert!(list.undo_shown());
         assert_eq!(colours(&list), [Blue, Green]);
@@ -1439,17 +1500,50 @@ mod tests {
         list.add(highlight((1, 0), (1, 3), Yellow));
         let first = list.ids[1];
         assert!(list.undo());
-        list.set_colour(0, Blue);
+        list.set_colour(list.ids()[0], Blue);
         list.add(highlight((2, 0), (2, 3), Green));
         assert_ne!(list.ids[1], first);
         // Nor once the steps are gone that knew of it.
         let second = list.ids[1];
-        list.remove(1);
+        list.remove(list.ids()[1]);
         for n in 0..=UNDO_LIMIT {
-            list.set_colour(0, [Yellow, Blue][n % 2]);
+            list.set_colour(list.ids()[0], [Yellow, Blue][n % 2]);
         }
         list.add(highlight((2, 0), (2, 3), Green));
         assert!(list.ids[1] > second);
+    }
+
+    #[test]
+    fn no_highlight_in_a_new_list_gets_the_id_of_one_there_was() {
+        let one = |part| highlight((part, 0), (part, 3), HighlightColour::Yellow);
+        let mut list = Annotations::from_items(vec![one(0), one(1)]);
+        list.remove(list.ids()[1]);
+        let before = AnnotationId(1);
+        list.replace(vec![one(2), one(3)]);
+        assert_eq!(list.items(), [one(2), one(3)]);
+        assert!(list.ids().iter().all(|id| *id > before));
+        assert!(!list.undo(), "undid a change of the other list");
+        let added = list.add(one(4)).unwrap();
+        assert!(added > list.ids()[1]);
+    }
+
+    #[test]
+    fn a_change_is_of_the_highlight_it_was_meant_for_whatever_goes_before_it() {
+        let one = |part| highlight((part, 0), (part, 3), HighlightColour::Yellow);
+        let mut list = Annotations::from_items(vec![one(0), one(1), one(2)]);
+        let [first, second, third] = list.ids()[..] else {
+            panic!("not three");
+        };
+        list.remove(first);
+        assert!(list.set_note_text(second, "second"));
+        assert!(!list.set_note_text(first, "first"), "it is gone");
+        assert!(list.undo() && list.undo());
+        assert!(list.set_note_text(first, "first"));
+        let texts: Vec<_> = (list.notes())
+            .map(|(id, a)| (id, a.note.as_ref().unwrap().text.as_str()))
+            .collect();
+        assert_eq!(texts, [(first, "first")]);
+        assert_eq!(list.ids(), [first, second, third]);
     }
 
     #[test]
@@ -1457,12 +1551,12 @@ mod tests {
         use HighlightColour::{Blue, Green, Yellow};
         let range = |to| highlight((0, 0), (0, to), Yellow);
         let mut list = Annotations::from_items(vec![range(9), highlight((1, 0), (1, 3), Yellow)]);
-        assert!(list.set_range(0, at(0, 0), at(0, 3), &fixed(), unknown));
+        assert!(list.set_range(list.ids()[0], at(0, 0), at(0, 3), &fixed(), unknown));
         list.contents_changed();
         let is_gone = |a: &Annotation| a.span().1.char > 3;
         assert!(list.undo_shown());
-        list.set_colour(0, Blue);
-        list.set_colour(1, Green);
+        list.set_colour(list.ids()[0], Blue);
+        list.set_colour(list.ids()[1], Green);
         // Undo of that, pressed before the answer too.
         list.hold(true);
         hide(&mut list, is_gone);
@@ -1485,10 +1579,10 @@ mod tests {
     fn a_removal_undone_and_written_on_before_the_answer_is_one_again() {
         let mut list =
             Annotations::from_items(vec![highlight((0, 0), (0, 9), HighlightColour::Yellow)]);
-        list.remove(0);
+        list.remove(list.ids()[0]);
         list.contents_changed();
         assert!(list.undo_shown());
-        list.set_note_text(0, "written");
+        list.set_note_text(list.ids()[0], "written");
         hide(&mut list, |_| true);
         assert!(list.pass_hidden());
         assert!(list.items().is_empty());
@@ -1503,10 +1597,10 @@ mod tests {
     fn a_resize_after_a_step_is_not_put_back() {
         let range = |to| highlight((0, 0), (0, to), HighlightColour::Yellow);
         let mut list = Annotations::from_items(vec![range(9)]);
-        assert!(list.set_range(0, at(0, 0), at(0, 3), &fixed(), unknown));
+        assert!(list.set_range(list.ids()[0], at(0, 0), at(0, 3), &fixed(), unknown));
         list.contents_changed();
         assert!(list.undo_shown() && list.is_unsure());
-        assert!(list.set_range(0, at(0, 0), at(0, 5), &fixed(), unknown));
+        assert!(list.set_range(list.ids()[0], at(0, 0), at(0, 5), &fixed(), unknown));
         list.put_back();
         assert_eq!(list.items()[0].span(), range(5).span());
     }
@@ -1516,9 +1610,9 @@ mod tests {
     fn a_new_version_marks_the_place_that_a_step_can_be_put_back_to() {
         let range = |to| highlight((0, 0), (0, to), HighlightColour::Yellow);
         let mut list = Annotations::from_items(vec![range(9)]);
-        assert!(list.set_range(0, at(0, 0), at(0, 3), &fixed(), unknown));
+        assert!(list.set_range(list.ids()[0], at(0, 0), at(0, 3), &fixed(), unknown));
         assert!(list.undo_shown());
-        list.set_colour(0, HighlightColour::Pink);
+        list.set_colour(list.ids()[0], HighlightColour::Pink);
         list.contents_changed();
         list.put_back();
         let item = &list.items()[0];
@@ -1531,7 +1625,7 @@ mod tests {
     fn a_resize_is_not_undone_onto_text_that_is_gone() {
         let range = |to| highlight((0, 0), (0, to), HighlightColour::Yellow);
         let mut list = Annotations::from_items(vec![range(9)]);
-        assert!(list.set_range(0, at(0, 0), at(0, 3), &fixed(), unknown));
+        assert!(list.set_range(list.ids()[0], at(0, 0), at(0, 3), &fixed(), unknown));
         list.contents_changed();
         assert!(list.undo_shown());
         hide(&mut list, |a| a.span().1.char > 3);
@@ -1583,18 +1677,18 @@ mod tests {
             }
             items
         }
-        fn with(list: &Annotations, orphaned: bool) -> Vec<(u64, Annotation)> {
+        fn with(list: &Annotations, orphaned: bool) -> Vec<(AnnotationId, Annotation)> {
             let all = list.ids.iter().copied().zip(list.items.iter().cloned());
             all.filter(|(_, a)| a.orphaned == orphaned).collect()
         }
         /// Whose step is to be taken next: the latest that is seen on both
         /// sides, and has no later one of its highlight's that isn't.
-        fn next_seen(list: &Annotations, back: bool, gone: [bool; 4]) -> Option<u64> {
+        fn next_seen(list: &Annotations, back: bool, gone: [bool; 4]) -> Option<AnnotationId> {
             let steps = if back { &list.undo } else { &list.redo };
             let unseen = |a: &Annotation| gone[a.span().1.part];
             let mut passed = Vec::new();
             for Step { id, other } in steps.iter().rev() {
-                let there = list.index_of(*id).ok().map(|i| &list.items[i]);
+                let there = list.get(*id);
                 if there.is_some_and(unseen) || other.as_ref().is_some_and(unseen) {
                     passed.push(*id);
                 }
@@ -1642,13 +1736,13 @@ mod tests {
                         let index = shown[next(shown.len())];
                         let id = list.ids[index];
                         let did_change = match did {
-                            1 => list.remove(index).is_some(),
-                            2 => list.set_colour(index, colour(next(5))),
-                            3 => list.set_note_text(index, ["", "x", "y"][next(3)]),
+                            1 => list.remove(id).is_some(),
+                            2 => list.set_colour(id, colour(next(5))),
+                            3 => list.set_note_text(id, ["", "x", "y"][next(3)]),
                             _ => {
                                 let ends = (at(part, char), at(part, char + 5));
                                 placed.push(id);
-                                list.set_range(index, ends.0, ends.1, &fixed(), unknown)
+                                list.set_range(id, ends.0, ends.1, &fixed(), unknown)
                             }
                         };
                         assert!(!(did_change && list.holds()), "{at_all}: would undo it");
@@ -1774,7 +1868,7 @@ mod tests {
             ..spot(0, 4, "x")
         };
         assert_eq!(list.add(bare.clone()), None);
-        assert_eq!(list.add(spot(0, 4, "x")), Some(0));
+        assert_eq!(list.add(spot(0, 4, "x")), Some(AnnotationId(0)));
         let loaded = Annotations::from_items(vec![bare, spot(0, 4, "y")]);
         assert_eq!(loaded.items().len(), 1);
         assert_eq!(loaded.items()[0].note.as_ref().unwrap().text, "y");
@@ -1784,7 +1878,7 @@ mod tests {
     fn emptying_a_spots_note_removes_it() {
         let mut list = Annotations::default();
         list.add(spot(0, 4, "keep me"));
-        assert!(list.set_note_text(0, ""));
+        assert!(list.set_note_text(list.ids()[0], ""));
         assert!(list.items().is_empty());
         assert!(list.undo());
         assert_eq!(list.items()[0].note.as_ref().unwrap().text, "keep me");
@@ -1794,8 +1888,8 @@ mod tests {
     fn emptying_a_highlights_note_keeps_the_highlight() {
         let mut list = Annotations::default();
         list.add(highlight((0, 0), (0, 7), HighlightColour::Yellow));
-        assert!(list.set_note_text(0, "a thought"));
-        assert!(list.set_note_text(0, ""));
+        assert!(list.set_note_text(list.ids()[0], "a thought"));
+        assert!(list.set_note_text(list.ids()[0], ""));
         assert_eq!(list.items().len(), 1);
         assert!(list.items()[0].is_highlight());
         assert_eq!(list.items()[0].note, None);
@@ -1805,9 +1899,12 @@ mod tests {
     fn note_edits_share_the_highlight_history() {
         let mut list = Annotations::default();
         list.add(highlight((0, 0), (0, 7), HighlightColour::Yellow));
-        list.set_colour(0, HighlightColour::Green);
-        assert!(list.set_note_text(0, "x"));
-        assert!(!list.set_note_text(0, "x"), "the same text is no change");
+        list.set_colour(list.ids()[0], HighlightColour::Green);
+        assert!(list.set_note_text(list.ids()[0], "x"));
+        assert!(
+            !list.set_note_text(list.ids()[0], "x"),
+            "the same text is no change"
+        );
         assert!(list.undo());
         assert_eq!(list.items()[0].note, None);
         assert!(list.undo());
@@ -1821,9 +1918,9 @@ mod tests {
     fn a_cards_place_and_size_are_no_undo_step() {
         let mut list = Annotations::default();
         list.add(highlight((0, 0), (0, 7), HighlightColour::Yellow));
-        list.set_note_text(0, "x");
-        list.set_note_text(0, "y");
-        assert!(list.set_card(0, Some([300.0, 120.0]), Some([10.0, 20.0])));
+        list.set_note_text(list.ids()[0], "x");
+        list.set_note_text(list.ids()[0], "y");
+        assert!(list.set_card(list.ids()[0], Some([300.0, 120.0]), Some([10.0, 20.0])));
         let card = |list: &Annotations| {
             let note = list.items()[0].note.clone().unwrap();
             (note.text, note.size, note.offset)
@@ -1847,8 +1944,8 @@ mod tests {
             note: Some(Note::new("x")),
             ..highlight((0, 0), (0, 7), HighlightColour::Yellow)
         }]);
-        assert!(list.set_range(0, at(0, 0), at(0, 9), &fixed(), unknown));
-        assert!(list.set_card(0, None, Some([10.0, 20.0])));
+        assert!(list.set_range(list.ids()[0], at(0, 0), at(0, 9), &fixed(), unknown));
+        assert!(list.set_card(list.ids()[0], None, Some([10.0, 20.0])));
         assert!(list.undo());
         let note = list.items()[0].note.clone().unwrap();
         assert_eq!(note.offset, Some([10.0, 20.0]), "the card moved back");
@@ -1868,19 +1965,19 @@ mod tests {
         type Change = fn(&mut Annotations);
         let changes: [(&str, Change); 6] = [
             ("a colour", |list| {
-                list.set_colour(1, HighlightColour::Pink);
+                list.set_colour(list.ids()[1], HighlightColour::Pink);
             }),
             ("a text", |list| {
-                list.set_note_text(0, "changed");
+                list.set_note_text(list.ids()[0], "changed");
             }),
             ("the first removed", |list| {
-                list.remove(0);
+                list.remove(list.ids()[0]);
             }),
             ("the second removed", |list| {
-                list.remove(1);
+                list.remove(list.ids()[1]);
             }),
             ("another removed", |list| {
-                list.remove(2);
+                list.remove(list.ids()[2]);
             }),
             ("one added", |list| {
                 list.add(spot(0, 4, "new"));
@@ -1889,14 +1986,14 @@ mod tests {
         for (what, change) in changes {
             let mut list = Annotations::from_items(vec![noted("a"), noted("b"), spot(0, 2, "c")]);
             for i in 0..3 {
-                list.set_card(i, None, Some([10.0 * i as f32, 0.0]));
+                list.set_card(list.ids()[i], None, Some([10.0 * i as f32, 0.0]));
             }
             change(&mut list);
             // Moved after the change too: undo leaves them there.
             for i in 0..list.items().len() {
                 let note = list.items()[i].note.clone().unwrap();
                 let [x, _] = note.offset.unwrap_or([90.0, 0.0]);
-                list.set_card(i, None, Some([x, 5.0]));
+                list.set_card(list.ids()[i], None, Some([x, 5.0]));
             }
             let across = |list: &Annotations| -> Vec<f32> {
                 let offset = |a: &Annotation| a.note.as_ref().unwrap().offset.unwrap();
@@ -1917,7 +2014,7 @@ mod tests {
             note: Some(Note::new("x")),
             ..highlight((0, 0), (0, 7), HighlightColour::Yellow)
         }]);
-        assert!(list.set_card(0, None, Some([10.0, 20.0])));
+        assert!(list.set_card(list.ids()[0], None, Some([10.0, 20.0])));
         assert!(!list.undo(), "a move was an undo step");
     }
 
@@ -1925,8 +2022,8 @@ mod tests {
     fn removing_a_highlight_takes_its_note() {
         let mut list = Annotations::default();
         list.add(highlight((0, 0), (0, 7), HighlightColour::Yellow));
-        list.set_note_text(0, "x");
-        list.remove(0);
+        list.set_note_text(list.ids()[0], "x");
+        list.remove(list.ids()[0]);
         assert!(list.items().is_empty());
         assert!(list.undo());
         assert!(list.items()[0].is_highlight());
@@ -1938,7 +2035,7 @@ mod tests {
         let mut list = Annotations::default();
         list.add(spot(0, 4, "x"));
         assert_eq!(list.items()[0].colour, None);
-        assert!(list.set_colour(0, HighlightColour::Pink));
+        assert!(list.set_colour(list.ids()[0], HighlightColour::Pink));
         assert_eq!(list.items()[0].colour, Some(HighlightColour::Pink));
     }
 
@@ -1963,7 +2060,7 @@ mod tests {
         let mut list = Annotations::default();
         list.add(highlight((0, 0), (0, 7), HighlightColour::Yellow));
         list.add(spot(0, 5, "x"));
-        let found: Vec<usize> = list.notes().map(|(i, _)| i).collect();
-        assert_eq!(found, vec![1]);
+        let found: Vec<_> = list.notes().map(|(id, _)| id).collect();
+        assert_eq!(found, list.ids()[1..]);
     }
 }
