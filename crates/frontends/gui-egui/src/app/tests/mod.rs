@@ -6,6 +6,7 @@ mod highlights;
 mod history;
 mod images;
 mod link_clicks;
+mod moved;
 mod note_cards;
 mod note_icons;
 mod note_writing;
@@ -411,6 +412,9 @@ struct Harness {
     monitor: Option<Vec2>,
     /// Hands the app new versions of the document, like the watcher.
     reloads: crate::watch::Newest,
+    /// What is kept for the document that the next version is of, if that was
+    /// moved here.
+    moved: Option<noido_state::Moved>,
     /// When the last frame asked for the next one.
     repaint_delay: Duration,
     /// The modifiers held; a change is sent with the next frame.
@@ -587,6 +591,7 @@ impl Harness {
             fullscreen: false,
             monitor: None,
             reloads,
+            moved: None,
             repaint_delay: Duration::MAX,
             modifiers: Modifiers::NONE,
             sent_modifiers: Modifiers::NONE,
@@ -713,7 +718,13 @@ impl Harness {
     }
 
     fn put(&mut self, version: crate::watch::Version, key: DocKey) {
-        self.reloads.put(crate::watch::Reload { version, key });
+        let moved = self.moved.take();
+        let reload = crate::watch::Reload {
+            version,
+            key,
+            moved,
+        };
+        self.reloads.put(reload);
     }
 
     /// Hands the app a new version of the document, opened with `engine`

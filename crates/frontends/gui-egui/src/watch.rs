@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use noido_engine::{EngineError, PdfBytes, PdfEngine};
 use noido_render::{DocumentInfo, Linker, Renderer, TextSearcher, Thumbnailer, Transforms};
-use noido_state::DocKey;
+use noido_state::{DocKey, Finder, Moved};
 use notify::event::{AccessKind, AccessMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode};
 
@@ -32,6 +32,17 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 pub struct Reload {
     pub version: Version,
     pub key: DocKey,
+    /// What is kept for the document, if it is another that was moved here.
+    pub moved: Option<Moved>,
+}
+
+impl Reload {
+    /// This one in place of `unshown`, which the window never showed: if that
+    /// was another document that was moved here, so is this.
+    pub fn in_place_of(mut self, unshown: Option<Reload>) -> Self {
+        self.moved = self.moved.or_else(|| unshown?.moved);
+        self
+    }
 }
 
 /// The document opened, with the threads that read it: another file's
@@ -89,7 +100,13 @@ pub struct Newest(Arc<Mutex<Option<Reload>>>);
 impl Newest {
     pub fn put(&self, reload: Reload) {
         // The older version, and its threads, go.
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(reload);
+        let mut newest = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *newest = Some(reload.in_place_of(newest.take()));
+    }
+
+    /// Whether the app has taken all there was.
+    fn is_taken(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_none()
     }
 
     pub fn take(&self) -> Option<Reload> {
@@ -159,7 +176,11 @@ fn open_new(
         return Err(NoReload::Same);
     }
     let version = open_bytes(engine, transforms, bytes, waker)?;
-    Ok(Reload { version, key })
+    Ok(Reload {
+        version,
+        key,
+        moved: None,
+    })
 }
 
 /// Opens `bytes` with `engine` and starts the threads that read them.
@@ -304,10 +325,12 @@ pub struct Watcher {
 impl Watcher {
     /// Watches `path`, a real path, whose shown version is `current`, read from the file
     /// as stamped `before`. New versions are opened with `engine`, shown
-    /// with the reader's `transforms`; `waker` is called when one is ready.
+    /// with the reader's `transforms`; `finder` says whether one is another
+    /// document that was moved here, and `waker` is called when it is ready.
     /// This asks nothing of the file system: the watch is set up on a thread.
     /// If that fails, the thread says so, and only looks at the file every
     /// [`POLL`].
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         path: &Path,
         current: DocKey,
@@ -315,6 +338,7 @@ impl Watcher {
         before: Option<FileStamp>,
         engine: Arc<dyn PdfEngine>,
         transforms: Transforms,
+        finder: Option<Finder>,
         waker: Waker,
     ) -> Result<Watcher, String> {
         Self::start_with(
@@ -324,6 +348,7 @@ impl Watcher {
             before,
             engine,
             transforms,
+            finder,
             waker,
             POLL,
             watch_folder,
@@ -341,6 +366,7 @@ impl Watcher {
         before: Option<FileStamp>,
         engine: Arc<dyn PdfEngine>,
         transforms: Transforms,
+        finder: Option<Finder>,
         waker: Waker,
         poll: Duration,
         set_up: impl FnOnce(&Path, OnEvent) -> notify::Result<W> + Send + 'static,
@@ -388,7 +414,11 @@ impl Watcher {
                 let open = |current: &DocKey, force| {
                     // Not locked while it opens, which can take long.
                     let engine = lock(&opened_with).clone();
-                    open_new(&engine, &transforms, &path, current, force, &waker)
+                    let mut new = open_new(&engine, &transforms, &path, current, force, &waker)?;
+                    if new.key.hex() != current.hex() {
+                        new.moved = finder.as_ref().and_then(|f| f.moved_here(&new.key));
+                    }
+                    Ok(new)
                 };
                 let look = || FileStamp::of(&path);
                 run(
@@ -469,6 +499,8 @@ fn run(
 ) {
     let mut debounce = Debounce::new(QUIET);
     let mut shown_as = before;
+    // What the app took last: `current` is that only once it is taken.
+    let mut taken = current.hex();
     // As the file was last tried, whether it opened or not.
     let mut tried = before;
     // A change found by the poll, until the next one finds it the same: no
@@ -526,13 +558,20 @@ fn run(
         }
         if let Ok(reload) = opened {
             shown_as = stamp;
-            current = reload.key.clone();
-            shown = reload.version.bytes.clone();
             // The app has gone.
-            let Some(slot) = newest.upgrade() else {
+            let Some(newest) = newest.upgrade().map(Newest) else {
                 return;
             };
-            Newest(slot).put(reload);
+            if newest.is_taken() {
+                taken = current.hex();
+            }
+            current = reload.key.clone();
+            shown = reload.version.bytes.clone();
+            if current.hex() == taken {
+                // Nothing was moved here after all.
+                newest.take();
+            }
+            newest.put(reload);
             waker();
         }
     }
@@ -1431,6 +1470,7 @@ mod tests {
             Some(before),
             engine(),
             Transforms::default(),
+            None,
             no_waker(),
         )
         .unwrap();
@@ -1455,6 +1495,7 @@ mod tests {
             Some(before),
             engine(),
             Transforms::default(),
+            None,
             no_waker(),
         )
         .unwrap();
@@ -1495,6 +1536,7 @@ mod tests {
             Some(before),
             engine(),
             Transforms::default(),
+            None,
             no_waker(),
             POLL,
             move |_, on_event| {
@@ -1570,6 +1612,7 @@ mod tests {
             Some(before),
             engine,
             Transforms::default(),
+            None,
             waker,
             MS,
             fails,
@@ -1659,6 +1702,85 @@ mod tests {
         None
     }
 
+    /// What is kept for another document comes with it.
+    #[test]
+    fn a_document_moved_here_brings_what_is_kept_for_it() {
+        for moved in [true, false] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let [path, other] = ["a.pdf", "b.pdf"].map(|name| dir.path().join(name));
+            fs::write(&path, b"one").unwrap();
+            fs::write(&other, b"two!").unwrap();
+            let before = aged(&path);
+            let store = noido_state::Store::at(&dir.path().join("state"));
+            let (slot, _) = store.load(DocKey::new(b"two!", &other));
+            let mut state = crate::app::tests::remembered(0);
+            state.pins = noido_core::Pins::from_sorted([3]);
+            store.save(&slot, &state).unwrap();
+            if moved {
+                fs::rename(&other, &path).unwrap();
+            } else {
+                fs::copy(&other, &path).unwrap();
+            }
+            aged(&path);
+            let watcher = Watcher::start(
+                &path,
+                DocKey::new(b"one", &path),
+                PdfBytes::from(b"one".to_vec()),
+                Some(before),
+                engine(),
+                Transforms::default(),
+                Some(store.finder()),
+                no_waker(),
+            )
+            .unwrap();
+            let reload = next_reload(&watcher, GUARD).expect("missed change");
+            assert_eq!(reload.moved.is_some(), moved);
+        }
+    }
+
+    /// While the window is hidden, say. Only a file that is back to what the
+    /// window shows has none of it.
+    #[test]
+    fn a_second_write_keeps_what_was_moved_here_before_it() {
+        for (second, keeps) in [(&b"two!"[..], true), (b"edited", true), (b"one", false)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let [path, other] = ["a.pdf", "b.pdf"].map(|name| dir.path().join(name));
+            fs::write(&path, b"one").unwrap();
+            fs::write(&other, b"two!").unwrap();
+            aged(&other);
+            let before = aged(&path);
+            let store = noido_state::Store::at(&dir.path().join("state"));
+            let (slot, _) = store.load(DocKey::new(b"two!", &other));
+            let mut state = crate::app::tests::remembered(0);
+            state.pins = noido_core::Pins::from_sorted([3]);
+            store.save(&slot, &state).unwrap();
+            let woken = Arc::new(AtomicUsize::new(0));
+            let wakes = woken.clone();
+            let watcher = Watcher::start(
+                &path,
+                DocKey::new(b"one", &path),
+                PdfBytes::from(b"one".to_vec()),
+                Some(before),
+                engine(),
+                Transforms::default(),
+                Some(store.finder()),
+                Arc::new(move || {
+                    wakes.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+            .unwrap();
+            assert!(!watcher.changed());
+            fs::rename(&other, &path).unwrap();
+            wait_for(|| woken.load(Ordering::SeqCst) == 1);
+            // In place: a rename may have the time that is known already.
+            fs::write(&path, second).unwrap();
+            wait_for(|| woken.load(Ordering::SeqCst) == 2);
+            let reload = watcher.try_recv().unwrap();
+            assert_eq!(reload.key.hex(), DocKey::new(second, &path).hex());
+            assert_eq!(reload.moved.is_some(), keeps, "{second:?}");
+        }
+    }
+
     fn write_by_rename(path: &Path, bytes: &[u8]) {
         let temp = path.with_extension("tmp");
         fs::write(&temp, bytes).unwrap();
@@ -1678,6 +1800,7 @@ mod tests {
             Some(before),
             engine(),
             Transforms::default(),
+            None,
             no_waker(),
         )
         .unwrap();

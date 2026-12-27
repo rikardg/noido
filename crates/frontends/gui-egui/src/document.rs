@@ -209,6 +209,7 @@ pub fn open(
         stamp,
         engine,
         transforms.clone(),
+        shared.store.as_ref().map(Store::finder),
         shared_waker(ctx, viewport),
     )
     .inspect_err(|e| eprintln!("noido: cannot watch {}: {e}", path.display()))
