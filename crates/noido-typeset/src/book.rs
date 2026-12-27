@@ -8,13 +8,14 @@ use hypher::Lang;
 use noido_blocks::markdown::parse;
 use noido_blocks::{Text, Tree};
 use noido_core::Typography;
-use noido_engine::{Glyph, Location, LocationMap, PdfBytes, Point, Quad, Run, Size};
+use noido_engine::{Glyph, Location, LocationMap, PdfBytes, Run};
 use noido_epub::{Epub, PartKind};
 use noido_text::{PageText, is_on_page};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::draw::{Outlines, PageInk};
 use crate::folio;
+use crate::glyphs::PageGlyphs;
 use crate::house::Style;
 use crate::images::{ImageId, Images, fit, natural};
 use crate::lines::{IMAGE_TEXT, SetGlyph, SetLine, Shaper, image_line, shift};
@@ -36,7 +37,7 @@ pub(crate) const DESCENT: f32 = 0.2;
 /// characters to the source.
 pub struct Book {
     style: Style,
-    pages: Vec<Vec<Glyph>>,
+    pages: Vec<PageGlyphs>,
     map: LocationMap,
     pub(crate) marks: Marks,
     /// What to draw on each page.
@@ -61,7 +62,7 @@ fn smallest_figure(style: &Style) -> f32 {
 /// What a page is made of while it is built.
 #[derive(Default)]
 struct Page {
-    glyphs: Vec<Glyph>,
+    glyphs: PageGlyphs,
     /// Per glyph, the source character of each of its characters
     /// (empty for a glyph without text).
     sources: Vec<Vec<Option<usize>>>,
@@ -70,8 +71,6 @@ struct Page {
     /// Per glyph, the source character an image stands at (an image has
     /// no characters of its own); `None` for other glyphs.
     points: Vec<Option<usize>>,
-    /// Lines placed so far: the next line's run.
-    lines: u32,
     ink: PageInk,
 }
 
@@ -88,22 +87,12 @@ impl Page {
         turned: bool,
     ) {
         let text = &para.text;
-        let mut glyphs = glyphs_of(style, line, at.y, self.lines);
+        self.glyphs.add_line(style, line, at.y, turned);
         if turned {
-            for g in &mut glyphs {
-                let (x, y) = style.turn(g.origin.x, g.origin.y);
-                g.origin = Point { x, y };
-                for c in &mut g.quad.corners {
-                    let (x, y) = style.turn(c.x, c.y);
-                    *c = Point { x, y };
-                }
-            }
             self.ink.add_line_turned(style, line, at.y);
         } else {
             self.ink.add_line(style, line, at.y);
         }
-        self.glyphs.extend(glyphs);
-        self.lines += 1;
         // An empty paragraph with a place in the source (an empty
         // list item's) is a run of no characters there, at its first
         // glyph: its marker.
@@ -160,7 +149,8 @@ pub(crate) struct SetPart {
 
 /// A book set part by part, joined.
 pub(crate) struct SetBook {
-    pages: Vec<Vec<Glyph>>,
+    style: Style,
+    pages: Vec<PageGlyphs>,
     map: LocationMap,
     ink: Vec<PageInk>,
     reordered: bool,
@@ -206,7 +196,7 @@ pub(crate) fn typeset_styled(source: &str, mut images: Images, style: &Style) ->
         &front,
     );
     Book {
-        style: *style,
+        style: set.style,
         pages: set.pages,
         map: set.map,
         marks,
@@ -271,7 +261,7 @@ pub(crate) fn typeset_epub_styled(epub: &Epub, bytes: PdfBytes, style: &Style) -
     let set = set_parts(style, &contents, epub_language(epub), &mut images);
     let marks = epub_marks(style, epub, &set.parts, &set.map, set.pages.len());
     Book {
-        style: *style,
+        style: set.style,
         pages: set.pages,
         map: set.map,
         marks,
@@ -342,7 +332,7 @@ pub(crate) fn set_parts(
     images: &mut Images,
 ) -> SetBook {
     let mut shaper = Shaper::with_style(*style);
-    let mut glyph_pages: Vec<Vec<Glyph>> = Vec::new();
+    let mut glyph_pages: Vec<PageGlyphs> = Vec::new();
     let mut map_pages: Vec<Vec<(usize, Run)>> = Vec::new();
     let mut ink_pages: Vec<PageInk> = Vec::new();
     let mut out = Vec::with_capacity(parts.len());
@@ -399,11 +389,10 @@ pub(crate) fn set_parts(
             );
             let line = image_line(*id, x, (*width, *height), IMAGE_TEXT.to_string(), None);
             let mut page = Page::default();
-            page.glyphs.extend(glyphs_of(style, &line, top, 0));
+            page.glyphs.add_line(style, &line, top, false);
             page.sources.extend(line.glyphs.iter().map(unsourced));
             page.spans.push((top, top + height));
             page.points.push(None);
-            page.lines = 1;
             page.ink.add_line(style, &line, top);
             // A place for the part all the same, as a title page has.
             map_pages.push(vec![(
@@ -573,7 +562,8 @@ pub(crate) fn set_parts(
                 let turned = flows[at.flow].turned;
                 page.add_line(style, &paras[at.flow], line, at, sourced, turned);
             }
-            part_runs.push(page_runs(&style.paper, &page, number));
+            part_runs.push(page_runs(style, &page, number));
+            page.glyphs.shrink();
             glyph_pages.push(page.glyphs);
             ink_pages.push(page.ink);
         }
@@ -616,8 +606,10 @@ pub(crate) fn set_parts(
     for (page, ink) in ink_pages.iter_mut().enumerate() {
         // Counted from the book's first page, as the window counts them.
         folio::add(ink, page + 1, &mut shaper);
+        ink.shrink();
     }
     SetBook {
+        style: *style,
         pages: glyph_pages,
         map: LocationMap::from_placed(map_pages),
         ink: ink_pages,
@@ -820,17 +812,8 @@ fn expand(
 
 #[cfg(test)]
 thread_local! {
-    /// How many glyphs `page_runs` copied, to bound the work in tests.
-    static COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The most glyphs whose places in the source were held at a time.
     static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// A copy of `glyph`, counted in tests.
-fn copy_of(glyph: &Glyph) -> Glyph {
-    #[cfg(test)]
-    COPIED.set(COPIED.get() + 1);
-    glyph.clone()
 }
 
 /// The runs of a page, read off the characters `PageText` makes of its
@@ -842,14 +825,16 @@ fn copy_of(glyph: &Glyph) -> Glyph {
 ///
 /// The glyphs are those the window shows (`is_on_page`), the same set it makes
 /// its `PageText` of, so that they agree even if something overflows.
-fn page_runs(paper: &Size, page: &Page, part: usize) -> Vec<(usize, Run)> {
+fn page_runs(style: &Style, page: &Page, part: usize) -> Vec<(usize, Run)> {
     #[cfg(test)]
     HELD.set(HELD.get().max(page.sources.len()));
-    let shown: Vec<usize> = (0..page.glyphs.len())
-        .filter(|&i| is_on_page(&page.glyphs[i], paper.width, paper.height))
-        .collect();
-    let text = PageText::new(shown.iter().map(|&i| copy_of(&page.glyphs[i])).collect());
-    let mut next = vec![0; page.glyphs.len()];
+    let paper = &style.paper;
+    let (shown, glyphs): (Vec<usize>, Vec<Glyph>) = (page.glyphs.glyphs(style).into_iter())
+        .enumerate()
+        .filter(|(_, g)| is_on_page(g, paper.width, paper.height))
+        .unzip();
+    let text = PageText::new(glyphs);
+    let mut next = vec![0; page.sources.len()];
     let mut out = Vec::new();
     let mut line: Vec<Option<usize>> = Vec::new();
     let mut first = 0;
@@ -907,7 +892,7 @@ impl Book {
 
     /// The glyphs of `page` in reading order.
     pub fn glyphs(&self, page: usize) -> Vec<Glyph> {
-        self.pages[page].clone()
+        self.pages[page].glyphs(&self.style)
     }
 
     /// Part 0 is the markdown file.
@@ -1190,68 +1175,6 @@ fn flow(style: &Style, para: &Para, lines: &[SetLine], tie: Tie, table: Option<&
     }
 }
 
-/// A line's glyphs on the page, the line's top at `top`. A glyph's box
-/// runs on over the glyphs after it that have no text of their own, so
-/// that no gap shows between it and the next glyph with text.
-/// The line is one run (`run`): a typeset line has no letter-spacing.
-fn glyphs_of(style: &Style, line: &SetLine, top: f32, run: u32) -> Vec<Glyph> {
-    let baseline = top + line.ascent;
-    line.glyphs
-        .iter()
-        .enumerate()
-        .map(|(i, g)| {
-            let mut end = g.x + g.advance;
-            if !g.text.is_empty() {
-                for next in line.glyphs[i + 1..]
-                    .iter()
-                    .take_while(|n| n.text.is_empty())
-                {
-                    end = end.max(next.x + next.advance);
-                }
-            }
-            let (x0, x1) = (style.left + g.x, style.left + end);
-            if let Some((_, height)) = g.image {
-                // The image's rectangle.
-                // On the baseline: a figure's ascent is its height.
-                let bottom = baseline - g.rise;
-                let top = bottom - height;
-                return Glyph {
-                    text: g.text.clone(),
-                    origin: Point { x: x0, y: bottom },
-                    size: g.size,
-                    quad: Quad {
-                        corners: [
-                            Point { x: x0, y: bottom },
-                            Point { x: x1, y: bottom },
-                            Point { x: x1, y: top },
-                            Point { x: x0, y: top },
-                        ],
-                    },
-                    invisible: false,
-                    run,
-                };
-            }
-            let y = baseline - g.rise;
-            let (above, below) = (y - ASCENT * g.size, y + DESCENT * g.size);
-            Glyph {
-                text: g.text.clone(),
-                origin: Point { x: x0, y },
-                size: g.size,
-                quad: Quad {
-                    corners: [
-                        Point { x: x0, y: below },
-                        Point { x: x1, y: below },
-                        Point { x: x1, y: above },
-                        Point { x: x0, y: above },
-                    ],
-                },
-                invisible: false,
-                run,
-            }
-        })
-        .collect()
-}
-
 /// The sources of a glyph whose characters have none: one `None` per
 /// page character (its text after NFC, as `PageText` counts it).
 fn unsourced(glyph: &SetGlyph) -> Vec<Option<usize>> {
@@ -1326,24 +1249,33 @@ fn one_to_one(text: &Text, i: usize) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use noido_text::on_page;
+impl SetBook {
+    fn glyphs(&self, page: usize) -> Vec<Glyph> {
+        self.pages[page].glyphs(&self.style)
+    }
 
+    fn all_glyphs(&self) -> Vec<Vec<Glyph>> {
+        (0..self.pages.len())
+            .map(|page| self.glyphs(page))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
     use super::*;
     use crate::fonts::FaceId;
+    use crate::glyphs::MADE;
     use crate::house::{FOLIO_BOTTOM, LEADING, LEFT, LINES, MEASURE, PAPER, TOP, TURNED_WIDTH};
     use crate::paragraphs::no_images;
-    use noido_text::copy_text;
+    use noido_text::{copy_text, on_page};
 
     // The functions, in Pocketbook's style.
     fn set_parts(parts: &[Content], lang: Lang, images: &mut Images) -> SetBook {
         super::set_parts(&Style::pocketbook(), parts, lang, images)
     }
-    fn glyphs_of(line: &SetLine, top: f32, run: u32) -> Vec<Glyph> {
-        super::glyphs_of(&Style::pocketbook(), line, top, run)
-    }
     fn page_runs(page: &Page, part: usize) -> Vec<(usize, Run)> {
-        super::page_runs(&PAPER, page, part)
+        super::page_runs(&Style::pocketbook(), page, part)
     }
 
     #[test]
@@ -1519,25 +1451,6 @@ mod tests {
         }
     }
 
-    fn glyph_at(text: &str, x: f32) -> Glyph {
-        let (x0, x1, y0, y1) = (x, x + 6.0, 100.0, 110.0);
-        Glyph {
-            text: text.to_string(),
-            origin: Point { x: x0, y: y1 },
-            size: 10.0,
-            quad: Quad {
-                corners: [
-                    Point { x: x0, y: y1 },
-                    Point { x: x1, y: y1 },
-                    Point { x: x1, y: y0 },
-                    Point { x: x0, y: y0 },
-                ],
-            },
-            invisible: false,
-            run: 0,
-        }
-    }
-
     #[test]
     fn an_empty_list_item_hangs_its_marker_on_a_line_of_its_own() {
         for (empty, drawn, full) in [
@@ -1591,7 +1504,7 @@ mod tests {
                 &mut Images::none(),
             );
             let rows: Vec<usize> = set
-                .pages
+                .all_glyphs()
                 .iter()
                 .map(|page| page.iter().filter(|g| g.text == "Z").count())
                 .collect();
@@ -1712,7 +1625,7 @@ mod tests {
     fn pages_with(set: &SetBook, word: &str) -> Vec<usize> {
         (0..set.pages.len())
             .filter(|&p| {
-                let text: String = set.pages[p].iter().map(|g| g.text.as_str()).collect();
+                let text: String = set.glyphs(p).iter().map(|g| g.text.as_str()).collect();
                 text.contains(word)
             })
             .collect()
@@ -1720,7 +1633,7 @@ mod tests {
 
     /// No glyph is below the text block, on either side of the paper.
     fn assert_on_the_page(set: &SetBook, case: &str) {
-        for (p, page) in set.pages.iter().enumerate() {
+        for (p, page) in set.all_glyphs().iter().enumerate() {
             for g in page {
                 assert!(
                     g.origin.y <= TOP + LINES as f32 * LEADING + 0.01
@@ -1990,7 +1903,7 @@ mod tests {
                 assert_on_the_page(&set, &case);
                 // Each word once, in order, with its place in the source.
                 let mut read = Vec::new();
-                for (page, glyphs) in set.pages.iter().enumerate() {
+                for (page, glyphs) in set.all_glyphs().iter().enumerate() {
                     let text = PageText::new(glyphs.clone());
                     let copied = copy_text(&[(&text, 0..text.char_count())]);
                     read.extend(copied.split_whitespace().map(str::to_string));
@@ -2155,7 +2068,7 @@ mod tests {
                 );
                 let case = format!("{heading}{owner:.40} after {fill}");
                 assert_on_the_page(&set, &case);
-                assert!(set.pages.iter().all(|page| !page.is_empty()), "{case}");
+                assert!(set.pages.iter().all(|page| page.len() > 0), "{case}");
                 let part = &set.parts[0];
                 let lines: Vec<(usize, usize)> =
                     part.placed.iter().map(|at| (at.flow, at.line)).collect();
@@ -2573,7 +2486,7 @@ mod tests {
                 Lang::English,
                 &mut Images::none(),
             );
-            let glyphs = &set.pages[0];
+            let glyphs = &set.glyphs(0);
             let y = |text: &str| glyphs.iter().find(|g| g.text == text).unwrap().origin.y;
             let gap = y("R") - y("T");
             assert!(gap >= 1.5 * LEADING - 0.01, "{captions}: {gap}");
@@ -2597,7 +2510,7 @@ mod tests {
             Lang::English,
             &mut Images::none(),
         );
-        let glyphs = &set.pages[0];
+        let glyphs = &set.glyphs(0);
         let first = |text: &str| glyphs.iter().find(|g| g.text == text).unwrap();
         let caption = first("R");
         let river = glyphs.iter().filter(|g| g.text == "R").nth(1).unwrap();
@@ -2643,7 +2556,7 @@ mod tests {
     fn pages_of(html: &str) -> Vec<Vec<Glyph>> {
         let x = noido_blocks::xhtml::parse(html.as_bytes()).unwrap();
         let parts = [Content::Blocks(&x.tree, None)];
-        set_parts(&parts, Lang::English, &mut Images::none()).pages
+        set_parts(&parts, Lang::English, &mut Images::none()).all_glyphs()
     }
 
     #[test]
@@ -2797,7 +2710,7 @@ mod tests {
                 assert_eq!(found, [("\u{2022}", first.0)], "{words} words, {head}");
                 assert!((markers[0].3 - first.2).abs() < 1e-3);
                 // In the glyphs as well, the repeated headers among them.
-                let drawn = set.pages.iter().flatten();
+                let drawn = set.all_glyphs().into_iter().flatten();
                 assert_eq!(drawn.filter(|g| g.text == "\u{2022}").count(), 1);
             }
         }
@@ -2915,11 +2828,11 @@ mod tests {
         );
         let set = assert_turned_beside(&html, "aConst", &["1."]);
         let (page, ..) = place_of(&set, "aConst");
-        let drawn: String = set.pages[page].iter().map(|g| g.text.as_str()).collect();
+        let drawn: String = set.glyphs(page).iter().map(|g| g.text.as_str()).collect();
         let cells = ["a", "b", "c", "d", "e"].map(|c| format!("{c}Constitutionally"));
         assert_eq!(drawn, format!("1.{}fghij", cells.concat()));
         // And as it is copied.
-        let text = PageText::new(set.pages[page].clone());
+        let text = PageText::new(set.glyphs(page));
         let copied = copy_text(&[(&text, 0..text.char_count())]);
         let words: Vec<_> = copied.split_whitespace().collect();
         let mut expected = vec!["1."];
@@ -2950,7 +2863,7 @@ mod tests {
         // of the first cell.
         let read = |body: &str| {
             let set = set_html(body);
-            let page = PageText::new(set.pages[0].clone());
+            let page = PageText::new(set.glyphs(0));
             let text = copy_text(&[(&page, 0..page.char_count())]);
             let end = text.find("Alpha").unwrap() + "Alpha".len();
             let at: Vec<_> = (0..text[..end].chars().count())
@@ -2974,16 +2887,23 @@ mod tests {
 
     #[test]
     fn runs_leave_out_glyphs_the_window_does_not_show() {
+        let style = Style::pocketbook();
+        let mut line = Shaper::new().set_at(
+            &drawn(Role::Body { indent: false }, "abc"),
+            &Notes(HashMap::new()),
+            Lang::English,
+            200.0,
+        );
+        // The third is where the second was: no gap makes a space there.
+        line[0].glyphs[2].x = line[0].glyphs[1].x;
+        line[0].glyphs[1].x = 1000.0;
+        let mut glyphs = PageGlyphs::default();
+        glyphs.add_line(&style, &line[0], 100.0, false);
         let page = Page {
-            glyphs: vec![
-                glyph_at("a", 10.0),
-                glyph_at("b", 1000.0),
-                glyph_at("c", 16.0),
-            ],
+            glyphs,
             sources: vec![vec![Some(0)], vec![Some(1)], vec![Some(2)]],
             spans: vec![(100.0, 110.0); 3],
             points: vec![None; 3],
-            lines: 0,
             ink: PageInk::default(),
         };
         let offsets: Vec<usize> = page_runs(&page, 0).iter().map(|(at, _)| *at).collect();
@@ -2991,10 +2911,10 @@ mod tests {
     }
 
     #[test]
-    fn finding_the_runs_of_a_page_copies_each_glyph_once() {
-        COPIED.set(0);
+    fn finding_the_runs_of_a_page_makes_each_glyph_once() {
+        MADE.set(0);
         let book = typeset("Some words on a page.\n");
-        assert_eq!(COPIED.get(), book.glyphs(0).len());
+        assert_eq!(MADE.get(), book.pages[0].len());
     }
 
     #[test]
@@ -3004,6 +2924,15 @@ mod tests {
         assert!(book.page_count() > 5);
         let pages = (0..book.page_count()).map(|p| book.glyphs(p).len());
         assert_eq!(HELD.get(), pages.max().unwrap());
+    }
+
+    #[test]
+    fn the_pages_of_a_book_are_kept_without_room_to_spare() {
+        let book = typeset(&"Some words on a page.\n\n".repeat(200));
+        assert!(book.page_count() > 5);
+        for (page, ink) in book.pages.iter().zip(&book.ink) {
+            assert_eq!((page.spare(), ink.spare()), (0, 0));
+        }
     }
 
     #[test]
@@ -3062,7 +2991,7 @@ mod tests {
         assert_eq!(book.pages.len(), 2);
         let map = &book.map;
         assert_eq!(map.page_start(1), Some(Location { part: 1, char: 0 }));
-        let chars = PageText::new(book.pages[1].clone()).char_count();
+        let chars = PageText::new(book.glyphs(1)).char_count();
         assert!(chars > 0);
         for c in 0..chars {
             let at = map.location(1, c);
@@ -3111,12 +3040,12 @@ mod tests {
             .iter()
             .any(|l| l.glyphs.iter().any(|g| g.text == "\u{ad}"));
         assert!(hyphenated, "{lines:#?}");
-        let glyphs: Vec<Glyph> = lines
-            .iter()
-            .enumerate()
-            .flat_map(|(i, l)| glyphs_of(l, TOP + i as f32 * LEADING, i as u32))
-            .collect();
-        let page = PageText::with_marked_hyphens(glyphs);
+        let style = Style::pocketbook();
+        let mut glyphs = PageGlyphs::default();
+        for (i, line) in lines.iter().enumerate() {
+            glyphs.add_line(&style, line, TOP + i as f32 * LEADING, false);
+        }
+        let page = PageText::with_marked_hyphens(glyphs.glyphs(&style));
         let copied = copy_text(&[(&page, 0..page.char_count())]);
         assert_eq!(
             copied,

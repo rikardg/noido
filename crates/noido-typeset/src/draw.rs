@@ -95,6 +95,17 @@ impl PageInk {
         self.rules.len()
     }
 
+    /// How many more glyphs there is room for.
+    #[cfg(test)]
+    pub(crate) fn spare(&self) -> usize {
+        self.glyphs.capacity() - self.glyphs.len()
+    }
+
+    /// Gives back the room left over from adding.
+    pub(crate) fn shrink(&mut self) {
+        self.glyphs.shrink_to_fit();
+    }
+
     /// A line whose top is at `top`; positions as the glyph quads of
     /// `Book::glyphs` have them.
     pub(crate) fn add_line(&mut self, style: &Style, line: &SetLine, top: f32) {
