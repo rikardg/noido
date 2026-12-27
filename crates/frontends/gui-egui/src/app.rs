@@ -4493,13 +4493,14 @@ impl NoidoApp {
         }
         // Peeking: the icon under the pointer, kept while the pointer is
         // on its card, and for a moment after it leaves both.
+        // Icons and cards are cut off at the edge of the pages: beyond it the
+        // pointer is on the bars.
+        let in_view = |at: &egui::Pos2| self.last_scroll.is_some_and(|l| l.inner.contains(*at));
         // A note being made has its card already, and no note to open.
         let on_icon = pointer
+            .filter(in_view)
             .and_then(|at| self.note_at(at))
             .and_then(CardId::note);
-        // A card is cut off at the edge of the pages: beyond it the
-        // pointer is on the bars, not the card.
-        let in_view = |at: &egui::Pos2| self.last_scroll.is_some_and(|l| l.inner.contains(*at));
         let on_card = pointer
             .filter(in_view)
             .and_then(|at| self.cards.card_at(at));

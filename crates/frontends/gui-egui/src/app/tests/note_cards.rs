@@ -684,6 +684,22 @@ fn hover_the_icon(h: &mut Harness, index: usize) {
     assert_eq!(h.app.cards.peek, Some(h.id(index)), "no peek");
 }
 
+/// The bars cover the rest of it.
+#[test]
+fn an_icon_half_under_the_title_bar_opens_its_card_only_where_it_shows() {
+    let (mut h, index) = noted_at(vec2(700.0, 900.0), 30.0, 40, "half hidden");
+    scroll_in_the_corner(&mut h, 41.0);
+    let view = h.app.last_scroll.unwrap().inner;
+    let icon = icon_of(&h, index);
+    assert!(icon.min.y < view.min.y && view.min.y < icon.max.y);
+    hover(&mut h, pos2(icon.center().x, view.min.y - 3.0));
+    h.frames(2, vec![]);
+    assert_eq!((h.app.cards.peek, h.app.cards.lit), (None, None));
+    hover(&mut h, pos2(icon.center().x, view.min.y + 3.0));
+    h.frames(2, vec![]);
+    assert_eq!(h.app.cards.peek, Some(index));
+}
+
 /// It grows away from the icon, on the side it was on, up to the edge of
 /// the pages.
 #[test]
