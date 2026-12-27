@@ -418,6 +418,30 @@ fn shift_click_extends() {
 }
 
 #[test]
+fn double_and_shift_taps_select() {
+    let (mut h, _) = selecting();
+    h.press(egui::Key::S, Modifiers::NONE);
+    let cat = screen_pos(&h, 0, 99.0, 95.0);
+    h.tap(cat);
+    h.tap(cat);
+    h.frames(1, vec![]);
+    assert_eq!(selected_on(&h, 0), Some(4..7));
+    past_double_click(&mut h);
+    h.modifiers = Modifiers::SHIFT;
+    let sat = screen_pos(&h, 0, 127.0, 95.0);
+    h.tap(sat);
+    h.modifiers = Modifiers::NONE;
+    h.frames(1, vec![]);
+    assert_eq!(selected_on(&h, 0), Some(4..9));
+    // And one tap, off the handles, lets go of it.
+    past_double_click(&mut h);
+    let off = away(&h);
+    h.tap(off);
+    h.frames(1, vec![]);
+    assert_eq!(h.app.select.selection, None);
+}
+
+#[test]
 fn shift_click_on_link_extends_and_does_not_follow() {
     let mut h = linking_text();
     // Right to left, so a shift+click to its left extends it: the

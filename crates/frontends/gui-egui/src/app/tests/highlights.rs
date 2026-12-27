@@ -1377,6 +1377,30 @@ fn copy_copies_selected_highlight_across_pages() {
 }
 
 #[test]
+fn a_tap_on_a_highlight_selects_it() {
+    let (mut h, _) = selecting();
+    highlight_the_cat(&mut h);
+    h.app.select.clear();
+    past_double_click(&mut h);
+    let at = screen_pos(&h, 0, 85.0, 95.0);
+    // Not by the tap that closes a menu.
+    open_menu(&mut h);
+    h.tap(at);
+    h.frames(2, vec![]);
+    assert!(!egui::Popup::is_any_open(&h.ctx), "menu still open");
+    assert_eq!(h.app.select.editing, None);
+    past_double_click(&mut h);
+    h.tap(at);
+    h.frames(1, vec![]);
+    assert_eq!(h.app.select.editing, Some(0));
+    past_double_click(&mut h);
+    let off = away(&h);
+    h.tap(off);
+    h.frames(1, vec![]);
+    assert_eq!(h.app.select.editing, None);
+}
+
+#[test]
 fn click_overlapping_highlights_picks_shorter_and_double_click_selects_word() {
     let (mut h, _) = selecting();
     let caret = |char| Caret { page: 0, char };
