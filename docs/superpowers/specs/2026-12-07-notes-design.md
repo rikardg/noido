@@ -72,7 +72,8 @@ right sidebar) is a separate, later piece.
   A peek card **can be resized but not moved**; the size is kept per note.
 - **Open**: clicking the icon or the peek card opens the card. An open
   card stays until closed (its × or `Esc` with the card focused, or a
-  second click on the icon). It can be **moved and resized**. Once moved
+  second click on the icon). After that click there is no peek until the
+  pointer has left the icon. The card can be **moved and resized**. Once moved
   away from its icon a thin line joins card and icon. Its offset is kept
   per note, relative to the icon.
 - **Cards scroll with the page.** Their place is in document terms (the

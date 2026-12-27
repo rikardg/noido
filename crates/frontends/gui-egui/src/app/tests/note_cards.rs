@@ -368,6 +368,8 @@ fn a_click_on_delete_over_its_own_icon_deletes_nothing() {
         // As a click on the icon.
         assert!(!h.app.cards.open.contains(&index), "{shown}");
         assert_eq!(h.app.cards.hidden.contains(&index), shown);
+        h.frames(30, vec![]);
+        assert_eq!(notes_drawn(&h).is_empty(), !shown);
         // Beside the icon it is a click on Delete.
         let (mut h, index, delete) = begin();
         let beside = pos2(delete.min.x + 2.0, delete.center().y);

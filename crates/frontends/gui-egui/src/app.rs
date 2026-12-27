@@ -3745,7 +3745,7 @@ impl NoidoApp {
         // A press on a note's icon is the note's, not the text's; one on
         // a card is the card's.
         let note = self.note_at(origin).filter(|_| on_pages);
-        self.cards.pressed = note.filter(|&i| i != notes::NEW);
+        self.cards.pressed = note;
         if on_pages && !self.placing_note && note.is_none() && self.cards.card_at(origin).is_none()
         {
             let handle = self.select.handle_at(origin);
@@ -4359,7 +4359,11 @@ impl NoidoApp {
                 _ => true,
             };
             if click && pointer.and_then(|at| self.note_at(at)) == Some(index) {
-                self.icon_clicked(index);
+                if index == notes::NEW {
+                    self.new_icon_clicked();
+                } else {
+                    self.icon_clicked(index);
+                }
                 // The card closed was empty and its note went with it: the
                 // icons just drawn have the indices from before. The rest is
                 // done next frame, where the notes are then.
@@ -4398,11 +4402,12 @@ impl NoidoApp {
                 _ => false,
             }
         });
+        let spot = on_icon.map_or_else(Vec::new, |i| notes::at_spot_of(&self.note_icons, i));
+        let may_peek = self.cards.may_peek(&spot);
         match on_icon {
             Some(index)
-                if !notes::at_spot_of(&self.note_icons, index)
-                    .iter()
-                    .any(|i| self.cards.open.contains(i))
+                if may_peek
+                    && !spot.iter().any(|i| self.cards.open.contains(i))
                     && !self.laid_out(index)
                     && !self.page_open()
                     && (!on_the_way || self.cards.peek == Some(index)) =>
@@ -4603,6 +4608,31 @@ impl NoidoApp {
         }
     }
 
+    /// A click on the icon of the note being made: writes the note, which is
+    /// then like any other with an open card. Left empty, it is gone; the
+    /// click was not for a note under it.
+    fn new_icon_clicked(&mut self) {
+        let made = self.cards.commit(&mut self.annotations);
+        let icon = self.note_icons.iter().position(|(i, _)| *i == notes::NEW);
+        if !made {
+            if let Some(icon) = icon {
+                self.note_icons.remove(icon);
+                self.note_icon_pages.remove(icon);
+            }
+            self.cards.peek = None;
+            self.cards.closed_at = Some(Vec::new());
+            return;
+        }
+        let index = self.annotations.items().len() - 1;
+        if let Some(icon) = icon {
+            self.note_icons[icon].0 = index;
+        }
+        if !self.settings.show_notes {
+            self.cards.open.push(index);
+        }
+        self.icon_clicked(index);
+    }
+
     /// With every card shown, hides `index`'s card, writing it first, or
     /// shows it again.
     fn hide_or_show(&mut self, index: usize) {
@@ -4641,6 +4671,7 @@ impl NoidoApp {
         self.cards.open.retain(|&index| Some(index) == written);
         self.cards.hidden.clear();
         self.cards.peek = None;
+        self.cards.closed_at = None;
     }
 
     /// Shift+N: every card shown, or none. Either way the cards open by
