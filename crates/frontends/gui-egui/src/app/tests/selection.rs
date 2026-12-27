@@ -760,7 +760,7 @@ fn colour_swatch_in_bar_creates_highlight_and_selects_it() {
     highlight_the_cat(&mut h);
     // The new highlight is selected for editing, so the reader can
     // recolour or delete it without clicking it again.
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     assert_eq!(selected_on(&h, 0), Some(0..7));
     assert!(h.app.select.bar_rect.is_some(), "the bar stays open");
     assert!(h.app.select.delete_rect.is_some(), "the bar offers delete");

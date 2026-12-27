@@ -846,7 +846,7 @@ fn a_card_stays_open_on_its_note_through_two_changes_in_a_row() {
     let (mut h, _) = selecting();
     let index = add_spot(&mut h, 0, 7, "old");
     h.app.anchor(false);
-    h.until(|h| h.app.annotations.items()[index].quote.is_some());
+    h.until(|h| h.app.annotations.items()[0].quote.is_some());
     open_card(&mut h, index);
     type_in(&mut h, index, "one");
     change_twice(&mut h, |_| {});
@@ -1002,7 +1002,7 @@ fn typing_in_a_new_note_with_the_pointer_on_its_icon_types_once() {
     let at = screen_pos(&h, 0, 112.0, 95.0);
     h.click(at);
     h.frames(1, vec![]);
-    let icon = icon_of(&h, crate::notes::NEW);
+    let icon = icon_of(&h, CardId::New);
     hover(&mut h, icon.center());
     h.frames(1, vec![]);
     h.typed("ab");
@@ -1022,7 +1022,7 @@ fn a_spot_emptied_in_its_card_leaves_the_bar_on_the_highlight_clicked() {
     click_the_highlight(&mut h);
     h.frames(1, vec![]);
     assert_eq!(h.app.annotations.items().len(), 1);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
 }
 
 #[test]

@@ -87,7 +87,7 @@ fn bar_hangs_from_the_click_on_a_highlight() {
         let click = screen_pos(&h, 0, 75.0, 95.0);
         h.click(click);
         h.frames(1, vec![]);
-        assert_eq!(h.app.select.editing, Some(0), "{size}");
+        assert_eq!(h.app.select.editing, Some(h.id(0)), "{size}");
         let bar = h.app.select.bar_rect.expect("the bar is drawn");
         // Hung from the click, the gap above it.
         assert!(
@@ -165,7 +165,7 @@ fn clicking_a_highlight_keeps_the_bar_by_the_mouse() {
     let click = screen_pos(&h, 0, 127.0, 95.0);
     h.click(click);
     h.frames(2, vec![]);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     assert_bar_hangs_from(&h, click);
 }
 
@@ -212,7 +212,7 @@ fn bar_goes_above_a_highlights_start_handle_let_go() {
     let by = vec2(screen_pos(&h, 0, 114.0, 95.0).x - knob.x, 0.0);
     h.drag(knob, by);
     h.frames(2, vec![]);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     assert_bar_above_the_start(&h, (knob + by).x);
 }
 
@@ -279,7 +279,7 @@ fn two_line_highlight(h: &mut Harness, click: (f32, f32)) {
     ));
     h.click(screen_pos(h, 0, click.0, click.1));
     h.frames(2, vec![]);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     assert_eq!(h.app.select.bar_end(), None);
 }
 
@@ -291,7 +291,7 @@ fn bar_goes_above_a_two_line_highlights_start_handle_let_go() {
     let by = vec2(12.0, 0.0);
     h.drag(knob, by);
     h.frames(2, vec![]);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     assert_bar_above_the_start(&h, (knob + by).x);
 }
 
@@ -303,7 +303,7 @@ fn bar_goes_below_a_two_line_highlights_end_handle_let_go() {
     let by = vec2(-12.0, 0.0);
     h.drag(knob, by);
     h.frames(2, vec![]);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     assert_bar_below_the_end(&h, knob + by);
 }
 
@@ -315,7 +315,7 @@ fn a_highlights_handle_pressed_and_let_go_keeps_the_bar_by_the_click() {
     let knob = h.app.select.handles[1].expect("the end's handle shows");
     h.click(knob);
     h.frames(2, vec![]);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     assert_eq!(h.app.select.bar_end(), None);
     assert_eq!(h.app.select.bar_rect, Some(before));
 }
@@ -380,7 +380,7 @@ fn bar_clears_a_knob_scrolled_out_of_view() {
     past_double_click(&mut h);
     h.click(click);
     h.frames(2, vec![]);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     assert_eq!(h.app.select.handles[0], None);
     let bar = h.app.select.bar_rect.expect("the bar is drawn");
     assert!(
@@ -400,7 +400,7 @@ fn a_highlights_handle_let_go_on_its_other_end_leaves_the_bar_where_it_is() {
     h.drag(from, to - from);
     h.frames(2, vec![]);
     // Nothing changed: the highlight keeps its range, and the bar its place.
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     assert_eq!(h.app.select.bar_rect, Some(before));
 }
 
@@ -432,7 +432,7 @@ fn bar_goes_below_a_shift_click_extending_a_highlight_downwards() {
     h.click(at);
     h.frames(2, vec![]);
     h.modifiers = Modifiers::NONE;
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     assert_bar_below_the_end(&h, at);
 }
 
@@ -448,14 +448,14 @@ fn bar_goes_above_a_shift_click_extending_a_highlight_upwards() {
     ));
     h.click(screen_pos(&h, 0, 110.0, 115.0));
     h.frames(2, vec![]);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     past_double_click(&mut h);
     let at = screen_pos(&h, 0, 300.0, 95.0);
     h.modifiers = Modifiers::SHIFT;
     h.click(at);
     h.frames(2, vec![]);
     h.modifiers = Modifiers::NONE;
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     assert_bar_above_the_start(&h, at.x);
 }
 
@@ -631,7 +631,7 @@ fn clicking_a_highlight_moves_the_bar_off_a_handle_it_would_cover() {
     // On the second line, the bar over the mouse lands on the first's knob.
     h.click(screen_pos(&h, 0, 110.0, 115.0));
     h.frames(2, vec![]);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     assert_bar_clears_the_handles(&h);
     let bar = h.app.select.bar_rect.expect("the bar is drawn");
     let (_, bottom) = h.app.select.caret_lines[1].expect("the end is placed");
@@ -670,7 +670,7 @@ fn making_a_highlight_leaves_the_bar_where_it_is() {
     let swatch = h.app.select.swatches[0].expect("the bar offers the colours");
     h.click(swatch.center());
     h.frames(2, vec![]);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     assert_eq!(h.app.select.bar_rect, Some(before));
 }
 
@@ -775,7 +775,7 @@ fn copy_in_the_bar_keeps_the_highlight_selected() {
     h.click(copy.center());
     h.frames(1, vec![]);
     assert_eq!(h.copied, vec!["the cat".to_owned()]);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     assert_eq!(selected_on(&h, 0), Some(0..7));
     assert!(h.app.select.bar_rect.is_some(), "the bar stays open");
 }
@@ -827,7 +827,7 @@ fn the_bar_keeps_its_delete_button_until_there_is_a_highlight() {
     let swatch = h.app.select.swatches[0].expect("the bar offers the colours");
     h.click(swatch.center());
     h.frames(1, vec![]);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     let made = h.app.select.bar_rect.expect("the bar is still drawn");
     assert_eq!(
         made.width(),
@@ -909,12 +909,12 @@ fn drag_highlight_handle_resizes_it_and_undoes_in_one_step() {
     let step = screen_pos(&h, 0, 126.0, 95.0).x - screen_pos(&h, 0, 114.0, 95.0).x;
     h.drag(end, vec2(step, 0.0));
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.get(0).unwrap().span().1.char, 9);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.annotations.items()[0].span().1.char, 9);
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     h.press(egui::Key::Z, Modifiers::COMMAND);
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.get(0).unwrap().span().1.char, 7);
-    assert_eq!(h.app.annotations.get(0).unwrap().span().0.char, 0);
+    assert_eq!(h.app.annotations.items()[0].span().1.char, 7);
+    assert_eq!(h.app.annotations.items()[0].span().0.char, 0);
     assert_eq!(h.app.select.editing, None);
 }
 
@@ -949,7 +949,7 @@ fn a_handle_let_go_past_the_line_leaves_both_at_the_highlight() {
     h.frames(2, vec![]);
     h.click(screen_pos(&h, 0, middle.0, middle.1));
     h.frames(1, vec![]);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     let start = h.app.select.handles[0].expect("the start's handle shows");
     let across = screen_pos(&h, 0, rect.x + rect.width + 30.0, middle.1).x;
     h.drag(start, vec2(across - start.x, 0.0));
@@ -1008,7 +1008,7 @@ fn highlight_let_go_on_a_waiting_page() -> (Harness, TextEngine, noido_core::Doc
     );
     h.frames(1, vec![]);
     assert_eq!(
-        h.app.annotations.get(0).unwrap().span().1.char,
+        h.app.annotations.items()[0].span().1.char,
         7,
         "the highlight keeps its range until the text says what it is"
     );
@@ -1031,7 +1031,7 @@ fn a_highlights_end_let_go_while_its_text_waits_is_kept() {
     };
     assert_eq!(caret.page, 1);
     assert_eq!(
-        h.app.annotations.get(0).unwrap().span().1,
+        h.app.annotations.items()[0].span().1,
         noido_engine::Location {
             part: 1,
             char: caret.char,
@@ -1121,7 +1121,7 @@ fn a_waiting_end_moves_with_its_page_turned() {
         "the turn must move the caret the point lands at"
     );
     assert_eq!(
-        h.app.annotations.get(0).unwrap().span().1,
+        h.app.annotations.items()[0].span().1,
         noido_engine::Location {
             part: 1,
             char: here.char,
@@ -1150,7 +1150,7 @@ fn a_highlights_handle_dragged_off_a_page_paints_nothing_there() {
     let onto = screen_pos(&h, 1, 110.0, 110.0);
     h.drag(end, onto - end);
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.get(0).unwrap().span().1.part, 1);
+    assert_eq!(h.app.annotations.items()[0].span().1.part, 1);
     let dark = h.ctx.global_style().visuals.dark_mode;
     let fill = select::highlight_fill(HighlightColour::Yellow, dark);
     let covered = screen_pos(&h, 1, 75.0, 95.0);
@@ -1198,7 +1198,7 @@ fn dragging_a_handle_draws_the_live_range() {
         }],
     );
     h.frames(1, vec![Event::PointerMoved(end + vec2(step, 0.0))]);
-    assert_eq!(h.app.annotations.get(0).unwrap().span().1.char, 7);
+    assert_eq!(h.app.annotations.items()[0].span().1.char, 7);
     let dark = h.ctx.global_style().visuals.dark_mode;
     let fill = select::highlight_fill(HighlightColour::Yellow, dark);
     let live = screen_pos(&h, 0, 120.0, 95.0);
@@ -1218,7 +1218,12 @@ fn a_fresh_selection_drag_lets_go_of_the_highlight() {
     drag_text(&mut h, 0, (90.0, 95.0), (112.0, 95.0), Modifiers::NONE);
     assert_eq!(h.app.select.editing, None);
     assert_eq!(selected_on(&h, 0), Some(3..7));
-    let highlight = h.app.annotations.get(0).expect("the highlight is kept");
+    let highlight = h
+        .app
+        .annotations
+        .items()
+        .first()
+        .expect("the highlight is kept");
     assert_eq!((highlight.span().0.char, highlight.span().1.char), (0, 7));
 }
 
@@ -1230,7 +1235,12 @@ fn collapsing_highlight_handle_reverts_to_stored_range() {
     let end = h.app.select.handles[1].expect("the end's handle shows");
     h.drag(end, start - end);
     h.frames(1, vec![]);
-    let highlight = h.app.annotations.get(0).expect("the highlight is kept");
+    let highlight = h
+        .app
+        .annotations
+        .items()
+        .first()
+        .expect("the highlight is kept");
     assert_eq!((highlight.span().0.char, highlight.span().1.char), (0, 7));
     assert_eq!(selected_on(&h, 0), Some(0..7));
 }
@@ -1243,16 +1253,16 @@ fn colour_swatch_recolours_selected_highlight_and_keeps_it_selected() {
     h.click(swatch.center());
     h.frames(1, vec![]);
     assert_eq!(
-        h.app.annotations.get(0).unwrap().colour,
+        h.app.annotations.items()[0].colour,
         Some(HighlightColour::Blue)
     );
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     assert_eq!(selected_on(&h, 0), Some(0..7));
     assert!(h.app.select.bar_rect.is_some(), "the bar stays open");
     h.press(egui::Key::Z, Modifiers::COMMAND);
     h.frames(1, vec![]);
     assert_eq!(
-        h.app.annotations.get(0).unwrap().colour,
+        h.app.annotations.items()[0].colour,
         Some(HighlightColour::Yellow)
     );
 }
@@ -1392,7 +1402,7 @@ fn a_tap_on_a_highlight_selects_it() {
     past_double_click(&mut h);
     h.tap(at);
     h.frames(1, vec![]);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     past_double_click(&mut h);
     let off = away(&h);
     h.tap(off);
@@ -1415,13 +1425,13 @@ fn click_overlapping_highlights_picks_shorter_and_double_click_selects_word() {
     let cat = screen_pos(&h, 0, 99.0, 95.0);
     h.click(cat);
     h.frames(1, vec![]);
-    assert_eq!(h.app.select.editing, Some(1));
+    assert_eq!(h.app.select.editing, Some(h.id(1)));
     assert_eq!(selected_on(&h, 0), Some(4..7));
     // A point only the longer one covers picks it.
     let the = screen_pos(&h, 0, 75.0, 95.0);
     h.click(the);
     h.frames(1, vec![]);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     assert_eq!(selected_on(&h, 0), Some(0..11));
     // These two count as a double click rather than a third and
     // fourth.
@@ -1456,22 +1466,27 @@ fn link_and_highlight_plain_click_follows_link_shift_click_selects_highlight() {
     past_double_click(&mut h);
     assert_eq!(h.centre().page, 0);
     click_times(&mut h, (100.0, 96.0), 1, Modifiers::SHIFT);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     assert_eq!(h.app.chosen, None);
 
     past_double_click(&mut h);
     click_times(&mut h, (120.0, 96.0), 1, Modifiers::SHIFT);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
     assert_eq!(h.app.chosen, None);
     assert_eq!(selected_on(&h, 0), Some(0..8));
     // The extend reached the stored highlight, not just the selection.
-    assert_eq!(h.app.annotations.get(0).unwrap().span().1.char, 8);
+    assert_eq!(h.app.annotations.items()[0].span().1.char, 8);
 
     // A Shift+click back onto the start swaps the selection's ends
     // rather than collapsing it, so the stored range stays put.
     past_double_click(&mut h);
     click_times(&mut h, (73.0, 95.0), 1, Modifiers::SHIFT);
-    let highlight = h.app.annotations.get(0).expect("the highlight is kept");
+    let highlight = h
+        .app
+        .annotations
+        .items()
+        .first()
+        .expect("the highlight is kept");
     assert_eq!((highlight.span().0.char, highlight.span().1.char), (0, 8));
     assert_eq!(selected_on(&h, 0), Some(0..8));
 
@@ -1485,7 +1500,12 @@ fn link_and_highlight_plain_click_follows_link_shift_click_selects_highlight() {
     });
     past_double_click(&mut h);
     click_times(&mut h, (121.0, 95.0), 1, Modifiers::SHIFT);
-    let highlight = h.app.annotations.get(0).expect("the highlight is kept");
+    let highlight = h
+        .app
+        .annotations
+        .items()
+        .first()
+        .expect("the highlight is kept");
     assert_eq!((highlight.span().0.char, highlight.span().1.char), (0, 8));
     assert_eq!(selected_on(&h, 0), Some(0..8));
 }

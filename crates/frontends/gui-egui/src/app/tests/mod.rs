@@ -34,7 +34,8 @@ use std::{
 use egui::{Event, Modifiers, RawInput, pos2};
 use noido_engine::{Document, EngineError, PdfBytes, PdfEngine, PixelRect, Rgba8Image, Size};
 
-use noido_core::{Annotation, Caret, HighlightColour, SidebarState, ViewState};
+use crate::notes::CardId;
+use noido_core::{Annotation, AnnotationId, Caret, HighlightColour, SidebarState, ViewState};
 use noido_render::{TextSearcher, Thumbnailer};
 use noido_settings::{Settings, SettingsFile};
 use noido_state::{DocKey, DocState, Frame, Store};
@@ -3159,7 +3160,7 @@ fn click_the_highlight(h: &mut Harness) {
     let at = screen_pos(h, 0, 85.0, 95.0);
     h.click(at);
     h.frames(1, vec![]);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
 }
 
 /// Makes the yellow highlight on "the cat" and selects it for editing.
@@ -3520,7 +3521,7 @@ fn usual_engine(usual: Size, pages: usize) -> TextEngine {
 
 /// A note at the gap before char `char` of page `page` (fixed pages:
 /// the part is the page).
-fn add_spot(h: &mut Harness, page: usize, char: usize, text: &str) -> usize {
+fn add_spot(h: &mut Harness, page: usize, char: usize, text: &str) -> AnnotationId {
     let at = noido_core::Location { part: page, char };
     let index = h
         .app
@@ -3535,7 +3536,11 @@ fn add_spot(h: &mut Harness, page: usize, char: usize, text: &str) -> usize {
 fn noted_cat(h: &mut Harness, text: &str) {
     highlight_the_cat(h);
     h.app.select.clear();
-    assert!(h.app.annotations.set_note_text(0, text));
+    assert!(
+        h.app
+            .annotations
+            .set_note_text(h.app.annotations.ids()[0], text)
+    );
     h.frames(1, vec![]);
 }
 
@@ -3550,18 +3555,56 @@ fn caret_on_screen(h: &Harness, page: usize, char: usize) -> Rect {
     Rect::from_min_max(top, bottom)
 }
 
-fn icon_of(h: &Harness, index: usize) -> Rect {
+/// Which note a test means: by its id, or by its place among the notes and
+/// highlights there are now.
+trait Which: Copy {
+    fn card(self, h: &Harness) -> CardId;
+}
+
+impl PartialEq<AnnotationId> for CardId {
+    fn eq(&self, id: &AnnotationId) -> bool {
+        *self == CardId::Note(*id)
+    }
+}
+
+impl Which for CardId {
+    fn card(self, _: &Harness) -> CardId {
+        self
+    }
+}
+
+impl Which for AnnotationId {
+    fn card(self, _: &Harness) -> CardId {
+        self.into()
+    }
+}
+
+impl Which for usize {
+    fn card(self, h: &Harness) -> CardId {
+        h.id(self).into()
+    }
+}
+
+impl Harness {
+    /// The id of the note or highlight at `place` among those there are now.
+    fn id(&self, place: usize) -> AnnotationId {
+        self.app.annotations.ids()[place]
+    }
+}
+
+fn icon_of(h: &Harness, index: impl Which) -> Rect {
+    let id = index.card(h);
     h.app
         .note_icons
         .iter()
-        .find(|(i, _)| *i == index)
+        .find(|(i, _)| *i == id)
         .map(|(_, rect)| *rect)
         .expect("the note has an icon")
 }
 
 /// The notes whose cards are drawn, in order.
-fn notes_drawn(h: &Harness) -> Vec<usize> {
-    let mut drawn: Vec<usize> = cards_drawn(h).iter().map(|(i, _)| *i).collect();
+fn notes_drawn(h: &Harness) -> Vec<CardId> {
+    let mut drawn: Vec<CardId> = cards_drawn(h).iter().map(|(i, _)| *i).collect();
     drawn.sort_unstable();
     drawn
 }
@@ -3575,37 +3618,39 @@ fn away(h: &Harness) -> egui::Pos2 {
     screen_pos(h, 0, 400.0, 600.0)
 }
 
-fn controls_of(h: &Harness, index: usize) -> crate::notes::Controls {
+fn controls_of(h: &Harness, index: impl Which) -> crate::notes::Controls {
+    let id = index.card(h);
     h.app
         .cards
         .controls
         .iter()
-        .find(|(i, _)| *i == index)
+        .find(|(i, _)| *i == id)
         .map(|(_, c)| *c)
         .expect("the card is drawn")
 }
 
-fn note_text(h: &Harness, index: usize) -> Option<String> {
+fn note_text(h: &Harness, index: impl Which) -> Option<String> {
     h.app
         .annotations
-        .get(index)
+        .get(index.card(h).note()?)
         .and_then(|a| a.note.as_ref())
         .map(|n| n.text.clone())
 }
 
 /// Opens `index`'s card with a click on its icon.
-fn open_card(h: &mut Harness, index: usize) {
+fn open_card(h: &mut Harness, index: impl Which) {
     // Where it shows: the title bar can be over the rest.
     let view = h.app.last_scroll.unwrap().inner;
     let icon = icon_of(h, index).intersect(view);
     assert!(icon.is_positive(), "the icon is out of view");
     h.click(icon.center());
     h.frames(1, vec![]);
-    assert!(h.app.cards.open.contains(&index), "not opened");
+    let id = index.card(h).note().unwrap();
+    assert!(h.app.cards.open.contains(&id), "not opened");
 }
 
 /// Clicks into `index`'s text field and types `text`.
-fn type_in(h: &mut Harness, index: usize, text: &str) {
+fn type_in(h: &mut Harness, index: impl Which, text: &str) {
     let field = controls_of(h, index).text;
     h.click(field.center());
     h.frames(1, vec![]);
@@ -3614,7 +3659,7 @@ fn type_in(h: &mut Harness, index: usize, text: &str) {
 }
 
 /// The buttons and colours of `index`'s card.
-fn buttons_of(h: &Harness, index: usize) -> Vec<Rect> {
+fn buttons_of(h: &Harness, index: impl Which) -> Vec<Rect> {
     let c = controls_of(h, index);
     let auto = c.auto.map(|(rect, _)| rect);
     (c.swatches.into_iter().chain([c.delete, c.close]))
@@ -3640,7 +3685,7 @@ fn scroll_by(h: &mut Harness, by: f32) {
 }
 
 /// A point on `index`'s card header between the colours and Delete.
-fn header_of(h: &Harness, index: usize) -> egui::Pos2 {
+fn header_of(h: &Harness, index: impl Which) -> egui::Pos2 {
     let c = controls_of(h, index);
     let buttons = c.auto.map_or(c.delete.min.x, |(a, _)| a.min.x);
     pos2(
@@ -3662,7 +3707,7 @@ fn line_from(h: &Harness, at: egui::Pos2) -> bool {
 }
 
 /// Where `index`'s card is from its icon.
-fn from_icon(h: &Harness, index: usize) -> Vec2 {
+fn from_icon(h: &Harness, index: impl Which) -> Vec2 {
     controls_of(h, index).card.min - icon_of(h, index).min
 }
 
@@ -3683,7 +3728,7 @@ fn begin_note_unread(h: &mut Harness, text: &str) {
         h.typed(text);
     }
     h.frames(1, vec![]);
-    assert!(h.app.cards.draft_is(crate::notes::NEW));
+    assert!(h.app.cards.draft_is(CardId::New));
 }
 
 fn drafted_at(h: &Harness) -> noido_core::Location {
@@ -3697,17 +3742,18 @@ fn drafted_at(h: &Harness) -> noido_core::Location {
 /// Has `card`'s field written in, D by D, a frame for each, and says that
 /// none of them was a shortcut and that the card was always drawn.
 #[track_caller]
-fn keep_typing(h: &mut Harness, card: usize, presses: usize) {
+fn keep_typing(h: &mut Harness, card: impl Which, presses: usize) {
+    let id = card.card(h);
     for _ in 0..presses {
         let before = h.app.cards.draft.as_ref().unwrap().text.len();
         assert!(!d_is_a_shortcut(h), "D reached the shortcuts");
         let draft = h.app.cards.draft.as_ref().expect("the card closed");
         assert_eq!(draft.text.len(), before + 1, "a letter is lost");
-        assert!(cards_drawn(h).iter().any(|(i, _)| *i == card), "not drawn");
+        assert!(cards_drawn(h).iter().any(|(i, _)| *i == id), "not drawn");
     }
 }
 
-fn card_rect_of(h: &Harness, card: usize) -> Rect {
+fn card_rect_of(h: &Harness, card: impl Which) -> Rect {
     controls_of(h, card).card
 }
 
@@ -3786,11 +3832,9 @@ fn press_note(h: &mut Harness) {
     h.frames(1, vec![]);
 }
 
-fn focused_on(h: &Harness, index: usize) -> bool {
-    h.app
-        .cards
-        .text_id(index)
-        .is_some_and(|id| h.ctx.memory(|m| m.has_focus(id)))
+fn focused_on(h: &Harness, index: impl Which) -> bool {
+    let field = crate::notes::field_id(index.card(h));
+    h.ctx.memory(|m| m.has_focus(field))
 }
 
 /// Types `text` into the focused field and clicks away to end writing.
@@ -3817,7 +3861,7 @@ fn showing(h: &mut Harness) {
 }
 
 /// The cards drawn last frame, by note.
-fn cards_drawn(h: &Harness) -> Vec<(usize, Rect)> {
+fn cards_drawn(h: &Harness) -> Vec<(CardId, Rect)> {
     h.app
         .cards
         .controls
@@ -3873,7 +3917,7 @@ fn text_size(h: &mut Harness, size: f32) {
 }
 
 /// Whether `index`'s card was drawn in a margin beside the first page.
-fn in_the_margin(h: &Harness, index: usize) -> bool {
+fn in_the_margin(h: &Harness, index: impl Which) -> bool {
     let page = page_on_screen(h, 0);
     let card = controls_of(h, index).card;
     card.min.x >= page.max.x || card.max.x <= page.min.x
@@ -3901,7 +3945,7 @@ fn change_twice(h: &mut Harness, between: impl FnOnce(&mut Harness)) {
 }
 
 /// Clicks at the end of `index`'s text and takes one character away.
-fn backspace_in(h: &mut Harness, index: usize) {
+fn backspace_in(h: &mut Harness, index: impl Which) {
     let field = controls_of(h, index).text;
     h.click(field.right_center() - vec2(4.0, 0.0));
     h.frames(1, vec![]);

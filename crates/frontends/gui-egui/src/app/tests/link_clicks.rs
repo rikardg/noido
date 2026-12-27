@@ -709,7 +709,7 @@ fn a_click_that_stops_a_glide_selects_no_highlight() {
     past_double_click(&mut h);
     h.click(at);
     h.frames(1, vec![]);
-    assert_eq!(h.app.select.editing, Some(0));
+    assert_eq!(h.app.select.editing, Some(h.id(0)));
 }
 
 #[test]

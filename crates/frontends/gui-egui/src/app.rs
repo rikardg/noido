@@ -8,11 +8,11 @@ use eframe::egui::scroll_area::{DragScroll, ScrollSource};
 use eframe::egui::{self, Color32, Rect, ScrollArea, Sense, Stroke, Vec2, WidgetInfo, pos2, vec2};
 use noido_core::note_layout::Margins;
 use noido_core::{
-    Action, Annotation, Annotations, Defaults, Direction, DragKind, HighlightColour, History, Keep,
-    Key, KeyPress, Keymap, LocationMap, OFFSET_EPSILON, PageRect, PageTextState, Pins, PresetId,
-    RenderTracker, SidebarState, Spot, Stop, THUMBNAIL_BUDGET, Target, View, ViewMode, ViewState,
-    drag_kind, fit_page, page_point, render_bytes, render_scale, render_side_limit, window_keep,
-    window_order,
+    Action, Annotation, AnnotationId, Annotations, Defaults, Direction, DragKind, HighlightColour,
+    History, Keep, Key, KeyPress, Keymap, LocationMap, OFFSET_EPSILON, PageRect, PageTextState,
+    Pins, PresetId, RenderTracker, SidebarState, Spot, Stop, THUMBNAIL_BUDGET, Target, View,
+    ViewMode, ViewState, drag_kind, fit_page, page_point, render_bytes, render_scale,
+    render_side_limit, window_keep, window_order,
 };
 use noido_render::{DocumentInfo, RenderRequest, Renderer, TextSearcher, Thumbnailer};
 use noido_settings::Settings;
@@ -26,7 +26,7 @@ use crate::info;
 use crate::instance::Activation;
 use crate::leave::{Question, Unsaved};
 use crate::links::{FLASH_SECONDS, Links, Named};
-use crate::notes;
+use crate::notes::{self, CardId};
 use crate::open;
 use crate::page_number::PageNumber;
 use crate::relayout::Typesetting;
@@ -484,9 +484,9 @@ pub struct NoidoApp {
     /// coast over them. Not where egui's offset is brought in line: that
     /// follows on the coast's own zoom.
     stood: Option<PagesPlace>,
-    /// The note icons drawn this frame, in drawing order, with the index
-    /// of their note: what a press on the pages hits first.
-    note_icons: Vec<(usize, Rect)>,
+    /// The note icons drawn this frame, in drawing order, with
+    /// their note: what a press on the pages hits first.
+    note_icons: Vec<(CardId, Rect)>,
     /// The page of each of `note_icons`, in the same order.
     note_icon_pages: Vec<usize>,
     /// The pages drawn this frame, on screen, and whether each is the left
@@ -1187,7 +1187,7 @@ impl NoidoApp {
 
     /// Undoes a change of the highlights and notes, or redoes one if not
     /// `back`.
-    fn step_changes(&mut self, back: bool) {
+    fn step_changes(&mut self, back: bool, ctx: &egui::Context) {
         let list = &mut self.annotations;
         // In text that reflows an edit of the file hides highlights and
         // keeps the steps: those on them wouldn't be seen.
@@ -1198,14 +1198,18 @@ impl NoidoApp {
             (false, true) => list.redo_shown(),
         };
         if stepped {
-            self.stepped();
+            self.stepped(ctx);
         }
     }
 
     /// The highlights are as a step of Undo or Redo has left them.
-    fn stepped(&mut self) {
+    fn stepped(&mut self, ctx: &egui::Context) {
         self.select.clear();
-        self.cards.reset();
+        self.settle_cards();
+        // What was typed before the step isn't for the field to undo.
+        for (id, _) in self.annotations.notes() {
+            notes::forget_typing(ctx, id.into());
+        }
         self.anchor_stepped();
         if !self.may_hide() {
             self.annotations.settle();
@@ -1387,7 +1391,7 @@ impl NoidoApp {
                     // Not to lose what is being written on a card.
                     self.cards.commit(&mut self.annotations);
                     if self.annotations.pass_hidden() {
-                        self.stepped();
+                        self.stepped(ctx);
                     }
                 }
             } else {
@@ -1413,13 +1417,14 @@ impl NoidoApp {
         }
         if self.cards.draft.is_some() {
             // A note begun after the presses, also with nothing typed yet:
-            // a step would close its card under the cursor.
+            // the reader has gone on to that, and nothing is to change
+            // meanwhile.
             self.annotations.forget_waiting();
         }
         while !self.may_hide()
             && let Some(back) = self.annotations.release()
         {
-            self.step_changes(back);
+            self.step_changes(back, ctx);
         }
     }
 
@@ -1429,9 +1434,7 @@ impl NoidoApp {
             return false;
         };
         match draft.target {
-            notes::DraftTarget::Note(index) => {
-                self.annotations.get(index).is_some_and(|a| a.orphaned)
-            }
+            notes::DraftTarget::Note(id) => self.annotations.get(id).is_some_and(|a| a.orphaned),
             notes::DraftTarget::NewSpot(_) => draft.spot().is_some_and(|spot| spot.orphaned),
         }
     }
@@ -2008,7 +2011,7 @@ impl NoidoApp {
             return;
         };
         let (mut slot, state) = persistence.store.take(&persistence.slot, moved, key);
-        self.cards.reset();
+        self.cards = notes::Cards::default();
         self.close_pagelet();
         self.pending_pagelet = None;
         let (width, height) = self.view.viewport_size();
@@ -2428,7 +2431,7 @@ impl NoidoApp {
         );
         self.sidebar = state.sidebar;
         self.history = state.history.clone();
-        self.annotations = Annotations::from_items(state.annotations.clone());
+        self.annotations.replace(state.annotations.clone());
         // Older noidos never looked for highlights in text that reflows.
         if self.locations.reflows() && slot.distrust_name() {
             self.annotations.contents_changed();
@@ -2716,9 +2719,9 @@ impl NoidoApp {
             }
             let delete = ctx
                 .input(|i| i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete));
-            if delete && let Some(index) = self.select.editing {
-                self.annotations.remove(index);
-                self.cards.removed(index);
+            if delete && let Some(id) = self.select.editing {
+                self.annotations.remove(id);
+                self.settle_cards();
                 self.select.clear();
             }
         }
@@ -2972,10 +2975,9 @@ impl NoidoApp {
             // Behind the settings or info page, where it can't be seen.
             Action::Undo | Action::Redo if self.page_open() => {}
             Action::Undo | Action::Redo => {
-                if let Some(index) = self.cards.draft_on() {
-                    // The step closes the card. If it has to wait, the field
-                    // would go on as a note begun after the press.
-                    let field = self.cards.field_id(index);
+                if let Some(id) = self.cards.draft_card() {
+                    // Its field would go on as a note begun after the press.
+                    let field = notes::field_id(id);
                     ctx.memory_mut(|m| m.surrender_focus(field));
                 }
                 self.cards.commit(&mut self.annotations);
@@ -2983,7 +2985,7 @@ impl NoidoApp {
                 if self.may_hide() {
                     self.annotations.hold(back);
                 } else {
-                    self.step_changes(back);
+                    self.step_changes(back, ctx);
                 }
             }
             Action::Copy => self.copy_selection(ctx),
@@ -3262,7 +3264,7 @@ impl NoidoApp {
             let on_note = response
                 .interact_pointer_pos()
                 .and_then(|pos| self.note_at(pos))
-                .is_some_and(|i| i != notes::NEW);
+                .is_some_and(|i| i != CardId::New);
             if response.clicked() && on_note {
                 self.placing_note = false;
             } else if response.clicked() {
@@ -3560,11 +3562,7 @@ impl NoidoApp {
         }
         // The pages of the highlight being edited: its ends, and a copy
         // across them, wait for their text.
-        if let Some(highlight) = self
-            .select
-            .editing
-            .and_then(|index| self.annotations.get(index))
-        {
+        if let Some(highlight) = self.select.editing.and_then(|id| self.annotations.get(id)) {
             let search = &self.search_state;
             for page in highlight.pages(&self.locations) {
                 self.texts.want(page, |page| search.request_text(page));
@@ -3600,7 +3598,7 @@ impl NoidoApp {
         let editing = self
             .select
             .editing
-            .and_then(|index| self.annotations.get(index))
+            .and_then(|id| self.annotations.get(id))
             .map(|highlight| highlight.pages(&self.locations));
         let needed = |page: usize| {
             let ends = selection.is_some_and(|s| {
@@ -3698,8 +3696,8 @@ impl NoidoApp {
             // handle resizes it on screen; while an end of the selection
             // waits for its page's text, it shows the range it has.
             if let PageTextState::Known(text) = self.texts.get(page) {
-                for (index, highlight) in self.annotations.items().iter().enumerate() {
-                    let editing = self.select.editing == Some(index);
+                for (id, highlight) in self.annotations.iter() {
+                    let editing = self.select.editing == Some(id);
                     let placed = self.select.selection.is_some_and(|s| s.carets().is_some());
                     let range = if editing && placed {
                         self.select
@@ -3722,11 +3720,12 @@ impl NoidoApp {
             // Notes' icons, over the highlights they belong to; and the
             // icon of one being written, not yet in the list.
             if let PageTextState::Known(text) = self.texts.get(page) {
-                for (index, annotation) in self.annotations.notes().chain(
-                    drafted
-                        .iter()
-                        .map(|(index, annotation)| (*index, annotation)),
-                ) {
+                for (id, annotation) in self
+                    .annotations
+                    .notes()
+                    .map(|(id, noted)| (CardId::Note(id), noted))
+                    .chain(drafted.iter().map(|(id, annotation)| (*id, annotation)))
+                {
                     let Some(at) = notes::icon_anchor(annotation, page, text, &self.locations)
                     else {
                         continue;
@@ -3740,13 +3739,13 @@ impl NoidoApp {
                         .colour
                         .map_or(ui.visuals().window_fill, select::swatch_colour);
                     let ink = ui.visuals().text_color();
-                    let alpha = if self.cards.lit == Some(index) {
+                    let alpha = if self.cards.lit == Some(id) {
                         1.0
                     } else {
                         notes::ICON_ALPHA
                     };
                     notes::paint_icon(painter, icon, colour, ink, alpha);
-                    self.note_icons.push((index, icon));
+                    self.note_icons.push((id, icon));
                     self.note_icon_pages.push(page);
                 }
             }
@@ -3893,7 +3892,7 @@ impl NoidoApp {
 
     /// The note whose icon is at `pos`, as last drawn; the newest of
     /// several.
-    fn note_at(&self, pos: egui::Pos2) -> Option<usize> {
+    fn note_at(&self, pos: egui::Pos2) -> Option<CardId> {
         notes::note_at(&self.note_icons, pos)
     }
 
@@ -4052,10 +4051,7 @@ impl NoidoApp {
         let mut delete = false;
         let mut note = false;
         // The colour of the highlight being edited, ringed in the bar.
-        let selected = self
-            .select
-            .editing
-            .and_then(|index| self.annotations.get(index));
+        let selected = self.select.editing.and_then(|id| self.annotations.get(id));
         let shown = egui::Area::new(egui::Id::unique("selection-bar"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
@@ -4143,8 +4139,8 @@ impl NoidoApp {
             // A swatch recolours the highlight being edited, or makes one
             // of the selection and keeps it selected, so the bar stays
             // open on it.
-            if let Some(index) = self.select.editing {
-                self.annotations.set_colour(index, colour);
+            if let Some(id) = self.select.editing {
+                self.annotations.set_colour(id, colour);
             } else {
                 self.select.editing = self.highlight_selection(colour);
             }
@@ -4153,27 +4149,26 @@ impl NoidoApp {
             // The note of the highlight being edited, or of one made of the
             // selection in the colour last picked: the bar gives way to
             // its card.
-            let index = match self.select.editing {
-                Some(index) => Some(index),
+            let id = match self.select.editing {
+                Some(id) => Some(id),
                 None => self.highlight_selection(self.last_colour),
             };
-            if let Some(index) = index {
+            if let Some(id) = id {
                 self.select.clear();
-                if let Some(index) = self.cards.write(index, &mut self.annotations) {
-                    self.cards.focus = Some(index);
+                if self.cards.write(id, &mut self.annotations) {
+                    self.cards.focus = Some(CardId::Note(id));
                 }
             }
         }
-        if delete && let Some(index) = self.select.editing {
-            self.annotations.remove(index);
-            self.cards.removed(index);
-            self.select.clear();
+        if delete && let Some(id) = self.select.editing {
+            self.annotations.remove(id);
+            self.settle_cards();
         }
     }
 
     /// Makes the selection a highlight in `colour`, and anchors it; its
-    /// index, or `None` with nothing selected.
-    fn highlight_selection(&mut self, colour: HighlightColour) -> Option<usize> {
+    /// id, or `None` with nothing selected.
+    fn highlight_selection(&mut self, colour: HighlightColour) -> Option<AnnotationId> {
         let (start, end) = self.select.selection.and_then(|s| s.carets())?;
         if start >= end {
             return None;
@@ -4181,9 +4176,9 @@ impl NoidoApp {
         let highlight = Annotation::from_carets(start, end, colour, &self.locations, |page| {
             self.texts.get(page)
         })?;
-        let index = self.annotations.add(highlight)?;
+        let id = self.annotations.add(highlight)?;
         self.anchor(false);
-        Some(index)
+        Some(id)
     }
 
     /// Where a note placed at `p` goes: the caret there, on a page whose
@@ -4207,18 +4202,18 @@ impl NoidoApp {
 
     /// The note being written that has no icon of its own yet: a new
     /// note's, or a highlight's first; keyed as its card is.
-    fn drafted(&self) -> Option<(usize, Annotation)> {
+    fn drafted(&self) -> Option<(CardId, Annotation)> {
         let draft = self.cards.draft.as_ref()?;
         match draft.target {
-            notes::DraftTarget::Note(index) => self
+            notes::DraftTarget::Note(id) => self
                 .annotations
-                .get(index)
+                .get(id)
                 .filter(|a| a.note.is_none() && !a.orphaned)
-                .map(|a| (index, a.clone())),
+                .map(|a| (CardId::Note(id), a.clone())),
             notes::DraftTarget::NewSpot(_) => {
                 let spot = draft.spot().filter(|spot| !spot.orphaned)?;
                 let colour = draft.colour;
-                Some((notes::NEW, Annotation { colour, ..spot }))
+                Some((CardId::New, Annotation { colour, ..spot }))
             }
         }
     }
@@ -4231,59 +4226,63 @@ impl NoidoApp {
     /// that nobody writes in has no focus to lose: held, it would stay for
     /// good, as nothing closes it then.
     fn hold_card(&mut self, ctx: &egui::Context) {
-        let drawn = |cards: &notes::Cards, index: usize| {
+        let drawn = |cards: &notes::Cards, id: CardId| {
             let mut controls = cards.controls.iter();
-            controls.find(|(i, _)| *i == index).map(|(_, c)| *c)
+            controls.find(|(i, _)| *i == id).map(|(_, c)| *c)
         };
-        if let Some(index) = self.begun(ctx) {
-            self.cards.pin(index);
-            let stand = drawn(&self.cards, index).map(|c| c.stand);
-            let index = self.cards.write(index, &mut self.annotations);
-            self.cards.held = index.zip(stand);
+        if let Some(id) = self.begun(ctx) {
+            let card = CardId::Note(id);
+            self.cards.pin(card);
+            let stand = drawn(&self.cards, card).map(|c| c.stand);
+            self.cards.write(id, &mut self.annotations);
+            self.cards.held = stand.map(|stand| (card, stand));
             return;
         }
         if self.cards.held().is_some() {
             return;
         }
-        self.cards.held = self.cards.draft_card().and_then(|index| {
-            let to_focus = self.cards.focus == Some(index);
-            let stand = match drawn(&self.cards, index) {
+        self.cards.held = self.cards.draft_card().and_then(|id| {
+            let to_focus = self.cards.focus == Some(id);
+            let stand = match drawn(&self.cards, id) {
                 Some(card) => (card.focused || to_focus).then_some(card.stand),
                 // To be drawn first in this frame, with the focus.
-                None => to_focus.then(|| self.first_stand(index)).flatten(),
+                None => to_focus.then(|| self.first_stand(id)).flatten(),
             };
-            Some((index, stand?))
+            Some((id, stand?))
         });
     }
 
     /// The card whose field got the focus in the last frame: its draft is to
     /// start in this one.
-    fn begun(&mut self, ctx: &egui::Context) -> Option<usize> {
-        let shown: Vec<usize> = self.cards.controls.iter().map(|(i, _)| *i).collect();
-        let begun = shown.into_iter().find(|&index| {
-            let field = self.cards.field_id(index);
-            !self.cards.draft_is(index) && ctx.memory(|m| m.has_focus(field))
+    fn begun(&self, ctx: &egui::Context) -> Option<AnnotationId> {
+        let begun = self.cards.controls.iter().map(|(id, _)| *id).find(|&id| {
+            !self.cards.draft_is(id) && ctx.memory(|m| m.has_focus(notes::field_id(id)))
         });
-        begun.filter(|&index| index != notes::NEW)
+        begun.and_then(CardId::note)
     }
 
     /// Where the note of the held card is in the document, and whether its
     /// text is gone.
     fn held_at(&self) -> Option<(noido_core::Location, bool)> {
-        let (index, _) = self.cards.held()?;
-        let note = match index {
-            notes::NEW => self.cards.draft.as_ref()?.spot()?,
-            _ => self.annotations.get(index)?.clone(),
+        let (id, _) = self.cards.held()?;
+        let note = match id {
+            CardId::New => self.cards.draft.as_ref()?.spot()?,
+            CardId::Note(id) => self.annotations.get(id)?.clone(),
         };
         Some((note.span().1, note.orphaned))
     }
 
-    /// Where the card of `index` hangs when it is first drawn: from its icon
+    /// The annotation that `id`'s card is for; `None` for a note being made.
+    fn noted(&self, id: CardId) -> Option<&Annotation> {
+        self.annotations.get(id.note()?)
+    }
+
+    /// Where the card of `id` hangs when it is first drawn: from its icon
     /// on the pages as they are, or in the middle of the view.
-    fn first_stand(&self, index: usize) -> Option<notes::Stand> {
+    fn first_stand(&self, id: CardId) -> Option<notes::Stand> {
         let last = self.last_scroll?;
         let on_page = || {
-            let item = self.annotations.get(index)?;
+            let item = self.noted(id)?;
             let page = item.caret(&self.locations)?.page;
             let PageTextState::Known(text) = self.texts.get(page) else {
                 return None;
@@ -4316,7 +4315,7 @@ impl NoidoApp {
         let place = stand.place?;
         let draft = self.cards.draft.as_ref()?;
         let note = (self.cards.draft_on())
-            .and_then(|index| self.annotations.get(index))
+            .and_then(|id| self.annotations.get(id))
             .and_then(|annotation| annotation.note.as_ref());
         let given = note.and_then(|note| note.size);
         let width = given
@@ -4350,15 +4349,15 @@ impl NoidoApp {
     fn pin_shrunk(
         &mut self,
         ctx: &egui::Context,
-        places: &[(usize, Rect, bool)],
+        places: &[(CardId, Rect, bool)],
         view: Rect,
     ) -> bool {
-        let Some(index) = self.cards.draft_card() else {
+        let Some(id) = self.cards.draft_card() else {
             return false;
         };
-        let place = places.iter().find(|(i, ..)| *i == index);
-        let icon = self.note_icons.iter().find(|(i, _)| *i == index);
-        let drawn = self.cards.controls.iter().find(|(i, _)| *i == index);
+        let place = places.iter().find(|(i, ..)| *i == id);
+        let icon = self.note_icons.iter().find(|(i, _)| *i == id);
+        let drawn = self.cards.controls.iter().find(|(i, _)| *i == id);
         let before = drawn.and_then(|(_, c)| c.stand.place);
         let (Some(&(_, place, in_margin)), Some(&(_, icon)), Some(before)) = (place, icon, before)
         else {
@@ -4377,27 +4376,27 @@ impl NoidoApp {
         }
         let to = pos2(place.min.x, to.min.y);
         let to = Rect::from_min_size(to, place.size());
-        let to = self.off_icon(ctx, index, (place, in_margin), to, icon, view);
-        self.cards.pinned = Some((index, to.min - icon.min));
+        let to = self.off_icon(ctx, id, (place, in_margin), to, icon, view);
+        self.cards.pinned = Some((id, to.min - icon.min));
         true
     }
 
-    /// Whether `index`'s icon is drawn, and its card, where `places` has it,
+    /// Whether `id`'s icon is drawn, and its card, where `places` has it,
     /// can be written in there.
     fn has_place(
         &self,
         ctx: &egui::Context,
-        index: usize,
-        places: &[(usize, Rect, bool)],
+        id: CardId,
+        places: &[(CardId, Rect, bool)],
         view: Rect,
     ) -> bool {
-        let Some((_, icon)) = self.note_icons.iter().find(|(i, _)| *i == index) else {
+        let Some((_, icon)) = self.note_icons.iter().find(|(i, _)| *i == id) else {
             return false;
         };
-        match places.iter().find(|(i, ..)| *i == index) {
+        match places.iter().find(|(i, ..)| *i == id) {
             Some(&(_, place, in_margin)) => {
                 let to = Self::whole_place(ctx, place, !in_margin, view);
-                let at = self.off_icon(ctx, index, (place, in_margin), to, *icon, view);
+                let at = self.off_icon(ctx, id, (place, in_margin), to, *icon, view);
                 (at.min - place.min).abs().max_elem() < 0.5
             }
             // Hanging from it, all of the card is in view.
@@ -4416,25 +4415,25 @@ impl NoidoApp {
         notes::card_rect(place, place.size(), Some(Vec2::ZERO), view)
     }
 
-    /// Where the card of `index` goes to be written in, if `to` is where it
+    /// Where the card of `id` goes to be written in, if `to` is where it
     /// shows enough and `place` where the layout has it: `to`, or above or
     /// below its icon rather than over it. Only where the reader put it is its
     /// own place, as long as that shows.
     fn off_icon(
         &self,
         ctx: &egui::Context,
-        index: usize,
+        id: CardId,
         (place, in_margin): (Rect, bool),
         to: Rect,
         icon: Rect,
         view: Rect,
     ) -> Rect {
         let near = |a: Vec2, b: Vec2| (a - b).abs().max_elem() < 1.0;
-        let with_auto = index != notes::NEW;
+        let with_auto = id != CardId::New;
         if in_margin && with_auto {
             return to;
         }
-        let note = self.annotations.get(index).and_then(|a| a.note.as_ref());
+        let note = self.noted(id).and_then(|a| a.note.as_ref());
         let given = note.and_then(|note| note.offset).map(Vec2::from);
         let kept = to.min == place.min;
         let theirs = given.is_some_and(|given| near(given, place.min - icon.min));
@@ -4452,7 +4451,7 @@ impl NoidoApp {
         let card = notes::ByIcon {
             offset: Some(to.min - icon.min),
             peek: true,
-            ..self.by_icon(ctx, index, icon, to.width(), to.height())
+            ..self.by_icon(ctx, id, icon, to.width(), to.height())
         };
         let (_, at) = card.place(None, view);
         Rect::from_min_size(at.min, to.size())
@@ -4464,20 +4463,20 @@ impl NoidoApp {
     fn pin_writable(
         &mut self,
         ctx: &egui::Context,
-        places: &[(usize, Rect, bool)],
+        places: &[(CardId, Rect, bool)],
         view: Rect,
     ) -> bool {
-        let Some(index) = self.cards.draft_card() else {
+        let Some(id) = self.cards.draft_card() else {
             return false;
         };
-        let place = places.iter().find(|(i, ..)| *i == index);
-        let icon = self.note_icons.iter().find(|(i, _)| *i == index);
+        let place = places.iter().find(|(i, ..)| *i == id);
+        let icon = self.note_icons.iter().find(|(i, _)| *i == id);
         let (Some(&(_, place, in_margin)), Some(&(_, icon))) = (place, icon) else {
             return false;
         };
         let to = Self::whole_place(ctx, place, !in_margin, view);
-        let to = self.off_icon(ctx, index, (place, in_margin), to, icon, view);
-        self.cards.pinned = Some((index, to.min - icon.min));
+        let to = self.off_icon(ctx, id, (place, in_margin), to, icon, view);
+        self.cards.pinned = Some((id, to.min - icon.min));
         true
     }
 
@@ -4525,6 +4524,7 @@ impl NoidoApp {
     /// Delete, close and text.
     fn note_cards(&mut self, ctx: &egui::Context) {
         self.drag_once_moved(ctx);
+        let before = self.annotations.items().len();
         let (pointer, released, origin, now) = ctx.input(|i| {
             (
                 i.pointer.hover_pos(),
@@ -4533,28 +4533,19 @@ impl NoidoApp {
                 i.time,
             )
         });
-        if released && let Some(index) = self.cards.pressed.take() {
+        if released && let Some(id) = self.cards.pressed.take() {
             let threshold = ctx.options(|o| o.input_options.max_click_dist);
             let click = match (origin, pointer) {
                 (Some(origin), Some(at)) => (at - origin).length() <= threshold,
                 _ => true,
             };
-            if click && pointer.and_then(|at| self.note_at(at)) == Some(index) {
-                if index == notes::NEW {
-                    self.new_icon_clicked();
-                } else {
-                    self.icon_clicked(index);
+            if click && pointer.and_then(|at| self.note_at(at)) == Some(id) {
+                match id {
+                    CardId::New => self.new_icon_clicked(),
+                    CardId::Note(id) => self.icon_clicked(id),
                 }
-                // The card closed was empty and its note went with it: the
-                // icons just drawn have the indices from before. The rest is
-                // done next frame, where the notes are then.
-                if !self.cards.gone.is_empty() {
-                    self.settle_cards();
-                    self.cards.controls.clear();
-                    self.cards.lit = None;
-                    ctx.request_repaint();
-                    return;
-                }
+                // Its note went with the card if that was closed empty.
+                self.settle_cards();
             }
         }
         // Peeking: the icon under the pointer, kept while the pointer is
@@ -4562,18 +4553,19 @@ impl NoidoApp {
         // A note being made has its card already, and no note to open.
         let on_icon = pointer
             .and_then(|at| self.note_at(at))
-            .filter(|&i| i != notes::NEW);
+            .and_then(CardId::note);
         // A card is cut off at the edge of the pages: beyond it the
         // pointer is on the bars, not the card.
         let in_view = |at: &egui::Pos2| self.last_scroll.is_some_and(|l| l.inner.contains(*at));
         let on_card = pointer
             .filter(in_view)
             .and_then(|at| self.cards.card_at(at));
-        self.cards.lit = on_card.or(on_icon);
+        self.cards.lit = on_card.or(on_icon.map(CardId::Note));
         // On the way from the icon to its peek, which may be in a margin
         // across the page: the box spanning both keeps the peek, and other
         // icons in it don't take it over.
-        let on_the_way = self.cards.peek.is_some_and(|peek| {
+        let peeked = self.cards.peek.map(CardId::Note);
+        let on_the_way = peeked.is_some_and(|peek| {
             let icon = self.note_icons.iter().find(|(i, _)| *i == peek);
             let card = self.cards.controls.iter().find(|(i, _)| *i == peek);
             match (icon, card, pointer) {
@@ -4586,20 +4578,20 @@ impl NoidoApp {
         let spot = on_icon.map_or_else(Vec::new, |i| notes::at_spot_of(&self.note_icons, i));
         let may_peek = self.cards.may_peek(&spot);
         match on_icon {
-            Some(index)
+            Some(id)
                 if may_peek
                     && !spot.iter().any(|i| self.cards.open.contains(i))
-                    && !self.laid_out(index)
+                    && !self.laid_out(CardId::Note(id))
                     && !self.page_open()
-                    && (!on_the_way || self.cards.peek == Some(index)) =>
+                    && (!on_the_way || self.cards.peek == Some(id)) =>
             {
-                self.cards.peek = Some(index);
+                self.cards.peek = Some(id);
                 self.cards.peek_left = None;
             }
             _ => {
                 if let Some(peek) = self.cards.peek {
-                    let held = self.cards.dragging.is_some_and(|(i, ..)| i == peek);
-                    if held || on_card == Some(peek) || on_icon == Some(peek) || on_the_way {
+                    let held = self.cards.dragging.is_some_and(|(i, ..)| Some(i) == peeked);
+                    if held || on_card == peeked || on_icon == Some(peek) || on_the_way {
                         self.cards.peek_left = None;
                     } else {
                         let left = *self.cards.peek_left.get_or_insert(now);
@@ -4631,10 +4623,10 @@ impl NoidoApp {
         {
             self.cards.pinned = None;
         }
-        if let Some(index) = self.begun(ctx) {
+        if let Some(id) = self.begun(ctx) {
             // Before its draft is there: from here on the one written until
             // now is laid out as the others are, and may make room.
-            self.cards.pin(index);
+            self.cards.pin(CardId::Note(id));
             // One asked for that isn't drawn yet has lost its turn.
             self.cards.focus = None;
         }
@@ -4647,21 +4639,21 @@ impl NoidoApp {
         // held where another layout leaves it none. The reader's own scrolling
         // takes it out of view.
         let answered = self.anchoring.sent.is_none();
-        if let Some(index) = self.cards.draft_card()
+        if let Some(id) = self.cards.draft_card()
             && (rearranged || self.cards.held().is_some())
         {
-            let mut there = self.has_place(ctx, index, &places, view);
-            let icon = self.note_icons.iter().find(|(i, _)| *i == index);
+            let mut there = self.has_place(ctx, id, &places, view);
+            let icon = self.note_icons.iter().find(|(i, _)| *i == id);
             let icon_shows = icon.is_some_and(|(_, icon)| view.intersects(*icon));
             // Where it was from its icon is no place in this layout.
             if !there && icon_shows && answered && self.cards.pinned.take().is_some() {
                 places = self.card_places(ctx, view);
-                there = self.has_place(ctx, index, &places, view);
+                there = self.has_place(ctx, id, &places, view);
             }
             // The layout can put it partly out of view, above the first page
             // or with its icon: it goes as near to that as it can be written
             // in.
-            let place = places.iter().find(|(i, ..)| *i == index);
+            let place = places.iter().find(|(i, ..)| *i == id);
             let near = icon_shows
                 || place.is_some_and(|&(_, place, in_margin)| {
                     let to = Self::writable_place(ctx, place, !in_margin, view);
@@ -4669,25 +4661,20 @@ impl NoidoApp {
                 });
             if !there && near && answered && self.pin_writable(ctx, &places, view) {
                 places = self.card_places(ctx, view);
-                there = self.has_place(ctx, index, &places, view);
+                there = self.has_place(ctx, id, &places, view);
             }
             if there && answered {
                 self.cards.held = None;
             }
         }
         if rearranged {
-            let written = self.begun(ctx).or(self.cards.draft_card());
-            if written.is_some_and(|index| !self.has_place(ctx, index, &places, view)) {
+            let begun = self.begun(ctx).map(CardId::Note);
+            let written = begun.or(self.cards.draft_card());
+            if written.is_some_and(|id| !self.has_place(ctx, id, &places, view)) {
                 self.hold_card(ctx);
-            }
-            // Another note, emptied, went as this one is begun. The icons just
-            // drawn have the indices from before: the other cards are drawn
-            // next frame.
-            if !self.cards.gone.is_empty() {
+                // Another note, emptied, may have gone as this one was begun.
                 self.settle_cards();
-                self.note_icons.clear();
-                self.note_icon_pages.clear();
-                ctx.request_repaint();
+                places = self.card_places(ctx, view);
             }
         }
         if self.cards.held().is_none() {
@@ -4698,94 +4685,104 @@ impl NoidoApp {
         }
         self.cards.controls.clear();
         let margins = notes::margins(ctx, view);
-        let mut shown: Vec<usize> = places.iter().map(|(i, ..)| *i).collect();
-        for index in self.cards.shown() {
+        let mut shown: Vec<CardId> = places.iter().map(|(i, ..)| *i).collect();
+        for id in self.cards.shown() {
             let extra = !self.settings.show_notes
-                || index == notes::NEW
-                || self.cards.peek == Some(index)
-                || self.cards.draft_is(index);
-            if extra && !shown.contains(&index) {
-                shown.push(index);
+                || id == CardId::New
+                || self.is_peek(id)
+                || self.cards.draft_is(id);
+            if extra && !shown.contains(&id) {
+                shown.push(id);
             }
         }
-        for index in shown {
-            let place = places.iter().find(|(i, ..)| *i == index);
+        for id in shown {
+            let place = places.iter().find(|(i, ..)| *i == id);
             let (place, in_margin) = match (self.cards.held(), place) {
-                (Some((held, stand)), _) if held == index => {
+                (Some((held, stand)), _) if held == id => {
                     (self.held_place(ctx, stand, view), stand.in_margin)
                 }
                 (_, Some((_, place, margin))) => (Some(*place), *margin),
-                (_, None) => (None, self.beside_a_margin(index, &margins)),
+                (_, None) => (None, self.beside_a_margin(id, &margins)),
             };
-            self.note_card(ctx, index, view, place, in_margin);
-            // The indices after a removed spot have moved: the rest are
-            // drawn next frame, where they are then.
-            if !self.cards.gone.is_empty() {
-                self.settle_cards();
-                ctx.request_repaint();
-                break;
-            }
+            self.note_card(ctx, id, view, place, in_margin);
         }
         self.cards.forget_hung();
         if std::mem::take(&mut self.cards.commit_later) {
             self.cards.commit(&mut self.annotations);
         }
         self.settle_cards();
+        if self.annotations.items().len() != before {
+            // Its icon is still on the page.
+            ctx.request_repaint();
+        }
     }
 
-    /// What the cards' commits did, carried to the rest of the window: a
-    /// spot taken away moves the selection with the indices after it; a
-    /// note made is anchored.
+    /// Has the window forget the notes and highlights that are gone, and
+    /// anchors a note made since.
     fn settle_cards(&mut self) {
-        for index in std::mem::take(&mut self.cards.gone) {
-            self.select.removed(index);
+        self.cards.forget_gone(&self.annotations);
+        let icons = std::mem::take(&mut self.note_icons);
+        let pages = std::mem::take(&mut self.note_icon_pages);
+        (self.note_icons, self.note_icon_pages) = icons
+            .into_iter()
+            .zip(pages)
+            .filter(|((id, _), _)| id.note().is_none_or(|id| self.annotations.has(id)))
+            .unzip();
+        if (self.select.editing).is_some_and(|id| !self.annotations.has(id)) {
+            self.select.clear();
         }
         if std::mem::take(&mut self.cards.added) {
             self.anchor(false);
         }
     }
 
-    /// Whether `index`'s card is placed by the layout: every card shown,
-    /// and this one not hidden.
-    fn laid_out(&self, index: usize) -> bool {
-        self.settings.show_notes && index != notes::NEW && !self.cards.hidden.contains(&index)
+    /// Whether `id`'s card stays until it is closed.
+    fn is_open(&self, id: CardId) -> bool {
+        id.note().is_some_and(|id| self.cards.open.contains(&id))
     }
 
-    /// Whether the layout places `index`'s card this frame: every card
+    /// Whether `id`'s card shows while the pointer is near.
+    fn is_peek(&self, id: CardId) -> bool {
+        id.note().is_some_and(|id| self.cards.peek == Some(id))
+    }
+
+    /// Whether `id`'s card is placed by the layout: every card shown,
+    /// and this one not hidden.
+    fn laid_out(&self, id: CardId) -> bool {
+        let hidden = |id| self.cards.hidden.contains(&id);
+        self.settings.show_notes && id.note().is_some_and(|id| !hidden(id))
+    }
+
+    /// Whether the layout places `id`'s card this frame: every card
     /// shown, or one opened or peeked at beside a margin, which goes there
     /// whether or not every card is shown.
-    fn in_layout(&self, index: usize, margins: &Margins) -> bool {
-        self.laid_out(index)
-            || (index != notes::NEW
-                && (self.cards.open.contains(&index) || self.cards.peek == Some(index))
-                && self.beside_a_margin(index, margins))
+    fn in_layout(&self, id: CardId, margins: &Margins) -> bool {
+        self.laid_out(id)
+            || ((self.is_open(id) || self.is_peek(id)) && self.beside_a_margin(id, margins))
     }
 
-    /// Whether `index`'s card is open on a page without margin room, with
+    /// Whether `id`'s card is open on a page without margin room, with
     /// only some cards shown: it hangs from its icon, or is where it was
     /// moved, and the layout only keeps others clear of it.
-    fn hangs(&self, index: usize, margins: &Margins) -> bool {
-        !self.settings.show_notes
-            && self.cards.open.contains(&index)
-            && !self.beside_a_margin(index, margins)
+    fn hangs(&self, id: CardId, margins: &Margins) -> bool {
+        !self.settings.show_notes && self.is_open(id) && !self.beside_a_margin(id, margins)
     }
 
-    /// A click on `index`'s icon, which stands for every note at its spot:
+    /// A click on `id`'s icon, which stands for every note at its spot:
     /// goes on to the next of them, or with every card shown hides theirs,
     /// or shows them all once they are hidden.
-    fn icon_clicked(&mut self, index: usize) {
-        let mut spot = notes::at_spot_of(&self.note_icons, index);
+    fn icon_clicked(&mut self, id: AnnotationId) {
+        let mut spot = notes::at_spot_of(&self.note_icons, id);
         if !self.settings.show_notes {
             self.cards.step(&spot, &mut self.annotations);
             return;
         }
-        if spot.iter().any(|&i| self.laid_out(i)) {
-            spot.retain(|&i| self.laid_out(i));
+        let shows = |id: &AnnotationId| self.laid_out(CardId::Note(*id));
+        if spot.iter().any(shows) {
+            spot.retain(shows);
         }
-        // From the last: hiding an emptied one moves those after it.
-        spot.sort_unstable_by(|a, b| b.cmp(a));
-        for index in spot {
-            self.hide_or_show(index);
+        for id in spot {
+            self.hide_or_show(id);
         }
     }
 
@@ -4794,7 +4791,7 @@ impl NoidoApp {
     /// click was not for a note under it.
     fn new_icon_clicked(&mut self) {
         let made = self.cards.commit(&mut self.annotations);
-        let icon = self.note_icons.iter().position(|(i, _)| *i == notes::NEW);
+        let icon = self.note_icons.iter().position(|(i, _)| *i == CardId::New);
         if !made {
             if let Some(icon) = icon {
                 self.note_icons.remove(icon);
@@ -4804,32 +4801,32 @@ impl NoidoApp {
             self.cards.closed_at = Some(Vec::new());
             return;
         }
-        let index = self.annotations.items().len() - 1;
+        let Some(&id) = self.annotations.ids().last() else {
+            return;
+        };
         if let Some(icon) = icon {
-            self.note_icons[icon].0 = index;
+            self.note_icons[icon].0 = CardId::Note(id);
         }
         if !self.settings.show_notes {
-            self.cards.open.push(index);
+            self.cards.open.push(id);
         }
-        self.icon_clicked(index);
+        self.icon_clicked(id);
     }
 
-    /// With every card shown, hides `index`'s card, writing it first, or
+    /// With every card shown, hides `id`'s card, writing it first, or
     /// shows it again.
-    fn hide_or_show(&mut self, index: usize) {
-        if let Some(at) = self.cards.hidden.iter().position(|&i| i == index) {
+    fn hide_or_show(&mut self, id: AnnotationId) {
+        if let Some(at) = self.cards.hidden.iter().position(|&i| i == id) {
             self.cards.hidden.remove(at);
-            if self.cards.peek == Some(index) {
+            if self.cards.peek == Some(id) {
                 self.cards.peek = None;
             }
         } else {
-            let before = self.annotations.items().len();
-            self.cards.close(index, &mut self.annotations);
-            // Writing it may have taken an emptied spot away, and `index`
-            // with it: then there is nothing to hide. What was taken is left
-            // for the caller to settle.
-            if self.annotations.items().len() == before {
-                self.cards.hidden.push(index);
+            self.cards.close(id, &mut self.annotations);
+            // Writing it may have taken an emptied spot away: then there is
+            // nothing to hide.
+            if self.annotations.has(id) {
+                self.cards.hidden.push(id);
             }
         }
     }
@@ -4839,17 +4836,17 @@ impl NoidoApp {
     /// one that nobody writes in any more is written first.
     fn cards_afresh(&mut self, ctx: &egui::Context) {
         let written = match self.begun(ctx) {
-            Some(index) => self.cards.write(index, &mut self.annotations),
-            None => self.cards.draft_card().filter(|&index| {
+            Some(id) => (self.cards.write(id, &mut self.annotations)).then_some(CardId::Note(id)),
+            None => self.cards.draft_card().filter(|&id| {
                 let mut controls = self.cards.controls.iter();
-                controls.any(|(i, c)| *i == index && c.focused)
+                controls.any(|(i, c)| *i == id && c.focused)
             }),
         };
         if written.is_none() {
             self.cards.commit(&mut self.annotations);
         }
         self.settle_cards();
-        self.cards.open.retain(|&index| Some(index) == written);
+        (self.cards.open).retain(|&id| Some(CardId::Note(id)) == written);
         self.cards.hidden.clear();
         self.cards.peek = None;
         self.cards.closed_at = None;
@@ -4864,19 +4861,19 @@ impl NoidoApp {
         self.choices.change(before, self.settings);
     }
 
-    /// Whether `index`'s icon is on a page drawn with margin room beside it.
-    fn beside_a_margin(&self, index: usize, margins: &Margins) -> bool {
-        self.margin_room(index, margins).is_some()
+    /// Whether `id`'s icon is on a page drawn with margin room beside it.
+    fn beside_a_margin(&self, id: CardId, margins: &Margins) -> bool {
+        self.margin_room(id, margins).is_some()
     }
 
-    /// The room in the margin beside the page that `index`'s icon is on, if
+    /// The room in the margin beside the page that `id`'s icon is on, if
     /// it is drawn with one.
-    fn margin_room(&self, index: usize, margins: &Margins) -> Option<f32> {
+    fn margin_room(&self, id: CardId, margins: &Margins) -> Option<f32> {
         let page = self
             .note_icons
             .iter()
             .zip(&self.note_icon_pages)
-            .find(|((i, _), _)| *i == index)
+            .find(|((i, _), _)| *i == id)
             .map(|(_, &page)| page)?;
         self.drawn_pages
             .iter()
@@ -4888,7 +4885,7 @@ impl NoidoApp {
 
     /// Where every laid-out card goes this frame, from the icons and pages
     /// just drawn, and whether it is in a margin; clear of those that hang.
-    fn card_places(&self, ctx: &egui::Context, view: Rect) -> Vec<(usize, Rect, bool)> {
+    fn card_places(&self, ctx: &egui::Context, view: Rect) -> Vec<(CardId, Rect, bool)> {
         use noido_core::note_layout::{
             Area, LaidCard, LaidPage, has_margin, lay_out, margin_place, margin_room,
         };
@@ -4909,10 +4906,10 @@ impl NoidoApp {
                 .iter()
                 .any(|p| p.page == page && has_margin(p, &margins))
         };
-        let height = |index: usize, width: f32| {
-            let note = self.annotations.get(index).and_then(|a| a.note.as_ref());
+        let height = |id: CardId, width: f32| {
+            let note = self.noted(id).and_then(|a| a.note.as_ref());
             let text = match &self.cards.draft {
-                Some(draft) if self.cards.draft_is(index) => draft.text.as_str(),
+                Some(draft) if self.cards.draft_is(id) => draft.text.as_str(),
                 _ => note.map_or("", |n| n.text.as_str()),
             };
             // A card in a margin has no A.
@@ -4920,7 +4917,7 @@ impl NoidoApp {
                 .note_icons
                 .iter()
                 .zip(&self.note_icon_pages)
-                .find(|((i, _), _)| *i == index)
+                .find(|((i, _), _)| *i == id)
                 .map(|(_, &page)| page);
             let with_auto = !page.is_some_and(margin);
             if let Some([_, h]) = note.and_then(|n| n.size) {
@@ -4938,17 +4935,20 @@ impl NoidoApp {
             .draft
             .as_ref()
             .is_some_and(|d| matches!(d.target, notes::DraftTarget::NewSpot(_)));
+        // The layout goes by numbers, in the order the notes were made.
+        let mut ids: Vec<CardId> = self.note_icons.iter().map(|(id, _)| *id).collect();
+        ids.sort_unstable();
         let cards: Vec<LaidCard> = self
             .note_icons
             .iter()
             .zip(&self.note_icon_pages)
-            .filter(|((index, _), _)| {
-                self.in_layout(*index, &margins)
-                    || (*index == notes::NEW && making)
-                    || self.hangs(*index, &margins)
+            .filter(|((id, _), _)| {
+                self.in_layout(*id, &margins)
+                    || (*id == CardId::New && making)
+                    || self.hangs(*id, &margins)
             })
-            .map(|(&(index, icon), &page)| {
-                let note = self.annotations.get(index).and_then(|a| a.note.as_ref());
+            .map(|(&(id, icon), &page)| {
+                let note = self.noted(id).and_then(|a| a.note.as_ref());
                 let width = note
                     .and_then(|n| n.size)
                     .map_or_else(|| notes::card_width(ctx), |[w, _]| w)
@@ -4959,20 +4959,20 @@ impl NoidoApp {
                 // to the page, as the layout would have it.
                 let beside = pages
                     .iter()
-                    .filter(|p| p.page == page && index != notes::NEW)
-                    .filter(|_| self.cards.pinned.is_some_and(|(i, _)| i == index))
+                    .filter(|p| p.page == page && id != CardId::New)
+                    .filter(|_| self.cards.pinned.is_some_and(|(i, _)| i == id))
                     .find_map(|p| {
                         let room = margin_room(p, &margins)?;
                         Some(margin_place(p, room, &area(icon), width, &margins))
                     });
                 let width = beside.map_or(width, |(_, width)| width);
                 let from = match self.cards.pinned {
-                    Some((i, at)) if i == index => Some(at),
+                    Some((i, at)) if i == id => Some(at),
                     // Where it hangs, but for the view's top and bottom,
                     // which can hold it: that moves with a scroll.
-                    _ if index == notes::NEW || self.hangs(index, &margins) => {
-                        let card = self.by_icon(ctx, index, icon, width, height(index, width));
-                        let side = self.cards.hung(index).map(|hung| hung.side);
+                    _ if id == CardId::New || self.hangs(id, &margins) => {
+                        let card = self.by_icon(ctx, id, icon, width, height(id, width));
+                        let side = self.cards.hung(id).map(|hung| hung.side);
                         Some(card.unbounded(side, view).min - icon.min)
                     }
                     _ if margin(page) => None,
@@ -4982,10 +4982,10 @@ impl NoidoApp {
                     x: beside.map_or(icon.min.x + from.x, |(x, _)| x),
                     y: icon.min.y + from.y,
                     width,
-                    height: height(index, width),
+                    height: height(id, width),
                 });
                 LaidCard {
-                    key: index,
+                    key: ids.partition_point(|other| *other < id),
                     page,
                     icon: area(icon),
                     width,
@@ -4993,17 +4993,18 @@ impl NoidoApp {
                 }
             })
             .collect();
-        let page_of = |index: usize| cards.iter().find(|c| c.key == index).map(|c| c.page);
+        let page_of = |key: usize| cards.iter().find(|c| c.key == key).map(|c| c.page);
         // In stages, each around the cards placed before it: those every
         // card shown puts there, and those kept where they are; then, with
         // only some shown, each opened card in the order it was opened;
         // then a peek. A card that is placed later moves none placed
         // earlier, and a peek opened lands where it peeked.
         let stage = |card: &LaidCard| {
-            let key = card.key;
-            if self.laid_out(key) || key == notes::NEW || card.fixed.is_some() {
+            let id = ids[card.key];
+            let open = || self.cards.open.iter().position(|&i| CardId::Note(i) == id);
+            if self.laid_out(id) || id == CardId::New || card.fixed.is_some() {
                 0
-            } else if let Some(at) = self.cards.open.iter().position(|&i| i == key) {
+            } else if let Some(at) = open() {
                 1 + at
             } else {
                 usize::MAX
@@ -5027,18 +5028,25 @@ impl NoidoApp {
                     }
                 })
                 .collect();
-            placed = lay_out(&pages, &round, &margins, &area(self.content), height);
+            placed = lay_out(
+                &pages,
+                &round,
+                &margins,
+                &area(self.content),
+                |key, width| height(ids[key], width),
+            );
         }
         placed
             .into_iter()
-            .filter(|&(index, _)| !self.hangs(index, &margins))
-            .map(|(index, a)| {
+            .filter(|&(key, _)| !self.hangs(ids[key], &margins))
+            .map(|(key, a)| {
+                let id = ids[key];
                 let rect = Rect::from_min_size(pos2(a.x, a.y), vec2(a.width, a.height));
-                let hung = (index == notes::NEW)
+                let hung = (id == CardId::New)
                     .then(|| self.hang_new(ctx, view))
                     .flatten();
                 let rect = hung.map_or(rect, |(_, rect)| rect);
-                (index, rect, page_of(index).is_some_and(margin))
+                (id, rect, page_of(key).is_some_and(margin))
             })
             .collect()
     }
@@ -5049,36 +5057,36 @@ impl NoidoApp {
     /// in](Self::pin_shrunk).
     fn hang_new(&self, ctx: &egui::Context, view: Rect) -> Option<(notes::Hung, Rect)> {
         let draft = self.cards.draft.as_ref()?;
-        let &(_, icon) = self.note_icons.iter().find(|(i, _)| *i == notes::NEW)?;
-        let pinned = self.cards.pinned.is_some_and(|(i, _)| i == notes::NEW);
+        let &(_, icon) = self.note_icons.iter().find(|(i, _)| *i == CardId::New)?;
+        let pinned = self.cards.pinned.is_some_and(|(i, _)| i == CardId::New);
         if pinned || !view.intersects(icon) {
             return None;
         }
         let width = notes::card_width(ctx);
         let height = notes::card_height(ctx, &draft.text, width, false);
-        let card = self.by_icon(ctx, notes::NEW, icon, width, height);
-        Some(card.place(self.cards.hung(notes::NEW), view))
+        let card = self.by_icon(ctx, CardId::New, icon, width, height);
+        Some(card.place(self.cards.hung(CardId::New), view))
     }
 
-    /// `index`'s card by its `icon`, `width` wide and as high as `height`, on a
+    /// `id`'s card by its `icon`, `width` wide and as high as `height`, on a
     /// page without a margin.
     fn by_icon(
         &self,
         ctx: &egui::Context,
-        index: usize,
+        id: CardId,
         icon: Rect,
         width: f32,
         height: f32,
     ) -> notes::ByIcon {
-        let note = self.annotations.get(index).and_then(|a| a.note.as_ref());
-        let least = notes::card_least_height(ctx, width, index != notes::NEW);
+        let note = self.noted(id).and_then(|a| a.note.as_ref());
+        let least = notes::card_least_height(ctx, width, id != CardId::New);
         notes::ByIcon {
             icon,
             size: vec2(width, height.max(least)),
             least,
             lines: notes::two_lines(ctx),
             offset: note.and_then(|note| note.offset).map(Vec2::from),
-            peek: self.cards.peek == Some(index),
+            peek: self.is_peek(id),
         }
     }
 
@@ -5087,27 +5095,27 @@ impl NoidoApp {
     fn note_card(
         &mut self,
         ctx: &egui::Context,
-        index: usize,
+        id: CardId,
         view: Rect,
         place: Option<Rect>,
         in_margin: bool,
     ) {
         let held = (self.cards.held())
-            .filter(|(i, _)| *i == index)
+            .filter(|(i, _)| *i == id)
             .map(|(_, stand)| stand);
-        let drawn = self.note_icons.iter().find(|(i, _)| *i == index);
+        let drawn = self.note_icons.iter().find(|(i, _)| *i == id);
         let Some(icon) = held.map(|h| h.icon).or(drawn.map(|(_, r)| *r)) else {
             return;
         };
         // A note being made has no annotation yet: its draft stands in.
-        let new = index == notes::NEW;
+        let new = id == CardId::New;
         let (note, colour) = if new {
             let Some(draft) = &self.cards.draft else {
                 return;
             };
             (None, draft.colour)
         } else {
-            let Some(annotation) = self.annotations.get(index) else {
+            let Some(annotation) = self.noted(id) else {
                 return;
             };
             (annotation.note.clone(), annotation.colour)
@@ -5124,35 +5132,37 @@ impl NoidoApp {
             .and_then(|n| n.offset)
             .filter(|_| !in_margin)
             .map(|[x, y]| vec2(x, y));
-        let text_id = self.cards.field_id(index);
-        let key = self.cards.key(index);
+        let text_id = notes::field_id(id);
         // Writing starts when the field takes focus: the draft holds the
         // text until it lets go.
-        if !new && ctx.memory(|m| m.has_focus(text_id)) && !self.cards.draft_is(index) {
+        if let Some(note) = id.note()
+            && ctx.memory(|m| m.has_focus(text_id))
+            && !self.cards.draft_is(id)
+        {
             if self.cards.draft.is_some() {
-                // Another note's draft is written once every card is drawn
-                // (it may take a spot away and move this index); this one
-                // starts next frame. Drawn meanwhile, the field keeps focus.
+                // Another note's draft is written once every card is drawn;
+                // this one starts next frame. Drawn meanwhile, the field
+                // keeps focus.
                 self.cards.commit_later = true;
-            } else if self.cards.write(index, &mut self.annotations) != Some(index) {
-                return;
+            } else {
+                self.cards.write(note, &mut self.annotations);
             }
         }
         let mut text = match &self.cards.draft {
-            Some(draft) if self.cards.draft_is(index) => draft.text.clone(),
+            Some(draft) if self.cards.draft_is(id) => draft.text.clone(),
             _ => note.as_ref().map(|n| n.text.clone()).unwrap_or_default(),
         };
         // A drag under way shows where the card goes; it is written to the
         // note, as one change, when the button comes up.
         let (moved, grown) = match self.cards.dragging {
-            Some((i, notes::Drag::Move, by)) if i == index => (by, Vec2::ZERO),
-            Some((i, notes::Drag::Resize, by)) if i == index => (Vec2::ZERO, by),
+            Some((i, notes::Drag::Move, by)) if i == id => (by, Vec2::ZERO),
+            Some((i, notes::Drag::Resize, by)) if i == id => (Vec2::ZERO, by),
             _ => (Vec2::ZERO, Vec2::ZERO),
         };
         let resizing = self
             .cards
             .dragging
-            .is_some_and(|(i, d, _)| i == index && d == notes::Drag::Resize);
+            .is_some_and(|(i, d, _)| i == id && d == notes::Drag::Resize);
         // A card given a size is that size, and so is one the layout
         // placed; until then it fits its text, up to the default.
         let exact = resizing || place.is_some() || note.as_ref().is_some_and(|n| n.size.is_some());
@@ -5164,7 +5174,7 @@ impl NoidoApp {
         let kept = notes::kept_size(given, self.cards.resize_from, grown, least);
         let mut size = if resizing {
             let mut width = kept.x.max(least.x);
-            if in_margin && let Some(room) = self.margin_room(index, &notes::margins(ctx, view)) {
+            if in_margin && let Some(room) = self.margin_room(id, &notes::margins(ctx, view)) {
                 width = width.min(room);
             }
             let height = if place.is_some() {
@@ -5175,7 +5185,7 @@ impl NoidoApp {
             vec2(width, height)
         } else if let Some(place) = place {
             let mut size = place.size();
-            if self.cards.draft_is(index) {
+            if self.cards.draft_is(id) {
                 // No further than the edge of the view, or the line written
                 // would be past it: the text scrolls.
                 let least = notes::card_least_height(ctx, size.x, with_auto);
@@ -5195,11 +5205,11 @@ impl NoidoApp {
         let (stands, at) = if let Some(place) = place {
             let hung = if new {
                 let hung = self.hang_new(ctx, view).map(|(hung, _)| hung);
-                hung.or(self.cards.hung(index))
+                hung.or(self.cards.hung(id))
             } else {
                 None
             };
-            self.cards.set_hung(key, hung);
+            self.cards.set_hung(id, hung);
             (place.min, Rect::from_min_size(place.min + moved, size))
         } else {
             let height = if exact {
@@ -5207,9 +5217,9 @@ impl NoidoApp {
             } else {
                 notes::card_height(ctx, &text, size.x, with_auto)
             };
-            let card = self.by_icon(ctx, index, icon, size.x, height);
-            let (hung, placed) = card.place(self.cards.hung(index), view);
-            self.cards.set_hung(key, Some(hung));
+            let card = self.by_icon(ctx, id, icon, size.x, height);
+            let (hung, placed) = card.place(self.cards.hung(id), view);
+            self.cards.set_hung(id, Some(hung));
             if placed.height() < card.size.y {
                 size.y = placed.height();
             }
@@ -5226,7 +5236,7 @@ impl NoidoApp {
             (placed.min, at)
         };
         // In a margin the layout places it, wherever it is dragged.
-        let movable = !new && !in_margin && (self.cards.open.contains(&index) || place.is_some());
+        let movable = !new && !in_margin && (self.is_open(id) || place.is_some());
         // Lit while the card is where it would go by itself, at its own
         // size; a click puts it back there.
         let auto_lit = note
@@ -5245,12 +5255,12 @@ impl NoidoApp {
         let mut parts = None;
         let mut field = None;
         let mut scrolls = false;
-        let was = self.cards.line.filter(|line| line.key == key);
+        let was = self.cards.line.filter(|line| line.id == id);
         let mut line = None;
         let one_row = notes::header_fits(ctx, size.x, with_auto);
         // egui has the whole card lie over the sidebar and the bars, also
         // the part that is cut off, and wouldn't scroll those under it.
-        let dragged = self.cards.dragging.is_some_and(|(i, ..)| i == index);
+        let dragged = self.cards.dragging.is_some_and(|(i, ..)| i == id);
         let takes_pointer = dragged
             || ctx
                 .input(|i| i.pointer.hover_pos())
@@ -5258,7 +5268,7 @@ impl NoidoApp {
         // Cut off at the edges of the pages, as the pages are, rather than
         // drawn over the bars: a laid-out card scrolls with its page. Its
         // presses are cut there too. Not pushed back in view.
-        let shown = egui::Area::new(egui::Id::unique("note-card").with(key))
+        let shown = egui::Area::new(egui::Id::unique("note-card").with(id))
             .order(egui::Order::Foreground)
             .constrain_to(view)
             .constrain(false)
@@ -5389,7 +5399,7 @@ impl NoidoApp {
                         line = text_area.inner.map(|(at, resized)| {
                             let rows = text_area.inner_rect.expand(1.0).y_range();
                             notes::Line {
-                                key,
+                                id,
                                 card: size,
                                 shows: resized || rows.contains(at.center().y),
                             }
@@ -5452,12 +5462,12 @@ impl NoidoApp {
             }
             if response.dragged() {
                 let by = match self.cards.dragging {
-                    Some((i, d, by)) if i == index && d == drag => by,
+                    Some((i, d, by)) if i == id && d == drag => by,
                     _ => Vec2::ZERO,
                 };
-                self.cards.dragging = Some((index, drag, by + response.drag_delta()));
+                self.cards.dragging = Some((id, drag, by + response.drag_delta()));
             }
-            if response.drag_stopped() && self.cards.dragging.is_some_and(|(i, ..)| i == index) {
+            if response.drag_stopped() && self.cards.dragging.is_some_and(|(i, ..)| i == id) {
                 self.cards.dragging = None;
                 let stored_size = note.as_ref().and_then(|n| n.size);
                 let stored_offset = note.as_ref().and_then(|n| n.offset);
@@ -5481,20 +5491,24 @@ impl NoidoApp {
                             *place = place.translate(at.min - stands);
                         }
                         let offset = at.min - icon.min;
-                        self.annotations
-                            .set_card(index, stored_size, Some([offset.x, offset.y]));
-                        self.cards.set_hung(key, None);
+                        if let Some(id) = id.note() {
+                            self.annotations
+                                .set_card(id, stored_size, Some([offset.x, offset.y]));
+                        }
+                        self.cards.set_hung(id, None);
                     }
                     notes::Drag::Resize => {
-                        self.annotations
-                            .set_card(index, Some(kept.into()), stored_offset);
+                        if let Some(id) = id.note() {
+                            self.annotations
+                                .set_card(id, Some(kept.into()), stored_offset);
+                        }
                     }
                 }
             }
         }
         if let (Some((swatches, delete_rect, close_rect)), Some(field)) = (parts, &field) {
             self.cards.controls.push((
-                index,
+                id,
                 notes::Controls {
                     card,
                     text: field.rect,
@@ -5522,40 +5536,35 @@ impl NoidoApp {
                 ctx.stop_dragging();
                 self.cards.still = Some(text_id);
             }
-            if self.cards.focus == Some(index) {
+            if self.cards.focus == Some(id) {
                 self.cards.focus = None;
                 field.request_focus();
             }
             if place.is_some()
                 && !new
                 && field.has_focus()
-                && self.cards.draft_is(index)
-                && self.cards.pinned.is_none_or(|(i, _)| i != index)
+                && self.cards.draft_is(id)
+                && self.cards.pinned.is_none_or(|(i, _)| i != id)
             {
                 // Writing began: the layout keeps the card where it is.
-                self.cards.pinned = Some((index, card.min - icon.min));
+                self.cards.pinned = Some((id, card.min - icon.min));
             }
             if let Some((_, controls)) = self.cards.controls.last_mut() {
                 controls.focused = field.has_focus();
             }
             if field.changed() {
                 // Typed before its draft started: start it now, keeping
-                // the keys; a moved index is drawn where it is next frame.
-                let at = if self.cards.draft_is(index) {
-                    Some(index)
-                } else if new {
-                    None
-                } else {
-                    self.cards.write(index, &mut self.annotations)
-                };
-                if let Some(draft) = self.cards.draft.as_mut().filter(|_| at.is_some()) {
+                // the keys.
+                if let Some(id) = id.note() {
+                    self.cards.write(id, &mut self.annotations);
+                }
+                if self.cards.draft_is(id)
+                    && let Some(draft) = &mut self.cards.draft
+                {
                     draft.text = text;
                 }
-                if at != Some(index) {
-                    return;
-                }
             }
-            if field.lost_focus() && self.cards.draft_is(index) {
+            if field.lost_focus() && self.cards.draft_is(id) {
                 // Esc closes the card, which writes it.
                 if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                     close = true;
@@ -5568,14 +5577,14 @@ impl NoidoApp {
         // meant for that: it is taken as one, as it takes no text away.
         if delete
             && let Some(at) = delete_at
-            && (self.note_icons.iter()).any(|(i, icon)| *i == index && icon.contains(at))
+            && (self.note_icons.iter()).any(|(i, icon)| *i == id && icon.contains(at))
         {
-            if !new {
-                self.icon_clicked(index);
+            if let Some(id) = id.note() {
+                self.icon_clicked(id);
             }
             return;
         }
-        if new {
+        let CardId::Note(annotation) = id else {
             // Its colour waits in the draft; Delete drops it, × writes it.
             if let Some(colour) = chosen
                 && let Some(draft) = &mut self.cards.draft
@@ -5588,44 +5597,36 @@ impl NoidoApp {
                 self.cards.commit(&mut self.annotations);
             }
             return;
-        }
+        };
         if let Some(colour) = chosen {
-            self.annotations.set_colour(index, colour);
+            self.annotations.set_colour(annotation, colour);
         }
         if to_auto {
-            self.annotations.set_card(index, None, None);
-            if self.cards.pinned.is_some_and(|(i, _)| i == index) {
+            self.annotations.set_card(annotation, None, None);
+            if self.cards.pinned.is_some_and(|(i, _)| i == id) {
                 self.cards.pinned = None;
             }
         }
         if delete {
-            if self.cards.draft_on() == Some(index) {
+            if self.cards.draft_on() == Some(annotation) {
                 self.cards.draft = None;
             }
-            let before = self.annotations.items().len();
-            self.annotations.set_note(index, None);
-            if self.annotations.items().len() < before {
-                self.cards.removed(index);
-                // For the selection to forget too, and the cards still to
-                // come to wait for the next frame.
-                self.cards.gone.push(index);
-            } else {
-                self.cards.close(index, &mut self.annotations);
-            }
+            self.annotations.set_note(annotation, None);
+            self.cards.close(annotation, &mut self.annotations);
         } else if close {
             // With every card shown, closing one hides it; one opened or
             // peeked at, in a margin or not, just closes.
-            if self.laid_out(index) {
-                self.hide_or_show(index);
+            if self.laid_out(id) {
+                self.hide_or_show(annotation);
             } else {
-                self.cards.close(index, &mut self.annotations);
+                self.cards.close(annotation, &mut self.annotations);
             }
-        } else if on_body && self.cards.peek == Some(index) {
+        } else if on_body && self.is_peek(id) {
             // As its own icon would.
             if self.settings.show_notes {
-                self.hide_or_show(index);
+                self.hide_or_show(annotation);
             } else {
-                self.cards.toggle(index, &mut self.annotations);
+                self.cards.toggle(annotation, &mut self.annotations);
             }
         }
     }

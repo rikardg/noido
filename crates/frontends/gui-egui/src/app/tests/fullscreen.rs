@@ -307,7 +307,12 @@ fn esc_while_the_button_is_down_stays_in_fullscreen() {
 #[test]
 fn esc_stops_editing_a_highlight_before_it_leaves_fullscreen() {
     let mut h = fullscreen_harness();
-    h.app.select.editing = Some(0);
+    h.app.select.editing = h.app.annotations.add(Annotation::new(
+        Caret { page: 0, char: 0 },
+        Caret { page: 0, char: 3 },
+        HighlightColour::Yellow,
+    ));
+    assert!(h.app.select.editing.is_some());
     h.press(egui::Key::Escape, Modifiers::NONE);
     assert_eq!(h.app.select.editing, None);
     assert_eq!(fullscreen_left(&h), 0);

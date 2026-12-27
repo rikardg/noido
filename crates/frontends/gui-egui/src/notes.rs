@@ -2,7 +2,9 @@
 
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 use noido_core::note_layout::{MARGIN_MIN, Margins};
-use noido_core::{Annotation, Annotations, HighlightColour, Location, LocationMap, Note, Quote};
+use noido_core::{
+    Annotation, AnnotationId, Annotations, HighlightColour, Location, LocationMap, Note, Quote,
+};
 use noido_text::PageText;
 
 /// A note icon's side, in points: the same at every zoom.
@@ -60,35 +62,66 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, colour: Color32, ink: Col
 
 /// The note whose icon is at `pos`: of `icons`, in the order drawn, the
 /// last (on top) that holds it.
-pub fn note_at(icons: &[(usize, Rect)], pos: Pos2) -> Option<usize> {
+pub fn note_at(icons: &[(CardId, Rect)], pos: Pos2) -> Option<CardId> {
     icons
         .iter()
         .rev()
         .find(|(_, rect)| rect.contains(pos))
-        .map(|(index, _)| *index)
+        .map(|(id, _)| *id)
 }
 
-/// The notes of `icons` whose icons stand where `index`'s does, itself
+/// The notes of `icons` whose icons stand where `id`'s does, itself
 /// among them, the newest first: one icon is all that shows of them.
-pub fn at_spot_of(icons: &[(usize, Rect)], index: usize) -> Vec<usize> {
-    let Some((_, spot)) = icons.iter().find(|(i, _)| *i == index) else {
+pub fn at_spot_of(icons: &[(CardId, Rect)], id: AnnotationId) -> Vec<AnnotationId> {
+    let Some((_, spot)) = icons.iter().find(|(i, _)| *i == CardId::Note(id)) else {
         return Vec::new();
     };
     let same = |icon: &Rect| (icon.min - spot.min).length() < 1.0;
     icons
         .iter()
         .rev()
-        .filter(|(i, icon)| *i != NEW && same(icon))
-        .map(|(i, _)| *i)
+        .filter(|(_, icon)| same(icon))
+        .filter_map(|(i, _)| i.note())
         .collect()
 }
 
-/// The key of the card for a note not yet made: a draft at a spot.
-pub const NEW: usize = usize::MAX;
+/// Which note a card or an icon is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CardId {
+    Note(AnnotationId),
+    /// The one being made, which isn't in the document yet: a draft at a
+    /// spot.
+    New,
+}
 
-/// The id of the text field of the card with `key`.
-fn text_id_of(key: u64) -> egui::Id {
-    egui::Id::unique("note-text").with(key)
+impl From<AnnotationId> for CardId {
+    fn from(id: AnnotationId) -> Self {
+        CardId::Note(id)
+    }
+}
+
+impl CardId {
+    /// The note in the document, if it is one.
+    pub fn note(self) -> Option<AnnotationId> {
+        match self {
+            CardId::Note(id) => Some(id),
+            CardId::New => None,
+        }
+    }
+}
+
+/// The id of the text field of `id`'s card.
+pub fn field_id(id: CardId) -> egui::Id {
+    egui::Id::unique("note-text").with(id)
+}
+
+/// Leaves the text field of `id`'s card with nothing of its own to undo.
+pub fn forget_typing(ctx: &egui::Context, id: CardId) {
+    let field = field_id(id);
+    if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, field) {
+        state.clear_undoer();
+        state.store(ctx, field);
+    }
 }
 
 /// How long a peeked card stays after the pointer leaves its icon and
@@ -105,63 +138,53 @@ pub const CARD_GAP: f32 = 4.0;
 #[derive(Debug, Default)]
 pub struct Cards {
     /// The note whose card shows while the pointer is near.
-    pub peek: Option<usize>,
+    pub peek: Option<AnnotationId>,
     /// When the pointer left the peeked card and icon.
     pub peek_left: Option<f64>,
     /// The notes at the spot whose last card a click on the icon closed, while
     /// the pointer stays on that icon: none of them is peeked at. Empty once
     /// the click took the only one away: then it is those at the icon that
     /// was under it.
-    pub closed_at: Option<Vec<usize>>,
+    pub closed_at: Option<Vec<AnnotationId>>,
     /// The notes whose cards stay until closed, in the order opened.
-    pub open: Vec<usize>,
+    pub open: Vec<AnnotationId>,
     /// The text being written, not yet in the document.
     pub draft: Option<Draft>,
-    /// The note whose icon the primary button went down on; [`NEW`] for the
-    /// one being made.
-    pub pressed: Option<usize>,
+    /// The note whose icon the primary button went down on.
+    pub pressed: Option<CardId>,
     /// Each card's parts as last drawn.
-    pub controls: Vec<(usize, Controls)>,
+    pub controls: Vec<(CardId, Controls)>,
     /// The note whose card or icon the pointer was over last frame: its
     /// icon is drawn in full.
-    pub lit: Option<usize>,
+    pub lit: Option<CardId>,
     /// The text field that the primary button went down in, until the pointer
     /// has moved.
     pub still: Option<egui::Id>,
     /// A card being moved or resized: its note, which, and how far so far.
-    pub dragging: Option<(usize, Drag, Vec2)>,
+    pub dragging: Option<(CardId, Drag, Vec2)>,
     /// The card's size, as drawn, when its resize began.
     pub resize_from: Vec2,
     /// The card whose field takes focus once it is drawn.
-    pub focus: Option<usize>,
-    /// Annotations a commit (an emptied spot) or a card's Delete took
-    /// away, in order, for the rest of the window to forget.
-    pub gone: Vec<usize>,
+    pub focus: Option<CardId>,
     /// A new note was begun, or made by a commit: it is to be anchored. Once
     /// for each, as text that can't be read would be asked for forever.
     pub added: bool,
-    /// The draft's field let go: written once every card is drawn, so a
-    /// spot it takes away moves no index under a card still to come.
+    /// The draft's field let go: written once every card is drawn, so all
+    /// of them are drawn with the notes there were.
     pub commit_later: bool,
-    /// Each card's key, which its widgets' ids are made from: it stays
-    /// with the note while indices before it are removed, so a click
-    /// under way still finds its field.
-    keys: Vec<(usize, u64)>,
-    /// The key the next card is given; 0 is [`NEW`]'s.
-    next_key: u64,
     /// With every card shown: the notes whose cards were hidden one by
     /// one, by a click on the icon, the card's × or Esc.
-    pub hidden: Vec<usize>,
+    pub hidden: Vec<AnnotationId>,
     /// With every card shown: the card being written, and where it was
     /// from its icon when writing began. The layout keeps it there, so it
     /// doesn't move under the cursor.
-    pub pinned: Option<(usize, Vec2)>,
+    pub pinned: Option<(CardId, Vec2)>,
     /// The card being written, kept on the screen where it was while its
     /// icon has no place in view: the document's text is being read again,
     /// its own is gone, or the pages are laid out another way.
-    pub held: Option<(usize, Stand)>,
-    /// How each card drawn was placed by its icon, by the card's key.
-    pub hung: Vec<(u64, Hung)>,
+    pub held: Option<(CardId, Stand)>,
+    /// How each card drawn was placed by its icon.
+    pub hung: Vec<(CardId, Hung)>,
     /// How the pages were laid out when the cards were last drawn.
     pub arranged: Option<Arranged>,
     /// Whether the reader has gone to another page since the pages were laid
@@ -196,8 +219,7 @@ pub struct Arranged {
 /// The line that the cursor is on in a card's text.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Line {
-    /// The card's key.
-    pub key: u64,
+    pub id: CardId,
     /// The size of the card.
     pub card: Vec2,
     /// Whether the card's text is scrolled to where the line shows.
@@ -370,51 +392,20 @@ impl Draft {
 /// Where a draft goes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DraftTarget {
-    /// The note of annotation `index`, made if it has none.
-    Note(usize),
+    /// The note of this annotation, made if it has none.
+    Note(AnnotationId),
     /// A new note at a spot, made when its text isn't empty.
     NewSpot(Location),
 }
 
 impl Cards {
-    /// The key of `index`'s card, given one if it has none.
-    pub fn key(&mut self, index: usize) -> u64 {
-        if index == NEW {
-            return 0;
-        }
-        if let Some((_, key)) = self.keys.iter().find(|(i, _)| *i == index) {
-            return *key;
-        }
-        self.next_key += 1;
-        self.keys.push((index, self.next_key));
-        self.next_key
-    }
-
-    /// The id of `index`'s text field, as last given; `None` before its
-    /// card was first drawn. For tests: the window asks by key.
-    #[cfg(test)]
-    pub fn text_id(&self, index: usize) -> Option<egui::Id> {
-        if index == NEW {
-            return Some(text_id_of(0));
-        }
-        self.keys
-            .iter()
-            .find(|(i, _)| *i == index)
-            .map(|(_, key)| text_id_of(*key))
-    }
-
-    /// The id of `index`'s text field, given a key if it has none.
-    pub fn field_id(&mut self, index: usize) -> egui::Id {
-        text_id_of(self.key(index))
-    }
-
     /// The note whose card, as last drawn, holds `pos`; the one on top.
-    pub fn card_at(&self, pos: Pos2) -> Option<usize> {
+    pub fn card_at(&self, pos: Pos2) -> Option<CardId> {
         self.controls
             .iter()
             .rev()
             .find(|(_, c)| c.card.contains(pos))
-            .map(|(index, _)| *index)
+            .map(|(id, _)| *id)
     }
 
     /// What a save keeps of `annotations`: with the draft written in, so
@@ -430,7 +421,7 @@ impl Cards {
         let mut list = if unsure {
             annotations.clone()
         } else {
-            Annotations::from_items(annotations.items().to_vec())
+            annotations.without_steps()
         };
         let mut cards = Cards {
             draft: self.draft.clone(),
@@ -442,18 +433,18 @@ impl Cards {
     }
 
     /// The cards to draw: those open, the peeked one, and a note being
-    /// made ([`NEW`]).
-    pub fn shown(&self) -> Vec<usize> {
-        let mut shown = self.open.clone();
+    /// made.
+    pub fn shown(&self) -> Vec<CardId> {
+        let mut shown: Vec<_> = self.open.iter().copied().map(CardId::Note).collect();
         if let Some(peek) = self.peek.filter(|p| !self.open.contains(p)) {
-            shown.push(peek);
+            shown.push(CardId::Note(peek));
         }
         if self
             .draft
             .as_ref()
             .is_some_and(|d| matches!(d.target, DraftTarget::NewSpot(_)))
         {
-            shown.push(NEW);
+            shown.push(CardId::New);
         }
         // One card each: two would both take the field's keys.
         let mut seen = Vec::new();
@@ -465,26 +456,25 @@ impl Cards {
         shown
     }
 
-    /// Whether the draft is what `index`'s card writes; [`NEW`]'s is a
-    /// note being made.
-    pub fn draft_is(&self, index: usize) -> bool {
-        self.draft_card() == Some(index)
+    /// Whether the draft is what `id`'s card writes.
+    pub fn draft_is(&self, id: CardId) -> bool {
+        self.draft_card() == Some(id)
     }
 
-    /// The card that the draft is written in; [`NEW`]'s for a note being made.
-    pub fn draft_card(&self) -> Option<usize> {
+    /// The card that the draft is written in.
+    pub fn draft_card(&self) -> Option<CardId> {
         self.draft.as_ref().map(|draft| match draft.target {
-            DraftTarget::Note(index) => index,
-            DraftTarget::NewSpot(_) => NEW,
+            DraftTarget::Note(id) => CardId::Note(id),
+            DraftTarget::NewSpot(_) => CardId::New,
         })
     }
 
-    /// Has the layout keep `index`'s card where it was drawn, if it placed it.
-    pub fn pin(&mut self, index: usize) {
-        if let Some((_, c)) = self.controls.iter().find(|(i, _)| *i == index)
+    /// Has the layout keep `id`'s card where it was drawn, if it placed it.
+    pub fn pin(&mut self, id: CardId) {
+        if let Some((_, c)) = self.controls.iter().find(|(i, _)| *i == id)
             && c.stand.place.is_some()
         {
-            self.pinned = Some((index, c.card.min - c.stand.icon.min));
+            self.pinned = Some((id, c.card.min - c.stand.icon.min));
         }
     }
 
@@ -509,76 +499,48 @@ impl Cards {
         before.view != now.view && !self.went_on
     }
 
-    /// The key of `index`'s card, if it has one.
-    fn known_key(&self, index: usize) -> Option<u64> {
-        if index == NEW {
-            return Some(0);
-        }
-        let mut keys = self.keys.iter();
-        keys.find(|(i, _)| *i == index).map(|(_, key)| *key)
-    }
-
-    /// How `index`'s card was placed by its icon when last drawn, if it was.
-    pub fn hung(&self, index: usize) -> Option<Hung> {
-        let key = self.known_key(index)?;
+    /// How `id`'s card was placed by its icon when last drawn, if it was.
+    pub fn hung(&self, id: CardId) -> Option<Hung> {
         let mut hung = self.hung.iter();
-        hung.find(|(k, _)| *k == key).map(|(_, hung)| *hung)
+        hung.find(|(i, _)| *i == id).map(|(_, hung)| *hung)
     }
 
-    /// Remembers how the card with `key` was placed by its icon, or that it
-    /// wasn't.
-    pub fn set_hung(&mut self, key: u64, hung: Option<Hung>) {
-        self.hung.retain(|(k, _)| *k != key);
-        self.hung.extend(hung.map(|hung| (key, hung)));
+    /// Remembers how `id`'s card was placed by its icon, or that it wasn't.
+    pub fn set_hung(&mut self, id: CardId, hung: Option<Hung>) {
+        self.hung.retain(|(i, _)| *i != id);
+        self.hung.extend(hung.map(|hung| (id, hung)));
     }
 
     /// Forgets how the cards were placed that aren't drawn any more.
     pub fn forget_hung(&mut self) {
-        let drawn = self.controls.iter().map(|(index, _)| *index);
-        let keys: Vec<u64> = drawn.filter_map(|index| self.known_key(index)).collect();
-        self.hung.retain(|(key, _)| keys.contains(key));
+        let controls = &self.controls;
+        (self.hung).retain(|(id, _)| controls.iter().any(|(drawn, _)| drawn == id));
     }
 
     /// Where the card being written is held, if it is.
-    pub fn held(&self) -> Option<(usize, Stand)> {
-        self.held.filter(|(index, _)| self.draft_is(*index))
+    pub fn held(&self) -> Option<(CardId, Stand)> {
+        self.held.filter(|(id, _)| self.draft_is(*id))
     }
 
-    /// Starts writing annotation `index`'s note, its card open: the draft
+    /// Starts writing annotation `id`'s note, its card open: the draft
     /// starts from the note's text. A draft on another note is written
-    /// first, which may take a spot away: `index` as it is after that, or
-    /// `None` if it was the one taken.
-    pub fn write(&mut self, index: usize, annotations: &mut Annotations) -> Option<usize> {
-        let mut index = index;
-        if self.draft_on() != Some(index) {
-            let before = annotations.items().len();
-            let other = self.draft_on();
+    /// first. `false`, and no draft, if there is no such annotation.
+    pub fn write(&mut self, id: AnnotationId, annotations: &mut Annotations) -> bool {
+        if self.draft_on() != Some(id) {
             self.commit(annotations);
-            if annotations.items().len() < before
-                && let Some(gone) = other
-            {
-                if gone == index {
-                    return None;
-                }
-                if gone < index {
-                    index -= 1;
-                }
-            }
-            let text = annotations
-                .get(index)?
-                .note
-                .as_ref()
-                .map(|n| n.text.clone())
-                .unwrap_or_default();
-            self.draft = Some(Draft::new(DraftTarget::Note(index), text));
+            let Some(annotation) = annotations.get(id) else {
+                return false;
+            };
+            let text = (annotation.note.as_ref()).map_or_else(String::new, |n| n.text.clone());
+            self.draft = Some(Draft::new(DraftTarget::Note(id), text));
         }
-        if !self.open.contains(&index) {
-            self.open.push(index);
+        if !self.open.contains(&id) {
+            self.open.push(id);
         }
-        if self.peek == Some(index) {
+        if self.peek == Some(id) {
             self.peek = None;
         }
-        Some(index)
+        true
     }
 
     /// Starts a new note at `at`, its card open and its field to take
@@ -588,17 +550,17 @@ impl Cards {
         self.commit(annotations);
         self.added = true;
         self.draft = Some(Draft::new(DraftTarget::NewSpot(at), String::new()));
-        self.focus = Some(NEW);
+        self.focus = Some(CardId::New);
     }
 
-    /// Opens `index`'s card, or closes it when open.
-    pub fn toggle(&mut self, index: usize, annotations: &mut Annotations) {
-        if self.open.contains(&index) {
-            self.close(index, annotations);
+    /// Opens `id`'s card, or closes it when open.
+    pub fn toggle(&mut self, id: AnnotationId, annotations: &mut Annotations) {
+        if self.open.contains(&id) {
+            self.close(id, annotations);
         } else {
             self.closed_at = None;
-            self.open.push(index);
-            if self.peek == Some(index) {
+            self.open.push(id);
+            if self.peek == Some(id) {
                 self.peek = None;
             }
         }
@@ -607,7 +569,7 @@ impl Cards {
     /// Whether the spot of an icon under the pointer, that of the notes
     /// `spot`, may be peeked at: not where a click just closed the last card.
     /// Asked for each frame, with no notes where there is no icon.
-    pub fn may_peek(&mut self, spot: &[usize]) -> bool {
+    pub fn may_peek(&mut self, spot: &[AnnotationId]) -> bool {
         let Some(closed) = &mut self.closed_at else {
             return true;
         };
@@ -624,50 +586,41 @@ impl Cards {
     /// Opens the first of `spot`, the notes under one icon; or, with one of
     /// them open, closes that and opens the one after it, if there is one. If
     /// not, none is peeked at until the pointer has left the icon.
-    pub fn step(&mut self, spot: &[usize], annotations: &mut Annotations) {
+    pub fn step(&mut self, spot: &[AnnotationId], annotations: &mut Annotations) {
         let Some(at) = spot.iter().position(|i| self.open.contains(i)) else {
             if let Some(&first) = spot.first() {
                 self.toggle(first, annotations);
             }
             return;
         };
-        let closing = spot[at];
-        let before = annotations.items().len();
         if at + 1 == spot.len() {
             // Before closing, which may take the note away.
             self.closed_at = Some(spot.to_vec());
         }
-        self.close(closing, annotations);
+        self.close(spot[at], annotations);
         let Some(&next) = spot.get(at + 1) else {
             return;
-        };
-        // Emptied, the closed one was taken away, and those after it moved.
-        let gone = annotations.items().len() < before;
-        let next = if gone && next > closing {
-            next - 1
-        } else {
-            next
         };
         if !self.open.contains(&next) {
             self.toggle(next, annotations);
         }
     }
 
-    /// Closes `index`'s card, writing its draft first.
-    pub fn close(&mut self, index: usize, annotations: &mut Annotations) {
-        if self.draft_on() == Some(index) {
+    /// Closes `id`'s card, writing its draft first.
+    pub fn close(&mut self, id: AnnotationId, annotations: &mut Annotations) {
+        if self.draft_on() == Some(id) {
             self.commit(annotations);
         }
-        self.open.retain(|&i| i != index);
-        if self.peek == Some(index) {
+        self.open.retain(|&i| i != id);
+        if self.peek == Some(id) {
             self.peek = None;
         }
     }
 
     /// The annotation the draft is on, if it is on one.
-    pub fn draft_on(&self) -> Option<usize> {
+    pub fn draft_on(&self) -> Option<AnnotationId> {
         match self.draft.as_ref()?.target {
-            DraftTarget::Note(index) => Some(index),
+            DraftTarget::Note(id) => Some(id),
             DraftTarget::NewSpot(_) => None,
         }
     }
@@ -682,13 +635,9 @@ impl Cards {
         };
         let spot = draft.spot();
         match draft.target {
-            DraftTarget::Note(index) => {
-                let before = annotations.items().len();
-                let changed = annotations.set_note_text(index, &draft.text);
-                if annotations.items().len() < before {
-                    self.removed(index);
-                    self.gone.push(index);
-                }
+            DraftTarget::Note(id) => {
+                let changed = annotations.set_note_text(id, &draft.text);
+                self.forget_gone(annotations);
                 changed
             }
             DraftTarget::NewSpot(_) => {
@@ -706,61 +655,29 @@ impl Cards {
         }
     }
 
-    /// Forgets annotation `index`, which was removed: the indices after
-    /// it move down one.
-    pub fn removed(&mut self, index: usize) {
-        let shift = |i: usize| (i != index).then(|| if i > index { i - 1 } else { i });
-        self.peek = self.peek.and_then(shift);
-        if let Some(closed) = &mut self.closed_at {
-            *closed = closed.iter().filter_map(|&i| shift(i)).collect();
-        }
-        self.open = self.open.iter().filter_map(|&i| shift(i)).collect();
-        self.hidden = self.hidden.iter().filter_map(|&i| shift(i)).collect();
-        self.pinned = self.pinned.and_then(|(i, at)| shift(i).map(|i| (i, at)));
-        self.held = self.held.and_then(|(i, stand)| {
-            let i = if i == NEW { Some(NEW) } else { shift(i) };
-            i.map(|i| (i, stand))
-        });
-        self.pressed = self
-            .pressed
-            .and_then(|i| if i == NEW { Some(NEW) } else { shift(i) });
-        self.focus = self
-            .focus
-            .and_then(|i| if i == NEW { Some(NEW) } else { shift(i) });
-        self.controls = std::mem::take(&mut self.controls)
-            .into_iter()
-            .filter_map(|(i, c)| {
-                let i = if i == NEW { Some(NEW) } else { shift(i) };
-                i.map(|i| (i, c))
-            })
-            .collect();
-        self.keys = self
-            .keys
-            .iter()
-            .filter_map(|&(i, key)| shift(i).map(|i| (i, key)))
-            .collect();
-        self.dragging = self
-            .dragging
-            .and_then(|(i, drag, by)| shift(i).map(|i| (i, drag, by)));
-        if let Some(draft) = &mut self.draft
-            && let DraftTarget::Note(i) = draft.target
-        {
-            match shift(i) {
-                Some(i) => draft.target = DraftTarget::Note(i),
-                None => self.draft = None,
-            }
-        }
-    }
-
-    /// Closes every card, as after an undo, when no index can be trusted.
-    /// The draft must have been written first. Keys go on from where they
-    /// were, so no new card takes an old one's widgets.
-    pub fn reset(&mut self) {
-        let next_key = self.next_key;
-        *self = Self {
-            next_key,
-            ..Self::default()
+    /// Forgets the notes that are no longer in `annotations`. One that comes
+    /// back has its card closed.
+    pub fn forget_gone(&mut self, annotations: &Annotations) {
+        self.draft
+            .take_if(|draft| matches!(draft.target, DraftTarget::Note(id) if !annotations.has(id)));
+        let written = self.draft_on();
+        let is_there = |id: AnnotationId| {
+            let item = annotations.get(id);
+            item.is_some_and(|item| item.note.is_some() || written == Some(id))
         };
+        let stays = |card: CardId| card.note().is_none_or(is_there);
+        self.peek = self.peek.filter(|&id| is_there(id));
+        if let Some(closed) = &mut self.closed_at {
+            closed.retain(|&id| is_there(id));
+        }
+        self.open.retain(|&id| is_there(id));
+        self.hidden.retain(|&id| is_there(id));
+        self.controls.retain(|&(card, _)| stays(card));
+        self.pinned = self.pinned.filter(|&(card, _)| stays(card));
+        self.held = self.held.filter(|&(card, _)| stays(card));
+        self.pressed = self.pressed.filter(|&card| stays(card));
+        self.focus = self.focus.filter(|&card| stays(card));
+        self.dragging = self.dragging.filter(|&(card, ..)| stays(card));
     }
 }
 
@@ -1294,22 +1211,30 @@ mod tests {
     }
 
     #[test]
-    fn a_removal_moves_the_later_cards_down() {
+    fn the_cards_of_a_note_that_is_gone_are_forgotten_and_no_others() {
+        let mut list = list_of(4);
+        let [first, _, third, last] = list.ids()[..] else {
+            panic!("not four");
+        };
         let mut cards = Cards {
-            open: vec![0, 2, 3],
-            peek: Some(3),
-            draft: Some(Draft {
-                colour: None,
-                ..Draft::new(DraftTarget::Note(3), "x".into())
-            }),
+            open: vec![first, third, last],
+            peek: Some(last),
+            pressed: Some(CardId::New),
+            focus: Some(third.into()),
+            dragging: Some((third.into(), Drag::Move, vec2(5.0, 0.0))),
+            draft: Some(Draft::new(DraftTarget::Note(last), "x".into())),
             ..Cards::default()
         };
-        cards.removed(2);
-        assert_eq!(cards.open, vec![0, 2]);
-        assert_eq!(cards.peek, Some(2));
-        assert_eq!(cards.draft_on(), Some(2));
-        cards.removed(2);
-        assert_eq!(cards.open, vec![0]);
+        list.remove(third);
+        cards.forget_gone(&list);
+        assert_eq!(cards.open, [first, last]);
+        assert_eq!(cards.peek, Some(last));
+        assert_eq!(cards.draft_on(), Some(last));
+        assert_eq!(cards.pressed, Some(CardId::New));
+        assert_eq!((cards.focus, cards.dragging), (None, None));
+        list.remove(last);
+        cards.forget_gone(&list);
+        assert_eq!(cards.open, [first]);
         assert_eq!(cards.peek, None);
         assert_eq!(cards.draft, None);
     }
@@ -1317,48 +1242,40 @@ mod tests {
     #[test]
     fn committing_an_emptied_spot_forgets_its_card() {
         let mut list = list_of(3);
+        let (second, third) = (list.ids()[1], list.ids()[2]);
         let mut cards = Cards {
-            open: vec![1, 2],
-            draft: Some(Draft {
-                colour: None,
-                ..Draft::new(DraftTarget::Note(1), String::new())
-            }),
+            open: vec![second, third],
+            draft: Some(Draft::new(DraftTarget::Note(second), String::new())),
             ..Cards::default()
         };
         assert!(cards.commit(&mut list));
         assert_eq!(list.items().len(), 2);
-        assert_eq!(cards.open, vec![1]);
+        assert_eq!(cards.open, [third]);
     }
 
     /// A click on the icon of several notes goes on from the open one to the
     /// next of them, also when the open one was emptied and is taken away.
     #[test]
     fn a_step_opens_the_next_note_after_an_emptied_one() {
-        let text =
-            |list: &Annotations, i: usize| list.items()[i].note.as_ref().unwrap().text.clone();
-        // The notes under the icon, the open one, what is written in it, and
-        // the one that opens. Each note's text is where it was in the list.
-        for (spot, open, written, next) in [
-            ([1, 3], 1, "", "3"),
-            ([1, 3], 1, "more", "3"),
-            ([1, 2], 1, "", "2"),
-            // One before it in the list doesn't move.
-            ([3, 1], 3, "", "1"),
-            ([3, 1], 3, "more", "1"),
+        // The notes under the icon, the first of them open, and what is
+        // written in that.
+        for (spot, written) in [
+            ([1, 3], ""),
+            ([1, 3], "more"),
+            ([1, 2], ""),
+            ([3, 1], ""),
+            ([3, 1], "more"),
         ] {
             let mut list = list_of(5);
+            let [open, next] = spot.map(|place| list.ids()[place]);
             let mut cards = Cards {
                 open: vec![open],
-                draft: Some(Draft {
-                    colour: None,
-                    ..Draft::new(DraftTarget::Note(open), written.into())
-                }),
+                draft: Some(Draft::new(DraftTarget::Note(open), written.into())),
                 ..Cards::default()
             };
-            cards.step(&spot, &mut list);
-            assert_eq!(list.items().len(), if written.is_empty() { 4 } else { 5 });
-            let opened: Vec<_> = cards.open.iter().map(|&i| text(&list, i)).collect();
-            assert_eq!(opened, [next], "from {open} of {spot:?}, {written:?}");
+            cards.step(&[open, next], &mut list);
+            assert_eq!(list.has(open), !written.is_empty());
+            assert_eq!(cards.open, [next], "{spot:?}, {written:?}");
         }
     }
 
@@ -1386,7 +1303,7 @@ mod tests {
         let cards = Cards {
             draft: Some(Draft {
                 colour: None,
-                ..Draft::new(DraftTarget::Note(1), "being written".into())
+                ..Draft::new(DraftTarget::Note(list.ids()[1]), "being written".into())
             }),
             ..Cards::default()
         };

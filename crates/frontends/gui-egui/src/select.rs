@@ -3,8 +3,8 @@
 
 use eframe::egui::{self, Align2, Color32, Pos2, Rect, Vec2, pos2, vec2};
 use noido_core::{
-    Annotations, Caret, DocPoint, DragKind, HighlightColour, Layout, PageTextState, Selection,
-    Spot, spot_at,
+    AnnotationId, Annotations, Caret, DocPoint, DragKind, HighlightColour, Layout, PageTextState,
+    Selection, Spot, spot_at,
 };
 
 use crate::texts::Texts;
@@ -249,8 +249,8 @@ pub struct State {
     /// With the select tool on, a plain drag selects.
     pub tool: bool,
     pub selection: Option<Selection>,
-    /// The highlight being edited: its index in [`Annotations::items`].
-    pub editing: Option<usize>,
+    /// The highlight being edited.
+    pub editing: Option<AnnotationId>,
     pub drag: Option<Drag>,
     /// Where the mouse let go, projected to screen each frame into
     /// [`State::bar_at`].
@@ -286,10 +286,10 @@ pub struct State {
     /// The selection Copy was asked for while a page's text in it was
     /// still to come; dropped when the selection changes.
     pub copy_pending: Option<Selection>,
-    /// A drag resized the highlight at this index and an end of the
+    /// A drag resized the highlight at this id and an end of the
     /// selection was still waiting for its page's text: settled when the
     /// text comes.
-    pending: Option<usize>,
+    pending: Option<AnnotationId>,
     /// When a selection drag reached the band along the pages' edge, for
     /// the edge scroll's speed-up; `None` outside it.
     pub edge_since: Option<f64>,
@@ -339,18 +339,6 @@ impl State {
         }
     }
 
-    /// Forgets annotation `index`, which was removed: a highlight being
-    /// edited past it moves down one; it, if it was the one, is dropped.
-    pub fn removed(&mut self, index: usize) {
-        if self.editing == Some(index) {
-            self.clear();
-            return;
-        }
-        let shift = |i: usize| if i > index { i - 1 } else { i };
-        self.editing = self.editing.map(shift);
-        self.pending = self.pending.filter(|&i| i != index).map(shift);
-    }
-
     /// Drops the selection and any drag: a new version of the document.
     pub fn clear(&mut self) {
         self.selection = None;
@@ -394,10 +382,10 @@ impl State {
         locations: &noido_engine::LocationMap,
         highlights: &mut Annotations,
     ) {
-        let Some(index) = self.editing else {
+        let Some(id) = self.editing else {
             return;
         };
-        let Some(highlight) = highlights.get(index) else {
+        let Some(highlight) = highlights.get(id) else {
             self.editing = None;
             self.bar_doc = None;
             self.bar_at = None;
@@ -412,7 +400,7 @@ impl State {
             });
         match selected {
             Some((start, end)) => {
-                if highlights.set_range(index, start, end, locations, |page| texts.get(page)) {
+                if highlights.set_range(id, start, end, locations, |page| texts.get(page)) {
                     self.resized = true;
                 }
                 self.selection = Some(Selection {
@@ -570,9 +558,9 @@ impl State {
         }
         // A resize let go of while an end waited for its page's text: the
         // text has come, so settle it now.
-        if let Some(index) = self.pending {
+        if let Some(id) = self.pending {
             let placed = self.selection.is_some_and(|s| s.carets().is_some());
-            if self.editing != Some(index) || self.selection.is_none() {
+            if self.editing != Some(id) || self.selection.is_none() {
                 // The drag was left behind: another highlight, a click
                 // elsewhere, an undo, a new version.
                 self.pending = None;
@@ -648,15 +636,14 @@ impl State {
                 if !(on_link && !drag.shift)
                     && let Some(p) = point
                     && let PageTextState::Known(text) = texts.get(p.page)
-                    && let Some(index) = highlights.at_point(p, text, locations)
-                    && let Some((start, end)) =
-                        highlights.get(index).and_then(|h| h.carets(locations))
+                    && let Some(id) = highlights.at_point(p, text, locations)
+                    && let Some((start, end)) = highlights.get(id).and_then(|h| h.carets(locations))
                 {
                     self.selection = Some(Selection {
                         anchor: Spot::At(start),
                         focus: Spot::At(end),
                     });
-                    self.editing = Some(index);
+                    self.editing = Some(id);
                     self.bar_doc = Some(BarPoint { doc: p, end: None });
                 }
             } else {
@@ -856,7 +843,7 @@ mod tests {
                 .collect(),
         );
         let mut highlights = Annotations::default();
-        highlights.add(Annotation {
+        let id = highlights.add(Annotation {
             target: noido_core::AnnotationTarget::Range {
                 start: Location { part: 0, char: 105 },
                 end: Location { part: 0, char: 110 },
@@ -868,7 +855,7 @@ mod tests {
             )
         });
         let mut state = State {
-            editing: Some(0),
+            editing: id,
             ..State::default()
         };
         state.settle(&Texts::new(3), &map, &mut highlights);
@@ -1086,36 +1073,6 @@ mod tests {
         }
     }
 
-    /// The highlight a drag resized, whose page's text is still to come, is
-    /// the same one after another was removed, and forgotten with its own.
-    #[test]
-    fn a_resized_highlight_that_waits_for_its_text_keeps_its_place() {
-        let mut state = State {
-            pending: Some(3),
-            ..State::default()
-        };
-        state.removed(4);
-        assert_eq!(state.pending, Some(3), "a later one");
-        state.removed(1);
-        assert_eq!(state.pending, Some(2), "an earlier one");
-        state.removed(2);
-        assert_eq!(state.pending, None, "its own");
-    }
-
-    #[test]
-    fn the_highlight_being_edited_keeps_its_place() {
-        let mut state = State {
-            editing: Some(3),
-            ..State::default()
-        };
-        state.removed(4);
-        assert_eq!(state.editing, Some(3), "a later one");
-        state.removed(1);
-        assert_eq!(state.editing, Some(2), "an earlier one");
-        state.removed(2);
-        assert_eq!(state.editing, None, "its own");
-    }
-
     /// A page turned or reshaped moves what waits for its text: a
     /// selection's waiting ends and a copy's, and no more. An end placed
     /// already is a caret in the text, which the page's shape doesn't move,
@@ -1124,6 +1081,10 @@ mod tests {
     fn a_pages_waiting_ends_move_with_it_and_placed_ends_stay() {
         let waiting = |page, x, y| Spot::Waiting(DocPoint { page, x, y });
         let at = |page, char| Spot::At(Caret { page, char });
+        let spot = noido_core::Location { part: 0, char: 0 };
+        let note = noido_core::Note::new("x");
+        let list = Annotations::from_items(vec![noido_core::Annotation::spot(spot, note)]);
+        let id = list.ids()[0];
         let mut state = State {
             selection: Some(Selection {
                 anchor: at(0, 3),
@@ -1133,7 +1094,7 @@ mod tests {
                 anchor: waiting(1, 10.0, 20.0),
                 focus: waiting(0, 30.0, 40.0),
             }),
-            editing: Some(2),
+            editing: Some(id),
             ..State::default()
         };
         state.remap(0, |p| DocPoint {
@@ -1159,7 +1120,7 @@ mod tests {
         );
         assert_eq!(
             state.editing,
-            Some(2),
+            Some(id),
             "the highlight under edit is a range"
         );
     }
