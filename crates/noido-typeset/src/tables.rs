@@ -322,6 +322,9 @@ pub(crate) struct SetTable {
     pub x: f32,
     pub width: f32,
     pub size: f32,
+    /// Its first row was too tall for a page under the top rule, and is
+    /// split to fit: the rule was once left alone on a page.
+    pub first_row_anew: bool,
 }
 
 impl SetTable {
@@ -611,6 +614,7 @@ pub(crate) fn set_table(
     let first_room = frame - units[0].height - captions.0;
     let last_room = room - captions.1;
     let few = few(&s);
+    let mut first_row_anew = false;
     for (k, row) in placed[body..].iter().enumerate() {
         let under = if k + 1 == rows_after_head {
             bottom
@@ -632,7 +636,16 @@ pub(crate) fn set_table(
         if rows_after_head == 1 && head_units == 1 && captions.1 > 0.0 && splits {
             room.whole = room.whole.min(both);
         }
-        units.extend(units_of(row, &s, (pad, under), room));
+        let mut row_units = units_of(row, &s, (pad, under), room);
+        // The top rule would be alone on a page.
+        let under_rule = frame - units[0].height;
+        if k == 0 && !spec.head && row_units[0].height > under_rule + 1e-3 {
+            room.first = under_rule;
+            room.whole = room.whole.min(under_rule);
+            row_units = units_of(row, &s, (pad, under), room);
+            first_row_anew = true;
+        }
+        units.extend(row_units);
     }
     SetTable {
         lines,
@@ -643,6 +656,7 @@ pub(crate) fn set_table(
         x,
         width,
         size,
+        first_row_anew,
     }
 }
 

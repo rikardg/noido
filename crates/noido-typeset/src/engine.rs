@@ -222,6 +222,9 @@ impl Document for TypesetDocument {
         if self.0.code_in_block {
             key.push_str(" code-size");
         }
+        if self.0.first_row_anew {
+            key.push_str(" first-rows");
+        }
         // The pages depend on the image files too, which change without the
         // document's bytes.
         Some(match self.0.images.files_mark() {
