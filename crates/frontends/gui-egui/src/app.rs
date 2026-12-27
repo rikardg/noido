@@ -5060,6 +5060,8 @@ impl NoidoApp {
         let annotation = id.and_then(|id| self.noted(id));
         let note = annotation.and_then(|a| a.note.as_ref());
         let least = notes::card_least_height(ctx, size.x, with_auto);
+        let resized = (self.cards.dragging)
+            .is_some_and(|(i, drag, _)| Some(i) == id && drag == notes::Drag::Resize);
         note_place::Card {
             icon: notes::area(icon),
             width: size.x,
@@ -5067,6 +5069,7 @@ impl NoidoApp {
             least,
             lines: notes::two_lines(ctx),
             offset: note.and_then(|note| note.offset),
+            fits: !resized && note.is_none_or(|note| note.size.is_none()),
             icons: &[],
         }
     }
@@ -5347,9 +5350,11 @@ impl NoidoApp {
                         };
                         let used = ui.cursor().min.y - top;
                         let room = (size.y - extra.y - used).max(least);
+                        // Without a least height egui has room only for the
+                        // height the card had in the last frame.
                         let text_area = egui::ScrollArea::vertical()
                             .max_height(room)
-                            .min_scrolled_height(room.min(64.0))
+                            .min_scrolled_height(room)
                             .auto_shrink([false, !exact])
                             .show(ui, |ui| {
                                 let output = egui::TextEdit::multiline(&mut text)

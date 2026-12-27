@@ -69,6 +69,8 @@ pub struct Card<'a> {
     pub lines: f32,
     /// From the icon's corner to the card's, once the reader has moved it.
     pub offset: Option<[f32; 2]>,
+    /// Whether it is as high as its text, rather than as the reader made it.
+    pub fits: bool,
     /// The icons that are drawn, which it had better not cover. Its own can be
     /// among them.
     pub icons: &'a [Area],
@@ -114,13 +116,18 @@ impl Card<'_> {
             let last = last.filter(|last| last.side != Side::Moved);
             return self.hang(icon.x, last, view);
         };
-        let own = Area {
+        let mut own = Area {
             x: icon.x + x,
             y: icon.y + y,
             width: self.width,
             height: self.height,
         };
-        let height = self.height.min(view.height).max(self.least);
+        // Put above its icon, it doesn't grow down over that with its text.
+        let above = icon.y - CARD_GAP - own.y;
+        if self.fits && above >= self.least && own.overlaps(icon) {
+            own.height = above;
+        }
+        let height = own.height.min(view.height).max(self.least);
         let kept = kept_in(&Area { height, ..own }, view);
         let was_moved = (kept.x, kept.y) != (own.x, own.y);
         let pushed = kept.overlaps(icon)
@@ -275,6 +282,7 @@ impl Card<'_> {
         }
         let moved = Self {
             offset: Some([to.x - icon.x, to.y - icon.y]),
+            fits: false,
             ..*self
         };
         let (_, by_icon) = moved.by_icon(true, None, view);
@@ -325,6 +333,7 @@ mod tests {
             least: LEAST,
             lines: LINES,
             offset: None,
+            fits: false,
             icons: &[],
         }
     }
@@ -647,6 +656,24 @@ mod tests {
             }
         }
         assert!(changed > 100 && kept > 100, "{changed}, {kept}");
+    }
+
+    #[test]
+    fn a_card_moved_above_its_icon_grows_no_further_than_that() {
+        let area = |height: f32, y: f32, fits: bool| {
+            let card = Card {
+                offset: Some([-200.0, y]),
+                fits,
+                ..card(300.0, 300.0, height)
+            };
+            card.place(OPEN, None, VIEW).1
+        };
+        assert_eq!(area(90.0, -100.0, true).bottom(), 290.0);
+        let grown = area(200.0, -100.0, true);
+        assert_eq!((grown.y, grown.bottom()), (200.0, 300.0 - CARD_GAP));
+        // Unless the reader made it that high, or put it too near.
+        assert_eq!(area(200.0, -100.0, false).height, 200.0);
+        assert_eq!(area(200.0, -70.0, true).height, 200.0);
     }
 
     /// Where a card of the layout's goes to be written in; the icon is at
