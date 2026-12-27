@@ -18,7 +18,7 @@ fn bytes(name: &str) -> PdfBytes {
 }
 
 fn plain(name: &str) -> Box<dyn Document> {
-    HayroEngine.open(bytes(name)).unwrap()
+    HayroEngine::default().open(bytes(name)).unwrap()
 }
 
 fn turned(name: &str, pages: &[(usize, Rotation)]) -> Transformed {
@@ -33,7 +33,7 @@ fn turned(name: &str, pages: &[(usize, Rotation)]) -> Transformed {
             )
         },
     )));
-    open_transformed(&HayroEngine, bytes(name), &transforms).unwrap()
+    open_transformed(&HayroEngine::default(), bytes(name), &transforms).unwrap()
 }
 
 fn size(width: f32, height: f32) -> Size {
@@ -232,7 +232,8 @@ fn outline_targets_turn() {
 #[test]
 fn changes_apply_to_the_next_call() {
     let transforms = Transforms::default();
-    let doc = open_transformed(&HayroEngine, bytes("two-pages.pdf"), &transforms).unwrap();
+    let doc =
+        open_transformed(&HayroEngine::default(), bytes("two-pages.pdf"), &transforms).unwrap();
     assert_eq!(doc.page_size(0).unwrap(), size(612.0, 792.0));
     transforms.set(
         0,
@@ -252,7 +253,7 @@ fn scaled(name: &str, pages: &[(usize, Rotation, f32)]) -> Transformed {
         Transforms::new(PageTransforms::from_records(pages.iter().map(
             |&(page, rotation, scale)| (page, PageTransform { rotation, scale }),
         )));
-    open_transformed(&HayroEngine, bytes(name), &transforms).unwrap()
+    open_transformed(&HayroEngine::default(), bytes(name), &transforms).unwrap()
 }
 
 fn close(a: f32, b: f32) -> bool {

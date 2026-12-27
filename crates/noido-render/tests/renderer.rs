@@ -39,7 +39,7 @@ fn recv(renderer: &Renderer) -> RenderedPage {
 #[test]
 fn start_reports_page_sizes() {
     let (_renderer, info) = Renderer::start(
-        Arc::new(HayroEngine),
+        Arc::new(HayroEngine::default()),
         fixture(),
         noido_render::Transforms::default(),
         no_waker(),
@@ -63,7 +63,7 @@ fn start_reports_page_sizes() {
 #[test]
 fn start_fails_on_garbage() {
     let result = Renderer::start(
-        Arc::new(HayroEngine),
+        Arc::new(HayroEngine::default()),
         PdfBytes::from(b"nope".to_vec()),
         noido_render::Transforms::default(),
         no_waker(),
@@ -74,7 +74,7 @@ fn start_fails_on_garbage() {
 #[test]
 fn start_fails_on_a_document_with_no_pages() {
     let result = Renderer::start(
-        Arc::new(HayroEngine),
+        Arc::new(HayroEngine::default()),
         PdfBytes::from(std::fs::read(ZERO_PAGES).unwrap()),
         noido_render::Transforms::default(),
         no_waker(),
@@ -93,7 +93,7 @@ fn renders_requested_page_and_wakes() {
         counter.fetch_add(1, Ordering::SeqCst);
     });
     let (renderer, _) = Renderer::start(
-        Arc::new(HayroEngine),
+        Arc::new(HayroEngine::default()),
         fixture(),
         noido_render::Transforms::default(),
         waker,
@@ -187,7 +187,7 @@ fn a_page_arrives_as_the_texture_the_window_uploads() {
 #[test]
 fn out_of_range_page_reports_error() {
     let (renderer, _) = Renderer::start(
-        Arc::new(HayroEngine),
+        Arc::new(HayroEngine::default()),
         fixture(),
         noido_render::Transforms::default(),
         no_waker(),
@@ -745,7 +745,7 @@ fn skips_pages_outside_keep_range() {
 #[test]
 fn renders_extra_kept_page_outside_window() {
     let (renderer, _) = Renderer::start(
-        Arc::new(HayroEngine),
+        Arc::new(HayroEngine::default()),
         fixture(),
         noido_render::Transforms::default(),
         no_waker(),
@@ -807,7 +807,7 @@ fn renders_in_priority_order_then_the_rest() {
 #[test]
 fn background_start_renders_requested_page() {
     let renderer = Renderer::start_background(
-        Arc::new(HayroEngine),
+        Arc::new(HayroEngine::default()),
         fixture(),
         noido_render::Transforms::default(),
         no_waker(),
@@ -825,7 +825,7 @@ fn background_start_renders_requested_page() {
 #[test]
 fn background_start_on_garbage_delivers_nothing() {
     let renderer = Renderer::start_background(
-        Arc::new(HayroEngine),
+        Arc::new(HayroEngine::default()),
         PdfBytes::from(b"nope".to_vec()),
         noido_render::Transforms::default(),
         no_waker(),
@@ -850,7 +850,7 @@ fn renders_to_whole_pixels_without_a_light_edge() {
         .unwrap(),
     );
     let (renderer, _) = Renderer::start(
-        Arc::new(HayroEngine),
+        Arc::new(HayroEngine::default()),
         black,
         noido_render::Transforms::default(),
         no_waker(),
@@ -878,8 +878,13 @@ fn renderer_reports_turned_sizes_and_stamps() {
             ..PageTransform::default()
         },
     )]));
-    let (renderer, info) =
-        Renderer::start(Arc::new(HayroEngine), fixture(), transforms, no_waker()).unwrap();
+    let (renderer, info) = Renderer::start(
+        Arc::new(HayroEngine::default()),
+        fixture(),
+        transforms,
+        no_waker(),
+    )
+    .unwrap();
     assert_eq!(
         info.page_sizes[0],
         Size {
@@ -909,7 +914,7 @@ fn start_with_scale_to_fit_reports_fitted_sizes() {
     let transforms = noido_render::Transforms::default();
     transforms.set_scale_to_fit(true);
     let (_renderer, info) = Renderer::start(
-        Arc::new(HayroEngine),
+        Arc::new(HayroEngine::default()),
         bytes.clone(),
         transforms.clone(),
         no_waker(),
@@ -928,7 +933,7 @@ fn start_with_scale_to_fit_reports_fitted_sizes() {
     assert!(info.transforms.scale_to_fit());
 
     let (_renderer, info) = Renderer::start(
-        Arc::new(HayroEngine),
+        Arc::new(HayroEngine::default()),
         bytes,
         noido_render::Transforms::default(),
         no_waker(),

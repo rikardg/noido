@@ -5,7 +5,7 @@ const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
 
 fn open(name: &str) -> Box<dyn Document> {
     let bytes: PdfBytes = PdfBytes::from(std::fs::read(format!("{FIXTURES}/{name}")).unwrap());
-    HayroEngine.open(bytes).unwrap()
+    HayroEngine::default().open(bytes).unwrap()
 }
 
 /// The glyphs' text with whitespace removed.

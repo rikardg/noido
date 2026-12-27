@@ -28,9 +28,10 @@ const REMEMBERED_DOCUMENTS: usize = 1000;
 /// The engine for a file: hayro for a PDF, the typesetter for an EPUB, the
 /// comic engine for another ZIP, the typesetter for text. Other bytes that hold a PDF header go to hayro,
 /// whose error names them. One per window, its `Arc` cloned to every
-/// thread, so that a text file is laid out once.
+/// thread, so that a PDF is opened once and a text file laid out once.
 #[derive(Default)]
 pub(crate) struct AnyEngine {
+    pdf: HayroEngine,
     typeset: TypesetEngine,
 }
 
@@ -48,6 +49,7 @@ impl AnyEngine {
     pub(crate) fn for_document(real: &Path, typography: &Typography) -> Self {
         let folder = real.parent().map(Path::to_owned);
         Self {
+            pdf: HayroEngine::default(),
             typeset: TypesetEngine::new(folder, typography),
         }
     }
@@ -66,7 +68,7 @@ pub(crate) fn text_kind(bytes: &PdfBytes) -> TextKind {
 impl PdfEngine for AnyEngine {
     fn open(&self, bytes: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
         if bytes.starts_with(b"%PDF-") {
-            HayroEngine.open(bytes)
+            self.pdf.open(bytes)
         } else if bytes.starts_with(b"PK\x03\x04") {
             if noido_epub::is_epub(&bytes) {
                 self.typeset.open(bytes)
@@ -79,7 +81,7 @@ impl PdfEngine for AnyEngine {
         {
             // A PDF may carry junk before its header; let hayro name it,
             // unless it is text that merely mentions a header.
-            match HayroEngine.open(bytes.clone()) {
+            match self.pdf.open(bytes.clone()) {
                 Err(_) if std::str::from_utf8(&bytes).is_ok() => self.typeset.open(bytes),
                 opened => opened,
             }
@@ -186,7 +188,7 @@ pub fn open(
         Box::new(move |typography| Arc::new(AnyEngine::for_document(&folder, typography))),
         shared_waker(ctx, viewport),
     );
-    // One engine for every thread: a text file is laid out once.
+    // One engine for every thread: the file is opened or laid out once.
     let engine = typesetting.engine();
     let Version {
         renderer,
@@ -304,6 +306,20 @@ mod tests {
             Ok(_) => panic!("opened a truncated PDF"),
         };
         assert_eq!(error.to_string(), "not a readable PDF");
+    }
+
+    #[test]
+    fn a_pdf_is_read_once_for_all_threads() {
+        let pdf = std::fs::read(fixture("two-pages.pdf")).unwrap();
+        // Also one with junk before its header.
+        for file in [pdf.clone(), [b"junk\n", &pdf[..]].concat()] {
+            let held = Arc::new(file);
+            let engine = AnyEngine::new();
+            let _first = engine.open(PdfBytes::Memory(held.clone())).unwrap();
+            let once = Arc::strong_count(&held);
+            let _second = engine.open(PdfBytes::Memory(held.clone())).unwrap();
+            assert_eq!(Arc::strong_count(&held), once, "read again");
+        }
     }
 
     #[test]

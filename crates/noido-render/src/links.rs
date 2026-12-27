@@ -1,5 +1,5 @@
 //! The links thread: answers a page's links and where to flash a link's
-//! target, on its own copy of the document so links never wait for
+//! target, with a document of its own so links never wait for
 //! renders or searches.
 
 use std::sync::Arc;

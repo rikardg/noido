@@ -779,7 +779,7 @@ fn forgotten_text_is_read_again_turned() {
     );
     let transforms = noido_render::Transforms::default();
     let searcher = TextSearcher::start(
-        Arc::new(engine_hayro::HayroEngine),
+        Arc::new(engine_hayro::HayroEngine::default()),
         bytes,
         transforms.clone(),
         Box::new(|| {}),

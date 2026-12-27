@@ -1,5 +1,5 @@
 //! The thumbnail thread: renders low-res pages around the reader's position,
-//! on its own copy of the document so it never waits for full renders.
+//! with a document of its own so it never waits for full renders.
 
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};

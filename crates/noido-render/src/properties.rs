@@ -1,4 +1,4 @@
-//! The properties thread: opens its own copy of the document, reads what
+//! The properties thread: opens a document of its own, reads what
 //! it says about itself and its fonts, sends that and stops. Started when
 //! asked, so documents never inspected cost nothing, and renders never
 //! wait for the walk over every page.
