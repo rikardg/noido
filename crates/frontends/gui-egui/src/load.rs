@@ -2,6 +2,8 @@
 //! file where the file system can make one, the file itself mapped and
 //! guarded where it cannot, and the bytes read where neither works.
 
+#![allow(clippy::disallowed_methods, reason = "documents are loaded on workers")]
+
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 

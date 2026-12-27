@@ -46,6 +46,10 @@ impl Recents {
 
     /// Noting `path`, a real path, as opened now: its bookmark gains (or moves up with)
     /// the `noido` application entry.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the lint is for those who call it"
+    )]
     pub fn note(&self, path: &Path) -> io::Result<()> {
         let uri = Url::from_file_path(path).map_err(|()| {
             io::Error::new(
@@ -123,6 +127,10 @@ impl Recents {
     /// Forgetting what noido opened: its application entry goes from every
     /// bookmark, and a bookmark left with none goes too. Other applications'
     /// entries stay.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the lint is for those who call it"
+    )]
     pub fn clear(&self) -> io::Result<()> {
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
@@ -487,6 +495,10 @@ fn apply(source: &str, mut edits: Vec<Edit>) -> String {
 
 /// Replaces `path` with `text` through a temporary file in its directory, so
 /// a reader never sees a half-written list.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the lint is for those who call it"
+)]
 fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     use std::io::Write;
 

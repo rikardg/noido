@@ -80,6 +80,7 @@ impl Drop for Serving {
         self.closed.store(true, Ordering::SeqCst);
         // Named pipes go with the process.
         #[cfg(unix)]
+        #[allow(clippy::disallowed_methods, reason = "once the window is closed")]
         let _ = std::fs::remove_file(&self.address);
     }
 }
@@ -117,6 +118,7 @@ impl Activation {
 ///
 /// `waker` is called when a later launch asks the window to come forward.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
+#[allow(clippy::disallowed_methods, reason = "at launch, before the window")]
 pub fn claim(path: &Path, target: Option<&Target>, waker: Waker) -> Claim {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     match address(&canonical) {
@@ -530,6 +532,7 @@ fn app_address(exe: &Path) -> Option<Address> {
 
 /// The name of the app socket of `exe`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[allow(clippy::disallowed_methods, reason = "at launch, before the window")]
 fn app_name(exe: &Path) -> String {
     let canonical = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
     format!("app-{}", path_hash(&canonical))
@@ -586,6 +589,7 @@ pub(crate) fn claim_app_at(
 /// up to `timeout`; released when dropped.
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[allow(clippy::disallowed_methods, reason = "at launch, before the window")]
 fn claim_lock(address: &Address, timeout: Duration) -> Option<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -752,6 +756,7 @@ enum NoDir {
 /// hand-over off. Nothing found is changed: an unfit one is refused, with
 /// a note saying to delete it.
 #[cfg(unix)]
+#[allow(clippy::disallowed_methods, reason = "at launch, before the window")]
 fn socket_dir_in(runtime: Option<&Path>, temp: &Path) -> Result<PathBuf, NoDir> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     let runtime = runtime.filter(|runtime| runtime.is_absolute());
@@ -838,6 +843,7 @@ fn fallback_dir(temp: &Path, uid: u32, per_user_temp: bool) -> PathBuf {
 /// and no one else can write to it. A shared one such as /tmp is not, nor
 /// is a $TMPDIR pointed at one.
 #[cfg(unix)]
+#[allow(clippy::disallowed_methods, reason = "at launch, before the window")]
 fn is_users_own(temp: &Path, uid: u32) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     std::fs::metadata(temp)

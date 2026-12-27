@@ -98,6 +98,10 @@ pub fn in_new_process(unopened: Unopened) -> Open {
 /// `exe`, as [`std::env::current_exe`] gives it, by the name of the file that
 /// replaced it: Linux follows the file that was started, and says
 /// "/usr/bin/noido (deleted)" once another has its place.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "often on the window thread, for the program that runs"
+)]
 fn as_replaced(exe: PathBuf) -> PathBuf {
     let name = exe.file_name().and_then(|name| name.to_str());
     match name.and_then(|name| name.strip_suffix(" (deleted)")) {
@@ -115,6 +119,10 @@ fn argument(path: &Path, target: Option<Target>) -> OsString {
 }
 
 /// Starts `exe` for the document `path`, at `target`.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "often on the window thread, to start noido itself"
+)]
 fn start(exe: &Path, path: &Path, target: Option<Target>, unopened: &Unopened) {
     // Detached: the new window's output is not ours to show.
     let started = std::process::Command::new(exe)
@@ -140,6 +148,10 @@ fn start(exe: &Path, path: &Path, target: Option<Target>, unopened: &Unopened) {
 /// Finder opens with `path` selected where it has been written, and at the
 /// folder itself where it has not; elsewhere the folder opens. A desktop
 /// with no file manager to call gets nothing, quietly.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "on the window thread, to start a program of the desktop"
+)]
 pub fn show_folder(path: &Path) {
     // Detached: the file manager's output is not ours to show.
     let _ = show_folder_command(path)
@@ -150,6 +162,10 @@ pub fn show_folder(path: &Path) {
 }
 
 /// The command [`show_folder`] runs.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "on the window thread, for a small file of noido's own"
+)]
 fn show_folder_command(path: &Path) -> std::process::Command {
     // Finder opens with the file selected where it has been written.
     #[cfg(target_os = "macos")]

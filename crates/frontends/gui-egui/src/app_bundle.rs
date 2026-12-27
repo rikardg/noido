@@ -1,6 +1,11 @@
 //! The macOS app bundle, `noido.app`, as files on disk: the `Info.plist`
 //! text, reading its identity back, and writing the bundle. Pure file work,
 //! so it is tested on every platform.
+
+#![allow(
+    clippy::disallowed_methods,
+    reason = "at launch or for --install, before any window"
+)]
 // Off macOS only the tests reach most of this.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 

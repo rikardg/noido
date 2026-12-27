@@ -101,6 +101,7 @@ impl Single {
         let ctx = ctx.clone();
         (self.spawn)(Box::new(move || {
             // The window may have closed meanwhile.
+            #[allow(clippy::disallowed_methods, reason = "on a worker")]
             let _ = done.send(load_guarded(
                 &open_doc,
                 &path,

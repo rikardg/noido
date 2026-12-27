@@ -23,14 +23,17 @@ impl Kept for PresetsFile {
 
     const NAME: &'static str = "the presets";
 
+    #[allow(clippy::disallowed_methods, reason = "on the thread of the feed")]
     fn load(&self) -> Result<Presets, LoadError> {
         self.load()
     }
 
+    #[allow(clippy::disallowed_methods, reason = "on the thread of the feed")]
     fn save(&self, change: &Change, _all: &Presets) -> Result<Presets, SaveError> {
         self.save(change)
     }
 
+    #[allow(clippy::disallowed_methods, reason = "on the thread of the feed")]
     fn replace(&self, presets: &Presets) -> io::Result<()> {
         self.replace(presets)
     }
@@ -51,6 +54,7 @@ impl Kept for PresetsFile {
 impl PresetsFeed {
     /// Takes up what another noido saves, from now on. Where the file can't
     /// be watched, it is still read before each change.
+    #[allow(clippy::disallowed_methods, reason = "at launch, before the window")]
     pub fn watch(self: &Arc<Self>) {
         let Some(file) = self.file() else { return };
         // Where the file is, and where it is written if it is a link.
