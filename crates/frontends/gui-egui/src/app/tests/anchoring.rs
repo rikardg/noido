@@ -375,6 +375,10 @@ fn a_highlight_that_an_older_noido_left_takes_no_quote() {
     for opening in 1..=3 {
         let mut h = markdown_harness(&bytes, dir.path());
         h.app.quote_at_hand();
+        if opening == 3 {
+            // The second opening's highlight has a quote, which is looked for.
+            h.until(|h| h.app.anchoring.sent.is_none());
+        }
         assert_eq!(h.app.anchoring.sent, None, "{opening}");
         assert_eq!(quotes(&h)[0], None, "{opening}");
         assert!(h.app.annotations.items()[0].old_place, "{opening}");

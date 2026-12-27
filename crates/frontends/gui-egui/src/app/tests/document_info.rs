@@ -150,13 +150,17 @@ fn info_stays_still_when_the_properties_arrive() {
         h.press(egui::Key::I, Modifiers::COMMAND);
         h.frames(3, vec![]);
         go.send(()).unwrap();
-        let mut seen = vec![];
-        for _ in 0..20 {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        let seen = std::cell::RefCell::new(vec![]);
+        let left = |h: &Harness| h.text_rect("Document info").unwrap().min.x;
+        h.until(|h| {
+            seen.borrow_mut().push(left(h));
+            h.text_rect("Intervogue").is_some()
+        });
+        let mut seen = seen.into_inner();
+        for _ in 0..10 {
             h.frames(1, vec![]);
-            seen.push(h.text_rect("Document info").unwrap().min.x);
+            seen.push(left(&h));
         }
-        assert!(h.text_rect("Intervogue").is_some(), "properties not shown");
         assert!(seen.iter().all(|&x| x == seen[0]), "dialog moved: {seen:?}");
         h.press(egui::Key::Escape, Modifiers::NONE);
         h.frames(2, vec![]);
@@ -175,9 +179,8 @@ fn info_scroll_bar_runs_along_the_right_edge() {
     let mut h = Harness::build(|app| app.with_source(source));
     h.size = vec2(900.0, 500.0);
     h.press(egui::Key::I, Modifiers::COMMAND);
-    // The title is the one line the page surely draws; the section that
-    // names the font may be below the fold of a window this short.
-    h.until(|h| h.text_rect("Document info").is_some());
+    // Without the properties, the page is short enough to need no bar.
+    h.until(|h| h.app.info_page.as_ref().is_some_and(|page| page.is_read()));
     h.frames(3, vec![]);
     let modal = h
         .ctx
