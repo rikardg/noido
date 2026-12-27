@@ -48,8 +48,9 @@ is the daily driver; macOS and Windows build but are unchecked.
   `presets.toml`: a change is made in the file as it is then, and
   neither file is ever overwritten unasked when it is damaged.
 - `frontends/gui-egui`: the `noido` binary (eframe/egui 0.37). `app.rs`
-  has a headless test harness (`Harness`: real app, fake engine, key
-  presses and window sizes via `RawInput`); GUI behaviour is tested there.
+  is the app; its tests are in `app/tests/`, one file per subject, with
+  the headless harness in `mod.rs` (`Harness`: real app, fake engine, key
+  presses and window sizes via `RawInput`). GUI behaviour is tested there.
   `feed.rs` owns `settings.toml` and `presets.toml`: windows change them
   through a feed, whose thread alone reads and writes the file.
 
