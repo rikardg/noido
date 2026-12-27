@@ -75,6 +75,68 @@ struct Page {
     ink: PageInk,
 }
 
+impl Page {
+    /// Adds the line of `para` that `at` places. `sourced`: its text is in
+    /// the source, which drawn text and a repeated header are not.
+    fn add_line(
+        &mut self,
+        style: &Style,
+        para: &Para,
+        line: &SetLine,
+        at: &Placed,
+        sourced: bool,
+        turned: bool,
+    ) {
+        let text = &para.text;
+        let mut glyphs = glyphs_of(style, line, at.y, self.lines);
+        if turned {
+            for g in &mut glyphs {
+                let (x, y) = style.turn(g.origin.x, g.origin.y);
+                g.origin = Point { x, y };
+                for c in &mut g.quad.corners {
+                    let (x, y) = style.turn(c.x, c.y);
+                    *c = Point { x, y };
+                }
+            }
+            self.ink.add_line_turned(style, line, at.y);
+        } else {
+            self.ink.add_line(style, line, at.y);
+        }
+        self.glyphs.extend(glyphs);
+        self.lines += 1;
+        // An empty paragraph with a place in the source (an empty
+        // list item's) is a run of no characters there, at its first
+        // glyph: its marker.
+        let empty = place_only(text).filter(|_| at.line == 0).and_then(|place| {
+            let first = line.glyphs.iter().position(|g| !g.text.is_empty())?;
+            Some((first, place))
+        });
+        // A figure is a run of no characters at its place; an image
+        // in a line has no place of its own, as its stand-in had not.
+        let figure = matches!(para.role, Role::Figure { .. });
+        for (i, g) in line.glyphs.iter().enumerate() {
+            self.sources.push(if g.text.is_empty() {
+                Vec::new()
+            } else if sourced {
+                glyph_chars(text, g)
+            } else {
+                unsourced(g)
+            });
+            // A turned page's lines all span its text block.
+            self.spans.push(if turned {
+                (style.top, style.top + style.column())
+            } else {
+                (at.y, at.y + line.height)
+            });
+            self.points.push(match (&g.image, &g.drawn) {
+                (Some(_), Some(range)) if sourced && figure => Some(text.source_of(range.start)),
+                _ if sourced => empty.filter(|(first, _)| *first == i).map(|(_, p)| p),
+                _ => None,
+            });
+        }
+    }
+}
+
 /// What one part holds for setting.
 pub(crate) enum Content<'a> {
     /// A part's blocks; for an EPUB's part, its path in the archive, which
@@ -282,7 +344,7 @@ pub(crate) fn set_parts(
     let mut shaper = Shaper::with_style(*style);
     let mut glyph_pages: Vec<Vec<Glyph>> = Vec::new();
     let mut map_pages: Vec<Vec<(usize, Run)>> = Vec::new();
-    let mut ink: Vec<PageInk> = Vec::new();
+    let mut ink_pages: Vec<PageInk> = Vec::new();
     let mut out = Vec::with_capacity(parts.len());
     // Every part's paragraphs first: the book's tables share one size.
     let mut prepared: Vec<Option<(Vec<Para>, Notes, bool)>> = Vec::with_capacity(parts.len());
@@ -357,7 +419,7 @@ pub(crate) fn set_parts(
                 },
             )]);
             glyph_pages.push(page.glyphs);
-            ink.push(page.ink);
+            ink_pages.push(page.ink);
             out.push(SetPart {
                 paras: Vec::new(),
                 set: Vec::new(),
@@ -486,79 +548,36 @@ pub(crate) fn set_parts(
         let mut rules: Vec<Rule> = Vec::new();
         let mut placed = expand(style, &units, &tables, &mut rules);
 
-        let mut pages: Vec<Page> = (0..count).map(|_| Page::default()).collect();
+        let mut inks: Vec<PageInk> = (0..count).map(|_| PageInk::default()).collect();
         for r in &rules {
             if r.turned {
-                pages[r.page]
-                    .ink
-                    .add_rule_turned(style, r.x0, r.x1, r.y, r.thick);
+                inks[r.page].add_rule_turned(style, r.x0, r.x1, r.y, r.thick);
             } else {
-                pages[r.page].ink.add_rule(style, r.x0, r.x1, r.y, r.thick);
+                inks[r.page].add_rule(style, r.x0, r.x1, r.y, r.thick);
             }
         }
-        for at in &placed {
-            let line = &set[at.flow][at.line];
-            let text = &paras[at.flow].text;
-            let page = &mut pages[at.page];
-            let turned = flows[at.flow].turned;
-            let mut glyphs = glyphs_of(style, line, at.y, page.lines);
-            if turned {
-                for g in &mut glyphs {
-                    let (x, y) = style.turn(g.origin.x, g.origin.y);
-                    g.origin = Point { x, y };
-                    for c in &mut g.quad.corners {
-                        let (x, y) = style.turn(c.x, c.y);
-                        *c = Point { x, y };
-                    }
-                }
-                page.ink.add_line_turned(style, line, at.y);
-            } else {
-                page.ink.add_line(style, line, at.y);
-            }
-            page.glyphs.extend(glyphs);
-            page.lines += 1;
-            // An empty paragraph with a place in the source (an empty
-            // list item's) is a run of no characters there, at its first
-            // glyph: its marker.
-            let empty = place_only(text).filter(|_| at.line == 0).and_then(|place| {
-                let first = line.glyphs.iter().position(|g| !g.text.is_empty())?;
-                Some((first, place))
-            });
-            for (i, g) in line.glyphs.iter().enumerate() {
-                page.sources.push(if g.text.is_empty() {
-                    Vec::new()
-                } else if drawn || at.repeat {
-                    // Drawn text has no source, nor has a repeated header.
-                    unsourced(g)
-                } else {
-                    glyph_chars(text, g)
-                });
-                // A turned page's lines all span its text block.
-                page.spans.push(if turned {
-                    (style.top, style.top + style.column())
-                } else {
-                    (at.y, at.y + line.height)
-                });
-                // A figure is a run of no characters at its place; an image
-                // in a line has no place of its own, as its stand-in had not.
-                let figure = matches!(paras[at.flow].role, Role::Figure { .. });
-                page.points.push(match (&g.image, &g.drawn) {
-                    (Some(_), Some(range)) if !drawn && !at.repeat && figure => {
-                        Some(text.source_of(range.start))
-                    }
-                    _ if !drawn && !at.repeat => {
-                        empty.filter(|(first, _)| *first == i).map(|(_, p)| p)
-                    }
-                    _ => None,
-                });
-            }
-        }
-
         let first_page = glyph_pages.len();
-        let mut part_runs: Vec<Vec<(usize, Run)>> = pages
-            .iter()
-            .map(|page| page_runs(&style.paper, page, number))
-            .collect();
+        let mut part_runs: Vec<Vec<(usize, Run)>> = Vec::with_capacity(count);
+        // A page at a time: the places in the source take more room than
+        // the page they become. The lines are placed in the order of the
+        // pages.
+        let mut lines = placed.iter().peekable();
+        for (n, ink) in inks.into_iter().enumerate() {
+            let mut page = Page {
+                ink,
+                ..Page::default()
+            };
+            while let Some(at) = lines.next_if(|at| at.page == n) {
+                let line = &set[at.flow][at.line];
+                let sourced = !drawn && !at.repeat;
+                let turned = flows[at.flow].turned;
+                page.add_line(style, &paras[at.flow], line, at, sourced, turned);
+            }
+            part_runs.push(page_runs(&style.paper, &page, number));
+            glyph_pages.push(page.glyphs);
+            ink_pages.push(page.ink);
+        }
+        debug_assert!(lines.next().is_none(), "a line before the page it is on");
         if part_runs.iter().all(|runs| runs.is_empty()) {
             // A place for the part all the same, at its first line.
             let (top, bottom) = placed
@@ -581,10 +600,6 @@ pub(crate) fn set_parts(
             ));
         }
         map_pages.extend(part_runs);
-        for page in pages {
-            glyph_pages.push(page.glyphs);
-            ink.push(page.ink);
-        }
         // Links and marks are of the text: a repeated header has none.
         placed.retain(|at| !at.repeat);
         for at in &mut placed {
@@ -598,14 +613,14 @@ pub(crate) fn set_parts(
             turned,
         });
     }
-    for (page, ink) in ink.iter_mut().enumerate() {
+    for (page, ink) in ink_pages.iter_mut().enumerate() {
         // Counted from the book's first page, as the window counts them.
         folio::add(ink, page + 1, &mut shaper);
     }
     SetBook {
         pages: glyph_pages,
         map: LocationMap::from_placed(map_pages),
-        ink,
+        ink: ink_pages,
         reordered: shaper.reordered(),
         broken_again: shaper.broken_again(),
         parts: out,
@@ -807,6 +822,8 @@ fn expand(
 thread_local! {
     /// How many glyphs `page_runs` copied, to bound the work in tests.
     static COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most glyphs whose places in the source were held at a time.
+    static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A copy of `glyph`, counted in tests.
@@ -826,6 +843,8 @@ fn copy_of(glyph: &Glyph) -> Glyph {
 /// The glyphs are those the window shows (`is_on_page`), the same set it makes
 /// its `PageText` of, so that they agree even if something overflows.
 fn page_runs(paper: &Size, page: &Page, part: usize) -> Vec<(usize, Run)> {
+    #[cfg(test)]
+    HELD.set(HELD.get().max(page.sources.len()));
     let shown: Vec<usize> = (0..page.glyphs.len())
         .filter(|&i| is_on_page(&page.glyphs[i], paper.width, paper.height))
         .collect();
@@ -2976,6 +2995,15 @@ mod tests {
         COPIED.set(0);
         let book = typeset("Some words on a page.\n");
         assert_eq!(COPIED.get(), book.glyphs(0).len());
+    }
+
+    #[test]
+    fn the_places_in_the_source_are_held_for_a_page_at_a_time() {
+        HELD.set(0);
+        let book = typeset(&"Filler.\n\n".repeat(200));
+        assert!(book.page_count() > 5);
+        let pages = (0..book.page_count()).map(|p| book.glyphs(p).len());
+        assert_eq!(HELD.get(), pages.max().unwrap());
     }
 
     #[test]
