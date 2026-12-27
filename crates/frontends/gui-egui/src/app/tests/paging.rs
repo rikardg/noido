@@ -588,7 +588,7 @@ fn the_cost_estimate_follows_a_zoom() {
 #[test]
 fn a_cheap_document_keeps_only_what_is_beside_the_reader() {
     let engine = RecordingEngine::default();
-    let mut h = Harness::build_with(Arc::new(engine.clone()), |app| app);
+    let mut h = Harness::build_with(Arc::new(engine.clone()), |app| app.with_render_cost(1.0));
     // The cheap rule asks for the two pages beside the reader, so the
     // wait is for those two and the assertion says no other came.
     h.until(|_| engine.pages().contains(&0) && engine.pages().contains(&1));

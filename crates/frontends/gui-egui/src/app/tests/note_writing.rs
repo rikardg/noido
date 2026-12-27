@@ -1792,6 +1792,8 @@ fn a_card_stays_under_the_pointer_when_another_is_written_in() {
 #[test]
 fn a_card_stays_under_the_pointer_when_an_answer_comes() {
     let deadline = std::time::Instant::now() + Harness::UNTIL;
+    // Longer each time: a slow machine takes longer to answer.
+    let mut wait = std::time::Duration::from_millis(20);
     loop {
         assert!(std::time::Instant::now() < deadline, "never in that frame");
         let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"], &["last"]])
@@ -1814,7 +1816,8 @@ fn a_card_stays_under_the_pointer_when_an_answer_comes() {
         h.frames(1, vec![primary(at, true)]);
         let waits = h.app.anchoring.sent.is_some();
         engine.open_gate();
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(wait);
+        wait *= 2;
         h.frames(1, vec![]);
         if waits && h.app.anchoring.sent.is_none() {
             h.frames(2, vec![]);
