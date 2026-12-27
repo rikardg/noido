@@ -74,7 +74,10 @@ without text keep "p. 51".
   too. A heading is cut after 80 characters, with "…".
 - **Escaped**: `\`, `[` and `]` as before, and now `` ` `` and `<`, as code
   and HTML bind tighter than a link and would swallow its end. This holds for
-  the title too, so for the rare PDF with one of them in its name.
+  the title too, so for the rare PDF with one of them in its name. Also `*`,
+  `~` and `_`, which would format the text (`__init__` would be a bold
+  "init"), but not a `_` between two letters or digits, as in `snake_case`;
+  and an `&` that starts an entity (`&amp;`).
 - **The outline not read yet**: the title alone. Just after opening, or after
   a new layout, whose old outline has the headings on the old pages. It takes
   a moment; a label without its chapter beats a copy that comes late, or a

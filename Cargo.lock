@@ -2897,6 +2897,7 @@ dependencies = [
 name = "noido-core"
 version = "0.1.0"
 dependencies = [
+ "noido-blocks",
  "noido-engine",
  "noido-text",
  "percent-encoding",

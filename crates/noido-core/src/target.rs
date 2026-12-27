@@ -201,17 +201,39 @@ fn shortened(text: String) -> String {
     }
 }
 
-/// `text` for a Markdown link's label: brackets would end it, and code and
-/// HTML starting in it would swallow its end.
+/// `text` for a Markdown link's label: brackets would end it, code and HTML
+/// starting in it would swallow its end, and the rest would change how it
+/// reads.
 fn escaped(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if matches!(c, '\\' | '[' | ']' | '`' | '<') {
+    let mut before = None;
+    for (at, c) in text.char_indices() {
+        let after = &text[at + c.len_utf8()..];
+        let special = match c {
+            '\\' | '[' | ']' | '`' | '<' | '*' | '~' => true,
+            // One within a word is only itself.
+            '_' => {
+                !(before.is_some_and(char::is_alphanumeric)
+                    && after.starts_with(char::is_alphanumeric))
+            }
+            '&' => starts_an_entity(after),
+            _ => false,
+        };
+        if special {
             out.push('\\');
         }
         out.push(c);
+        before = Some(c);
     }
     out
+}
+
+/// Whether `after`, which follows an `&`, makes a character of it, as in
+/// `&amp;` or `&#38;`.
+fn starts_an_entity(after: &str) -> bool {
+    after.split_once(';').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '#')
+    })
 }
 
 #[cfg(test)]
@@ -563,6 +585,67 @@ mod tests {
         assert_eq!(label(&brackets), format!("[B, {}…]", "\\[".repeat(80)));
         let spaced = format!("{} b", "a".repeat(79));
         assert_eq!(label(&spaced), format!("[B, {}…]", "a".repeat(79)));
+    }
+
+    /// What Markdown makes of the link `source`: its label, which has no
+    /// styles, only the link's own.
+    #[cfg(unix)]
+    fn shown(source: &str) -> String {
+        use noido_blocks::{BlockKind, Style, markdown};
+        let tree = markdown::parse(source);
+        let [block] = &tree.blocks[..] else {
+            panic!("{source}: {tree:?}");
+        };
+        let BlockKind::Paragraph(text) = &block.kind else {
+            panic!("{source}: {block:?}");
+        };
+        let link = |s: &Style| matches!(s, Style::Link { dest } if dest.starts_with("noido:"));
+        assert!(text.styles.iter().all(|s| link(&s.style)), "{source}");
+        assert_eq!(text.styles.len(), 1, "{source}");
+        assert_eq!(text.styles[0].drawn, 0..text.string.len(), "{source}");
+        text.string.clone()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_label_reads_as_the_heading_in_markdown() {
+        for heading in [
+            "__init__",
+            "The __init__ method",
+            "_private and _other_",
+            "snake_case and more_of_it",
+            "a__b__c",
+            "(_a_)",
+            "*args, **kwargs",
+            "2 * 3 * 4",
+            "a*b*c",
+            "***",
+            "~/bin and ~/lib, ~~old~~, ~a~",
+            "`Vec<T>` in <b>use</b>",
+            "&amp; and &#38; and &nbsp;, AT&T; R&D",
+            "a [b](c) ![d] \\ e\\",
+        ] {
+            let link = |name, heading| {
+                markdown_link(Path::new("/b/x_y_*z*.md"), name, &in_text(), heading).unwrap()
+            };
+            let source = link("B.md", Some(heading));
+            assert_eq!(shown(&source), format!("B, {heading}"), "{source}");
+            assert_eq!(shown(&link(heading, None)), heading);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ordinary_label_has_no_backslashes() {
+        for heading in [
+            "Chapter 7: What next?",
+            "snake_case and größe_2",
+            "a & b; R&D at AT&T",
+            "1. #hash (x) + y - z!",
+        ] {
+            let expected = format!("[B, {heading}]");
+            assert_eq!(label("B.md", &in_text(), Some(heading)), expected);
+        }
     }
 
     #[cfg(unix)]

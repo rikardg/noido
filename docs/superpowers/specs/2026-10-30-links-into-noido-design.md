@@ -158,7 +158,8 @@ right after Back / Forward:
   byte by byte (Unix).
 - **Markdown label:** the name the title bar shows, with a trailing `.pdf`
   removed (case-insensitive), then `, p. N`. `\`, `[`, `]` are
-  backslash-escaped.
+  backslash-escaped (more since; see
+  `2026-12-25-links-to-text-design.md`).
 - The URI builder sits next to the parser in `noido-core`, and the two are
   tested round-trip, including file names with `#`, `%`, spaces,
   parentheses and non-ASCII.

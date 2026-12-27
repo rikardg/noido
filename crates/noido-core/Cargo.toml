@@ -15,6 +15,7 @@ percent-encoding.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+noido-blocks.workspace = true
 noido-text = { workspace = true, features = ["testing"] }
 
 [lints]
