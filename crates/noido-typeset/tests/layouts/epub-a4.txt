@@ -1,4 +1,4 @@
-key: 595.2756x841.8898 113.385826+368.50394 85.03937+43 12/15 50.12143 Libron LibertinusSans images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs note-numbers source-order
+key: 595.2756x841.8898 113.385826+368.50394 85.03937+43 12/15 50.12143 Libron LibertinusSans images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs note-numbers source-order code-size
 sample: 39307028c6ea4a7d
 
 page 1
@@ -70,16 +70,16 @@ page 8
 page 9
  106.4 19.6  113.4-160.1 Code
         (34 lines of filler)
- 643.3  8.7  113.4-140.3 first
- 658.3  8.7  113.4-478.9   second, a line that is a good deal longer than the measure of eith¬
- 673.3  8.7  113.4-242.4 er page, so it is broken
- 703.3  8.7  113.4-145.6 fourth
- 718.3  8.7  113.4-140.3 fifth
+ 643.8 10.2  113.4-145.0 first
+ 658.8 10.2  113.4-480.2   second, a line that is a good deal longer than the measu¬
+ 673.8 10.2  113.4-328.4 re of either page, so it is broken
+ 703.8 10.2  113.4-151.3 fourth
+ 718.8 10.2  113.4-145.0 fifth
 
 page 10
-  95.8  8.7  113.4-140.3 sixth
- 110.8  8.7  113.4-151.0 seventh
- 125.8  8.7  113.4-145.6 eighth
+  96.3 10.2  113.4-145.0 sixth
+ 111.3 10.2  113.4-157.7 seventh
+ 126.3 10.2  113.4-151.3 eighth
  141.2 12.0  112.8-242.3 With code_in_text(1).
 
 page 11

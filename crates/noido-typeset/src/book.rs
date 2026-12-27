@@ -50,6 +50,8 @@ pub struct Book {
     pub(crate) reordered: bool,
     /// [`Shaper::broken_again`].
     pub(crate) broken_again: bool,
+    /// [`Shaper::code_in_block`].
+    pub(crate) code_in_block: bool,
 }
 
 /// A figure is not made less tall than this for the headings over it: a
@@ -155,6 +157,7 @@ pub(crate) struct SetBook {
     ink: Vec<PageInk>,
     reordered: bool,
     broken_again: bool,
+    code_in_block: bool,
     pub parts: Vec<SetPart>,
 }
 
@@ -205,6 +208,7 @@ pub(crate) fn typeset_styled(source: &str, mut images: Images, style: &Style) ->
         images,
         reordered: set.reordered,
         broken_again: set.broken_again,
+        code_in_block: set.code_in_block,
     }
 }
 
@@ -270,6 +274,7 @@ pub(crate) fn typeset_epub_styled(epub: &Epub, bytes: PdfBytes, style: &Style) -
         images,
         reordered: set.reordered,
         broken_again: set.broken_again,
+        code_in_block: set.code_in_block,
     }
 }
 
@@ -615,6 +620,7 @@ pub(crate) fn set_parts(
         ink: ink_pages,
         reordered: shaper.reordered(),
         broken_again: shaper.broken_again(),
+        code_in_block: shaper.code_in_block(),
         parts: out,
     }
 }

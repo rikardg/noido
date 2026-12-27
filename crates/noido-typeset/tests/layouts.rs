@@ -261,6 +261,78 @@ fn every_kind_of_content_is_laid_out_as_it_was() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 
+/// Pocketbook's pages of an EPUB of one chapter, `body`.
+fn book(body: &str) -> Box<dyn Document> {
+    let page = format!(
+        "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>t</title></head>\
+         <body>{body}</body></html>"
+    );
+    let bytes = PdfBytes::from(packed(&page));
+    TypesetEngine::default().open(bytes).unwrap()
+}
+
+/// The sizes of the glyphs on the first page that are `letter`.
+fn sizes_of(document: &dyn Document, letter: &str) -> Vec<f32> {
+    let glyphs = document.text(0).unwrap().into_iter();
+    let sizes: Vec<f32> = glyphs
+        .filter(|g| g.text == letter)
+        .map(|g| g.size)
+        .collect();
+    assert!(!sizes.is_empty(), "no {letter}");
+    sizes
+}
+
+/// `x` is code in each of these, and `m` the text it is in.
+#[test]
+fn code_is_made_smaller_once_however_it_is_nested() {
+    let check = |document: &dyn Document, text: f32, source: &str| {
+        for size in sizes_of(document, "x") {
+            assert!((size - 0.85 * text).abs() < 0.01, "{size}: {source}");
+        }
+    };
+    for body in [
+        "<pre>x</pre>",
+        "<pre><code>x</code></pre>",
+        "<pre>x <kbd>x</kbd> <samp>x</samp> <tt>x</tt></pre>",
+        "<pre><code>x <code>x</code> <kbd>x</kbd></code></pre>",
+        "<ul><li><pre><code>x</code></pre></li></ul>",
+        "<p><code>x</code> <tt>x</tt></p>",
+        "<p><code>x <code>x</code> <kbd><samp>x</samp></kbd></code></p>",
+        "<p><small><code>x</code></small></p>",
+    ] {
+        check(&*book(body), 11.0, body);
+    }
+    for body in [
+        "<h1>m <code>x <code>x</code></code></h1>",
+        "<table><tr><td>m <code>x <kbd>x</kbd></code></td><td>b</td></tr></table>",
+    ] {
+        let document = book(body);
+        check(&*document, sizes_of(&*document, "m")[0], body);
+    }
+    for source in ["```\nx\n```\n", "`x`\n", "    x\n"] {
+        let bytes = PdfBytes::from(source.as_bytes().to_vec());
+        let document = TypesetEngine::default().open(bytes).unwrap();
+        check(&*document, 11.0, source);
+    }
+}
+
+#[test]
+fn only_code_in_a_code_block_has_a_new_layout_key() {
+    let key = |body: &str| book(body).layout_key().unwrap();
+    let plain = key("<p>Text.</p>");
+    for body in [
+        "<pre>x</pre>",
+        "<pre>x<code></code></pre>",
+        "<p><code>x <kbd>x</kbd></code></p>",
+        "<h1><code>x</code></h1>",
+    ] {
+        assert_eq!(key(body), plain, "{body}");
+    }
+    for body in ["<pre><code>x</code></pre>", "<pre>$ <kbd>x</kbd></pre>"] {
+        assert_eq!(key(body), format!("{plain} code-size"), "{body}");
+    }
+}
+
 #[test]
 fn a_layout_that_changes_under_the_same_key_is_not_renewed_unasked() {
     let was = snapshot("b-format 1 files 7f", "text", "\npage 1\n1.0 one\n");

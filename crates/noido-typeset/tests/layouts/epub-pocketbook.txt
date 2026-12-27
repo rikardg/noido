@@ -1,4 +1,4 @@
-key: b-format 11/14 images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs note-numbers source-order
+key: b-format 11/14 images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs note-numbers source-order code-size
 sample: 39307028c6ea4a7d
 
 page 1
@@ -78,16 +78,16 @@ page 8
 page 9
   75.8 18.0  47.8-90.6 Code
         (22 lines of filler)
- 409.0  7.9  47.8-72.5 first
- 423.0  7.9  47.8-313.9   second, a line that is a good deal longer than the m¬
- 437.0  7.9  47.8-235.1 easure of either page, so it is broken
- 465.0  7.9  47.8-77.4 fourth
- 479.0  7.9  47.8-72.5 fifth
+ 409.5  9.4  47.8-76.8 first
+ 423.5  9.4  47.8-314.5   second, a line that is a good deal longer th¬
+ 437.5  9.4  47.8-314.5 an the measure of either page, so it is broken
+ 465.5  9.4  47.8-82.6 fourth
+ 479.5  9.4  47.8-76.8 fifth
 
 page 10
-  66.0  7.9  47.8-72.5 sixth
-  80.0  7.9  47.8-82.3 seventh
-  94.0  7.9  47.8-77.4 eighth
+  66.5  9.4  47.8-76.8 sixth
+  80.5  9.4  47.8-88.4 seventh
+  94.5  9.4  47.8-82.6 eighth
  108.3 11.0  47.3-166.0 With code_in_text(1).
 
 page 11
