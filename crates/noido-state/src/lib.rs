@@ -3273,6 +3273,80 @@ mod writer_tests {
 }
 
 #[cfg(test)]
+mod entry_tests {
+    use super::{Entry, StoredView, parse_entry};
+
+    /// The names of all the fields of `$entry`: one that isn't listed doesn't
+    /// compile.
+    macro_rules! fields_of {
+        ($entry:ident { $($field:ident),* $(,)? }) => {{
+            let _ = |$entry { $($field: _),* }: $entry| ();
+            [$(stringify!($field)),*]
+        }};
+    }
+
+    /// `take_unread` or `drop_unreadable` has to know each field for this.
+    #[test]
+    fn no_field_that_cannot_be_read_costs_the_entry() {
+        // `place` is in the file as the fields of the view, and the last
+        // three aren't in it.
+        let entry = fields_of!(Entry {
+            version,
+            path,
+            saved,
+            contents,
+            before,
+            followed,
+            followed_move,
+            moves,
+            replaced,
+            anchored_in,
+            unread_pages,
+            place,
+            sidebar_open,
+            sidebar_width,
+            sidebar_tab,
+            scale_to_fit,
+            preset,
+            back,
+            forward,
+            highlights,
+            notes,
+            pins,
+            pagelet,
+            frame,
+            pages,
+            raw,
+            dropped,
+            unread,
+        });
+        let view = fields_of!(StoredView {
+            zoom,
+            scale,
+            continuous,
+            dual,
+            odd_left,
+            gapless,
+            page,
+            x,
+            y,
+            anchor_part,
+            anchor_char,
+            layout,
+        });
+        // Without these it is no entry.
+        let needed = ["version", "path", "saved"];
+        let base = "version = 1\npath = \"/a.pdf\"\nsaved = 1\n";
+        let fields = entry.into_iter().chain(view);
+        for field in fields.filter(|field| !needed.contains(field)) {
+            // No field and no row of a list reads as this.
+            let text = format!("{base}{field} = [[]]\n");
+            assert!(parse_entry(&text).is_some(), "{field} costs the entry");
+        }
+    }
+}
+
+#[cfg(test)]
 mod path_tests {
     use std::path::Path;
 
