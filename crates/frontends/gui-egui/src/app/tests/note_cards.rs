@@ -523,6 +523,167 @@ fn a_new_note_keeps_off_the_icon_of_the_note_below() {
     }
 }
 
+type Button = fn(&crate::notes::Controls) -> Rect;
+
+const BUTTONS: [Button; 4] = [
+    |c| c.delete,
+    |c| c.close,
+    |c| c.swatches[0],
+    |c| c.auto.expect("no A").0,
+];
+
+/// Where the second note of [`near_the_first`] has its icon under `button`
+/// of the card of the first, and a point on both.
+fn under_a_button(text: f32, button: Button) -> (usize, egui::Pos2) {
+    let first = 3 * 80 + 40;
+    let mut h = noted_lines(900.0, 30.0, &[first]);
+    text_size(&mut h, text);
+    hover_the_icon(&mut h, 0);
+    let part = button(&controls_of(&h, 0)).shrink(2.0);
+    let icon = |char| crate::notes::icon_rect(caret_on_screen(&h, 0, char));
+    let under = |char| icon(char).shrink(2.0).intersect(part);
+    let second = (first..8 * 80).find(|&char| under(char).is_positive());
+    (second.unwrap(), under(second.unwrap()).center())
+}
+
+/// The other note whose icon is under a button of the first's card.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Other {
+    Closed,
+    Open,
+    /// With Show notes on, and hidden.
+    Hidden,
+    /// Being made, with this written so far.
+    New(&'static str),
+}
+
+/// Two notes with no room above the first icon: its card has to go over the
+/// `other`, at `second`.
+fn near_the_first(text: f32, second: usize, other: Other) -> Harness {
+    let first = 3 * 80 + 40;
+    let new = matches!(other, Other::New(_));
+    let chars = [first, second];
+    let mut h = noted_lines(900.0, 30.0, &chars[..if new { 1 } else { 2 }]);
+    text_size(&mut h, text);
+    match other {
+        Other::Closed => {}
+        Other::Open => open_card(&mut h, 1),
+        Other::Hidden => {
+            showing(&mut h);
+            h.app.cards.hidden = h.app.annotations.ids().to_vec();
+        }
+        Other::New(text) => {
+            let at = noido_core::Location {
+                part: 0,
+                char: second,
+            };
+            let app = &mut h.app;
+            app.cards.write_new(at, &mut app.annotations);
+            h.frames(4, vec![]);
+            if !text.is_empty() {
+                h.typed(text);
+            }
+        }
+    }
+    h.time += 1.0;
+    let view = h.app.last_scroll.unwrap().inner;
+    hover(&mut h, view.max - vec2(30.0, 5.0));
+    h.frames(30, vec![]);
+    assert_eq!(h.app.cards.peek, None);
+    h
+}
+
+/// A reader who saw the icon may click it before noticing the card over it:
+/// as the card comes up, or later, with the pointer's events in one frame or
+/// in several.
+#[test]
+fn a_click_on_an_icon_under_the_buttons_of_a_peek_is_one_on_the_icon() {
+    let others = [
+        Other::Closed,
+        Other::Open,
+        Other::Hidden,
+        Other::New("new"),
+        Other::New(""),
+    ];
+    for (nth, button) in BUTTONS.into_iter().enumerate() {
+        for text in [11.0, 14.67] {
+            let (second, at) = under_a_button(text, button);
+            let (to, press, release) = (
+                Event::PointerMoved(at),
+                primary(at, true),
+                primary(at, false),
+            );
+            // The events of each frame.
+            let apart = vec![vec![to.clone()], vec![press.clone()], vec![release.clone()]];
+            let at_once = vec![vec![to.clone(), press.clone(), release.clone()]];
+            let mut ways = vec![(2, apart.clone()), (2, at_once.clone())];
+            if nth == 0 && text == 11.0 {
+                let tapped = vec![vec![to.clone()], vec![press.clone(), release.clone()]];
+                let moving = vec![vec![to.clone(), press.clone()], vec![release.clone()]];
+                let held = vec![vec![to, press], vec![], vec![], vec![release]];
+                ways.extend([(1, apart), (1, at_once), (1, tapped.clone())]);
+                ways.extend([(2, tapped), (2, moving), (2, held)]);
+            }
+            for (other, (hovered, way)) in others.iter().flat_map(|o| ways.iter().map(|w| (*o, w)))
+            {
+                let name = format!("{text}, button {nth}, {other:?}, {hovered} frames, {way:?}");
+                let mut h = near_the_first(text, second, other);
+                let before = h.app.annotations.items().to_vec();
+                let icon = icon_of(&h, 0).center();
+                hover(&mut h, icon);
+                h.frames(hovered - 1, vec![]);
+                assert_eq!(h.app.cards.peek, Some(h.id(0)), "{name}");
+                assert!(button(&controls_of(&h, 0)).contains(at), "{name}");
+                for events in way {
+                    h.frames(1, events.clone());
+                }
+                h.frames(3, vec![]);
+                let now = h.app.annotations.items();
+                assert!(now.starts_with(&before), "{name}: {now:?}");
+                let made: Vec<_> = (now.iter().skip(before.len()))
+                    .map(|a| a.note.as_ref().unwrap().text.as_str())
+                    .collect();
+                let (new, open, hidden): (&[&str], _, _) = match other {
+                    Other::Closed => (&[], vec![h.id(1)], vec![]),
+                    Other::Open => (&[], vec![], vec![]),
+                    Other::Hidden => (&[], vec![], vec![h.id(0)]),
+                    Other::New("") => (&[], vec![], vec![]),
+                    Other::New(text) => (&[text], vec![], vec![]),
+                };
+                let cards = &h.app.cards;
+                assert_eq!(made, new, "{name}");
+                assert_eq!((&cards.open, &cards.hidden), (&open, &hidden), "{name}");
+                assert_eq!(cards.draft, None, "{name}");
+            }
+        }
+    }
+}
+
+/// In a card that was opened the button is what the reader sees.
+#[test]
+fn delete_works_over_an_icon_in_a_card_that_was_opened() {
+    for text in [11.0, 14.67] {
+        let (second, at) = under_a_button(text, BUTTONS[0]);
+        let mut h = near_the_first(text, second, Other::Closed);
+        hover_the_icon(&mut h, 0);
+        h.click(icon_of(&h, 0).center());
+        h.frames(2, vec![]);
+        h.time += 1.0;
+        assert!(controls_of(&h, 0).delete.contains(at), "{text}");
+        assert!(icon_of(&h, 1).contains(at), "{text}");
+        h.click(at);
+        assert_eq!(h.app.annotations.items().len(), 1, "{text}: not deleted");
+    }
+}
+
+fn hover_the_icon(h: &mut Harness, index: usize) {
+    h.time += 1.0;
+    let at = icon_of(h, index).center();
+    hover(h, at);
+    h.frames(2, vec![]);
+    assert_eq!(h.app.cards.peek, Some(h.id(index)), "no peek");
+}
+
 /// It grows away from the icon, on the side it was on, up to the edge of
 /// the pages.
 #[test]

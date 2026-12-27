@@ -4484,6 +4484,9 @@ impl NoidoApp {
                     CardId::New => self.new_icon_clicked(),
                     CardId::Note(id) => self.icon_clicked(id),
                 }
+                // A peek that has just come up over the icon can have a
+                // button there, and would take the click too.
+                self.cards.peek = None;
                 // Its note went with the card if that was closed empty.
                 self.settle_cards();
             }
@@ -5553,6 +5556,20 @@ impl NoidoApp {
         {
             if let Some(id) = id.note() {
                 self.icon_clicked(id);
+            }
+            return;
+        }
+        // A peek can come up over another note's icon just before the reader
+        // clicks that.
+        if (delete || close || to_auto || chosen.is_some())
+            && self.is_peek(id)
+            && let Some(at) = ctx.input(|i| i.pointer.interact_pos())
+            && let Some(other) = self.note_at(at).filter(|&other| other != id)
+        {
+            self.cards.peek = None;
+            match other {
+                CardId::New => self.new_icon_clicked(),
+                CardId::Note(other) => self.icon_clicked(other),
             }
             return;
         }
