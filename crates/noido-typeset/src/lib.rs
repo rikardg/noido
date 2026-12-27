@@ -6,6 +6,7 @@ mod draw;
 mod engine;
 mod folio;
 mod fonts;
+mod glyphs;
 mod hang;
 mod house;
 mod images;
