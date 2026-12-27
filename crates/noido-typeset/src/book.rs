@@ -52,6 +52,8 @@ pub struct Book {
     pub(crate) broken_again: bool,
     /// [`Shaper::code_in_block`].
     pub(crate) code_in_block: bool,
+    /// Whether [`SetTable::first_row_anew`] is true of any of its tables.
+    pub(crate) first_row_anew: bool,
 }
 
 /// A figure is not made less tall than this for the headings over it: a
@@ -158,6 +160,7 @@ pub(crate) struct SetBook {
     reordered: bool,
     broken_again: bool,
     code_in_block: bool,
+    first_row_anew: bool,
     pub parts: Vec<SetPart>,
 }
 
@@ -209,6 +212,7 @@ pub(crate) fn typeset_styled(source: &str, mut images: Images, style: &Style) ->
         reordered: set.reordered,
         broken_again: set.broken_again,
         code_in_block: set.code_in_block,
+        first_row_anew: set.first_row_anew,
     }
 }
 
@@ -275,6 +279,7 @@ pub(crate) fn typeset_epub_styled(epub: &Epub, bytes: PdfBytes, style: &Style) -
         reordered: set.reordered,
         broken_again: set.broken_again,
         code_in_block: set.code_in_block,
+        first_row_anew: set.first_row_anew,
     }
 }
 
@@ -384,6 +389,7 @@ pub(crate) fn set_parts(
     }
     let tables_size = book_size(style, &fits);
     let mut fits = fits.into_iter();
+    let mut first_row_anew = false;
     for (number, content) in parts.iter().enumerate() {
         if let Content::Cover(id, (width, height)) = content {
             // One page, the image centred on the paper, by the same
@@ -503,6 +509,9 @@ pub(crate) fn set_parts(
                 tables[i] = Some(table);
             }
         }
+        // As they are in the end: some had more room before their captions
+        // were set.
+        first_row_anew |= tables.iter().flatten().any(|t| t.table.first_row_anew);
         for (i, tie) in ties.iter().enumerate() {
             let Some(lines) = tie.captioned else { continue };
             let Role::Figure { height, .. } = paras[i].role else {
@@ -621,6 +630,7 @@ pub(crate) fn set_parts(
         reordered: shaper.reordered(),
         broken_again: shaper.broken_again(),
         code_in_block: shaper.code_in_block(),
+        first_row_anew,
         parts: out,
     }
 }
@@ -1518,6 +1528,25 @@ mod tests {
                 !rows.contains(&1),
                 "{fill} paragraphs: rows by page {rows:?}"
             );
+        }
+    }
+
+    #[test]
+    fn the_top_rule_of_a_table_is_with_its_first_row() {
+        // The row is taller than a page, in text made smaller to fit.
+        for columns in 2..=5 {
+            for words in [500, 1500] {
+                let cells = "<td>incomprehensibly</td>".repeat(columns);
+                let set = set_html(&format!(
+                    "<p>Before.</p><table><tr><td>{}</td>{cells}</tr>\
+                     <tr><td>Next</td></tr></table>",
+                    "word ".repeat(words)
+                ));
+                for (page, glyphs) in set.pages.iter().enumerate() {
+                    let case = format!("{columns} columns, {words} words, page {page}");
+                    assert!(glyphs.len() > 0, "{case}: nothing but the rule");
+                }
+            }
         }
     }
 

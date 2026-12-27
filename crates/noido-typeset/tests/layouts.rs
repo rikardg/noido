@@ -317,6 +317,24 @@ fn code_is_made_smaller_once_however_it_is_nested() {
 }
 
 #[test]
+fn only_a_table_whose_first_row_had_no_room_has_a_new_layout_key() {
+    let key = |body: &str| book(body).layout_key().unwrap();
+    let plain = key("<p>Text.</p>");
+    let table = |head: &str, words: usize| {
+        format!(
+            "<table>{head}<tr><td>{}</td>{}</tr><tr><td>Next</td></tr></table>",
+            "word ".repeat(words),
+            "<td>incomprehensibly</td>".repeat(4)
+        )
+    };
+    assert_eq!(key(&table("", 10)), plain);
+    assert_eq!(key(&table("<tr><th>Head</th></tr>", 1500)), plain);
+    // With room left for its caption, it had room for the rule too.
+    assert_eq!(key(&table("<caption>C</caption>", 1500)), plain);
+    assert_eq!(key(&table("", 1500)), format!("{plain} first-rows"));
+}
+
+#[test]
 fn only_code_in_a_code_block_has_a_new_layout_key() {
     let key = |body: &str| book(body).layout_key().unwrap();
     let plain = key("<p>Text.</p>");
