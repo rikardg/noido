@@ -859,6 +859,51 @@ fn a_card_that_shrinks_while_written_in_can_be_written_in() {
     }
 }
 
+/// The pages are wider than the window, and most of the card is past its right
+/// edge too.
+#[test]
+fn a_card_that_shrinks_past_the_right_edge_can_be_written_in() {
+    let line = "x".repeat(80);
+    let page: &[&str] = &[&line];
+    let mut h = searching(&TextEngine::new(&[page, page]).placed(|_| (72.0, 300.0)));
+    h.size = vec2(700.0, 900.0);
+    h.press(egui::Key::W, Modifiers::NONE);
+    h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+    let lines: Vec<String> = (0..9).map(|n| format!("line {n}")).collect();
+    let index = add_spot(&mut h, 0, 40, &lines.join("\n"));
+    h.app.anchor(false);
+    answered(&mut h);
+    showing(&mut h);
+    for _ in 0..2 {
+        h.press(egui::Key::Equals, Modifiers::COMMAND);
+        h.frames(3, vec![]);
+    }
+    let view = h.app.last_scroll.unwrap().inner;
+    let by = view.max.x - 150.0 - card_rect_of(&h, index).min.x;
+    hover(&mut h, view.max - vec2(30.0, 5.0));
+    let event = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(by, 0.0),
+        phase: egui::TouchPhase::Move,
+        source: MouseWheelSource::Trackpad,
+        modifiers: Modifiers::NONE,
+    };
+    h.frames(30, vec![event]);
+    let c = controls_of(&h, index);
+    let shows = view.max.x - c.card.min.x;
+    assert!((shows - 150.0).abs() < 1.0, "{shows} shows");
+    h.click(c.text.intersect(view.shrink(10.0)).center());
+    h.frames(2, vec![]);
+    scroll_to_leave(&mut h, index, 30.0);
+    assert!(focused_on(&h, index));
+    h.press(egui::Key::A, Modifiers::COMMAND);
+    h.press(egui::Key::Backspace, Modifiers::NONE);
+    keep_typing(&mut h, index, 4);
+    let card = card_rect_of(&h, index);
+    assert!(view.expand(0.5).contains_rect(card), "{card:?} in {view:?}");
+    assert_eq!(text_with_draft(&h, index), "dddd");
+}
+
 #[test]
 fn a_card_that_shrank_while_written_in_is_scrolled_out_of_view() {
     let (mut h, index) = written_cut_off(false, 60.0);

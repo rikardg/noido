@@ -7,6 +7,7 @@ use std::time::Duration;
 use eframe::egui::scroll_area::{DragScroll, ScrollSource};
 use eframe::egui::{self, Color32, Rect, ScrollArea, Sense, Stroke, Vec2, WidgetInfo, pos2, vec2};
 use noido_core::note_layout::Margins;
+use noido_core::note_place::{self, Hung, Stand};
 use noido_core::{
     Action, Annotation, AnnotationId, Annotations, Defaults, Direction, DragKind, HighlightColour,
     History, Keep, Key, KeyPress, Keymap, LocationMap, OFFSET_EPSILON, PageRect, PageTextState,
@@ -4284,8 +4285,7 @@ impl NoidoApp {
     }
 
     /// Where a card held at `stand` is drawn, if the layout had placed it:
-    /// as high as its text needs by now, and [where it can be written
-    /// in](Self::writable_place).
+    /// as high as its text needs by now, and where it can be written in.
     fn held_place(&self, ctx: &egui::Context, stand: notes::Stand, view: Rect) -> Option<Rect> {
         let place = stand.place?;
         let draft = self.cards.draft.as_ref()?;
@@ -4304,18 +4304,40 @@ impl NoidoApp {
             None => notes::card_height(ctx, &draft.text, width, with_auto),
         };
         let place = Rect::from_min_size(place.min, vec2(width, height));
-        Some(Self::writable_place(ctx, place, with_auto, view))
+        Some(self.held_in_reach(ctx, (place, stand.in_margin), view))
     }
 
-    /// `place` moved to where a card can be written in: with all of its width
-    /// in `view`, and all of its height if too little shows there for its
-    /// buttons and two lines.
-    fn writable_place(ctx: &egui::Context, place: Rect, with_auto: bool, view: Rect) -> Rect {
-        let inside = notes::card_rect(place, place.size(), Some(Vec2::ZERO), view);
-        let least = notes::card_least_height(ctx, place.width(), with_auto).min(place.height());
-        let shows = view.y_range().intersection(place.y_range()).span() + 1.0 >= least;
-        let y = if shows { place.min.y } else { inside.min.y };
-        Rect::from_min_size(pos2(inside.min.x, y), place.size())
+    /// Where a card that the layout has at `place`, and in a margin or not,
+    /// goes to be written in without regard to its icon.
+    fn held_in_reach(
+        &self,
+        ctx: &egui::Context,
+        (place, in_margin): (Rect, bool),
+        view: Rect,
+    ) -> Rect {
+        let at = notes::area(place);
+        let card = self.card_by(ctx, None, place, place.size(), !in_margin);
+        let (_, area) = card.place(Stand::Held { at }, None, &notes::area(view));
+        notes::rect(area)
+    }
+
+    /// Where the card of `id`, that the layout has at `place`, and in a
+    /// margin or not, goes to be written in.
+    fn written_place(
+        &self,
+        ctx: &egui::Context,
+        id: CardId,
+        (place, in_margin): (Rect, bool),
+        icon: Rect,
+        view: Rect,
+    ) -> Rect {
+        // The one of a new note hangs from its icon beside a margin too.
+        let in_margin = in_margin && id != CardId::New;
+        let at = notes::area(place);
+        let with_auto = id != CardId::New && !in_margin;
+        let card = self.card_by(ctx, Some(id), icon, place.size(), with_auto);
+        let stand = Stand::Written { at, in_margin };
+        notes::rect(card.place(stand, None, &notes::area(view)).1)
     }
 
     /// Moves the card being written to where it can be written in, if it got
@@ -4345,13 +4367,11 @@ impl NoidoApp {
         if place.height() > before.height() - 0.5 || !view.intersects(as_before) {
             return false;
         }
-        let to = Self::writable_place(ctx, place, !in_margin, view);
-        if to.min.y == place.min.y {
+        let place = (place, in_margin);
+        if self.held_in_reach(ctx, place, view).min.y == place.0.min.y {
             return false;
         }
-        let to = pos2(place.min.x, to.min.y);
-        let to = Rect::from_min_size(to, place.size());
-        let to = self.off_icon(ctx, id, (place, in_margin), to, icon, view);
+        let to = self.written_place(ctx, id, place, icon, view);
         self.cards.pinned = Some((id, to.min - icon.min));
         true
     }
@@ -4370,66 +4390,12 @@ impl NoidoApp {
         };
         match places.iter().find(|(i, ..)| *i == id) {
             Some(&(_, place, in_margin)) => {
-                let to = Self::whole_place(ctx, place, !in_margin, view);
-                let at = self.off_icon(ctx, id, (place, in_margin), to, *icon, view);
+                let at = self.written_place(ctx, id, (place, in_margin), *icon, view);
                 (at.min - place.min).abs().max_elem() < 0.5
             }
             // Hanging from it, all of the card is in view.
             None => view.intersects(*icon),
         }
-    }
-
-    /// As [`writable_place`](Self::writable_place), and with its top in view:
-    /// the line being written can be the first, and above the first page
-    /// nothing can be scrolled to.
-    fn whole_place(ctx: &egui::Context, place: Rect, with_auto: bool, view: Rect) -> Rect {
-        let to = Self::writable_place(ctx, place, with_auto, view);
-        if to.min.y >= view.min.y - 0.5 {
-            return to;
-        }
-        notes::card_rect(place, place.size(), Some(Vec2::ZERO), view)
-    }
-
-    /// Where the card of `id` goes to be written in, if `to` is where it
-    /// shows enough and `place` where the layout has it: `to`, or above or
-    /// below its icon rather than over it. Only where the reader put it is its
-    /// own place, as long as that shows.
-    fn off_icon(
-        &self,
-        ctx: &egui::Context,
-        id: CardId,
-        (place, in_margin): (Rect, bool),
-        to: Rect,
-        icon: Rect,
-        view: Rect,
-    ) -> Rect {
-        let near = |a: Vec2, b: Vec2| (a - b).abs().max_elem() < 1.0;
-        let with_auto = id != CardId::New;
-        if in_margin && with_auto {
-            return to;
-        }
-        let note = self.noted(id).and_then(|a| a.note.as_ref());
-        let given = note.and_then(|note| note.offset).map(Vec2::from);
-        let kept = to.min == place.min;
-        let theirs = given.is_some_and(|given| near(given, place.min - icon.min));
-        let least = notes::card_least_height(ctx, to.width(), with_auto);
-        let header = vec2(to.width(), least - notes::two_lines(ctx));
-        // Its text can be over the icon if it grew while it was written in.
-        let over = if kept {
-            !theirs && Rect::from_min_size(to.min, header).intersects(icon)
-        } else {
-            to.intersects(icon)
-        };
-        if !over {
-            return to;
-        }
-        let card = notes::ByIcon {
-            offset: Some(to.min - icon.min),
-            peek: true,
-            ..self.by_icon(ctx, id, icon, to.width(), to.height())
-        };
-        let (_, at) = card.place(None, view);
-        Rect::from_min_size(at.min, to.size())
     }
 
     /// Pins the card being written where it can be written in, nearest to
@@ -4449,8 +4415,7 @@ impl NoidoApp {
         let (Some(&(_, place, in_margin)), Some(&(_, icon))) = (place, icon) else {
             return false;
         };
-        let to = Self::whole_place(ctx, place, !in_margin, view);
-        let to = self.off_icon(ctx, id, (place, in_margin), to, icon, view);
+        let to = self.written_place(ctx, id, (place, in_margin), icon, view);
         self.cards.pinned = Some((id, to.min - icon.min));
         true
     }
@@ -4631,7 +4596,7 @@ impl NoidoApp {
             let place = places.iter().find(|(i, ..)| *i == id);
             let near = icon_shows
                 || place.is_some_and(|&(_, place, in_margin)| {
-                    let to = Self::writable_place(ctx, place, !in_margin, view);
+                    let to = self.held_in_reach(ctx, (place, in_margin), view);
                     (to.min - place.min).abs().max_elem() < 0.5
                 });
             if !there && near && answered && self.pin_writable(ctx, &places, view) {
@@ -4864,12 +4829,6 @@ impl NoidoApp {
         use noido_core::note_layout::{
             Area, LaidCard, LaidPage, has_margin, lay_out, margin_place, margin_room,
         };
-        let area = |r: Rect| Area {
-            x: r.min.x,
-            y: r.min.y,
-            width: r.width(),
-            height: r.height(),
-        };
         let pages: Vec<LaidPage> = self
             .drawn_pages
             .iter()
@@ -4938,7 +4897,7 @@ impl NoidoApp {
                     .filter(|_| self.cards.pinned.is_some_and(|(i, _)| i == id))
                     .find_map(|p| {
                         let room = margin_room(p, &margins)?;
-                        Some(margin_place(p, room, &area(icon), width, &margins))
+                        Some(margin_place(p, room, &notes::area(icon), width, &margins))
                     });
                 let width = beside.map_or(width, |(_, width)| width);
                 let from = match self.cards.pinned {
@@ -4948,7 +4907,8 @@ impl NoidoApp {
                     _ if id == CardId::New || self.hangs(id, &margins) => {
                         let card = self.by_icon(ctx, id, icon, width, height(id, width));
                         let side = self.cards.hung(id).map(|hung| hung.side);
-                        Some(card.unbounded(side, view).min - icon.min)
+                        let area = card.unbounded(side, &notes::area(view));
+                        Some(notes::rect(area).min - icon.min)
                     }
                     _ if margin(page) => None,
                     _ => note.and_then(|n| n.offset).map(|[x, y]| vec2(x, y)),
@@ -4962,7 +4922,7 @@ impl NoidoApp {
                 LaidCard {
                     key: ids.partition_point(|other| *other < id),
                     page,
-                    icon: area(icon),
+                    icon: notes::area(icon),
                     width,
                     fixed,
                 }
@@ -5007,7 +4967,7 @@ impl NoidoApp {
                 &pages,
                 &round,
                 &margins,
-                &area(self.content),
+                &notes::area(self.content),
                 |key, width| height(ids[key], width),
             );
         }
@@ -5016,11 +4976,10 @@ impl NoidoApp {
             .filter(|&(key, _)| !self.hangs(ids[key], &margins))
             .map(|(key, a)| {
                 let id = ids[key];
-                let rect = Rect::from_min_size(pos2(a.x, a.y), vec2(a.width, a.height));
                 let hung = (id == CardId::New)
                     .then(|| self.hang_new(ctx, view))
                     .flatten();
-                let rect = hung.map_or(rect, |(_, rect)| rect);
+                let rect = hung.map_or(notes::rect(a), |(_, rect)| rect);
                 (id, rect, page_of(key).is_some_and(margin))
             })
             .collect()
@@ -5030,7 +4989,7 @@ impl NoidoApp {
     /// in view. Out of view with its icon, the card goes with it, and so does
     /// one that has been [moved to where it can be written
     /// in](Self::pin_shrunk).
-    fn hang_new(&self, ctx: &egui::Context, view: Rect) -> Option<(notes::Hung, Rect)> {
+    fn hang_new(&self, ctx: &egui::Context, view: Rect) -> Option<(Hung, Rect)> {
         let draft = self.cards.draft.as_ref()?;
         let &(_, icon) = self.note_icons.iter().find(|(i, _)| *i == CardId::New)?;
         let pinned = self.cards.pinned.is_some_and(|(i, _)| i == CardId::New);
@@ -5040,7 +4999,10 @@ impl NoidoApp {
         let width = notes::card_width(ctx);
         let height = notes::card_height(ctx, &draft.text, width, false);
         let card = self.by_icon(ctx, CardId::New, icon, width, height);
-        Some(card.place(self.cards.hung(CardId::New), view))
+        let stand = Stand::ByIcon { peek: false };
+        let last = self.cards.hung(CardId::New);
+        let (hung, area) = card.place(stand, last, &notes::area(view));
+        Some((hung, notes::rect(area)))
     }
 
     /// `id`'s card by its `icon`, `width` wide and as high as `height`, on a
@@ -5052,16 +5014,31 @@ impl NoidoApp {
         icon: Rect,
         width: f32,
         height: f32,
-    ) -> notes::ByIcon {
-        let note = self.noted(id).and_then(|a| a.note.as_ref());
-        let least = notes::card_least_height(ctx, width, id != CardId::New);
-        notes::ByIcon {
-            icon,
-            size: vec2(width, height.max(least)),
+    ) -> note_place::Card {
+        let size = vec2(width, height);
+        self.card_by(ctx, Some(id), icon, size, id != CardId::New)
+    }
+
+    /// A card for [`place`](note_place::Card::place), of `size` and with an A
+    /// or not; `id`'s own place from its icon goes with it.
+    fn card_by(
+        &self,
+        ctx: &egui::Context,
+        id: Option<CardId>,
+        icon: Rect,
+        size: Vec2,
+        with_auto: bool,
+    ) -> note_place::Card {
+        let annotation = id.and_then(|id| self.noted(id));
+        let note = annotation.and_then(|a| a.note.as_ref());
+        let least = notes::card_least_height(ctx, size.x, with_auto);
+        note_place::Card {
+            icon: notes::area(icon),
+            width: size.x,
+            height: size.y.max(least),
             least,
             lines: notes::two_lines(ctx),
-            offset: note.and_then(|note| note.offset).map(Vec2::from),
-            peek: self.is_peek(id),
+            offset: note.and_then(|note| note.offset),
         }
     }
 
@@ -5193,20 +5170,19 @@ impl NoidoApp {
                 notes::card_height(ctx, &text, size.x, with_auto)
             };
             let card = self.by_icon(ctx, id, icon, size.x, height);
-            let (hung, placed) = card.place(self.cards.hung(id), view);
+            let peek = self.is_peek(id);
+            let last = self.cards.hung(id);
+            let (hung, area) = card.place(Stand::ByIcon { peek }, last, &notes::area(view));
+            let placed = notes::rect(area);
             self.cards.set_hung(id, Some(hung));
-            if placed.height() < card.size.y {
+            if area.height < card.height {
                 size.y = placed.height();
             }
             let at = if moved == Vec2::ZERO {
                 placed
             } else {
-                notes::card_rect(
-                    icon,
-                    placed.size(),
-                    Some(placed.min - icon.min + moved),
-                    view,
-                )
+                let moved = notes::area(placed.translate(moved));
+                notes::rect(note_place::kept_in(&moved, &notes::area(view)))
             };
             (placed.min, at)
         };
@@ -7164,15 +7140,10 @@ fn core_key(key: egui::Key) -> Option<Key> {
 /// A page drawn at `rect` on screen, for the notes' layout: the left page
 /// of a spread when `left`.
 fn laid_page(page: usize, rect: Rect, left: bool) -> noido_core::note_layout::LaidPage {
-    use noido_core::note_layout::{Area, LaidPage, Side};
+    use noido_core::note_layout::{LaidPage, Side};
     LaidPage {
         page,
-        rect: Area {
-            x: rect.min.x,
-            y: rect.min.y,
-            width: rect.width(),
-            height: rect.height(),
-        },
+        rect: notes::area(rect),
         side: if left { Side::Left } else { Side::Right },
     }
 }

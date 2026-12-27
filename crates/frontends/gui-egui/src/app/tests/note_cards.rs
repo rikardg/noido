@@ -2571,12 +2571,13 @@ fn with_notes_hidden_and_no_margin_an_opened_card_hangs_from_its_icon() {
     let icon = icon_of(&h, 1);
     let card = controls_of(&h, 1);
     let view = h.app.last_scroll.unwrap().inner;
-    let hanging = crate::notes::card_rect(icon, card.card.size(), None, view);
+    let gap = noido_core::note_place::CARD_GAP;
+    let hanging = pos2(icon.min.x, icon.max.y + gap);
+    assert!(view.contains(hanging + card.card.size()));
     assert!(
-        (card.card.min - hanging.min).length() < 1.0,
-        "{:?}, not {:?}",
-        card.card,
-        hanging
+        (card.card.min - hanging).length() < 1.0,
+        "{:?}, not at {hanging:?}",
+        card.card
     );
     assert!(card.auto.is_some(), "no A on the page");
 }
