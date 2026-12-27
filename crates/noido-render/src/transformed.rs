@@ -184,6 +184,10 @@ impl Document for Transformed {
         self.inner.layout_key()
     }
 
+    fn release_caches(&self) {
+        self.inner.release_caches();
+    }
+
     /// As the engine has them: text that reflows isn't turned.
     fn locations(&self) -> noido_engine::LocationMap {
         self.inner.locations()

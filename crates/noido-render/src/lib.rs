@@ -6,6 +6,7 @@
 //! may share between them. A page comes back in the form a texture takes it
 //! ([`color_image`]), so the thread that draws only uploads it.
 
+mod idle;
 mod links;
 mod properties;
 mod text;
@@ -24,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use epaint::{Color32, ColorImage};
+use idle::Idle;
 use noido_core::{Keep, PageTransform};
 use noido_engine::{Document, EngineError, PdfBytes, PdfEngine, Rgba8Image, Size};
 
@@ -148,8 +150,15 @@ impl Renderer {
         waker: Box<dyn Fn() + Send>,
     ) -> Result<(Renderer, DocumentInfo), EngineError> {
         let (opened_tx, opened_rx) = mpsc::sync_channel(1);
-        let renderer = Self::spawn(engine, bytes, transforms, waker, Some(opened_tx))
-            .map_err(|e| EngineError::Open(format!("cannot start render thread: {e}")))?;
+        let renderer = Self::spawn(
+            engine,
+            bytes,
+            transforms,
+            waker,
+            Some(opened_tx),
+            Idle::default(),
+        )
+        .map_err(|e| EngineError::Open(format!("cannot start render thread: {e}")))?;
         let info = opened_rx
             .recv()
             .map_err(|_| EngineError::Open("render thread stopped while opening".into()))??;
@@ -165,7 +174,7 @@ impl Renderer {
         transforms: Transforms,
         waker: Box<dyn Fn() + Send>,
     ) -> Renderer {
-        match Self::spawn(engine, bytes, transforms, waker, None) {
+        match Self::spawn(engine, bytes, transforms, waker, None, Idle::default()) {
             Ok(renderer) => renderer,
             // Without a thread nothing is rendered, as when opening fails.
             Err(_) => {
@@ -189,6 +198,7 @@ impl Renderer {
         transforms: Transforms,
         waker: Box<dyn Fn() + Send>,
         opened: Option<mpsc::SyncSender<Result<DocumentInfo, EngineError>>>,
+        idle: Idle,
     ) -> std::io::Result<Renderer> {
         let (jobs, job_rx) = mpsc::channel();
         let (result_tx, results) = mpsc::channel();
@@ -224,6 +234,7 @@ impl Renderer {
                     &thread_priority,
                     &thread_costs,
                     &*waker,
+                    idle,
                 );
             })?;
         Ok(Renderer {
@@ -339,6 +350,7 @@ pub fn color_image(image: Rgba8Image) -> ColorImage {
     ColorImage::new(size, pixels)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     document: &Transformed,
     jobs: &Receiver<RenderRequest>,
@@ -347,12 +359,13 @@ fn run(
     priority: &Mutex<Vec<usize>>,
     costs: &Mutex<Vec<f32>>,
     waker: &dyn Fn(),
+    mut idle: Idle,
 ) {
     // The latest request per page, in order of first arrival.
     let mut queue: Vec<RenderRequest> = Vec::new();
     loop {
         if queue.is_empty() {
-            match jobs.recv() {
+            match idle.wait(jobs, document) {
                 Ok(req) => queue.push(req),
                 Err(_) => return,
             }
@@ -402,6 +415,7 @@ fn run(
                 costs.push(elapsed.as_secs_f32() * 1000.0 / megapixels);
             }
         }
+        idle.drew();
         let result = rendered.map(color_image);
         if results
             .send(RenderedPage {

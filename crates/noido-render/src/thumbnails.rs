@@ -9,6 +9,7 @@ use noido_core::PageTransform;
 use noido_core::{Direction, THUMBNAIL_BUDGET, thumbnail_scale, window_keep, window_order};
 use noido_engine::{Document, EngineError, PdfBytes, PdfEngine, Rgba8Image};
 
+use crate::idle::Idle;
 use crate::{Transformed, Transforms, open_transformed};
 
 pub struct Thumbnail {
@@ -37,6 +38,16 @@ impl Thumbnailer {
         transforms: Transforms,
         waker: Box<dyn Fn() + Send>,
     ) -> Thumbnailer {
+        Self::spawn(engine, bytes, transforms, waker, Idle::default())
+    }
+
+    pub(crate) fn spawn(
+        engine: Arc<dyn PdfEngine>,
+        bytes: PdfBytes,
+        transforms: Transforms,
+        waker: Box<dyn Fn() + Send>,
+        idle: Idle,
+    ) -> Thumbnailer {
         let (focus, focus_rx) = mpsc::channel();
         let (result_tx, results) = mpsc::channel();
         let waits = bytes.over_a_network();
@@ -45,7 +56,7 @@ impl Thumbnailer {
             .name("noido-thumbnails".into())
             .spawn(move || {
                 if let Ok(document) = open_transformed(engine.as_ref(), bytes, &transforms) {
-                    run(&document, waits, &focus_rx, &result_tx, &*waker);
+                    run(&document, waits, &focus_rx, &result_tx, &*waker, idle);
                 }
             });
         Thumbnailer { focus, results }
@@ -91,6 +102,7 @@ fn run(
     messages: &Receiver<Message>,
     results: &Sender<Thumbnail>,
     waker: &dyn Fn(),
+    mut idle: Idle,
 ) {
     let count = document.page_count();
     let mut delivered = vec![false; count];
@@ -158,12 +170,13 @@ fn run(
                 return;
             }
             delivered[page] = true;
+            idle.drew();
             waker();
         }
 
         focus = match newer {
             Some(newer) => newer,
-            None => match messages.recv() {
+            None => match idle.wait(messages, document) {
                 Ok(Message::Focus(page, direction)) => (page, direction),
                 Ok(Message::Refresh(page)) => {
                     if let Some(done) = delivered.get_mut(page) {
