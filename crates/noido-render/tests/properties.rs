@@ -13,7 +13,7 @@ fn properties_arrive_and_wake_the_app() {
     let bytes = PdfBytes::from(std::fs::read(format!("{FIXTURES}/properties.pdf")).unwrap());
     let (wake, woken) = mpsc::channel();
     let reply = read_properties(
-        Arc::new(HayroEngine),
+        Arc::new(HayroEngine::default()),
         bytes,
         Box::new(move || {
             let _ = wake.send(());
@@ -30,7 +30,7 @@ fn properties_arrive_and_wake_the_app() {
 #[test]
 fn a_document_that_does_not_open_has_no_properties() {
     let reply = read_properties(
-        Arc::new(HayroEngine),
+        Arc::new(HayroEngine::default()),
         PdfBytes::from(b"not a pdf".to_vec()),
         Box::new(|| {}),
     );
@@ -71,7 +71,7 @@ fn a_broken_file_has_nothing_to_say() {
     let bytes = std::fs::read(format!("{FIXTURES}/properties.pdf")).unwrap();
     let (bytes, breaker) = PdfBytes::breakable(bytes);
     breaker.break_now();
-    let reply = read_properties(Arc::new(HayroEngine), bytes, Box::new(|| {}));
+    let reply = read_properties(Arc::new(HayroEngine::default()), bytes, Box::new(|| {}));
     assert_eq!(
         reply.recv_timeout(Duration::from_secs(30)),
         Err(mpsc::RecvTimeoutError::Disconnected)

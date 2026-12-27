@@ -7,7 +7,7 @@ const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
 
 fn open(path: &str) -> Box<dyn Document> {
     let bytes: PdfBytes = PdfBytes::from(std::fs::read(path).unwrap());
-    HayroEngine.open(bytes).unwrap()
+    HayroEngine::default().open(bytes).unwrap()
 }
 
 /// The links on page 0 of the fixture: A, B, C, D, F, G, H, L, M, N, O, P,

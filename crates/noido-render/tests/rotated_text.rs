@@ -9,7 +9,7 @@ const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
 
 fn text_pdf_page(page: usize) -> PageText {
     let bytes = PdfBytes::from(std::fs::read(format!("{FIXTURES}/text.pdf")).unwrap());
-    let document = HayroEngine.open(bytes).unwrap();
+    let document = HayroEngine::default().open(bytes).unwrap();
     PageText::new(document.text(page).unwrap())
 }
 

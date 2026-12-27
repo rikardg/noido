@@ -15,6 +15,8 @@ pub(crate) trait Engine: PdfEngine {
 /// The engine for any file, chosen by its first bytes. The desktop has the
 /// same choice in `document.rs`; `noido-session` is to make it for both.
 pub(crate) struct AnyEngine {
+    /// One for all threads of a book, so that a PDF is opened once.
+    pdf: HayroEngine,
     typeset: TypesetEngine,
 }
 
@@ -23,6 +25,7 @@ impl AnyEngine {
     /// has a copy of the file alone, not of its folder.
     pub(crate) fn new(typography: &Typography) -> Self {
         Self {
+            pdf: HayroEngine::default(),
             typeset: TypesetEngine::new(None, typography),
         }
     }
@@ -37,7 +40,7 @@ impl Engine for AnyEngine {
 impl PdfEngine for AnyEngine {
     fn open(&self, bytes: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
         if bytes.starts_with(b"%PDF-") {
-            HayroEngine.open(bytes)
+            self.pdf.open(bytes)
         } else if bytes.starts_with(b"PK\x03\x04") && !noido_epub::is_epub(&bytes) {
             ComicEngine.open(bytes)
         } else if bytes[..bytes.len().min(1024)]
@@ -46,7 +49,7 @@ impl PdfEngine for AnyEngine {
         {
             // A PDF may have junk before its header, and text may mention
             // one.
-            match HayroEngine.open(bytes.clone()) {
+            match self.pdf.open(bytes.clone()) {
                 Err(_) if std::str::from_utf8(&bytes).is_ok() => self.typeset.open(bytes),
                 opened => opened,
             }

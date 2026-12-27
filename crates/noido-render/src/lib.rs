@@ -1,8 +1,9 @@
-//! The render thread. PDF engines are not thread-safe, so one thread opens
-//! the document, owns it, and renders pages on request. A second thread
-//! renders thumbnails on its own copy, a third extracts and searches text,
-//! a fourth reads links, and a short-lived one reads the document's
-//! properties. A page comes back in the form a texture takes it
+//! The render thread. A [`Document`] stays on the thread that opened it, so
+//! one thread opens the document, owns it, and renders pages on request. A
+//! second thread renders thumbnails with a document of its own, a third
+//! extracts and searches text, a fourth reads links, and a short-lived one
+//! reads the document's properties. What the file was read into, the engine
+//! may share between them. A page comes back in the form a texture takes it
 //! ([`color_image`]), so the thread that draws only uploads it.
 
 mod links;
@@ -34,10 +35,10 @@ use noido_engine::{Document, EngineError, PdfBytes, PdfEngine, Rgba8Image, Size}
 /// carries the message, so the page's failure names it too.
 pub(crate) fn caught<T>(f: impl FnOnce() -> Result<T, EngineError>) -> Result<T, EngineError> {
     // The engine is not `UnwindSafe`, and does not need to be: nothing reads
-    // state a half-finished render left behind. The parse is only read, and
-    // a render that panics takes its render cache down with it: the engine
-    // puts the cache back only when the render ends normally, so the next
-    // render starts a fresh one.
+    // state a half-finished render left behind. The parse is only read, or
+    // repaired once if the file is damaged, and a render that panics takes
+    // its render cache down with it: the engine puts the cache back only
+    // when the render ends normally, so the next render starts a fresh one.
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(result) => result,
         Err(payload) => Err(EngineError::Render(format!(

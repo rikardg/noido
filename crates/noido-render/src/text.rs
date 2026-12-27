@@ -1,4 +1,4 @@
-//! The text thread: extracts page text on its own copy of the document,
+//! The text thread: extracts page text with a document of its own,
 //! keeps it, and searches it, so the window never waits for either.
 
 use std::cell::Cell;

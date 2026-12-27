@@ -276,7 +276,7 @@ fn thumbnails_have_no_light_edge() {
         .unwrap(),
     );
     let thumbnailer = Thumbnailer::start(
-        Arc::new(engine_hayro::HayroEngine),
+        Arc::new(engine_hayro::HayroEngine::default()),
         black,
         noido_render::Transforms::default(),
         Box::new(|| {}),

@@ -5,7 +5,7 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/two-p
 
 fn open_fixture() -> Box<dyn Document> {
     let bytes: PdfBytes = PdfBytes::from(std::fs::read(FIXTURE).unwrap());
-    HayroEngine.open(bytes).unwrap()
+    HayroEngine::default().open(bytes).unwrap()
 }
 
 #[test]
@@ -123,7 +123,7 @@ fn a_tiling_pattern_with_a_step_bigger_than_the_page_renders() {
         ))
         .unwrap(),
     );
-    let doc = HayroEngine.open(bytes).unwrap();
+    let doc = HayroEngine::default().open(bytes).unwrap();
     let image = doc.render_page(0, 1224, 1584).unwrap();
     let painted = image
         .pixels()
@@ -146,11 +146,11 @@ fn a_tiling_pattern_with_a_step_bigger_than_the_page_renders() {
 #[test]
 fn garbage_and_empty_fail_to_open() {
     assert!(matches!(
-        HayroEngine.open(PdfBytes::from(b"hello".to_vec())),
+        HayroEngine::default().open(PdfBytes::from(b"hello".to_vec())),
         Err(EngineError::Open(_))
     ));
     assert!(matches!(
-        HayroEngine.open(PdfBytes::default()),
+        HayroEngine::default().open(PdfBytes::default()),
         Err(EngineError::Open(_))
     ));
 }
@@ -158,7 +158,7 @@ fn garbage_and_empty_fail_to_open() {
 #[test]
 fn open_shares_bytes_without_copying() {
     let bytes = PdfBytes::from(std::fs::read(FIXTURE).unwrap());
-    let doc = HayroEngine.open(bytes.clone()).unwrap();
+    let doc = HayroEngine::default().open(bytes.clone()).unwrap();
     // Cloning a handle shares the bytes instead of copying them, mapped or
     // read, so the document and the caller read the same buffer.
     assert_eq!(bytes.as_ptr(), bytes.clone().as_ptr());
@@ -214,7 +214,7 @@ fn whole_page_render_has_no_light_edge() {
         ))
         .unwrap(),
     );
-    let doc = HayroEngine.open(bytes).unwrap();
+    let doc = HayroEngine::default().open(bytes).unwrap();
     // Page 1 is turned a quarter: each axis takes its own scale after the
     // rotation, not before.
     for (page, (width, height)) in [(0, (838, 1085)), (1, (1085, 838))] {
@@ -234,7 +234,7 @@ fn whole_page_render_has_no_light_edge() {
 
 #[test]
 fn junk_is_a_pdf_open_error() {
-    let error = match HayroEngine.open(PdfBytes::from(b"junk".to_vec())) {
+    let error = match HayroEngine::default().open(PdfBytes::from(b"junk".to_vec())) {
         Err(error) => error,
         Ok(_) => panic!("opened junk as a PDF"),
     };

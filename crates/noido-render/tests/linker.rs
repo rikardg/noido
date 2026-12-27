@@ -518,7 +518,7 @@ fn links_carry_their_stamp() {
         },
     )]));
     let linker = Linker::start(
-        Arc::new(engine_hayro::HayroEngine),
+        Arc::new(engine_hayro::HayroEngine::default()),
         bytes,
         transforms,
         Box::new(|| {}),
@@ -546,7 +546,7 @@ fn flash_turned_like_upright(rotation: noido_core::Rotation, at: (Option<f32>, O
     );
     let start = |transforms| {
         Linker::start(
-            Arc::new(engine_hayro::HayroEngine),
+            Arc::new(engine_hayro::HayroEngine::default()),
             bytes.clone(),
             transforms,
             Box::new(|| {}),

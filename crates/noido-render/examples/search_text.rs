@@ -14,7 +14,7 @@ fn main() {
     let path = args.get(1).expect("usage: search_text <file.pdf> <query>…");
     let bytes = PdfBytes::from(std::fs::read(path).expect("read file"));
     let mut searcher = TextSearcher::start(
-        Arc::new(HayroEngine),
+        Arc::new(HayroEngine::default()),
         bytes,
         noido_render::Transforms::default(),
         Box::new(|| {}),

@@ -5,7 +5,7 @@ const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
 
 fn open(name: &str) -> Box<dyn Document> {
     let bytes: PdfBytes = PdfBytes::from(std::fs::read(format!("{FIXTURES}/{name}")).unwrap());
-    HayroEngine.open(bytes).unwrap()
+    HayroEngine::default().open(bytes).unwrap()
 }
 
 fn properties() -> Properties {
@@ -148,6 +148,10 @@ fn nested_forms(depth: usize) -> Vec<u8> {
 #[test]
 fn deeply_nested_forms_do_not_overflow_the_stack() {
     let bytes = PdfBytes::from(nested_forms(5_000));
-    let fonts = HayroEngine.open(bytes).unwrap().properties().fonts;
+    let fonts = HayroEngine::default()
+        .open(bytes)
+        .unwrap()
+        .properties()
+        .fonts;
     assert_eq!(fonts, vec![font("Deepest", false)]);
 }

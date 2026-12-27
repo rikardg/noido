@@ -20,23 +20,82 @@ use hayro::vello_cpu::peniko::ImageAlphaType;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{RenderCache, RenderSettings};
 use self_cell::self_cell;
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use noido_engine::{
     Destination, Document, EngineError, Glyph, Link, OutlineEntry, PdfBytes, PdfEngine, PixelRect,
     Properties, Rgba8Image, Size,
 };
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct HayroEngine;
+/// Opens PDFs. Those in use are remembered, so the threads that open the
+/// same read of a file share it.
+#[derive(Default)]
+pub struct HayroEngine {
+    /// More than one while a new version of a file replaces the old.
+    in_use: Mutex<Vec<Weak<OpenPdf>>>,
+}
+
+/// A PDF as the documents of all threads share it.
+struct OpenPdf {
+    /// The read of the file it is opened from.
+    bytes: PdfBytes,
+    /// Opened by the first thread to ask, while the others wait; or why it
+    /// can't be.
+    pdf: OnceLock<Result<Pdf, String>>,
+    /// Page indices by object, built on the first request for links.
+    pages: OnceLock<links::PageIndex>,
+}
 
 impl PdfEngine for HayroEngine {
     fn open(&self, bytes: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
-        // hayro looks at every page's entry, which are all over the file.
-        let _scattered = finds_table(&bytes).then(|| bytes.scattered());
-        // Mapped or read, the bytes open alike: hayro only asks for a slice.
-        let pdf = Pdf::new(std::sync::Arc::new(bytes)).map_err(open_error)?;
-        Ok(Box::new(HayroDocument::new(pdf)))
+        let open = self.entry(bytes);
+        let pdf = open.pdf.get_or_init(|| read(&open.bytes));
+        if let Err(message) = pdf {
+            return Err(EngineError::Open(message.clone()));
+        }
+        Ok(Box::new(HayroDocument::new(open)))
+    }
+}
+
+impl HayroEngine {
+    /// The PDF of `bytes`, opened or to be opened. Opening can take long on a
+    /// share, and holds up nobody who wants another.
+    fn entry(&self, bytes: PdfBytes) -> Arc<OpenPdf> {
+        let mut in_use = self.in_use.lock().unwrap_or_else(|e| e.into_inner());
+        in_use.retain(|open| open.strong_count() > 0);
+        let known =
+            (in_use.iter().filter_map(Weak::upgrade)).find(|open| open.bytes.is_same_read(&bytes));
+        known.unwrap_or_else(|| {
+            let open = Arc::new(OpenPdf {
+                bytes,
+                pdf: OnceLock::new(),
+                pages: OnceLock::new(),
+            });
+            in_use.push(Arc::downgrade(&open));
+            open
+        })
+    }
+}
+
+/// Opens the PDF in `bytes`.
+fn read(bytes: &PdfBytes) -> Result<Pdf, String> {
+    // hayro looks at every page's entry, which are all over the file.
+    let _scattered = finds_table(bytes).then(|| bytes.scattered());
+    // Mapped or read, the bytes open alike: hayro only asks for a slice.
+    Pdf::new(Arc::new(bytes.clone())).map_err(|e| open_error(e).to_owned())
+}
+
+impl OpenPdf {
+    fn pdf(&self) -> &Pdf {
+        match self.pdf.get() {
+            Some(Ok(pdf)) => pdf,
+            _ => unreachable!("a document is made of a PDF that opened"),
+        }
+    }
+
+    fn page_index(&self) -> &links::PageIndex {
+        self.pages.get_or_init(|| links::page_index(self.pdf()))
     }
 }
 
@@ -89,17 +148,16 @@ fn table_place(bytes: &[u8]) -> Option<usize> {
 
 /// What to tell the reader when a PDF can't be opened: a sentence for the
 /// reason hayro gave, never its `Debug` output.
-fn open_error(error: LoadPdfError) -> EngineError {
+fn open_error(error: LoadPdfError) -> &'static str {
     use DecryptionError::{InvalidEncryption, PasswordProtected, UnsupportedAlgorithm};
-    let message = match error {
+    match error {
         LoadPdfError::Invalid => "not a readable PDF",
         LoadPdfError::Decryption(PasswordProtected) => "this PDF is password-protected",
         LoadPdfError::Decryption(UnsupportedAlgorithm) => {
             "this PDF is encrypted in a way noido cannot read"
         }
         LoadPdfError::Decryption(InvalidEncryption) => "this PDF's encryption is damaged",
-    };
-    EngineError::Open(message.to_owned())
+    }
 }
 
 /// The render cache and the scale it was started at.
@@ -111,15 +169,15 @@ struct CacheSlot<'a> {
 }
 
 // hayro's `RenderCache<'a>` borrows from the `Pdf`, so the two live in one
-// self-referential cell: the `Pdf` is the owner, a `RefCell` holding the
-// current cache is the dependent. hayro cannot empty or bound a cache, so
-// `render` replaces the slot's contents with a fresh cache when the scale
-// changes by more than 1% and after every `CACHE_RENDERS` renders; the
-// `Pdf` is never re-parsed. A `RenderCache` is not `Send`,
+// self-referential cell: the shared `Pdf` is the owner, a `RefCell` holding
+// this document's current cache is the dependent. hayro cannot empty or
+// bound a cache, so `render` replaces the slot's contents with a fresh cache
+// when the scale changes by more than 1% and after every `CACHE_RENDERS`
+// renders; the `Pdf` is never re-parsed. A `RenderCache` is not `Send`,
 // which is fine: a `Document` is not either.
 self_cell!(
     struct PdfAndCache {
-        owner: Pdf,
+        owner: Arc<OpenPdf>,
         #[not_covariant]
         dependent: CacheCell,
     }
@@ -144,8 +202,6 @@ fn same_scale(start: (f32, f32), new: (f32, f32)) -> bool {
 
 struct HayroDocument {
     cell: PdfAndCache,
-    /// Page indices by object, built on the first request for links.
-    pages: OnceCell<links::PageIndex>,
     #[cfg(test)]
     caches_started: std::cell::Cell<usize>,
     /// Test only: the next render panics while it holds the cache.
@@ -154,10 +210,9 @@ struct HayroDocument {
 }
 
 impl HayroDocument {
-    fn new(pdf: Pdf) -> Self {
+    fn new(open: Arc<OpenPdf>) -> Self {
         HayroDocument {
-            cell: PdfAndCache::new(pdf, |_| RefCell::new(None)),
-            pages: OnceCell::new(),
+            cell: PdfAndCache::new(open, |_| RefCell::new(None)),
             #[cfg(test)]
             caches_started: std::cell::Cell::new(0),
             #[cfg(test)]
@@ -166,7 +221,11 @@ impl HayroDocument {
     }
 
     fn pdf(&self) -> &Pdf {
-        self.cell.borrow_owner()
+        self.cell.borrow_owner().pdf()
+    }
+
+    fn page_index(&self) -> &links::PageIndex {
+        self.cell.borrow_owner().page_index()
     }
 
     fn page(&self, page: usize) -> Result<&Page<'_>, EngineError> {
@@ -201,8 +260,8 @@ impl HayroDocument {
                 * Affine::scale_non_uniform(f64::from(scale_x), f64::from(scale_y))
                 * page.initial_transform(true).to_kurbo()
         };
-        self.cell.with_dependent(|pdf, slot| {
-            let page = &pdf.pages()[page_index];
+        self.cell.with_dependent(|open, slot| {
+            let page = &open.pdf().pages()[page_index];
             let transform = transform_for(page);
             let scale = (scale_x, scale_y);
             // The cache is taken out for the render and put back only when
@@ -293,18 +352,15 @@ impl Document for HayroDocument {
 
     fn links(&self, page: usize) -> Result<Vec<Link>, EngineError> {
         self.page(page)?;
-        let index = self.pages.get_or_init(|| links::page_index(self.pdf()));
-        Ok(links::page_links(self.pdf(), index, page))
+        Ok(links::page_links(self.pdf(), self.page_index(), page))
     }
 
     fn named_destination(&self, name: &str) -> Option<Destination> {
-        let index = self.pages.get_or_init(|| links::page_index(self.pdf()));
-        links::named_destination(self.pdf(), index, name.as_bytes())
+        links::named_destination(self.pdf(), self.page_index(), name.as_bytes())
     }
 
     fn outline(&self) -> Vec<OutlineEntry> {
-        let index = self.pages.get_or_init(|| links::page_index(self.pdf()));
-        outline::outline(self.pdf(), index)
+        outline::outline(self.pdf(), self.page_index())
     }
 
     fn page_labels(&self) -> Vec<Option<String>> {
@@ -330,7 +386,9 @@ mod tests {
     }
 
     fn open_bytes(bytes: PdfBytes) -> HayroDocument {
-        HayroDocument::new(Pdf::new(std::sync::Arc::new(bytes)).unwrap())
+        let open = HayroEngine::default().entry(bytes);
+        open.pdf.get_or_init(|| read(&open.bytes));
+        HayroDocument::new(open)
     }
 
     /// Opening looks at each page's entry, all over the file. A damaged file
@@ -339,7 +397,7 @@ mod tests {
     fn a_pdf_is_opened_scattered_unless_it_is_damaged() {
         let scattered = |bytes: Vec<u8>| {
             let (bytes, breaker) = PdfBytes::breakable(bytes);
-            let _ = HayroEngine.open(bytes);
+            let _ = HayroEngine::default().open(bytes);
             breaker.read_scattered()
         };
         let text = std::fs::read(fixture("text.pdf")).unwrap();
