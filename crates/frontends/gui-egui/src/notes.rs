@@ -108,11 +108,17 @@ pub struct Cards {
     pub peek: Option<usize>,
     /// When the pointer left the peeked card and icon.
     pub peek_left: Option<f64>,
+    /// The notes at the spot whose last card a click on the icon closed, while
+    /// the pointer stays on that icon: none of them is peeked at. Empty once
+    /// the click took the only one away: then it is those at the icon that
+    /// was under it.
+    pub closed_at: Option<Vec<usize>>,
     /// The notes whose cards stay until closed, in the order opened.
     pub open: Vec<usize>,
     /// The text being written, not yet in the document.
     pub draft: Option<Draft>,
-    /// The note whose icon the primary button went down on.
+    /// The note whose icon the primary button went down on; [`NEW`] for the
+    /// one being made.
     pub pressed: Option<usize>,
     /// Each card's parts as last drawn.
     pub controls: Vec<(usize, Controls)>,
@@ -590,6 +596,7 @@ impl Cards {
         if self.open.contains(&index) {
             self.close(index, annotations);
         } else {
+            self.closed_at = None;
             self.open.push(index);
             if self.peek == Some(index) {
                 self.peek = None;
@@ -597,8 +604,26 @@ impl Cards {
         }
     }
 
+    /// Whether the spot of an icon under the pointer, that of the notes
+    /// `spot`, may be peeked at: not where a click just closed the last card.
+    /// Asked for each frame, with no notes where there is no icon.
+    pub fn may_peek(&mut self, spot: &[usize]) -> bool {
+        let Some(closed) = &mut self.closed_at else {
+            return true;
+        };
+        if closed.is_empty() {
+            closed.extend(spot);
+        }
+        if spot.iter().any(|i| closed.contains(i)) {
+            return false;
+        }
+        self.closed_at = None;
+        true
+    }
+
     /// Opens the first of `spot`, the notes under one icon; or, with one of
-    /// them open, closes that and opens the one after it, if there is one.
+    /// them open, closes that and opens the one after it, if there is one. If
+    /// not, none is peeked at until the pointer has left the icon.
     pub fn step(&mut self, spot: &[usize], annotations: &mut Annotations) {
         let Some(at) = spot.iter().position(|i| self.open.contains(i)) else {
             if let Some(&first) = spot.first() {
@@ -608,6 +633,10 @@ impl Cards {
         };
         let closing = spot[at];
         let before = annotations.items().len();
+        if at + 1 == spot.len() {
+            // Before closing, which may take the note away.
+            self.closed_at = Some(spot.to_vec());
+        }
         self.close(closing, annotations);
         let Some(&next) = spot.get(at + 1) else {
             return;
@@ -682,6 +711,9 @@ impl Cards {
     pub fn removed(&mut self, index: usize) {
         let shift = |i: usize| (i != index).then(|| if i > index { i - 1 } else { i });
         self.peek = self.peek.and_then(shift);
+        if let Some(closed) = &mut self.closed_at {
+            *closed = closed.iter().filter_map(|&i| shift(i)).collect();
+        }
         self.open = self.open.iter().filter_map(|&i| shift(i)).collect();
         self.hidden = self.hidden.iter().filter_map(|&i| shift(i)).collect();
         self.pinned = self.pinned.and_then(|(i, at)| shift(i).map(|i| (i, at)));
@@ -689,7 +721,9 @@ impl Cards {
             let i = if i == NEW { Some(NEW) } else { shift(i) };
             i.map(|i| (i, stand))
         });
-        self.pressed = self.pressed.and_then(shift);
+        self.pressed = self
+            .pressed
+            .and_then(|i| if i == NEW { Some(NEW) } else { shift(i) });
         self.focus = self
             .focus
             .and_then(|i| if i == NEW { Some(NEW) } else { shift(i) });
