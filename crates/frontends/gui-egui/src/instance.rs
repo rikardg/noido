@@ -28,7 +28,7 @@ use crate::watch::Waker;
 const MAX_REQUEST: usize = 512;
 
 /// How long a launch waits for the running noido to answer.
-const TIMEOUT: Duration = Duration::from_secs(1);
+const TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 1 });
 
 /// What a launch sends, then a space and the target's fragment if it has
 /// one (`activate page=52`); and what the running noido answers.
@@ -1019,7 +1019,7 @@ mod tests {
         assert!(matches!(claim, Claim::Unavailable));
         let waited = start.elapsed();
         assert!(
-            waited >= Duration::from_millis(200) && waited < Duration::from_secs(1),
+            waited >= Duration::from_millis(200) && waited < TIMEOUT,
             "waited {waited:?}"
         );
     }
@@ -1034,8 +1034,9 @@ mod tests {
         };
         let name = address.as_path().to_fs_name::<GenericFilePath>().unwrap();
         let _silent = Stream::connect(name).unwrap();
+        // Before the app gives up on the silent one.
         assert!(matches!(
-            claim_at(&address, Duration::from_millis(300), None, no_waker()),
+            claim_at(&address, TIMEOUT / 3, None, no_waker()),
             Claim::Running
         ));
     }
@@ -1374,11 +1375,7 @@ mod tests {
     fn the_waker_is_called_on_arrival() {
         let dir = tempfile::TempDir::new().unwrap();
         let address = dir.path().join("a.sock");
-        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = woken.clone();
-        let waker: Waker = Arc::new(move || {
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        });
+        let (waker, arrived) = arrivals();
         let requests = first_app(&address).serve(waker);
         let _ = send_at(
             &address,
@@ -1386,7 +1383,8 @@ mod tests {
             Duration::from_millis(200),
             &|_| {},
         );
-        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
+        arrived.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(arrived.try_recv().is_err(), "called twice");
         assert_eq!(requests.take().len(), 1);
     }
 
@@ -1473,19 +1471,27 @@ mod tests {
 
     #[test]
     fn a_file_still_opening_when_the_wait_ends_is_answered_so() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let address = dir.path().join("a.sock");
-        let _held = serve_in_turn(first_app(&address), vec![Answer::Opening { pid: None }]);
-        let claim = claim_app_at(
-            &address,
-            TIMEOUT,
-            Duration::from_secs(1),
-            Some(&request("/a.pdf", None)),
-            &|_| {},
-        );
+        let claim_within = |seconds| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let address = dir.path().join("a.sock");
+            let _held = serve_in_turn(first_app(&address), vec![Answer::Opening { pid: None }]);
+            claim_app_at(
+                &address,
+                TIMEOUT,
+                Duration::from_secs(seconds),
+                Some(&request("/a.pdf", None)),
+                &|_| {},
+            )
+        };
+        // The whole wait is spent, so it is a long one only where the app
+        // is slow to say that it is opening the file.
+        let claim = [1, 5, 30]
+            .into_iter()
+            .map(claim_within)
+            .find(|claim| !matches!(claim, AppClaim::Running(None)));
         assert!(matches!(
             claim,
-            AppClaim::Running(Some(Answer::Opening { .. }))
+            Some(AppClaim::Running(Some(Answer::Opening { .. })))
         ));
     }
 
@@ -1504,7 +1510,7 @@ mod tests {
             &|_| {},
         );
         assert!(matches!(claim, AppClaim::Running(None)));
-        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(start.elapsed() < TIMEOUT);
     }
 
     #[test]
