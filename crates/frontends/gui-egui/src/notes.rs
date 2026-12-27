@@ -409,26 +409,17 @@ impl Cards {
     }
 
     /// What a save keeps of `annotations`: with the draft written in, so
-    /// text being written isn't lost to a quit, and with a highlight put
-    /// back that a step of Undo or Redo brought where its text may not be,
-    /// or a quit before that is known could leave it hidden. The history to
-    /// undo is only copied in that case.
+    /// text being written isn't lost to a quit.
     pub fn written(&self, annotations: &Annotations) -> Vec<Annotation> {
-        let unsure = annotations.is_unsure();
-        if self.draft.is_none() && !unsure {
+        if self.draft.is_none() {
             return annotations.items().to_vec();
         }
-        let mut list = if unsure {
-            annotations.clone()
-        } else {
-            annotations.without_steps()
-        };
+        let mut list = annotations.without_steps();
         let mut cards = Cards {
             draft: self.draft.clone(),
             ..Cards::default()
         };
         cards.commit(&mut list);
-        list.put_back();
         list.items().to_vec()
     }
 

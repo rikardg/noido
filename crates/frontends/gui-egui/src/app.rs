@@ -282,8 +282,6 @@ struct Anchoring {
     /// Whether the request under way lets moved highlights be searched for in
     /// the document.
     relocate: bool,
-    /// Whether it is also for a step of Undo or Redo.
-    step: bool,
 }
 
 pub struct NoidoApp {
@@ -400,9 +398,6 @@ pub struct NoidoApp {
     search_state: Search,
     /// The text thread's work on finding the highlights again.
     anchoring: Anchoring,
-    /// Whether Undo or Redo may bring back highlights with their places in
-    /// contents that the document no longer has.
-    old_steps: bool,
     /// Where the title bar's parts were drawn last frame, and the search
     /// field also in the sidebar.
     bar: titlebar::Rects,
@@ -692,7 +687,6 @@ impl NoidoApp {
             sidebar_opened_by_search: false,
             search_state: Search::new(),
             anchoring: Anchoring::default(),
-            old_steps: false,
             bar: titlebar::Rects::default(),
             escape_down: false,
             escape_fullscreen: None,
@@ -872,7 +866,6 @@ impl NoidoApp {
         }
         // What was asked of the old pages' text thread went with it.
         self.anchor(asked.relocate);
-        self.anchoring.step = asked.step;
         self.settle_version(ctx);
     }
 
@@ -1177,8 +1170,6 @@ impl NoidoApp {
         if let Some(persistence) = &self.persistence {
             // Any other is not to have all of its text read.
             let edited = persistence.slot.edited();
-            // One that is deleted before the answer comes back unmoved.
-            self.old_steps = edited;
             // Only if one of these can be read now is there more to find.
             let unread = persistence.slot.unread_pages().to_vec();
             self.anchor_with(edited, unread);
@@ -1188,14 +1179,10 @@ impl NoidoApp {
     /// Undoes a change of the highlights and notes, or redoes one if not
     /// `back`.
     fn step_changes(&mut self, back: bool, ctx: &egui::Context) {
-        let list = &mut self.annotations;
-        // In text that reflows an edit of the file hides highlights and
-        // keeps the steps: those on them wouldn't be seen.
-        let stepped = match (back, self.locations.reflows()) {
-            (true, false) => list.undo(),
-            (true, true) => list.undo_shown(),
-            (false, false) => list.redo(),
-            (false, true) => list.redo_shown(),
+        let stepped = if back {
+            self.annotations.undo()
+        } else {
+            self.annotations.redo()
         };
         if stepped {
             self.stepped(ctx);
@@ -1210,33 +1197,15 @@ impl NoidoApp {
         for (id, _) in self.annotations.notes() {
             notes::forget_typing(ctx, id.into());
         }
-        self.anchor_stepped();
-        if !self.may_hide() {
-            self.annotations.settle();
-        }
+        // Undo may bring back one made before it was given a quote.
+        self.anchor(false);
     }
 
-    /// Whether highlights are being looked for in text that reflows, and may
-    /// be hidden once the answer is there. Until then it isn't known which
+    /// Whether highlights are being looked for in the document's text, and
+    /// may be hidden once the answer is there. Until then it isn't known which
     /// step of Undo and Redo is the next that the reader can see.
     fn may_hide(&self) -> bool {
-        self.locations.reflows()
-            && self.anchoring.sent.is_some()
-            && self.anchoring.relocate
-            && !self.search_state.is_gone()
-    }
-
-    /// Asks for anchoring after a step of Undo or Redo. A list from before
-    /// the document changed has not been looked for in the text it has now:
-    /// it is.
-    fn anchor_stepped(&mut self) {
-        if self.old_steps
-            && let Some(persistence) = &mut self.persistence
-        {
-            persistence.slot.set_unanchored();
-        }
-        self.anchor(self.old_steps);
-        self.anchoring.step = true;
+        self.anchoring.sent.is_some() && self.anchoring.relocate && !self.search_state.is_gone()
     }
 
     /// Asks the text thread to find the highlights again, those that moved
@@ -1249,7 +1218,7 @@ impl NoidoApp {
     /// [`anchor`](Self::anchor), where the pages `unread` could not be read
     /// when all of the highlights were last looked for in this very text.
     fn anchor_with(&mut self, relocate: bool, unread: Vec<usize>) {
-        if self.to_anchor().is_empty() {
+        if self.to_anchor().is_empty() && !(relocate && self.annotations.has_steps()) {
             // Nothing to find: those made from here on are in this text.
             if let Some(persistence) = &mut self.persistence {
                 persistence.slot.set_anchored();
@@ -1259,7 +1228,6 @@ impl NoidoApp {
         self.quote_at_hand();
         let pending = self.anchoring.sent.is_some();
         let relocate = relocate || (pending && self.anchoring.relocate);
-        let step = pending && self.anchoring.step;
         let items = self.to_anchor();
         // In text that reflows a quote is only compared with the text at its
         // place. Without one there is nothing to compare, and nothing to ask
@@ -1268,19 +1236,23 @@ impl NoidoApp {
             Some(_) => relocate,
             None => !h.old_place,
         };
-        if self.locations.reflows() && !items.iter().any(asks) {
+        let steps: Vec<_> = if relocate {
+            self.annotations.in_steps().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        if self.locations.reflows() && !items.iter().chain(&steps).any(asks) {
             return;
         }
-        let sent = if unread.is_empty() {
-            self.search_state.anchor(items.clone(), relocate)
+        let sent = if relocate {
+            self.search_state.find_again(items.clone(), steps, unread)
         } else {
-            self.search_state.anchor_after_unread(items.clone(), unread)
+            self.search_state.quote(items.clone())
         };
         if sent {
             self.anchoring = Anchoring {
                 sent: Some(items),
                 relocate,
-                step,
             };
         }
     }
@@ -1352,7 +1324,7 @@ impl NoidoApp {
             let held = self.cards.held().is_some();
             self.hold_card(ctx);
             let before = self.held_at();
-            let Anchoring { relocate, step, .. } = std::mem::take(&mut self.anchoring);
+            let Anchoring { relocate, .. } = std::mem::take(&mut self.anchoring);
             if asked == self.to_anchor() {
                 let mut items = answer.items;
                 self.with_new_spot(|spot| {
@@ -1360,21 +1332,10 @@ impl NoidoApp {
                         *spot = found;
                     }
                 });
-                // The other lists stay after a step: the next one has its
-                // list looked for as this one was. And they do in text that
-                // reflows, where highlights are hidden but not moved.
-                let moved = answer.relocated && !self.locations.reflows();
-                self.annotations.anchored(items, moved && !step);
+                self.annotations.anchored(items, &answer.steps);
                 if answer.relocated {
                     // The selection and the edited highlight are at the old place.
                     self.select.clear();
-                }
-                if relocate {
-                    // A list from after this is one of these, or was made
-                    // in the text there is. That goes for pages that could
-                    // not be read too: this text thread doesn't try them
-                    // again, and the entry says which they are.
-                    self.old_steps = self.annotations.has_steps();
                 }
                 if let Some(persistence) = &mut self.persistence
                     && relocate
@@ -1387,17 +1348,9 @@ impl NoidoApp {
                     // for them again.
                     persistence.saved = None;
                 }
-                if relocate && self.annotations.brought_hidden() {
-                    // Not to lose what is being written on a card.
-                    self.cards.commit(&mut self.annotations);
-                    if self.annotations.pass_hidden() {
-                        self.stepped(ctx);
-                    }
-                }
             } else {
                 // Changed in a way that sent nothing, a colour or a removal.
                 self.anchor(relocate);
-                self.anchoring.step = step;
             }
             if !held && self.held_at() == before {
                 // It is where it was: if it is cut off, the reader has
@@ -1409,7 +1362,6 @@ impl NoidoApp {
             return;
         }
         // Answered, or nothing is to be asked, or no one answers.
-        self.annotations.settle();
         if self.anchoring.sent.is_none() && self.draft_is_hidden() && self.cards.held().is_none() {
             // Out of view, its card has no icon to be drawn at again: it is
             // as any other note whose text is gone.
@@ -2229,7 +2181,6 @@ impl NoidoApp {
             let sizes = self.view.layout().page_sizes().to_vec();
             self.reshape_pagelet(|page| sizes.get(page) != old_sizes.get(page));
         }
-        self.old_steps = true;
         // Also under the same key: a sampled one doesn't see every change.
         self.annotations.contents_changed();
         self.with_new_spot(|spot| spot.old_place = spot.quote.is_none());

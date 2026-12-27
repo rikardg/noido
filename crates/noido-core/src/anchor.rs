@@ -466,17 +466,6 @@ impl Walk {
         items: &[Annotation],
         unread: bool,
     ) -> Vec<(usize, Annotation)> {
-        let mut before = Vec::with_capacity(char_counts.len());
-        let mut total = 0;
-        for &count in char_counts {
-            before.push(total);
-            total += count;
-        }
-        // A position past the document's end counts as its end.
-        let global = |(page, char): (usize, usize)| match before.get(page) {
-            Some(&b) => b + char,
-            None => total,
-        };
         let pending: HashSet<usize> = self.pending.iter().map(|p| p.index).collect();
         let held: Vec<Span> = items
             .iter()
@@ -488,32 +477,15 @@ impl Walk {
             .collect();
         // Each pending highlight's best candidate, if it will do and is free,
         // with its distance from the old start.
+        let distances = Distances::new(char_counts);
         let chosen: Vec<Option<(Candidate, usize)>> = self
             .pending
             .iter()
             .map(|p| {
-                let start = p.highlight.span().0;
-                let old = global((start.part, start.char));
-                let distance = |c: &Candidate| global(c.span.start).abs_diff(old);
-                p.best
-                    .iter()
-                    .min_by_key(|c| {
-                        (
-                            Reverse(c.context),
-                            Reverse(c.sure),
-                            distance(c),
-                            c.span.start,
-                        )
-                    })
-                    .filter(|c| {
-                        // Inside, as a kept highlight may hold its edge spaces too.
-                        let inside = |h: &Span| h.start <= c.span.start && c.span.end <= h.end;
-                        // A spot holds no characters: it takes no place
-                        // from a highlight.
-                        self.accepts(p, c, unread)
-                            && (!p.highlight.is_highlight() || !held.iter().any(inside))
-                    })
-                    .map(|c| (*c, distance(c)))
+                self.choose(p, &distances, unread)
+                    // A spot holds no characters: it takes no place from a
+                    // highlight.
+                    .filter(|(c, _)| !p.highlight.is_highlight() || !is_held(&held, c.span))
             })
             .collect();
         // Where several want one span, a sure one, then the most context,
@@ -559,26 +531,106 @@ impl Walk {
             .zip(takes)
             .map(|((p, c), takes)| {
                 let best = c.map(|(c, _)| c).filter(|_| takes);
-                let mut h = p.highlight;
-                match best {
-                    Some(c) => {
-                        h.set_span(
-                            Location {
-                                part: c.span.start.0,
-                                char: c.span.start.1,
-                            },
-                            Location {
-                                part: c.span.end.0,
-                                char: c.span.end.1,
-                            },
-                        );
-                        h.orphaned = false;
-                    }
-                    None => h.orphaned = true,
-                }
-                (p.index, h)
+                (p.index, moved(p.highlight, best))
             })
             .collect()
+    }
+
+    /// As [`finish`](Self::finish), but each by itself: they are of the steps
+    /// to undo and redo, and not all there at once. One of `items` only keeps
+    /// one of these from a place if it is on the same words, and the
+    /// neighbours there don't all agree: the place may be the other's alone.
+    pub fn finish_steps(
+        self,
+        char_counts: &[usize],
+        items: &[Annotation],
+        unread: bool,
+    ) -> Vec<(usize, Annotation)> {
+        let distances = Distances::new(char_counts);
+        let words = |h: &Annotation| h.quote.as_ref().map(|q| q.exact.trim().to_owned());
+        let held: Vec<(Option<String>, Span)> = (items.iter())
+            .filter(|h| !h.orphaned && !h.old_place && h.is_highlight())
+            .map(|h| (words(h), h.text_span()))
+            .collect();
+        let chosen: Vec<Option<Candidate>> = (self.pending.iter())
+            .map(|p| {
+                let (c, _) = self.choose(p, &distances, unread)?;
+                let on = words(&p.highlight);
+                let is_taken = |(words, span): &(Option<String>, Span)| {
+                    *words == on && is_held(&[*span], c.span)
+                };
+                let free = c.full || !p.highlight.is_highlight() || !held.iter().any(is_taken);
+                free.then_some(c)
+            })
+            .collect();
+        (self.pending.into_iter().zip(chosen))
+            .map(|(p, c)| (p.index, moved(p.highlight, c)))
+            .collect()
+    }
+
+    /// The best candidate of `p`, if it will do, with its distance from the
+    /// old start.
+    fn choose(
+        &self,
+        p: &Pending,
+        distances: &Distances,
+        unread: bool,
+    ) -> Option<(Candidate, usize)> {
+        let start = p.highlight.span().0;
+        let old = distances.global((start.part, start.char));
+        let distance = |c: &Candidate| distances.global(c.span.start).abs_diff(old);
+        p.best
+            .iter()
+            .min_by_key(|c| {
+                (
+                    Reverse(c.context),
+                    Reverse(c.sure),
+                    distance(c),
+                    c.span.start,
+                )
+            })
+            .filter(|c| self.accepts(p, c, unread))
+            .map(|c| (*c, distance(c)))
+    }
+}
+
+/// Whether `span` is inside one of `held`, as a kept highlight may hold its
+/// edge spaces too.
+fn is_held(held: &[Span], span: Span) -> bool {
+    held.iter()
+        .any(|h| h.start <= span.start && span.end <= h.end)
+}
+
+/// `h` at the place found, or hidden where it was if there is none.
+fn moved(mut h: Annotation, found: Option<Candidate>) -> Annotation {
+    if let Some(Candidate { span, .. }) = found {
+        let at = |(part, char)| Location { part, char };
+        h.set_span(at(span.start), at(span.end));
+    }
+    h.orphaned = found.is_none();
+    h
+}
+
+/// Where the pages start, counted in characters from the first.
+struct Distances {
+    before: Vec<usize>,
+    total: usize,
+}
+
+impl Distances {
+    fn new(char_counts: &[usize]) -> Distances {
+        let mut before = Vec::with_capacity(char_counts.len());
+        let mut total = 0;
+        for &count in char_counts {
+            before.push(total);
+            total += count;
+        }
+        Distances { before, total }
+    }
+
+    /// A position past the document's end counts as its end.
+    fn global(&self, (page, char): (usize, usize)) -> usize {
+        self.before.get(page).map_or(self.total, |b| b + char)
     }
 }
 
@@ -611,6 +663,9 @@ pub struct Anchored {
     /// Whether some with a quote are hidden, or couldn't be checked, that
     /// were not looked for in all of the text: they are still to be.
     pub unsettled: bool,
+    /// Those of the steps to undo and redo, as they were asked about and as
+    /// they were found.
+    pub steps: Vec<(Annotation, Annotation)>,
 }
 
 /// Gives a highlight found by the walk the quote of its new place, so its
@@ -709,6 +764,7 @@ pub fn anchor(
         relocated,
         unread: Vec::new(),
         unsettled: false,
+        steps: Vec::new(),
     }
 }
 

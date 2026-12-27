@@ -86,6 +86,7 @@ enum Command {
     Count,
     Anchor {
         highlights: Vec<Annotation>,
+        steps: Vec<Annotation>,
         fill_missing: bool,
         relocate: bool,
         /// The pages that could not be read when these were last looked for
@@ -185,19 +186,28 @@ impl TextSearcher {
     pub fn anchor(&self, highlights: Vec<Annotation>, fill_missing: bool, relocate: bool) {
         let _ = self.commands.send(Command::Anchor {
             highlights,
+            steps: Vec::new(),
             fill_missing,
             relocate,
             unread: Vec::new(),
         });
     }
 
-    /// [`anchor`](Self::anchor) with both, for highlights that were searched
-    /// for in this very text when the pages `unread` could not be read. Only
-    /// if one of those can be read now is there anything new to find, and
-    /// the whole document walked.
-    pub fn anchor_after_unread(&self, highlights: Vec<Annotation>, unread: Vec<usize>) {
+    /// [`anchor`](Self::anchor) with both, and with `steps`: the highlights
+    /// that Undo and Redo may bring back. They are looked for along with the
+    /// others, but have no say in where those are. Where the highlights were
+    /// searched for in this very text when the pages `unread` could not be
+    /// read, there is only anything new to find, and the whole document
+    /// walked, if one of those can be read now.
+    pub fn find_again(
+        &self,
+        highlights: Vec<Annotation>,
+        steps: Vec<Annotation>,
+        unread: Vec<usize>,
+    ) {
         let _ = self.commands.send(Command::Anchor {
             highlights,
+            steps,
             fill_missing: true,
             relocate: true,
             unread,
@@ -250,6 +260,9 @@ enum Phase {
     /// Walking every page for the highlights that need searching.
     Walk {
         walk: Walk,
+        /// For those of the steps: apart, so that they take no place from
+        /// the others.
+        steps: Walk,
         page: usize,
         counts: Vec<usize>,
     },
@@ -258,10 +271,13 @@ enum Phase {
 }
 
 impl Phase {
-    /// A walk of all `n` pages for `pending`.
-    fn walk(pending: Vec<(usize, Annotation)>, n: usize) -> Phase {
+    /// A walk of all `n` pages for `pending`, of which those from `listed`
+    /// on are of the steps.
+    fn walk(pending: Vec<(usize, Annotation)>, listed: usize, n: usize) -> Phase {
+        let (pending, steps) = pending.into_iter().partition(|(i, _)| *i < listed);
         Phase::Walk {
             walk: Walk::new(pending),
+            steps: Walk::new(steps),
             page: 0,
             counts: vec![0; n],
         }
@@ -270,7 +286,10 @@ impl Phase {
 
 /// An anchoring under way, holding only the pages its step needs.
 struct AnchorJob {
+    /// The highlights asked about, and after the first `listed` those of the
+    /// steps to undo and redo.
     asked: Vec<Annotation>,
+    listed: usize,
     items: Vec<Annotation>,
     fill_missing: bool,
     relocate: bool,
@@ -453,17 +472,25 @@ impl<'a> Worker<'a> {
                 // which does not change what the page says.
             }
             Command::Anchor {
-                highlights,
+                mut highlights,
+                mut steps,
                 fill_missing,
                 relocate,
                 unread,
             } => {
                 self.drop_anchoring();
+                let listed = highlights.len();
+                // Each once. Without a quote there is nothing to look for.
+                let place = |h: &Annotation| (h.target, h.quote.clone());
+                let mut seen: HashSet<_> = highlights.iter().map(place).collect();
+                steps.retain(|h| h.quote.is_some() && seen.insert(place(h)));
+                highlights.append(&mut steps);
                 let flow =
                     (self.reflows).then(|| Flow::new(self.document.locations(), &highlights));
                 self.anchoring = Some(AnchorJob {
                     items: highlights.clone(),
                     asked: highlights,
+                    listed,
                     fill_missing,
                     relocate,
                     flow,
@@ -615,8 +642,10 @@ impl<'a> Worker<'a> {
                             return self.answer(job);
                         }
                         let pending = std::mem::take(pending);
-                        job.phase = if job.retry.is_empty() {
-                            Phase::walk(pending, n)
+                        // Those of the steps have not been searched for.
+                        let is_new = |(i, _): &(usize, _)| *i >= job.listed;
+                        job.phase = if job.retry.is_empty() || pending.iter().any(is_new) {
+                            Phase::walk(pending, job.listed, n)
                         } else {
                             Phase::Retry { next: 0, pending }
                         };
@@ -686,22 +715,30 @@ impl<'a> Worker<'a> {
                         let next = at + 1;
                         Phase::Retry { next, pending }
                     } else {
-                        Phase::walk(pending, n)
+                        Phase::walk(pending, job.listed, n)
                     };
                     break;
                 }
                 // A page that can't be read has nothing on it for the walk,
                 // and is told with the answer.
-                Phase::Walk { walk, page, .. } => {
+                Phase::Walk {
+                    walk, steps, page, ..
+                } => {
                     let k = *page;
                     if k >= n {
-                        let Phase::Walk { walk, counts, .. } = std::mem::replace(
+                        let Phase::Walk {
+                            walk,
+                            steps,
+                            counts,
+                            ..
+                        } = std::mem::replace(
                             &mut job.phase,
                             Phase::Requote {
                                 todo: Vec::new(),
                                 next: 0,
                             },
-                        ) else {
+                        )
+                        else {
                             unreachable!("the phase was just matched");
                         };
                         self.release_before(&mut job, usize::MAX);
@@ -709,9 +746,16 @@ impl<'a> Worker<'a> {
                         let missed = !job.unread.is_empty();
                         if !missed {
                             let key = |h: &Annotation| (h.target, h.quote.clone());
-                            self.nowhere.extend(walk.nowhere().map(key));
+                            let nowhere = walk.nowhere().chain(steps.nowhere());
+                            self.nowhere.extend(nowhere.map(key));
                         }
-                        for (i, h) in walk.finish(&counts, &job.items, missed) {
+                        let (listed, _) = job.items.split_at_mut(job.listed);
+                        let mut found = walk.finish(&counts, listed, missed);
+                        for (i, h) in &found {
+                            listed[*i] = h.clone();
+                        }
+                        found.extend(steps.finish_steps(&counts, listed, missed));
+                        for (i, h) in found {
                             // Beside a page that could not be read it keeps
                             // the neighbours it had, to be found by.
                             let read = |mut window: RangeInclusive<usize>| {
@@ -725,8 +769,10 @@ impl<'a> Worker<'a> {
                         job.phase = Phase::Requote { todo, next: 0 };
                         continue;
                     }
-                    let window = walk.window(k, n);
-                    if let Some(p) = Self::missing(&job, &window) {
+                    // Both start a page before `k`; one may go on further.
+                    let (window, beside) = (walk.window(k, n), steps.window(k, n));
+                    let missing = Self::missing(&job, &window);
+                    if let Some(p) = missing.or_else(|| Self::missing(&job, &beside)) {
                         self.read_into(&mut job, p);
                         let chars = job.held[&p].char_count();
                         if let Phase::Walk { counts, .. } = &mut job.phase {
@@ -735,8 +781,13 @@ impl<'a> Worker<'a> {
                         break;
                     }
                     let joined = Self::joined(&job.held, &window);
-                    if let Phase::Walk { walk, page, .. } = &mut job.phase {
+                    let wider = (beside != window).then(|| Self::joined(&job.held, &beside));
+                    if let Phase::Walk {
+                        walk, steps, page, ..
+                    } = &mut job.phase
+                    {
                         walk.page(k, &joined);
+                        steps.page(k, wider.as_ref().unwrap_or(&joined));
                         *page += 1;
                     }
                     // The next window starts a page before the next page.
@@ -794,7 +845,8 @@ impl<'a> Worker<'a> {
                         }
                         FlowCheck::Gone => {
                             item.orphaned = true;
-                            flow.unsettled = true;
+                            // Undo and Redo pass over one that is gone.
+                            flow.unsettled |= i < job.listed;
                         }
                         FlowCheck::Unknown => flow.unsettled = true,
                     }
@@ -839,6 +891,10 @@ impl<'a> Worker<'a> {
     /// Sends the anchoring's one answer.
     fn answer(&mut self, mut job: AnchorJob) -> bool {
         self.release_before(&mut job, usize::MAX);
+        let asked_steps = job.asked.split_off(job.listed);
+        let steps = (asked_steps.into_iter())
+            .zip(job.items.split_off(job.listed))
+            .collect();
         let relocated = job
             .items
             .iter()
@@ -851,6 +907,7 @@ impl<'a> Worker<'a> {
                 relocated,
                 unread: job.unread.into_iter().collect(),
                 unsettled: job.unsettled,
+                steps,
             },
         })
     }

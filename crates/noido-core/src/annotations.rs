@@ -162,6 +162,15 @@ impl Annotation {
         matches!(self.target, AnnotationTarget::Range { .. })
     }
 
+    /// Whether it is on the same text as `other`, which it was or will be
+    /// itself. In a file that has changed, one text may have moved to just
+    /// where another was: the place alone doesn't tell.
+    fn is_on_text_of(&self, other: &Annotation) -> bool {
+        let is_other = |(a, b)| a != b;
+        self.target == other.target
+            && !(self.quote.as_ref().zip(other.quote.as_ref())).is_some_and(is_other)
+    }
+
     /// Where it starts and ends in the text; a spot starts and ends at
     /// its gap.
     pub fn span(&self) -> (Location, Location) {
@@ -328,9 +337,8 @@ pub struct Annotations {
     next_id: u64,
     undo: Vec<Step>,
     redo: Vec<Step>,
-    /// The step last taken, while the text there may turn out to be gone.
-    taken: Option<Taken>,
-    /// The presses of Undo, and of Redo as `false`, that wait for that.
+    /// The presses of Undo, and of Redo as `false`, that wait until it is
+    /// known which changes the reader can see.
     waiting: VecDeque<bool>,
 }
 
@@ -342,19 +350,6 @@ struct Step {
     /// The highlight on the other side of the change: before it in the steps
     /// to undo, after it in those to redo. `None` where there was none.
     other: Option<Annotation>,
-}
-
-/// How to go back on the step that brought a highlight somewhere.
-#[derive(Clone, Debug, PartialEq)]
-enum Taken {
-    /// Nothing has changed since: it is the last one in the other list.
-    Last {
-        back: bool,
-        /// Where the step was among those to undo, or to redo.
-        from: usize,
-    },
-    /// Something has. Its highlight, with what that was before.
-    Before(Step),
 }
 
 impl Annotations {
@@ -414,29 +409,24 @@ impl Annotations {
     }
 
     /// Replaces the list with `items`, the same annotations in the same
-    /// order, as they were found in the text, without an undo step. With
-    /// `drop_steps` there is nothing to undo or redo after it. Otherwise the
-    /// steps have what was found out here too: it needn't be looked for again.
-    pub fn anchored(&mut self, items: Vec<Annotation>, drop_steps: bool) {
+    /// order, as they were found in the text, without an undo step. The steps
+    /// have what was found out here too, and in `steps`: pairs of one of
+    /// [`in_steps`](Self::in_steps), and that as it was found.
+    pub fn anchored(&mut self, items: Vec<Annotation>, steps: &[(Annotation, Annotation)]) {
         debug_assert_eq!(items.len(), self.ids.len(), "not the same ones");
         let asked = std::mem::replace(&mut self.items, items);
-        if drop_steps {
-            self.undo.clear();
-            self.redo.clear();
-            self.taken = None;
-            return;
-        }
         type Place<'a> = (AnnotationTarget, Option<&'a Quote>, bool);
         let changed = |(a, b): &(&Annotation, &Annotation)| {
             (a.target, a.orphaned, &a.quote) != (b.target, b.orphaned, &b.quote)
         };
-        let found: HashMap<Place, &Annotation> = asked
-            .iter()
-            .zip(&self.items)
+        let steps = steps.iter().map(|(asked, found)| (asked, found));
+        // What was found of the list itself goes before.
+        let found: HashMap<Place, &Annotation> = steps
+            .chain(asked.iter().zip(&self.items))
             .filter(changed)
             .map(|(a, b)| ((a.target, a.quote.as_ref(), a.old_place), b))
             .collect();
-        for item in steps_mut(&mut self.undo, &mut self.redo, &mut self.taken) {
+        for item in steps_mut(&mut self.undo, &mut self.redo) {
             let place = (item.target, item.quote.as_ref(), item.old_place);
             if let Some(now) = found.get(&place).map(|&now| now.clone()) {
                 item.target = now.target;
@@ -459,20 +449,17 @@ impl Annotations {
 
     /// The document has other contents now: those without a quote have an
     /// [`old_place`](Annotation::old_place), in the steps to undo and redo
-    /// too. What was not at its place may be now: in the steps, that is found
-    /// out as they are taken.
+    /// too. What was not at its place may be now: the steps are to be looked
+    /// for along with the list.
     pub fn contents_changed(&mut self) {
         for item in self.all_mut() {
             item.old_place = item.quote.is_none();
-        }
-        for item in steps_mut(&mut self.undo, &mut self.redo, &mut self.taken) {
-            item.orphaned = false;
         }
     }
 
     /// The annotations in the list and in every step.
     fn all_mut(&mut self) -> impl Iterator<Item = &mut Annotation> {
-        let steps = steps_mut(&mut self.undo, &mut self.redo, &mut self.taken);
+        let steps = steps_mut(&mut self.undo, &mut self.redo);
         self.items.iter_mut().chain(steps)
     }
 
@@ -592,9 +579,6 @@ impl Annotations {
             return false;
         }
         self.record_change(index);
-        // It is no longer where a step brought it.
-        self.taken
-            .take_if(|taken| matches!(taken, Taken::Before(step) if step.id == id));
         let item = &mut self.items[index];
         item.set_span(start, end);
         item.quote = None;
@@ -610,119 +594,23 @@ impl Annotations {
         Some(self.take_out(index))
     }
 
-    /// Steps back one change, keeping it for [`redo`](Self::redo);
-    /// `false` with nothing left to undo.
+    /// Steps back the latest change that the reader can see, keeping it for
+    /// [`redo`](Self::redo); `false` with none left. Those of highlights that
+    /// are hidden, or that it would bring back hidden, are passed over: they
+    /// stay, for when the text is there again.
     pub fn undo(&mut self) -> bool {
-        self.step(true, false)
+        self.step(true)
     }
 
-    /// Steps forward one undone change; `false` with nothing left to
-    /// redo.
+    /// Steps forward the next undone change that the reader can see, as
+    /// [`undo`](Self::undo) steps back; `false` with none left.
     pub fn redo(&mut self) -> bool {
-        self.step(false, false)
+        self.step(false)
     }
 
-    /// [`undo`](Self::undo) of the latest change that the reader can see.
-    /// Those of highlights that are hidden, or that it would bring back
-    /// hidden, are passed over: they stay, for when the text is there again.
-    /// What it brings back may turn out to be hidden once it is looked for:
-    /// see [`pass_hidden`](Self::pass_hidden).
-    pub fn undo_shown(&mut self) -> bool {
-        self.step(true, true)
-    }
-
-    /// [`redo`](Self::redo) of what the reader can see, as
-    /// [`undo_shown`](Self::undo_shown).
-    pub fn redo_shown(&mut self) -> bool {
-        self.step(false, true)
-    }
-
-    /// Whether the step taken last brought a highlight to a place that it
-    /// hasn't been looked for at yet.
-    pub fn is_unsure(&self) -> bool {
-        self.taken.is_some()
-    }
-
-    /// The highlights are where the last step brought them, as far as can be
-    /// told: there is no more to find out.
-    pub fn settle(&mut self) {
-        self.taken = None;
-    }
-
-    /// Whether the step taken last brought a highlight to a place that its
-    /// text was then found not to be at.
-    pub fn brought_hidden(&self) -> bool {
-        let id = match &self.taken {
-            None => return false,
-            Some(Taken::Before(step)) => step.id,
-            Some(Taken::Last { back, .. }) => {
-                let steps = if *back { &self.redo } else { &self.undo };
-                let Some(step) = steps.last() else {
-                    return false;
-                };
-                step.id
-            }
-        };
-        self.get(id).is_some_and(|item| item.orphaned)
-    }
-
-    /// If the step taken last [brought a highlight to be
-    /// hidden](Self::brought_hidden), puts it back, and takes the next step
-    /// that the reader can see instead; but not after a change made since,
-    /// which would be that step. Whether the step was one to pass over; if
-    /// not, it is settled.
-    pub fn pass_hidden(&mut self) -> bool {
-        if !self.brought_hidden() {
-            self.settle();
-            return false;
-        }
-        let last = match self.taken {
-            Some(Taken::Last { back, .. }) => Some(back),
-            _ => None,
-        };
-        self.put_back();
-        if let Some(back) = last {
-            self.step(back, true);
-        }
-        true
-    }
-
-    /// Puts the highlight that the step taken last brought somewhere, if it
-    /// isn't known to be shown there, back to where it was.
-    ///
-    /// With no change made since, all is as before the step. Otherwise it is
-    /// a change like any other: what was made stays, on this highlight too,
-    /// and where the step brought it is what there is to undo.
-    pub fn put_back(&mut self) {
-        match self.taken.take() {
-            None => {}
-            Some(Taken::Last { back, from }) => {
-                let steps = if back { &self.redo } else { &self.undo };
-                self.take(!back, steps.len() - 1, from);
-            }
-            Some(Taken::Before(Step { id, other })) => {
-                let Ok(index) = self.index_of(id) else {
-                    return;
-                };
-                // The presses made since are for after this.
-                let waiting = std::mem::take(&mut self.waiting);
-                self.record_change(index);
-                self.waiting = waiting;
-                if let Some(before) = other {
-                    let item = &mut self.items[index];
-                    item.target = before.target;
-                    item.quote = before.quote;
-                    (item.orphaned, item.old_place) = (before.orphaned, before.old_place);
-                } else {
-                    self.take_out(index);
-                }
-            }
-        }
-    }
-
-    /// Has a press of Undo, or of Redo if not `back`, wait until the last
-    /// step is settled. A change made before that drops it: the press is not
-    /// to undo what came after it.
+    /// Has a press of Undo, or of Redo if not `back`, wait until the text has
+    /// been searched. A change made before that drops it: the press is not to
+    /// undo what came after it.
     pub fn hold(&mut self, back: bool) {
         self.waiting.push_back(back);
     }
@@ -743,16 +631,13 @@ impl Annotations {
         self.waiting.pop_front()
     }
 
-    /// Undoes a change, or redoes one if not `back`: the last, or with
-    /// `shown` the last that the reader can see.
-    fn step(&mut self, back: bool, shown: bool) -> bool {
+    /// Undoes the last change that the reader can see, or redoes one if not
+    /// `back`.
+    fn step(&mut self, back: bool) -> bool {
         let steps = if back { &self.undo } else { &self.redo };
         // A highlight's own changes are only undone in turn.
         let mut passed = HashSet::new();
         let next = steps.iter().rposition(|step| {
-            if !shown {
-                return true;
-            }
             let there = self.get(step.id);
             let is_hidden = |a: Option<&Annotation>| a.is_some_and(|a| a.orphaned);
             let hidden = is_hidden(there) || is_hidden(step.other.as_ref());
@@ -764,20 +649,6 @@ impl Annotations {
         let Some(from) = next else {
             return false;
         };
-        let to = if back { &self.redo } else { &self.undo }.len();
-        self.take(back, from, to);
-        // Where it was before the step, the reader saw it.
-        let others = if back { &self.redo } else { &self.undo };
-        let moved = others.last().is_some_and(|step| {
-            let now = self.get(step.id).map(|item| item.target);
-            now.is_some() && now != step.other.as_ref().map(|before| before.target)
-        });
-        self.taken = (shown && moved).then_some(Taken::Last { back, from });
-        true
-    }
-
-    /// Takes the step at `from` in one list, to be at `to` in the other.
-    fn take(&mut self, back: bool, from: usize, to: usize) {
         let (steps, others) = if back {
             (&mut self.undo, &mut self.redo)
         } else {
@@ -797,7 +668,7 @@ impl Annotations {
             if let (Some(from), Some(into)) = (&now.note, &mut other.note) {
                 (into.size, into.offset) = (from.size, from.offset);
             }
-            if now.target == other.target {
+            if now.is_on_text_of(other) {
                 other.quote.clone_from(&now.quote);
                 (other.orphaned, other.old_place) = (now.orphaned, now.old_place);
             }
@@ -807,7 +678,8 @@ impl Annotations {
             self.ids.insert(index, id);
             self.items.insert(index, other);
         }
-        others.insert(to, Step { id, other: now });
+        others.push(Step { id, other: now });
+        true
     }
 
     /// Where the highlight `id` is in the list, or would be.
@@ -818,6 +690,12 @@ impl Annotations {
     fn take_out(&mut self, index: usize) -> Annotation {
         self.ids.remove(index);
         self.items.remove(index)
+    }
+
+    /// The highlights that undoing and redoing may bring back, as they
+    /// would be then: to be looked for along with the list.
+    pub fn in_steps(&self) -> impl Iterator<Item = &Annotation> {
+        (self.undo.iter().chain(&self.redo)).filter_map(|step| step.other.as_ref())
     }
 
     /// Whether there is a change to undo or redo.
@@ -866,10 +744,6 @@ impl Annotations {
     /// [`UNDO_LIMIT`] steps, and drops what could have been redone, and the
     /// presses that wait.
     fn record(&mut self, id: AnnotationId, before: Option<Annotation>) {
-        if let Some(Taken::Last { back, .. }) = self.taken {
-            let steps = if back { &self.redo } else { &self.undo };
-            self.taken = steps.last().cloned().map(Taken::Before);
-        }
         if self.undo.len() >= UNDO_LIMIT {
             self.undo.remove(0);
         }
@@ -883,13 +757,8 @@ impl Annotations {
 fn steps_mut<'a>(
     undo: &'a mut [Step],
     redo: &'a mut [Step],
-    taken: &'a mut Option<Taken>,
 ) -> impl Iterator<Item = &'a mut Annotation> {
-    let taken = match taken {
-        Some(Taken::Before(step)) => Some(step),
-        _ => None,
-    };
-    let steps = undo.iter_mut().chain(redo).chain(taken);
+    let steps = undo.iter_mut().chain(redo);
     steps.filter_map(|step| step.other.as_mut())
 }
 
@@ -1321,7 +1190,7 @@ mod tests {
     }
 
     #[test]
-    fn relocation_clears_undo() {
+    fn a_step_after_the_text_has_moved_goes_to_where_it_is() {
         let new = PageText::new(page(&["so the cat"]));
         let mut h = highlight((0, 0), (0, 7), HighlightColour::Yellow);
         h.quote = Some(quote("the cat"));
@@ -1330,10 +1199,14 @@ mod tests {
         highlights.add(highlight((0, 8), (0, 9), HighlightColour::Green));
         assert!(highlights.undo());
         assert!(highlights.redo());
+        assert!(highlights.set_colour(highlights.ids()[0], HighlightColour::Pink));
         let result = crate::anchor(highlights.items(), &[&new], false, true);
         assert!(result.relocated);
-        highlights.anchored(result.items, result.relocated);
-        assert!(!highlights.undo());
+        highlights.anchored(result.items, &[]);
+        assert!(highlights.undo());
+        let item = &highlights.items()[0];
+        assert_eq!(item.colour, Some(HighlightColour::Yellow));
+        assert_eq!(item.span(), (at(0, 3).into(), at(0, 10).into()));
     }
 
     /// Those that the lists around it share with it are where it has them.
@@ -1358,9 +1231,8 @@ mod tests {
 
         let mut moved = highlights.items().to_vec();
         moved[0].set_span(at(1, 0).into(), at(1, 3).into());
-        moved[0].orphaned = true;
         moved[1].quote = Some(quote("cow"));
-        highlights.anchored(moved.clone(), false);
+        highlights.anchored(moved.clone(), &[]);
         assert!(highlights.redo());
         assert_eq!(highlights.items(), [&moved[..], &[dog]].concat());
         assert!(highlights.undo() && highlights.undo());
@@ -1380,21 +1252,28 @@ mod tests {
             quote: Some(quote("cow")),
             ..bare
         };
-        highlights.anchored(vec![filled], false);
+        highlights.anchored(vec![filled], &[]);
         assert!(highlights.undo() && highlights.undo());
         assert_eq!(highlights.items()[0].quote, None);
     }
 
     /// Has the text looked for again: those of `list` at `hidden` are not at
     /// their place.
-    fn hide(list: &mut Annotations, hidden: impl Fn(&Annotation) -> bool) {
-        let mut items = list.items().to_vec();
-        for item in &mut items {
-            item.orphaned = hidden(item);
-        }
-        if items != list.items() {
-            list.anchored(items, false);
-        }
+    fn hide(list: &mut Annotations, gone: impl Fn(&Annotation) -> bool) {
+        answer(list, |a| a.orphaned = gone(a));
+    }
+
+    /// The text's answer, for the list and the steps, `find` putting each
+    /// where it is.
+    fn answer(list: &mut Annotations, find: impl Fn(&mut Annotation)) {
+        let found = |a: &Annotation| {
+            let mut a = a.clone();
+            find(&mut a);
+            a
+        };
+        let items = list.items().iter().map(found).collect();
+        let steps: Vec<_> = list.in_steps().map(|a| (a.clone(), found(a))).collect();
+        list.anchored(items, &steps);
     }
 
     fn colours(list: &Annotations) -> Vec<HighlightColour> {
@@ -1410,35 +1289,35 @@ mod tests {
         list.set_colour(list.ids()[1], Green);
         list.set_note_text(list.ids()[1], "kept");
         hide(&mut list, |a| a.span().0.part == 1);
-        assert!(list.undo_shown());
+        assert!(list.undo());
         assert_eq!(colours(&list), [Yellow, Green]);
-        assert!(!list.undo_shown(), "changed something hidden");
-        assert!(list.redo_shown());
-        assert!(!list.redo_shown());
+        assert!(!list.undo(), "changed something hidden");
+        assert!(list.redo());
+        assert!(!list.redo());
         assert_eq!(colours(&list), [Blue, Green]);
         // Shown again, its steps are there still, with the other's first.
-        assert!(list.undo_shown());
+        assert!(list.undo());
         hide(&mut list, |_| false);
         assert_eq!(list.items()[1].note.as_ref().unwrap().text, "kept");
-        assert!(list.undo_shown());
+        assert!(list.undo());
         assert_eq!(list.items()[1].note, None);
-        assert!(list.undo_shown());
+        assert!(list.undo());
         assert_eq!(colours(&list), [Yellow, Yellow]);
-        assert!(list.undo_shown());
+        assert!(list.undo());
         assert_eq!(colours(&list), [Yellow]);
-        assert!(!list.undo_shown());
+        assert!(!list.undo());
         // A new change leaves nothing to redo, and what is hidden alone.
         for _ in 0..3 {
-            assert!(list.redo_shown());
+            assert!(list.redo());
         }
         hide(&mut list, |a| a.span().0.part == 1);
         assert!(list.set_colour(list.ids()[0], Pink));
-        assert!(!list.redo_shown());
+        assert!(!list.redo());
         assert_eq!(colours(&list), [Pink, Green]);
         assert_eq!(list.items()[1].note.as_ref().unwrap().text, "kept");
         list.add(highlight((0, 5), (0, 7), Purple));
-        assert!(list.undo_shown() && list.undo_shown());
-        assert!(!list.undo_shown());
+        assert!(list.undo() && list.undo());
+        assert!(!list.undo());
         assert_eq!(colours(&list), [Yellow, Green]);
     }
 
@@ -1451,18 +1330,18 @@ mod tests {
         list.remove(list.ids()[0]);
         list.add(one(2, Blue));
         hide(&mut list, |a| a.span().0.part == 2);
-        assert!(list.undo_shown());
+        assert!(list.undo());
         assert_eq!(colours(&list), [Yellow, Green, Blue]);
         hide(&mut list, |_| false);
-        assert!(list.undo_shown());
+        assert!(list.undo());
         assert_eq!(colours(&list), [Yellow, Green]);
-        assert!(list.redo_shown() && list.redo_shown());
+        assert!(list.redo() && list.redo());
         assert_eq!(colours(&list), [Green, Blue]);
     }
 
     /// The step before it is what the reader sees undone.
     #[test]
-    fn a_step_that_brings_back_what_is_hidden_is_put_back_and_passed() {
+    fn a_step_that_would_bring_back_what_is_hidden_is_passed() {
         use HighlightColour::{Blue, Green, Yellow};
         let mut list = Annotations::from_items(vec![
             highlight((0, 0), (0, 3), Yellow),
@@ -1472,23 +1351,21 @@ mod tests {
         list.set_colour(list.ids()[1], Green);
         list.remove(list.ids()[1]);
         list.contents_changed();
-        assert!(list.undo_shown());
-        assert_eq!(colours(&list), [Blue, Green]);
         hide(&mut list, |a| a.span().0.part == 1);
-        assert!(list.pass_hidden());
+        assert!(list.undo());
         assert_eq!(colours(&list), [Yellow], "not the one before it");
-        assert!(!list.pass_hidden());
-        assert!(!list.undo_shown());
-        assert!(list.redo_shown());
+        assert!(!list.undo());
+        assert!(list.redo());
         assert_eq!(colours(&list), [Blue]);
-        assert!(!list.redo_shown(), "removed what is not there");
+        assert!(!list.redo(), "removed what is not there");
         // The text is back.
         list.contents_changed();
-        assert!(list.undo_shown() && !list.pass_hidden());
+        hide(&mut list, |_| false);
+        assert!(list.undo());
         assert_eq!(colours(&list), [Yellow]);
-        assert!(list.undo_shown() && !list.pass_hidden());
+        assert!(list.undo());
         assert_eq!(colours(&list), [Yellow, Green]);
-        assert!(list.undo_shown());
+        assert!(list.undo());
         assert_eq!(colours(&list), [Yellow, Yellow]);
     }
 
@@ -1546,78 +1423,23 @@ mod tests {
         assert_eq!(list.ids(), [first, second, third]);
     }
 
+    /// Resized from "cat" to "dog", which then moved to just where "cat" was.
     #[test]
-    fn a_change_made_before_the_answer_leaves_the_way_back() {
-        use HighlightColour::{Blue, Green, Yellow};
-        let range = |to| highlight((0, 0), (0, to), Yellow);
-        let mut list = Annotations::from_items(vec![range(9), highlight((1, 0), (1, 3), Yellow)]);
-        assert!(list.set_range(list.ids()[0], at(0, 0), at(0, 3), &fixed(), unknown));
+    fn a_resize_is_undone_when_the_new_text_has_moved_to_the_old_place() {
+        let on = |from, to, text| Annotation {
+            quote: Some(quote(text)),
+            ..highlight((0, from), (0, to), HighlightColour::Yellow)
+        };
+        let mut list = Annotations::from_items(vec![on(0, 3, "cat")]);
+        assert!(list.set_range(list.ids()[0], at(0, 5), at(0, 8), &fixed(), unknown));
+        list.fill_quotes(|_| Some(quote("dog")));
         list.contents_changed();
-        let is_gone = |a: &Annotation| a.span().1.char > 3;
-        assert!(list.undo_shown());
-        list.set_colour(list.ids()[0], Blue);
-        list.set_colour(list.ids()[1], Green);
-        // Undo of that, pressed before the answer too.
-        list.hold(true);
-        hide(&mut list, is_gone);
-        assert!(list.pass_hidden());
-        assert_eq!(list.items()[0].span(), range(3).span());
-        assert_eq!(colours(&list), [Blue, Green], "undone too");
-        hide(&mut list, is_gone);
-        // Going back there is passed over, and what was made is not.
-        assert_eq!(list.release(), Some(true), "the press is lost");
-        assert!(list.undo_shown() && !list.pass_hidden());
-        assert_eq!(colours(&list), [Blue, Yellow]);
-        assert!(!list.undo_shown());
-        list.contents_changed();
-        assert!(list.undo_shown());
-        assert_eq!(list.items()[0].span(), range(9).span());
-    }
-
-    /// What was written on it goes with it, and comes back with it.
-    #[test]
-    fn a_removal_undone_and_written_on_before_the_answer_is_one_again() {
-        let mut list =
-            Annotations::from_items(vec![highlight((0, 0), (0, 9), HighlightColour::Yellow)]);
-        list.remove(list.ids()[0]);
-        list.contents_changed();
-        assert!(list.undo_shown());
-        list.set_note_text(list.ids()[0], "written");
-        hide(&mut list, |_| true);
-        assert!(list.pass_hidden());
-        assert!(list.items().is_empty());
-        list.contents_changed();
-        assert!(list.undo_shown() && !list.pass_hidden());
-        assert_eq!(list.items()[0].note.as_ref().unwrap().text, "written");
-    }
-
-    /// What a save or an answer puts back is where the step brought it, not
-    /// where the reader has put it since.
-    #[test]
-    fn a_resize_after_a_step_is_not_put_back() {
-        let range = |to| highlight((0, 0), (0, to), HighlightColour::Yellow);
-        let mut list = Annotations::from_items(vec![range(9)]);
-        assert!(list.set_range(list.ids()[0], at(0, 0), at(0, 3), &fixed(), unknown));
-        list.contents_changed();
-        assert!(list.undo_shown() && list.is_unsure());
-        assert!(list.set_range(list.ids()[0], at(0, 0), at(0, 5), &fixed(), unknown));
-        list.put_back();
-        assert_eq!(list.items()[0].span(), range(5).span());
-    }
-
-    /// Where the step took it from is a place in the old contents too.
-    #[test]
-    fn a_new_version_marks_the_place_that_a_step_can_be_put_back_to() {
-        let range = |to| highlight((0, 0), (0, to), HighlightColour::Yellow);
-        let mut list = Annotations::from_items(vec![range(9)]);
-        assert!(list.set_range(list.ids()[0], at(0, 0), at(0, 3), &fixed(), unknown));
-        assert!(list.undo_shown());
-        list.set_colour(list.ids()[0], HighlightColour::Pink);
-        list.contents_changed();
-        list.put_back();
-        let item = &list.items()[0];
-        assert_eq!(item.span(), range(3).span());
-        assert!(item.old_place, "taken for a place in the new contents");
+        let steps = [(on(0, 3, "cat"), on(5, 8, "cat"))];
+        list.anchored(vec![on(0, 3, "dog")], &steps);
+        assert!(list.undo());
+        assert_eq!(list.items(), [on(5, 8, "cat")]);
+        assert!(list.redo());
+        assert_eq!(list.items(), [on(0, 3, "dog")]);
     }
 
     /// To a range that has changed, from one that has not.
@@ -1627,40 +1449,28 @@ mod tests {
         let mut list = Annotations::from_items(vec![range(9)]);
         assert!(list.set_range(list.ids()[0], at(0, 0), at(0, 3), &fixed(), unknown));
         list.contents_changed();
-        assert!(list.undo_shown());
         hide(&mut list, |a| a.span().1.char > 3);
-        assert!(list.pass_hidden());
+        assert!(!list.undo());
         assert_eq!(list.items()[0].span(), range(3).span());
         assert!(!list.items()[0].orphaned);
-        assert!(!list.undo_shown());
     }
 
-    /// A press of Undo, or Redo, as the window takes it: whether it waits
-    /// for the text to answer. After a step there is something to ask.
-    fn press(list: &mut Annotations, back: bool, asked: &mut bool) {
-        if *asked {
+    /// A press of Undo, or Redo, as the window takes it: it waits while the
+    /// text is `asked`.
+    fn press(list: &mut Annotations, back: bool, asked: bool) {
+        if asked {
             list.hold(back);
+        } else if back {
+            list.undo();
         } else {
-            *asked = if back {
-                list.undo_shown()
-            } else {
-                list.redo_shown()
-            };
+            list.redo();
         }
     }
 
-    /// The answers, until there is nothing more to ask, with the text of
-    /// the parts in `gone` not there.
-    fn answers(list: &mut Annotations, gone: [bool; 4], asked: &mut bool) {
-        loop {
-            while std::mem::take(asked) {
-                hide(list, |a| gone[a.span().1.part]);
-                *asked = list.pass_hidden();
-            }
-            let Some(back) = list.release() else {
-                return;
-            };
-            press(list, back, asked);
+    /// Carries out the presses that waited for the answer.
+    fn release(list: &mut Annotations) {
+        while let Some(back) = list.release() {
+            press(list, back, false);
         }
     }
 
@@ -1698,7 +1508,7 @@ mod tests {
             }
             None
         }
-        let (mut late, mut put_back) = (0, 0);
+        let mut late = 0;
         for seed in 0..600_u32 {
             let mut random = seed.wrapping_mul(2_654_435_761).wrapping_add(12345);
             let mut next = |below: usize| {
@@ -1752,9 +1562,14 @@ mod tests {
                     did @ 5..=7 => {
                         let back = did < 7;
                         presses.push(back);
-                        press(&mut list, back, &mut asked);
+                        press(&mut list, back, asked);
                     }
                     _ => {
+                        if !asked {
+                            // A step before an edit is not hidden by it.
+                            known = list.clone();
+                            placed.clear();
+                        }
                         gone = [(); 4].map(|()| next(3) == 0);
                         list.contents_changed();
                         (asked, edited) = (true, true);
@@ -1764,25 +1579,19 @@ mod tests {
                     late += usize::from(asked);
                     continue;
                 }
-                put_back += usize::from(matches!(list.taken, Some(Taken::Before(_))));
-                // What a save would keep now is no more hidden than this.
-                let mut saved = list.clone();
-                saved.put_back();
                 // Also with nothing to ask: the reader may have put some on
                 // text that is gone, in this test.
-                asked = true;
-                answers(&mut list, gone, &mut asked);
-                assert!(!list.holds() && !list.is_unsure());
-                for list in [&list, &saved] {
-                    for (id, item) in list.ids.iter().zip(&list.items) {
-                        let was = known.index_of(*id).ok().map(|i| &known.items[i]);
-                        assert!(
-                            !gone[item.span().1.part]
-                                || placed.contains(id)
-                                || was.is_some_and(|was| gone[was.span().1.part]),
-                            "{at_all}: hidden by a step: {item:?}"
-                        );
-                    }
+                hide(&mut list, |a| gone[a.span().1.part]);
+                release(&mut list);
+                asked = false;
+                for (id, item) in list.ids.iter().zip(&list.items) {
+                    let was = known.index_of(*id).ok().map(|i| &known.items[i]);
+                    assert!(
+                        !gone[item.span().1.part]
+                            || placed.contains(id)
+                            || was.is_some_and(|was| gone[was.span().1.part]),
+                        "{at_all}: hidden by a step: {item:?}"
+                    );
                 }
                 if !edited {
                     let now = with(&list, true);
@@ -1796,9 +1605,7 @@ mod tests {
                     for &back in &presses {
                         let expected = next_seen(&prompt, back, gone);
                         let before = made(&prompt);
-                        let mut asked = false;
-                        press(&mut prompt, back, &mut asked);
-                        answers(&mut prompt, gone, &mut asked);
+                        press(&mut prompt, back, false);
                         if let Some(id) = expected {
                             let taken = if back { &prompt.redo } else { &prompt.undo };
                             assert_eq!(taken.last().unwrap().id, id, "{at_all}: not the latest");
@@ -1815,21 +1622,20 @@ mod tests {
             }
             // With all shown again, every step is there, and in order.
             list.contents_changed();
-            asked = true;
-            answers(&mut list, [false; 4], &mut asked);
-            while list.redo_shown() {}
+            hide(&mut list, |_| false);
+            while list.redo() {}
             let last = made(&list);
             assert!(list.undo.len() < UNDO_LIMIT);
-            while list.undo_shown() {}
+            while list.undo() {}
             assert_eq!(made(&list), first, "seed {seed}");
-            while list.redo_shown() {}
+            while list.redo() {}
             assert_eq!(made(&list), last, "seed {seed}");
         }
-        assert!(late > 1000 && put_back > 100, "{late}, {put_back}");
+        assert!(late > 1000, "{late}");
     }
 
     #[test]
-    fn anchored_keeps_history_unless_relocated() {
+    fn anchored_keeps_history() {
         let mut highlights = Annotations::default();
         highlights.add(highlight((0, 0), (0, 3), HighlightColour::Yellow));
         highlights.add(highlight((0, 5), (0, 8), HighlightColour::Green));
@@ -1837,15 +1643,15 @@ mod tests {
         for h in &mut with_quotes {
             h.quote = Some(quote("x"));
         }
-        highlights.anchored(with_quotes.clone(), false);
+        highlights.anchored(with_quotes.clone(), &[]);
         assert_eq!(highlights.items(), with_quotes.as_slice());
         assert!(highlights.undo());
 
         let moved = vec![highlight((0, 1), (0, 4), HighlightColour::Yellow)];
-        highlights.anchored(moved.clone(), true);
+        highlights.anchored(moved.clone(), &[]);
         assert_eq!(highlights.items(), moved.as_slice());
-        assert!(!highlights.undo());
-        assert!(!highlights.redo());
+        assert!(highlights.redo());
+        assert_eq!(highlights.items(), [&moved[..], &with_quotes[1..]].concat());
     }
 
     fn note(text: &str) -> Note {
