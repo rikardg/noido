@@ -24,7 +24,8 @@ Date: 2026-10-30. Agreed with the user. Follows
    longer request is ignored and not answered.
 7. **Not done:** escaping more Markdown characters in the label. `my_notes`
    would turn into `my\_notes`, and intraword `_` doesn't format in
-   CommonMark anyway.
+   CommonMark anyway. (Done since, but not for an intraword `_`; see
+   `2026-12-25-links-to-text-design.md`.)
 8. **A link with a query** (`file:///a?b.pdf`, an unencoded `?`) is an
    error: "<arg>: has a ?…; encode ? in the file name as %3F". It never
    opens `/a`.
