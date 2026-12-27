@@ -18,6 +18,7 @@ mod pages;
 mod paragraphs;
 mod patience;
 mod runs;
+mod short;
 mod signs;
 mod tables;
 
