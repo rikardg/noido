@@ -306,7 +306,17 @@ pub(crate) mod tests {
         let clock = Arc::new(AtomicU64::new(0));
         let seconds = clock.clone();
         std::thread::spawn(move || {
-            let now = move || start + SECOND * clock.load(Ordering::SeqCst) as u32;
+            // A look at the clock takes until the disk has given another
+            // piece, but for the first: the read starts after it.
+            let looked = std::cell::Cell::new(false);
+            let now = move || {
+                let seen = clock.load(Ordering::SeqCst);
+                while looked.get() && clock.load(Ordering::SeqCst) < seen + 2 {
+                    std::thread::yield_now();
+                }
+                looked.set(true);
+                start + SECOND * clock.load(Ordering::SeqCst) as u32
+            };
             let patience = Patience {
                 first: Duration::from_millis(10),
                 quiet: Duration::from_millis(10),
