@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use eframe::egui::scroll_area::{DragScroll, ScrollSource};
@@ -15,7 +16,7 @@ use noido_core::{
 };
 use noido_render::{DocumentInfo, RenderRequest, Renderer, TextSearcher, Thumbnailer};
 use noido_settings::Settings;
-use noido_state::{DocState, Frame, Pagelet, Slot, Store};
+use noido_state::{DocState, Frame, Moved, Pagelet, Slot, Store};
 
 use crate::failure::Notice;
 use crate::feed::LastChange;
@@ -69,6 +70,11 @@ const TRACKPAD_FLIP_DISTANCE: f32 = 125.0;
 
 /// Seconds the view must stay unchanged before its state is saved.
 const SAVE_DELAY: f64 = 2.0;
+/// How many seconds a document that was moved here waits for the notes of the
+/// one it replaces to be saved, and then for the second look.
+const ARRIVE_WITHIN: f64 = 5.0;
+/// How often it looks whether they are.
+const ARRIVE_POLL: Duration = Duration::from_millis(50);
 
 /// How long a quit waits for the second try of a save that failed. The
 /// first is waited for as long as it takes. Settings and presets are waited
@@ -416,6 +422,8 @@ pub struct NoidoApp {
     window_focused: bool,
     /// Brings new versions of the document when its file changes.
     watcher: Option<Watcher>,
+    /// Another document that was moved here, while this one's notes are saved.
+    arriving: Option<Arriving>,
     /// Re-reads the OS theme while the app runs.
     theme_live: Option<crate::theme::Live>,
     /// Set when a later launch on the same file asks the window forward.
@@ -544,6 +552,16 @@ struct Thumbnails {
     sent: Option<usize>,
     /// The pages it was last told the reader is waiting for.
     loading: Vec<usize>,
+}
+
+/// Another document that was moved to the path of the open one. It is shown
+/// once the notes of that are on disk, and it still counts as moved with those;
+/// from `until` on the path keeps them, saved or not.
+struct Arriving {
+    reload: Reload,
+    until: f64,
+    /// What a second look for it finds, asked for after the save.
+    again: Option<Receiver<Option<Moved>>>,
 }
 
 /// Saves the state of the open document.
@@ -683,6 +701,7 @@ impl NoidoApp {
             page_number: PageNumber::default(),
             window_focused: true,
             watcher: None,
+            arriving: None,
             theme_live: None,
             activation: None,
             link_path: None,
@@ -1899,12 +1918,116 @@ impl NoidoApp {
     /// any. Called after the view has caught up with egui's scrolling, so
     /// the place it keeps is the current one.
     fn receive_reload(&mut self, ctx: &egui::Context) {
-        let Some(watcher) = &self.watcher else {
+        let now = ctx.input(|i| i.time);
+        if let Some(reload) = self.watcher.as_ref().and_then(Watcher::try_recv) {
+            // In place of one that still waits, unless the file is back to
+            // what is shown.
+            let shown = self.persistence.as_ref().map(|p| p.slot.key().hex());
+            let waiting = self.arriving.take().map(|arriving| arriving.reload);
+            let is_back = shown == Some(reload.key.hex());
+            let reload = reload.in_place_of(waiting.filter(|_| !is_back));
+            let until = now + ARRIVE_WITHIN;
+            self.arriving = Some(Arriving {
+                reload,
+                until,
+                again: None,
+            });
+        }
+        let Some(mut arriving) = self.arriving.take() else {
             return;
         };
-        if let Some(reload) = watcher.try_recv() {
-            self.reload(reload, ctx);
+        if arriving.reload.moved.is_none() || self.persistence.is_none() {
+            self.reload(arriving.reload, ctx);
+            return;
         }
+        let answer = arriving.again.as_ref().map(Receiver::try_recv);
+        match answer {
+            Some(Err(TryRecvError::Empty)) => {}
+            // Nothing was made since it was asked for.
+            Some(answer) if !self.has_unsaved_work() => {
+                match answer.ok().flatten() {
+                    Some(moved) => self.show_moved(arriving.reload, moved, ctx),
+                    None => self.reload(arriving.reload, ctx),
+                }
+                return;
+            }
+            _ => {
+                // While the text they were made in is at hand.
+                self.quote_at_hand();
+                self.save_now();
+                arriving.again = self.look_again(&arriving.reload, ctx);
+                if arriving.again.is_some() {
+                    // The save may have landed long ago, with no frame since.
+                    arriving.until = now + ARRIVE_WITHIN;
+                }
+            }
+        }
+        if now < arriving.until {
+            self.arriving = Some(arriving);
+            ctx.request_repaint_after(ARRIVE_POLL);
+        } else {
+            self.reload(arriving.reload, ctx);
+        }
+    }
+
+    /// Asks again for what is kept for `reload`, on another thread, once the
+    /// notes of the open document are on disk.
+    fn look_again(&self, reload: &Reload, ctx: &egui::Context) -> Option<Receiver<Option<Moved>>> {
+        let persistence = self.persistence.as_ref()?;
+        let key = reload.moved.as_ref()?.key().clone();
+        if self.has_unsaved_work() {
+            return None;
+        }
+        let (finder, ctx) = (persistence.store.finder(), ctx.clone());
+        let (answer, again) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("noido-moved".into())
+            .spawn(move || {
+                let _ = answer.send(finder.moved_here(&key));
+                ctx.request_repaint();
+            })
+            .ok()?;
+        Some(again)
+    }
+
+    /// Whether the document has notes, highlights, pins or page turns that
+    /// aren't on disk yet.
+    fn has_unsaved_work(&self) -> bool {
+        let state = self.persistence.as_ref().zip(self.doc_state());
+        state.is_some_and(|(persistence, state)| {
+            persistence.store.loses_work(&persistence.slot, &state)
+        })
+    }
+
+    /// Shows `reload`, another document that was moved to the path of this
+    /// one, with what is kept for it. What this one had is on disk, and is
+    /// kept aside there.
+    fn show_moved(&mut self, reload: Reload, moved: Moved, ctx: &egui::Context) {
+        let Reload { version, key, .. } = reload;
+        let Some(mut persistence) = self.persistence.take() else {
+            return;
+        };
+        let (mut slot, state) = persistence.store.take(&persistence.slot, moved, key);
+        self.cards.reset();
+        self.close_pagelet();
+        self.pending_pagelet = None;
+        let (width, height) = self.view.viewport_size();
+        self.replace_version(version, |app, page_sizes, _| {
+            app.view = View::with_defaults(page_sizes, &app.settings.new_documents);
+            app.view.set_viewport_size(width, height);
+            app.clamped = None;
+        });
+        self.restore(&state, &mut slot);
+        if let Some(typesetting) = &mut self.typesetting {
+            let (kind, presets) = (typesetting.kind, typesetting.presets());
+            typesetting.preset = noido_core::preset_of(state.preset, true, kind, &presets);
+        }
+        persistence.slot = slot;
+        // The window stays as it is, and is saved with the rest.
+        persistence.saved = None;
+        self.persistence = Some(persistence);
+        self.anchor_opened();
+        self.settle_version(ctx);
     }
 
     /// Turns `page` to `rotation`, from the page as the PDF shows it, at
@@ -2029,7 +2152,7 @@ impl NoidoApp {
         self.hold_card(ctx);
         // While the text they were made in is at hand.
         self.quote_at_hand();
-        let Reload { version, key } = reload;
+        let Reload { version, key, .. } = reload;
         // Laid out by another preset than the pages shown, which follow it or
         // have gone before: the place is then the text's, not the page's.
         let other_preset = self.typesetting.is_some()
@@ -2267,34 +2390,7 @@ impl NoidoApp {
         // Not under its own name yet, as that says nothing of the places.
         let unnamed = slot.goes_by_name();
         if let Some(state) = &restored {
-            // Before the view: its saved place is on the pages as turned.
-            let mut saved = state.transforms.clone();
-            // The file keeps the turns and the toggle, not the scales.
-            let engine_sizes = self.engine_sizes();
-            saved.refit(&engine_sizes);
-            self.reshape(saved, &engine_sizes);
-            self.view.restore_in(
-                &state.view,
-                state.anchor.as_ref(),
-                self.layout_key.as_deref(),
-                &self.locations,
-            );
-            self.sidebar = state.sidebar;
-            self.history = state.history.clone();
-            self.annotations = Annotations::from_items(state.annotations.clone());
-            // Older noidos never looked for highlights in text that reflows.
-            if self.locations.reflows() && slot.distrust_name() {
-                self.annotations.contents_changed();
-            }
-            self.pins = state.pins.clone();
-            self.pagelet = state.pagelet.map(|pagelet| Pagelet {
-                page: None,
-                ..pagelet
-            });
-            if let Some(text) = state.pagelet.and_then(|pagelet| pagelet.page) {
-                self.pending_pagelet = text.page(&self.locations);
-                self.pagelet_text = self.pending_pagelet.map(|page| (page, text));
-            }
+            self.restore(state, &mut slot);
         }
         let frame = restored
             .as_ref()
@@ -2313,6 +2409,39 @@ impl NoidoApp {
         });
         self.anchor_opened();
         self
+    }
+
+    /// Puts everything back that was saved for the document, but for its
+    /// window.
+    fn restore(&mut self, state: &DocState, slot: &mut Slot) {
+        // Before the view: its saved place is on the pages as turned.
+        let mut saved = state.transforms.clone();
+        // The file keeps the turns and the toggle, not the scales.
+        let engine_sizes = self.engine_sizes();
+        saved.refit(&engine_sizes);
+        self.reshape(saved, &engine_sizes);
+        self.view.restore_in(
+            &state.view,
+            state.anchor.as_ref(),
+            self.layout_key.as_deref(),
+            &self.locations,
+        );
+        self.sidebar = state.sidebar;
+        self.history = state.history.clone();
+        self.annotations = Annotations::from_items(state.annotations.clone());
+        // Older noidos never looked for highlights in text that reflows.
+        if self.locations.reflows() && slot.distrust_name() {
+            self.annotations.contents_changed();
+        }
+        self.pins = state.pins.clone();
+        self.pagelet = state.pagelet.map(|pagelet| Pagelet {
+            page: None,
+            ..pagelet
+        });
+        if let Some(text) = state.pagelet.and_then(|pagelet| pagelet.page) {
+            self.pending_pagelet = text.page(&self.locations);
+            self.pagelet_text = self.pending_pagelet.map(|page| (page, text));
+        }
     }
 
     /// What is remembered about the document now; `None` without pages.
