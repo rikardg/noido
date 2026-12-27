@@ -1722,8 +1722,10 @@ fn steps_after_a_reload_search_no_more_for_an_orphan() {
     }
     h.app.annotations.add(quoted_on(7, 0..4, ("", "else", "")));
     h.app.annotations.remove(2);
-    let after = TextEngine::new(&pages);
+    // The answer to the reload would take the steps away if it came first.
+    let after = TextEngine::new(&pages).gated();
     h.reload(Arc::new(after.clone()), recompiled_key());
+    let mut read = 0;
     // Each step, whether it brings something new, and the orphans.
     let steps = [
         (UNDO, true, 2),
@@ -1733,11 +1735,13 @@ fn steps_after_a_reload_search_no_more_for_an_orphan() {
         (REDO, false, 2),
     ];
     for (n, (key, new, orphans)) in steps.into_iter().enumerate() {
-        let read = after.calls();
-        step(&mut h, &[key]);
-        let read = after.calls() - read;
-        assert_eq!(read >= 60, new, "step {n}: {read} page reads");
-        assert!(new || read < 10, "step {n}: {read} page reads");
+        h.press(key.0, key.1);
+        after.open_gate();
+        step(&mut h, &[]);
+        let before = std::mem::replace(&mut read, after.calls());
+        let reads = read - before;
+        assert_eq!(reads >= 60, new, "step {n}: {reads} page reads");
+        assert!(new || reads < 10, "step {n}: {reads} page reads");
         let gone = places(&h).iter().filter(|(_, orphaned)| *orphaned).count();
         assert_eq!(gone, orphans, "step {n}");
     }
