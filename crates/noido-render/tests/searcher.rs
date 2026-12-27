@@ -720,10 +720,12 @@ fn text_is_answered_on_request() {
 fn text_request_jumps_ahead_of_search() {
     let pages: Vec<String> = (0..300).map(|i| format!("page {i}")).collect();
     let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
-    let engine = TextEngine::new(&pages);
+    // Both are asked for before a page is read.
+    let engine = TextEngine::new(&pages).gated();
     let mut searcher = start(&engine);
     let generation = searcher.search("nowhere", 0);
     searcher.request_text(299);
+    engine.open_gate();
     let updates = until_done(&searcher, generation);
     let text = updates
         .iter()

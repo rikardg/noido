@@ -592,8 +592,11 @@ fn a_page_costs_a_megapixel_whatever_the_scale() {
             noido_render::Transforms::default(),
             no_waker(),
         );
-        renderer.request(RenderRequest { page: 0, scale });
-        assert!(recv(&renderer).result.is_ok());
+        // The middle of three, so that one held up doesn't count.
+        for _ in 0..3 {
+            renderer.request(RenderRequest { page: 0, scale });
+            assert!(recv(&renderer).result.is_ok());
+        }
         renderer.render_cost_per_megapixel().expect("a cost")
     };
     // Sixteen times the pixels at the same cost a megapixel. The two need
