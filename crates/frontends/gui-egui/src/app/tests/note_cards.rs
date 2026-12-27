@@ -229,11 +229,38 @@ fn a_card_moved_by_hand_stays_off_its_icon_as_it_grows() {
             let below = |card: Rect| card.center().y > icon.center().y;
             assert_eq!(below(card), below(before), "{y}, {line}: {card:?}");
             assert!(view.expand(0.5).contains_rect(card), "{y}, {line}");
-            for part in buttons_of(&h, index) {
-                assert!(!part.intersects(icon), "{y}, {line}: {card:?}");
-            }
+            assert!(!card.intersects(icon), "{y}, {line}: {card:?} on {icon:?}");
         }
     }
+}
+
+/// Its icon only keeps its text from growing: the reader may make it as large
+/// as they like.
+#[test]
+fn a_card_above_its_icon_follows_the_grip_past_that() {
+    let (mut h, index) = noted_at(vec2(700.0, 900.0), 300.0, 40, "line");
+    h.app
+        .annotations
+        .set_card(index, None, Some([-200.0, -100.0]));
+    open_card(&mut h, index);
+    let before = controls_of(&h, index);
+    let at = before.grip.center();
+    hover(&mut h, at);
+    h.frames(1, vec![primary(at, true)]);
+    for down in (20..=140).step_by(20) {
+        let by = vec2(0.0, down as f32);
+        h.frames(1, vec![Event::PointerMoved(at + by)]);
+        h.frames(2, vec![]);
+        let card = card_rect_of(&h, index);
+        assert_eq!(card.min, before.card.min, "{down}: it moved");
+        let grown = card.height() - before.card.height();
+        assert!((grown - by.y).abs() < 1.0, "{down}: {grown}");
+    }
+    let resized = card_rect_of(&h, index);
+    assert!(resized.intersects(icon_of(&h, index)), "{resized:?}");
+    h.frames(1, vec![primary(at + vec2(0.0, 140.0), false)]);
+    h.frames(2, vec![]);
+    assert_eq!(card_rect_of(&h, index), resized, "it changed when let go");
 }
 
 /// Writes 14 more lines in `card`, and says that the last one, its buttons
@@ -682,6 +709,30 @@ fn hover_the_icon(h: &mut Harness, index: usize) {
     hover(h, at);
     h.frames(2, vec![]);
     assert_eq!(h.app.cards.peek, Some(h.id(index)), "no peek");
+}
+
+/// It is about as high as it was placed with, or the gap would grow with the
+/// text.
+#[test]
+fn a_card_above_its_icon_stays_beside_it_while_it_is_typed_in() {
+    let bottom = 900.0 - 60.0 - 8.0;
+    for size in [11.0, 14.67] {
+        let (mut h, index) = noted_at(vec2(700.0, 900.0), bottom - 60.0, 40, "line");
+        text_size(&mut h, size);
+        open_card(&mut h, index);
+        let text = controls_of(&h, index).text;
+        h.click(text.center());
+        h.frames(2, vec![]);
+        let before = card_rect_of(&h, index);
+        for line in 0..12 {
+            let gap = icon_of(&h, index).min.y - card_rect_of(&h, index).max.y;
+            // It is measured with some slack.
+            assert!((4.0..=15.0).contains(&gap), "{size}, {line}: {gap}");
+            h.press(egui::Key::Enter, Modifiers::NONE);
+            keep_typing(&mut h, index, 1);
+        }
+        assert!(card_rect_of(&h, index).height() > before.height() + 50.0);
+    }
 }
 
 /// The bars cover the rest of it.
