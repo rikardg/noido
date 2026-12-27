@@ -1228,6 +1228,19 @@ fn a_click_that_stops_a_thumbnails_glide_jumps_nowhere() {
 }
 
 #[test]
+fn a_tap_that_stops_a_thumbnails_glide_jumps_nowhere() {
+    let mut h = sidebar_on(Arc::new(BlankEngine30));
+    let at = pos2(100.0, 500.0);
+    fling_sidebar(&mut h, at, thumbnails_offset);
+    h.tap(at);
+    h.frames(2, vec![]);
+    assert_eq!(h.app.chosen, None, "the tap jumped");
+    let after = thumbnails_offset(&h);
+    h.frames(5, vec![]);
+    assert_eq!(thumbnails_offset(&h), after, "glided on");
+}
+
+#[test]
 fn a_click_on_a_thumbnails_glide_slower_than_the_cut_off_jumps() {
     let mut h = sidebar_on(Arc::new(BlankEngine30));
     fling_sidebar(&mut h, pos2(100.0, 500.0), thumbnails_offset);

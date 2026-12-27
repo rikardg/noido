@@ -631,6 +631,24 @@ fn a_click_that_stops_a_glide_follows_no_link() {
     assert_eq!(h.opened, vec!["https://example.org/".to_owned()]);
 }
 
+#[test]
+fn a_tap_that_stops_a_glide_follows_no_link() {
+    let mut h = linking_everywhere();
+    h.frames(2, vec![]);
+    fling(&mut h);
+    let at = h.app.last_scroll.unwrap().inner.center();
+    h.tap(at);
+    h.frames(2, vec![]);
+    assert!(h.opened.is_empty(), "{:?}", h.opened);
+    let after = h.app.view.offset();
+    h.frames(5, vec![]);
+    assert_eq!(h.app.view.offset(), after, "glided on");
+    // The next tap is a click again.
+    h.tap(at);
+    h.frames(2, vec![]);
+    assert_eq!(h.opened, vec!["https://example.org/".to_owned()]);
+}
+
 /// Eleven pages full of lines of words, so a word is under the
 /// pointer wherever a glide stops, long enough that a word selected
 /// there puts no handle under the pointer; with the select tool on.

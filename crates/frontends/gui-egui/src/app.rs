@@ -178,6 +178,23 @@ pub(crate) fn glide_of(ctx: &egui::Context, id: Option<egui::Id>) -> (bool, bool
     (velocity != Vec2::ZERO, speed >= GLIDE_CUTOFF)
 }
 
+/// Where a button went down, in a frame that has the press. egui forgets the
+/// place at the release, which for a tap on a touchpad can come in the same
+/// frame.
+pub(crate) fn pressed_at(input: &egui::InputState) -> Option<egui::Pos2> {
+    if !input.pointer.any_pressed() {
+        return None;
+    }
+    input.pointer.press_origin().or_else(|| {
+        input.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton {
+                pos, pressed: true, ..
+            } => Some(*pos),
+            _ => None,
+        })
+    })
+}
+
 /// The offset, the scale and, for paged mode, the spread shown.
 type PagesPlace = ((f32, f32), f32, Option<usize>);
 
@@ -435,7 +452,7 @@ pub struct NoidoApp {
     /// the view takes egui's offset first.
     clicked_link: Option<noido_engine::Link>,
     /// The last primary press came while a menu was open: the click it
-    /// ends closes the menu and follows no link. Taken at the start of
+    /// ends closes the menu and does nothing on the pages. Taken at the start of
     /// the frame, before any popup is shown: a popup that sees the press
     /// and the release in one frame closes before the pages are drawn.
     press_in_menu: bool,
@@ -3727,7 +3744,7 @@ impl NoidoApp {
         let (pressed, origin, shift) = ctx.input(|i| {
             (
                 i.pointer.primary_pressed(),
-                i.pointer.press_origin(),
+                pressed_at(i),
                 i.modifiers.shift,
             )
         });
@@ -3735,11 +3752,13 @@ impl NoidoApp {
             return;
         };
         // Hovered as of last frame: the scroll bars and the sidebar's edge
-        // lie over the pages' rect.
+        // lie over the pages' rect. A menu that a tap closes is no longer
+        // open here.
         let on_pages = self.select.pages_hovered
             && self
                 .last_scroll
                 .is_some_and(|last| last.inner.contains(origin))
+            && !self.press_in_menu
             && !egui::Popup::is_any_open(ctx)
             && !self.select.bar_rect.is_some_and(|bar| bar.contains(origin));
         // A press on a note's icon is the note's, not the text's; one on
@@ -6473,10 +6492,7 @@ impl NoidoApp {
             // unless it had slowed to a creep. No decay time drops egui's
             // speed.
             let (moving, gliding) = glide_of(ui.ctx(), self.last_scroll.map(|last| last.id));
-            let (pressed_at, primary) = ui.input(|i| {
-                let at = i.pointer.press_origin().filter(|_| i.pointer.any_pressed());
-                (at, i.pointer.primary_pressed())
-            });
+            let (pressed_at, primary) = ui.input(|i| (pressed_at(i), i.pointer.primary_pressed()));
             // Not a press on a window or popup over them. (Outside
             // `input`: egui's locks don't nest.)
             let pressed_on_pages = pressed_at.is_some_and(|at| {

@@ -1213,7 +1213,7 @@ impl SidebarView {
         let (moving, gliding) = crate::app::glide_of(ui.ctx(), id);
         let (pressed_at, primary, held, other_button) = ui.input(|i| {
             use egui::PointerButton::{Extra1, Extra2, Middle, Secondary};
-            let at = i.pointer.press_origin().filter(|_| i.pointer.any_pressed());
+            let at = crate::app::pressed_at(i);
             let held = i.pointer.any_down() || i.pointer.any_released();
             let other = [Secondary, Middle, Extra1, Extra2]
                 .into_iter()

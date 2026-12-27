@@ -426,6 +426,77 @@ fn with_notes_shown_a_click_on_the_icon_of_an_empty_new_note_hides_no_other() {
     assert_eq!(notes_drawn(&h), [older]);
 }
 
+#[test]
+fn a_tap_on_a_note_icon_opens_and_closes_its_card() {
+    for show_notes in [false, true] {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "here");
+        if show_notes {
+            showing(&mut h);
+        }
+        let icon = icon_of(&h, index).center();
+        let off = away(&h);
+        for times in 1..=4 {
+            h.tap(icon);
+            if !show_notes {
+                h.frames(30, vec![]);
+                let shown = if times % 2 == 1 { vec![index] } else { vec![] };
+                assert_eq!(notes_drawn(&h), shown, "tap {times}");
+            }
+            hover(&mut h, off);
+            h.frames(30, vec![]);
+            let open = (times % 2 == 1) != show_notes;
+            let shown = if open { vec![index] } else { vec![] };
+            assert_eq!(notes_drawn(&h), shown, "shown: {show_notes}, tap {times}");
+        }
+    }
+}
+
+#[test]
+fn a_tap_on_the_icon_of_a_new_note_saves_it_and_closes_its_card() {
+    for show_notes in [false, true] {
+        let (mut h, _) = selecting();
+        if show_notes {
+            showing(&mut h);
+        }
+        let icon = begin_note(&mut h, "ab");
+        let off = away(&h);
+        for shown in [vec![], vec![0], vec![]] {
+            h.tap(icon);
+            hover(&mut h, off);
+            h.frames(30, vec![]);
+            assert_eq!(note_text(&h, 0).as_deref(), Some("ab"));
+            assert_eq!(notes_drawn(&h), shown, "shown: {show_notes}");
+        }
+    }
+    // Left empty, with one under it.
+    let (mut h, _) = selecting();
+    add_spot(&mut h, 0, 7, "older");
+    let icon = begin_note(&mut h, "");
+    h.tap(icon);
+    for _ in 0..30 {
+        assert!(notes_drawn(&h).is_empty());
+        h.frames(1, vec![]);
+    }
+    assert_eq!(h.app.annotations.items().len(), 1);
+    assert_eq!(h.app.cards.draft, None);
+}
+
+#[test]
+fn a_tap_that_closes_a_menu_opens_no_note() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "here");
+    let icon = icon_of(&h, index).center();
+    open_menu(&mut h);
+    h.tap(icon);
+    h.frames(2, vec![]);
+    assert!(!egui::Popup::is_any_open(&h.ctx), "menu still open");
+    assert_eq!(h.app.cards.open, [0; 0]);
+    h.tap(icon);
+    h.frames(1, vec![]);
+    assert_eq!(h.app.cards.open, [index]);
+}
+
 /// Deletes the text in `emptied`'s open card and clicks its icon, which
 /// takes the note away: from then on only `here`, a note left at that
 /// spot, is peeked at.
