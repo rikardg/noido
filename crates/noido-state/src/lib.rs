@@ -23,6 +23,8 @@ use writer::{DocId, Follower, ForDocument, Given, Job, Leave, Waits, Writer};
 
 mod lookup;
 mod names;
+#[cfg(test)]
+mod random_tests;
 mod unknown;
 mod writer;
 
@@ -899,7 +901,7 @@ impl Store {
             }
             slot.before.insert(0, short(&slot.key.hex()).to_owned());
             slot.before.retain(|before| !is_contents(before, &hex));
-            slot.before.truncate(BEFORE_LIMIT);
+            slot.before.truncate(before_limit());
         }
         slot.key = key;
     }
@@ -998,6 +1000,26 @@ impl Store {
     }
 }
 
+/// Seconds since the Unix epoch.
+fn now() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = random_tests::CLOCK.get() {
+        return now;
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// [`BEFORE_LIMIT`], or what a test has in its place.
+fn before_limit() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = random_tests::VERSIONS.get() {
+        return limit;
+    }
+    BEFORE_LIMIT
+}
+
 /// What a document with the contents `hex`, which starts from the entry
 /// `read`, contained before.
 fn before(read: &Read, from: Origin, hex: &str) -> Vec<String> {
@@ -1013,7 +1035,7 @@ fn before(read: &Read, from: Origin, hex: &str) -> Vec<String> {
         }
     }
     before.retain(|before| !is_contents(before, hex));
-    let before = before.iter().take(BEFORE_LIMIT);
+    let before = before.iter().take(before_limit());
     before.map(|before| short(before).to_owned()).collect()
 }
 
@@ -1688,9 +1710,7 @@ impl Entry {
         Self {
             version: VERSION,
             path: path.to_string_lossy().into_owned(),
-            saved: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
+            saved: now(),
             contents: None,
             before: None,
             followed: None,
