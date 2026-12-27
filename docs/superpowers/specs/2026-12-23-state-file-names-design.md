@@ -3,6 +3,9 @@
 - Issue: #424, from the discussion of #230. Agreed with the user in chat.
 - Builds on `2026-12-21-damaged-state-files-design.md` (#387) and
   `2026-12-23-newer-state-entries-design.md` (#380).
+- Replaced in part by `2026-12-27-notes-by-path-design.md` (#462): the id is
+  now that of the path. That replaces "Finding a file", "When a file is
+  renamed", "The mark" and "A limit"; the form of the name stays.
 
 ## Why
 

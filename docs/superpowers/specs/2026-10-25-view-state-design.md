@@ -2,6 +2,9 @@
 
 Date: 2026-10-25 · Status: draft for review
 
+Replaced in part by `2026-12-27-notes-by-path-design.md` (#462): a document is
+recognised by its path first, then by its contents.
+
 ## Intent
 
 Reopening a PDF puts the reader back where they left it: same place, same
