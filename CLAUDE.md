@@ -47,6 +47,8 @@ is the daily driver; macOS and Windows build but are unchecked.
 - `noido-settings`: `settings.toml`, and the reader's typeset presets in
   `presets.toml`: a change is made in the file as it is then, and
   neither file is ever overwritten unasked when it is damaged.
+- `frontends/android`: the crate `noido-android`, the Rust side of the
+  Android app; it is tested on the desktop.
 - `frontends/gui-egui`: the `noido` binary (eframe/egui 0.37). `app.rs`
   is the app; its tests are in `app/tests/`, one file per subject, with
   the headless harness in `mod.rs` (`Harness`: real app, fake engine, key
