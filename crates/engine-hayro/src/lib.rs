@@ -172,9 +172,9 @@ struct CacheSlot<'a> {
 // self-referential cell: the shared `Pdf` is the owner, a `RefCell` holding
 // this document's current cache is the dependent. hayro cannot empty or
 // bound a cache, so `render` replaces the slot's contents with a fresh cache
-// when the scale changes by more than 1% and after every `CACHE_RENDERS`
-// renders; the `Pdf` is never re-parsed. A `RenderCache` is not `Send`,
-// which is fine: a `Document` is not either.
+// when the scale changes by more than 1%, after every `CACHE_RENDERS`
+// renders and after `release_caches`; the `Pdf` is never re-parsed. A
+// `RenderCache` is not `Send`, which is fine: a `Document` is not either.
 self_cell!(
     struct PdfAndCache {
         owner: Arc<OpenPdf>,
@@ -323,6 +323,10 @@ impl Document for HayroDocument {
     fn page_size(&self, page: usize) -> Result<Size, EngineError> {
         let (width, height) = self.page(page)?.render_dimensions();
         Ok(Size { width, height })
+    }
+
+    fn release_caches(&self) {
+        self.cell.with_dependent(|_, slot| drop(slot.take()));
     }
 
     fn render_tile(
@@ -577,6 +581,15 @@ mod tests {
         assert!(panicked.is_err());
         let fresh = open("text.pdf");
         assert_eq!(tile(&doc, 0, 1.0), tile(&fresh, 0, 1.0));
+        assert_eq!(doc.caches_started.get(), 2);
+    }
+
+    #[test]
+    fn a_released_cache_is_started_again() {
+        let doc = open("text.pdf");
+        let before = tile(&doc, 0, 1.0);
+        doc.release_caches();
+        assert_eq!(tile(&doc, 0, 1.0), before);
         assert_eq!(doc.caches_started.get(), 2);
     }
 

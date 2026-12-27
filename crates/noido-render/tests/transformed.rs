@@ -533,6 +533,34 @@ fn a_tile_keeps_one_transform_snapshot() {
 }
 
 #[test]
+fn a_release_reaches_the_engine() {
+    struct Released(Arc<Mutex<usize>>);
+
+    impl Document for Released {
+        fn page_count(&self) -> usize {
+            1
+        }
+
+        fn page_size(&self, _: usize) -> Result<Size, EngineError> {
+            Ok(size(10.0, 10.0))
+        }
+
+        fn render_tile(&self, _: usize, _: f32, _: PixelRect) -> Result<Rgba8Image, EngineError> {
+            unreachable!("nothing is drawn")
+        }
+
+        fn release_caches(&self) {
+            *self.0.lock().unwrap() += 1;
+        }
+    }
+
+    let released = Arc::new(Mutex::new(0));
+    let inner = Box::new(Released(released.clone()));
+    Transformed::new(inner, Transforms::default()).release_caches();
+    assert_eq!(*released.lock().unwrap(), 1);
+}
+
+#[test]
 fn scaled_render_page_has_the_size_asked_for() {
     let doc = scaled("two-pages.pdf", &[(0, Rotation::R90, 0.5)]);
     let image = doc.render_page(0, 396, 306).unwrap();

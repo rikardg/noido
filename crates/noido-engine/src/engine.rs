@@ -105,6 +105,10 @@ pub trait Document {
         LocationMap::identity()
     }
 
+    /// Releases what the engine keeps only to draw the next page faster;
+    /// the next render starts it again. For a thread with nothing to draw.
+    fn release_caches(&self) {}
+
     /// What the pages depend on besides the file, such as the layout
     /// settings; pages and locations are the same while it is. None for
     /// a document whose pages are the file's.
