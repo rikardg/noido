@@ -4,6 +4,11 @@ use hayro::hayro_syntax::Pdf;
 
 /// A PDF of `objects`, numbered from 1; the first is its catalog.
 pub(crate) fn pdf_of(objects: &[String]) -> Pdf {
+    Pdf::new(bytes_of(objects)).unwrap()
+}
+
+/// The file [`pdf_of`] reads.
+pub(crate) fn bytes_of(objects: &[String]) -> Vec<u8> {
     let mut out = String::from("%PDF-1.7\n");
     let mut offsets = Vec::new();
     for (i, body) in objects.iter().enumerate() {
@@ -19,5 +24,5 @@ pub(crate) fn pdf_of(objects: &[String]) -> Pdf {
     out.push_str(&format!(
         "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
     ));
-    Pdf::new(out.into_bytes()).unwrap()
+    out.into_bytes()
 }
