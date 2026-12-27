@@ -11,6 +11,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::Work;
+use crate::lookup::Replaced;
 use crate::names::{self, StateId};
 
 /// An open document: a number of its own for each time one is opened.
@@ -39,13 +40,12 @@ fn knows(owners: &[Owner], document: DocId, bytes: &[u8]) -> bool {
     owners.iter().any(|owner| owner.is(document, bytes))
 }
 
-/// What a job that didn't fail has done.
-enum Done {
-    /// The file written holds bytes with this hash; `None` for a file that
-    /// is no document's.
-    Written(Option<blake3::Hash>),
-    /// Something that no document hears of.
-    Other,
+/// The document that followed another, which was moved to its path.
+#[derive(Clone, Debug)]
+pub(crate) struct Follower {
+    pub(crate) path: String,
+    /// Which of the moves to that path it was, see [`crate::Entry::moves`].
+    pub(crate) nth: u32,
 }
 
 /// What becomes of the file that a document's entry was read from, when it
@@ -57,10 +57,22 @@ pub(crate) struct Leave {
     /// Of its text, as it was read: with anything else in it, it stays as it
     /// is.
     pub(crate) content: blake3::Hash,
-    /// The path that the document has now, if it was moved there: the file
-    /// says so from then on. Without one it is for the same path under a name
-    /// from before, and goes.
-    pub(crate) followed_by: Option<String>,
+    /// The document as it is now, if it was moved: the file says so before
+    /// that is saved.
+    pub(crate) followed_by: Option<Follower>,
+    /// Whether the file is to go once all that is in it was saved for the
+    /// document.
+    pub(crate) goes: bool,
+}
+
+/// What a document that was given the entry of another file has to see to,
+/// each part until it is done: a save that fails leaves it to the next.
+#[derive(Debug, Default)]
+pub(crate) struct Given {
+    /// The entry of its path that is to be kept aside before the save.
+    pub(crate) replaced: Option<Replaced>,
+    /// What becomes of the file that it started from.
+    pub(crate) leave: Option<Leave>,
 }
 
 /// What a write of a document's file is for.
@@ -70,6 +82,9 @@ pub(crate) struct ForDocument {
     pub(crate) document: DocId,
     /// What the text has of the reader's.
     pub(crate) work: Arc<Work>,
+    /// Seen to with the write. Best effort: none of the document's work hangs
+    /// on it, and what the write itself would lose it keeps.
+    pub(crate) given: Arc<Mutex<Given>>,
 }
 
 /// What a write replaces.
@@ -102,14 +117,6 @@ pub(crate) enum Job {
         text: String,
         document: Option<ForDocument>,
     },
-    /// Sees to the file that `document` started from, once it was saved to
-    /// its own, that of the id `to`; best effort. Nothing of the document's
-    /// work hangs on it, so none is told.
-    Leave {
-        leave: Leave,
-        to: StateId,
-        document: DocId,
-    },
     /// Panics: for the tests of a job that goes wrong.
     #[cfg(test)]
     Panic,
@@ -119,7 +126,6 @@ impl Job {
     fn touches(&self, touched: &StateId) -> bool {
         match self {
             Job::Write { document, .. } => (document.as_ref()).is_some_and(|d| d.id == *touched),
-            Job::Leave { .. } => false,
             #[cfg(test)]
             Job::Panic => false,
         }
@@ -129,7 +135,6 @@ impl Job {
     fn document(&self) -> Option<DocId> {
         match self {
             Job::Write { document, .. } => document.as_ref().map(|d| d.document),
-            Job::Leave { document, .. } => Some(*document),
             #[cfg(test)]
             Job::Panic => None,
         }
@@ -152,12 +157,14 @@ impl Job {
                 Target::of(named, document.as_ref()) == Target::of(old_named, old.as_ref())
                     && self.document() == other.document()
             }
+            #[cfg(test)]
             _ => false,
         }
     }
 
-    /// Does the job, with what `shared` knows of the owners of its files.
-    fn run(&self, shared: &Shared) -> io::Result<Done> {
+    /// Does the job, with what `shared` knows of the owners of its files: the
+    /// hash of what a document's file holds now.
+    fn run(&self, shared: &Shared) -> io::Result<Option<blake3::Hash>> {
         match self {
             Job::Write {
                 named,
@@ -168,24 +175,20 @@ impl Job {
                 if let Some(dir) = named.parent() {
                     fs::create_dir_all(dir)?;
                 }
+                if let Some(document) = document {
+                    shared.make_way(document);
+                }
+                shared.step()?;
                 write_atomically(temp, text, || match document {
                     Some(ForDocument { id, document, .. }) => {
                         keep_at_risk(id, named, &shared.owners(id), *document, text.as_bytes())
                     }
                     None => Ok(named.clone()),
                 })?;
-                let of_document = document.is_some();
-                Ok(Done::Written(
-                    of_document.then(|| blake3::hash(text.as_bytes())),
-                ))
-            }
-            Job::Leave {
-                leave,
-                to,
-                document,
-            } => {
-                shared.leave(leave, to, *document)?;
-                Ok(Done::Other)
+                Ok(document.as_ref().map(|document| {
+                    shared.clear_up(document);
+                    blake3::hash(text.as_bytes())
+                }))
             }
             #[cfg(test)]
             Job::Panic => panic!("a job that goes wrong"),
@@ -219,15 +222,21 @@ struct Queue {
     owners: HashMap<StateId, Vec<Owner>>,
     /// Which document followed that of a file, for one that is open still
     /// though its path is gone: what it saves from then on says so too.
-    followed: HashMap<StateId, String>,
+    followed: HashMap<StateId, Follower>,
     /// The writer is being dropped: finish the queue, then stop.
     closing: bool,
     /// Nobody waits any more for the jobs that aren't done.
     given_up: bool,
     #[cfg(test)]
     held: bool,
+    /// How many more changes of files are done before all fail.
+    #[cfg(test)]
+    fails_after: Option<usize>,
     #[cfg(test)]
     finished: usize,
+    /// How often [`Waits`] were waited for.
+    #[cfg(test)]
+    waits: usize,
 }
 
 #[derive(Default)]
@@ -279,31 +288,119 @@ impl Shared {
         self.lock().owners.get(id).cloned().unwrap_or_default()
     }
 
-    /// [`Job::Leave`]: `document` started from the file of `leave`, and has
-    /// its own as that of the id `to` now, unless that couldn't be written.
-    fn leave(&self, leave: &Leave, to: &StateId, document: DocId) -> io::Result<()> {
-        if self.lock().errors.contains_key(&document) {
-            return Ok(());
+    /// What has to be done of the document's [`Given`] before its write. A
+    /// crash after any of it is as if the document had not been opened: what
+    /// is put aside is still in its file as well, and [`crate::lookup`] takes
+    /// a file that says the document followed it, and has no newer entry.
+    fn make_way(&self, of: &ForDocument) {
+        let mut given = lock_given(&of.given);
+        if let Some(replaced) = &given.replaced {
+            match self.step().and_then(|()| self.keep(replaced, of)) {
+                Ok(()) => given.replaced = None,
+                Err(e) => eprintln!(
+                    "noido: the state {:?} cannot be kept under a name of its own: {e}",
+                    of.id
+                ),
+            }
         }
-        let bytes = fs::read(&leave.file)?;
+        if let Some(leave) = &mut given.leave
+            && let Some(by) = leave.followed_by.clone()
+        {
+            match self.step().and_then(|()| self.follow(leave, &by)) {
+                Ok(()) if leave.goes => {}
+                Ok(()) => given.leave = None,
+                Err(e) => stays(leave, &e),
+            }
+        }
+    }
+
+    /// The rest of the document's [`Given`], once it was written.
+    fn clear_up(&self, of: &ForDocument) {
+        let mut given = lock_given(&of.given);
+        // If it couldn't be put aside, the write has kept a copy.
+        given.replaced = None;
+        if let Some(leave) = given.leave.as_ref().filter(|leave| leave.goes) {
+            match self.step().and_then(|()| self.remove(leave, &of.id)) {
+                Ok(()) => given.leave = None,
+                Err(e) => stays(leave, &e),
+            }
+        }
+    }
+
+    /// Keeps the entry that the document `of` takes the place of under a name
+    /// of its own: from then on it may replace what was in the file.
+    fn keep(&self, replaced: &Replaced, of: &ForDocument) -> io::Result<()> {
+        let (file, contents) = match replaced {
+            Replaced::Own => match names::find(&of.id)? {
+                Some(found) => (found.file, None),
+                // Never saved.
+                None => return Ok(()),
+            },
+            Replaced::Old { file, contents } => (file.clone(), Some(contents.as_str())),
+        };
+        // Else another process has given it another name.
+        let Some(bytes) = read_if_there(&file)? else {
+            return Ok(());
+        };
+        let text = crate::replaced(&bytes, contents).ok_or(io::ErrorKind::InvalidData)?;
+        let aside = names::aside(&file, &bytes);
+        let temp = aside.with_extension(format!("tmp-{}", std::process::id()));
+        write_atomically(&temp, &text, || Ok(aside))?;
+        if contents.is_some() {
+            return fs::remove_file(file);
+        }
+        let (document, content) = (of.document, blake3::hash(&bytes));
+        self.lock().own(&of.id, Owner { document, content });
+        Ok(())
+    }
+
+    /// Has the file of `leave` say that the document of `by` followed it,
+    /// unless it was saved to since.
+    fn follow(&self, leave: &mut Leave, by: &Follower) -> io::Result<()> {
+        let Some(bytes) = read_if_there(&leave.file)? else {
+            return Ok(());
+        };
         if blake3::hash(&bytes) != leave.content {
             return Ok(());
         }
-        let Some(path) = &leave.followed_by else {
-            let own = names::find(to)?
-                .map(|found| fs::read(found.file))
-                .transpose()?;
-            // What couldn't be read of it is in no other file.
-            if own.is_some_and(|own| crate::at_risk(&bytes, true, &own).is_none()) {
-                fs::remove_file(&leave.file)?;
-            }
+        // It may say so from a save that was cut short.
+        if !crate::is_followed(&bytes, &by.path) {
+            let Some(text) = crate::followed(&bytes, by) else {
+                return Ok(());
+            };
+            self.replace(leave, &bytes, &text)?;
+            leave.content = blake3::hash(text.as_bytes());
+        }
+        (self.lock().followed).insert(leave.id.clone(), by.clone());
+        Ok(())
+    }
+
+    /// Removes the file of `leave` when all that is in it is in that of the id
+    /// `to`, unless it was saved to since.
+    fn remove(&self, leave: &Leave, to: &StateId) -> io::Result<()> {
+        let Some(bytes) = read_if_there(&leave.file)? else {
             return Ok(());
         };
-        let Some(text) = crate::followed(&bytes, path) else {
+        if blake3::hash(&bytes) != leave.content {
             return Ok(());
-        };
-        self.replace(leave, &bytes, &text)?;
-        self.lock().followed.insert(leave.id.clone(), path.clone());
+        }
+        let own = names::find(to)?
+            .map(|found| fs::read(found.file))
+            .transpose()?;
+        // What couldn't be read of it is in no other file.
+        if own.is_some_and(|own| crate::at_risk(&bytes, true, &own).is_none()) {
+            fs::remove_file(&leave.file)?;
+        }
+        Ok(())
+    }
+
+    /// Comes before each change of a file: a test may have the disk fail, or
+    /// noido crash, from there on.
+    fn step(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(steps) = &mut self.lock().fails_after {
+            *steps = (steps.checked_sub(1)).ok_or_else(|| io::Error::other("a full disk"))?;
+        }
         Ok(())
     }
 
@@ -328,7 +425,7 @@ impl Shared {
 
     /// Records how `job` went, and wakes the document that is to hear of it:
     /// not under the lock, which it may want.
-    fn finish(&self, job: &Job, result: io::Result<Done>) {
+    fn finish(&self, job: &Job, result: io::Result<Option<blake3::Hash>>) {
         let wake = {
             let mut queue = self.lock();
             finish(&mut queue, job, result)
@@ -346,8 +443,73 @@ impl Shared {
         self.changed.notify_all();
     }
 
+    /// Waits until every job is done, but for no longer than `limit`;
+    /// whether they are.
+    fn flush_within(&self, limit: Duration) -> bool {
+        let (_queue, waited) = self
+            .changed
+            .wait_timeout_while(self.lock(), limit, |queue| queue.busy())
+            .unwrap_or_else(|e| e.into_inner());
+        !waited.timed_out()
+    }
+
     fn wait<'a>(&self, queue: MutexGuard<'a, Queue>) -> MutexGuard<'a, Queue> {
         self.changed.wait(queue).unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn lock_given(given: &Mutex<Given>) -> MutexGuard<'_, Given> {
+    given.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What is in `file`; `None` if there is none.
+fn read_if_there(file: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        bytes => bytes.map(Some),
+    }
+}
+
+fn stays(leave: &Leave, e: &io::Error) {
+    let file = leave.file.display();
+    eprintln!("noido: the state file {file} stays as it was: {e}");
+}
+
+/// See [`Writer::waits`].
+pub(crate) struct Waits(Arc<Shared>);
+
+impl Waits {
+    /// Whether a write that is still to be done may leave an entry for the
+    /// contents `hex`: its own, or the one that it puts aside.
+    pub(crate) fn may_leave_contents(&self, hex: &str) -> bool {
+        let writes: Vec<_> = {
+            let queue = self.0.lock();
+            let jobs = queue.jobs.iter().chain(&queue.current);
+            jobs.filter_map(|job| match job {
+                Job::Write { text, document, .. } => {
+                    Some((text.clone(), document.as_ref()?.given.clone()))
+                }
+                #[cfg(test)]
+                Job::Panic => None,
+            })
+            .collect()
+        };
+        writes.iter().any(|(text, given)| {
+            // Held while it is seen to, which a disk may never end.
+            let puts_aside = given
+                .try_lock()
+                .map_or(true, |given| given.replaced.is_some());
+            let is_for = |entry: crate::Entry| entry.contents() == Some(hex);
+            puts_aside || crate::read_text(text).is_some_and(is_for)
+        })
+    }
+
+    pub(crate) fn flush_within(&self, limit: Duration) -> bool {
+        #[cfg(test)]
+        {
+            self.0.lock().waits += 1;
+        }
+        self.0.flush_within(limit)
     }
 }
 
@@ -387,12 +549,13 @@ impl Writer {
     /// [`flush`](Self::flush) for no longer than `limit`; whether every job
     /// is done.
     pub(crate) fn flush_within(&self, limit: Duration) -> bool {
-        let (_queue, waited) = self
-            .shared
-            .changed
-            .wait_timeout_while(self.shared.lock(), limit, |queue| queue.busy())
-            .unwrap_or_else(|e| e.into_inner());
-        !waited.timed_out()
+        self.shared.flush_within(limit)
+    }
+
+    /// To wait for the jobs by, on another thread: whoever has it doesn't
+    /// keep the writer from being dropped, and its queue finished then.
+    pub(crate) fn waits(&self) -> Waits {
+        Waits(self.shared.clone())
     }
 
     /// Has nothing wait for the jobs that aren't done.
@@ -482,7 +645,7 @@ impl Writer {
     }
 
     /// Which document followed that of the file of `id`, if it is open still.
-    pub(crate) fn followed(&self, id: &StateId) -> Option<String> {
+    pub(crate) fn followed(&self, id: &StateId) -> Option<Follower> {
         self.shared.lock().followed.get(id).cloned()
     }
 
@@ -510,10 +673,20 @@ impl Writer {
         self.shared.changed.notify_all();
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_after(&self, steps: Option<usize>) {
+        self.shared.lock().fails_after = steps;
+    }
+
     /// Whether a job was taken from the queue and isn't done.
     #[cfg(all(test, unix))]
     pub(crate) fn is_under_way(&self) -> bool {
         self.shared.lock().current.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waits_made(&self) -> usize {
+        self.shared.lock().waits
     }
 
     #[cfg(test)]
@@ -601,7 +774,7 @@ fn work(shared: &Shared) {
 /// Records how `job` went: a failed write is printed once and kept for
 /// [`Writer::take_failure`]; one that lands clears both. Returns the document
 /// that is to hear of a failure.
-fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>) -> Option<DocId> {
+fn finish(queue: &mut Queue, job: &Job, result: io::Result<Option<blake3::Hash>>) -> Option<DocId> {
     #[cfg(test)]
     {
         queue.finished += 1;
@@ -610,21 +783,14 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Done>) -> Option<DocI
         Job::Write {
             named, document, ..
         } => (named, document),
-        Job::Leave { leave, .. } => {
-            if let Err(e) = result {
-                let file = leave.file.display();
-                eprintln!("noido: the state file {file} stays as it was: {e}");
-            }
-            return None;
-        }
         #[cfg(test)]
         Job::Panic => return None,
     };
     let target = Target::of(named, document.as_ref());
     match result {
-        Ok(done) => {
+        Ok(content) => {
             queue.warned.remove(&target);
-            if let (Some(of), Done::Written(Some(content))) = (document, done) {
+            if let Some((of, content)) = document.as_ref().zip(content) {
                 let document = of.document;
                 queue.failed.remove(&document);
                 queue.errors.remove(&document);
@@ -842,14 +1008,16 @@ mod tests {
     use std::io;
     use std::path::Path;
     use std::rc::Rc;
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
 
     use tempfile::TempDir;
 
     use crate::names::StateId;
 
-    use super::{DocId, ForDocument, Job, Leave, Shared, Writer, reason};
+    use super::{
+        DocId, Follower, ForDocument, Given, Job, Leave, Replaced, Shared, Writer, reason,
+    };
 
     thread_local! {
         /// What a job run on this thread is to do each time it has kept a
@@ -931,6 +1099,7 @@ mod tests {
             id,
             document,
             work: Arc::default(),
+            given: Arc::default(),
         })
     }
 
@@ -1162,19 +1331,42 @@ mod tests {
         assert!(texts.contains(&pinned(1)));
     }
 
-    /// A document that started from the file `source`, and what becomes of
-    /// that: the same path `old`, or one that is gone.
-    fn left(source: &Path, old: bool) -> Job {
-        Job::Leave {
-            leave: Leave {
-                file: source.to_path_buf(),
-                id: id(source),
-                content: blake3::hash(HEALTHY.as_bytes()),
-                followed_by: (!old).then(|| "/new \"one\".pdf".to_owned()),
-            },
-            to: StateId::at(source.with_file_name(OWN)),
-            document: DOCUMENT,
+    /// What is to become of `source`, with `text` in it, that a document
+    /// started from: one for the same path if `old`, or for one that is gone.
+    fn left(source: &Path, text: &str, old: bool) -> Leave {
+        Leave {
+            file: source.to_path_buf(),
+            id: id(source),
+            content: blake3::hash(text.as_bytes()),
+            followed_by: (!old).then(|| Follower {
+                path: "/new \"one\".pdf".into(),
+                nth: 2,
+            }),
+            goes: old,
         }
+    }
+
+    /// The write of a document that has `given` to see to.
+    fn given(target: &Path, given: Given) -> Job {
+        let mut job = replacing(target);
+        if let Job::Write { text, document, .. } = &mut job {
+            *text = HEALTHY.into();
+            let document = document.as_mut().unwrap();
+            document.given = Arc::new(Mutex::new(given));
+            if target.ends_with(OWN) {
+                document.id = StateId::at(target.to_path_buf());
+            }
+        }
+        job
+    }
+
+    /// Whether nothing is left to do of what a document was given.
+    fn is_done(job: &Job) -> bool {
+        let Job::Write { document, .. } = job else {
+            unreachable!()
+        };
+        let given = document.as_ref().unwrap().given.lock().unwrap();
+        given.replaced.is_none() && given.leave.is_none()
     }
 
     /// The file of the document that started from another.
@@ -1186,55 +1378,107 @@ mod tests {
             let dir = TempDir::new().unwrap();
             let source = dir.path().join(ID);
             fs::write(&source, HEALTHY).unwrap();
-            fs::write(dir.path().join(OWN), HEALTHY).unwrap();
-            let shared = Shared::default();
-            assert!(left(&source, old).run(&shared).is_ok());
+            let leave = Some(left(&source, HEALTHY, old));
+            let job = given(
+                &dir.path().join(OWN),
+                Given {
+                    leave,
+                    replaced: None,
+                },
+            );
+            assert!(job.run(&Shared::default()).is_ok());
+            assert!(is_done(&job));
             assert_eq!(source.exists(), !old);
             if !old {
                 let text = fs::read_to_string(&source).unwrap();
                 let entry = crate::read_text(&text).unwrap();
                 assert_eq!(entry.followed(), Some("/new \"one\".pdf"));
+                assert_eq!(entry.followed_move(), Some(2));
                 assert!(text.ends_with(HEALTHY));
             }
         }
     }
 
-    /// It was saved to since; or the document's own file isn't there, or
-    /// lacks what is in this one; or the document couldn't be saved.
+    /// It was saved to since, or the document's own file isn't there, or
+    /// lacks what is in this one.
     #[test]
     fn a_file_that_a_document_started_from_stays_if_anything_is_amiss() {
-        for old in [true, false] {
-            for amiss in ["saved to", "no save", "missing", "damaged"] {
-                if !old && amiss == "missing" {
-                    continue;
-                }
-                let dir = TempDir::new().unwrap();
-                let source = dir.path().join(ID);
-                let text = match amiss {
-                    "saved to" => pinned(4),
-                    "damaged" => HEALTHY.replace("[3]", "[3, \"x\"]"),
-                    _ => HEALTHY.to_owned(),
-                };
-                fs::write(&source, &text).unwrap();
-                if amiss != "missing" {
-                    fs::write(dir.path().join(OWN), HEALTHY).unwrap();
-                }
-                let shared = Shared::default();
-                if amiss == "no save" {
-                    shared.lock().errors.insert(DOCUMENT, "full".into());
-                }
-                let Job::Leave { mut leave, to, .. } = left(&source, old) else {
-                    unreachable!()
-                };
-                if amiss == "damaged" {
-                    leave.content = blake3::hash(text.as_bytes());
-                }
-                let _ = shared.leave(&leave, &to, DOCUMENT);
-                let there = fs::read_to_string(&source).unwrap();
-                assert!(there.ends_with(&text), "old: {old}, {amiss}");
-                let marks = !old && amiss == "damaged";
-                assert_eq!(there != text, marks, "old: {old}, {amiss}");
+        for amiss in ["saved to", "missing", "damaged"] {
+            let dir = TempDir::new().unwrap();
+            let source = dir.path().join(ID);
+            let text = match amiss {
+                "damaged" => HEALTHY.replace("[3]", "[3, \"x\"]"),
+                _ => HEALTHY.to_owned(),
+            };
+            let there = match amiss {
+                "saved to" => pinned(4),
+                _ => text.clone(),
+            };
+            fs::write(&source, &there).unwrap();
+            let own = dir.path().join(OWN);
+            if amiss != "missing" {
+                fs::write(&own, HEALTHY).unwrap();
             }
+            let shared = Shared::default();
+            assert!(
+                shared
+                    .remove(&left(&source, &text, true), &StateId::at(own))
+                    .is_ok()
+            );
+            assert_eq!(fs::read_to_string(&source).unwrap(), there, "{amiss}");
+            let mut leave = left(&source, &text, false);
+            let by = leave.followed_by.clone().unwrap();
+            assert!(shared.follow(&mut leave, &by).is_ok());
+            let marked = fs::read_to_string(&source).unwrap();
+            assert!(marked.ends_with(&there), "{amiss}");
+            assert_eq!(marked == there, amiss == "saved to", "{amiss}");
+        }
+    }
+
+    /// The entry that a document takes the place of is kept, whether or not
+    /// it can be under a name of its own.
+    #[test]
+    fn an_entry_that_is_replaced_is_kept_one_way_or_the_other() {
+        for (contents, blocked) in [(None, false), (Some("ff"), false), (None, true)] {
+            let dir = TempDir::new().unwrap();
+            let target = dir.path().join(format!("a-{ID}"));
+            let text = match contents {
+                None => format!("contents = \"ff\"\n{}", pinned(4)),
+                Some(_) => pinned(4),
+            };
+            fs::write(&target, &text).unwrap();
+            let aside = crate::names::aside(&target, text.as_bytes());
+            if blocked {
+                fs::create_dir(&aside).unwrap();
+            }
+            let replaced = Some(match contents {
+                None => Replaced::Own,
+                Some(contents) => Replaced::Old {
+                    file: target.clone(),
+                    contents: contents.into(),
+                },
+            });
+            let job = given(
+                &target,
+                Given {
+                    replaced,
+                    leave: None,
+                },
+            );
+            assert!(job.run(&Shared::default()).is_ok());
+            assert!(is_done(&job), "what is there now would be put aside");
+            assert_eq!(fs::read_to_string(&target).unwrap(), HEALTHY);
+            let copy = super::kept_name(&target, 1);
+            if blocked {
+                assert_eq!(fs::read_to_string(copy).unwrap(), text);
+                continue;
+            }
+            assert!(!copy.exists(), "kept twice");
+            let kept = fs::read_to_string(aside).unwrap();
+            assert!(kept.ends_with(&text), "{kept}");
+            let entry = crate::read_text(&kept).unwrap();
+            assert!(entry.is_replaced());
+            assert_eq!(entry.contents(), Some("ff"));
         }
     }
 
@@ -1244,13 +1488,19 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let source = dir.path().join(ID);
         fs::write(&source, HEALTHY).unwrap();
-        fs::write(dir.path().join(OWN), HEALTHY).unwrap();
         const OTHER: DocId = DOCUMENT + 1;
         let writer = Writer::default();
         let open = Arc::new(OTHER);
         writer.opened(&open);
         writer.own(&id(&source), OTHER, blake3::hash(HEALTHY.as_bytes()));
-        writer.push(left(&source, false));
+        let leave = Some(left(&source, HEALTHY, false));
+        writer.push(given(
+            &dir.path().join(OWN),
+            Given {
+                leave,
+                replaced: None,
+            },
+        ));
         writer.push(Job::Write {
             named: source.clone(),
             temp: dir.path().join("temp"),

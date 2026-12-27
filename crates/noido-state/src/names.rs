@@ -43,7 +43,7 @@ impl StateId {
     }
 
     /// The directory its file is in.
-    fn docs(&self) -> &Path {
+    pub(crate) fn docs(&self) -> &Path {
         self.0.parent().unwrap_or(&self.0)
     }
 }
@@ -91,6 +91,14 @@ fn with_id(document: &str, id: &str) -> String {
         "" => format!("{id}{STATE_SUFFIX}"),
         document => format!("{document}-{id}{STATE_SUFFIX}"),
     }
+}
+
+/// The name that what is in `file`, `bytes`, is kept under when another
+/// document takes its path: with an id of its own.
+pub(crate) fn aside(file: &Path, bytes: &[u8]) -> PathBuf {
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    let document = stem.rsplit_once('-').map_or("", |(document, _)| document);
+    file.with_file_name(with_id(document, &blake3::hash(bytes).to_hex()[..ID_LEN]))
 }
 
 /// The hash in the state file name `name`: its start, or all of it in the
