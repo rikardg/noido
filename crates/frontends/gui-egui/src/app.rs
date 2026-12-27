@@ -4905,8 +4905,14 @@ impl NoidoApp {
                     // Where it hangs, but for the view's top and bottom,
                     // which can hold it: that moves with a scroll.
                     _ if id == CardId::New || self.hangs(id, &margins) => {
-                        let card = self.by_icon(ctx, id, icon, width, height(id, width));
-                        let side = self.cards.hung(id).map(|hung| hung.side);
+                        let height = height(id, width);
+                        let card = self.by_icon(ctx, id, icon, width, height);
+                        let hung = if view.intersects(icon) {
+                            Some(self.hang(ctx, id, icon, vec2(width, height), view).0)
+                        } else {
+                            self.cards.hung(id)
+                        };
+                        let side = hung.map(|hung| hung.side);
                         let area = card.unbounded(side, &notes::area(view));
                         Some(notes::rect(area).min - icon.min)
                     }
@@ -4998,11 +5004,29 @@ impl NoidoApp {
         }
         let width = notes::card_width(ctx);
         let height = notes::card_height(ctx, &draft.text, width, false);
-        let card = self.by_icon(ctx, CardId::New, icon, width, height);
-        let stand = Stand::ByIcon { peek: false };
-        let last = self.cards.hung(CardId::New);
-        let (hung, area) = card.place(stand, last, &notes::area(view));
-        Some((hung, notes::rect(area)))
+        Some(self.hang(ctx, CardId::New, icon, vec2(width, height), view))
+    }
+
+    /// How `id`'s card, of `size` where there is room for it, hangs from its
+    /// `icon` in `view`, clear of the other icons if it can be.
+    fn hang(
+        &self,
+        ctx: &egui::Context,
+        id: CardId,
+        icon: Rect,
+        size: Vec2,
+        view: Rect,
+    ) -> (Hung, Rect) {
+        let icons = self.note_icons.iter().map(|(_, icon)| notes::area(*icon));
+        let icons: Vec<_> = icons.collect();
+        let card = note_place::Card {
+            icons: &icons,
+            ..self.by_icon(ctx, id, icon, size.x, size.y)
+        };
+        let peek = self.is_peek(id);
+        let last = self.cards.hung(id);
+        let (hung, area) = card.place(Stand::ByIcon { peek }, last, &notes::area(view));
+        (hung, notes::rect(area))
     }
 
     /// `id`'s card by its `icon`, `width` wide and as high as `height`, on a
@@ -5014,7 +5038,7 @@ impl NoidoApp {
         icon: Rect,
         width: f32,
         height: f32,
-    ) -> note_place::Card {
+    ) -> note_place::Card<'static> {
         let size = vec2(width, height);
         self.card_by(ctx, Some(id), icon, size, id != CardId::New)
     }
@@ -5028,7 +5052,7 @@ impl NoidoApp {
         icon: Rect,
         size: Vec2,
         with_auto: bool,
-    ) -> note_place::Card {
+    ) -> note_place::Card<'static> {
         let annotation = id.and_then(|id| self.noted(id));
         let note = annotation.and_then(|a| a.note.as_ref());
         let least = notes::card_least_height(ctx, size.x, with_auto);
@@ -5039,6 +5063,7 @@ impl NoidoApp {
             least,
             lines: notes::two_lines(ctx),
             offset: note.and_then(|note| note.offset),
+            icons: &[],
         }
     }
 
@@ -5169,13 +5194,9 @@ impl NoidoApp {
             } else {
                 notes::card_height(ctx, &text, size.x, with_auto)
             };
-            let card = self.by_icon(ctx, id, icon, size.x, height);
-            let peek = self.is_peek(id);
-            let last = self.cards.hung(id);
-            let (hung, area) = card.place(Stand::ByIcon { peek }, last, &notes::area(view));
-            let placed = notes::rect(area);
+            let (hung, placed) = self.hang(ctx, id, icon, vec2(size.x, height), view);
             self.cards.set_hung(id, Some(hung));
-            if area.height < card.height {
+            if placed.height() < height {
                 size.y = placed.height();
             }
             let at = if moved == Vec2::ZERO {
