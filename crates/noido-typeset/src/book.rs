@@ -1280,6 +1280,7 @@ impl SetBook {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chance::{Lcg, seeds};
     use crate::fonts::FaceId;
     use crate::glyphs::MADE;
     use crate::house::{FOLIO_BOTTOM, LEADING, LEFT, LINES, MEASURE, PAPER, TOP, TURNED_WIDTH};
@@ -3106,5 +3107,295 @@ mod tests {
             copied,
             "An internationalization of representation, extraordinarily."
         );
+    }
+
+    /// `n` words of many lengths, the first of them `mark`.
+    fn any_words(rng: &mut Lcg, mark: &str, n: usize) -> String {
+        let mut out = mark.to_string();
+        for _ in 0..n {
+            out.push(' ');
+            out.push_str(rng.pick(&["a", "of", "some", "words", "together", "considerably"]));
+        }
+        out
+    }
+
+    /// A table, and captions over and under it or neither. Its header has
+    /// `mark` in it.
+    fn any_table(rng: &mut Lcg, mark: &str) -> String {
+        let rows = rng.pick(&[1, 2, 3, 5, 12, 40]);
+        let words = rng.pick(&[0, 0, 3, 12, 60]);
+        // Wide enough for a page of its own on some paper.
+        let columns = rng.pick(&[2, 2, 3, 6]);
+        let wide = if columns == 6 {
+            "incomprehensible"
+        } else {
+            "cell"
+        };
+        let mut out = "<table>".to_string();
+        if rng.one_in(3) {
+            out.push_str(&format!("<caption>{}</caption>", any_words(rng, "Over", 4)));
+        }
+        if rng.one_in(2) {
+            let cells = "<th>Head</th>".repeat(columns - 1);
+            out.push_str(&format!("<tr><th>{mark}</th>{cells}</tr>"));
+        }
+        for _ in 0..rows {
+            let cells = format!("<td>{wide}</td>").repeat(columns - 1);
+            let n = rng.below(words + 1);
+            out.push_str(&format!(
+                "<tr><td>{}</td>{cells}</tr>",
+                any_words(rng, "Row", n)
+            ));
+        }
+        out.push_str("</table>");
+        if rng.one_in(3) {
+            out.push_str(&format!(
+                "<p class=\"caption\">{}</p>",
+                any_words(rng, "Under", 6)
+            ));
+        }
+        out
+    }
+
+    /// Anything a page may hold; `n` tells its marks from others'.
+    fn any_block(rng: &mut Lcg, n: usize, depth: usize) -> String {
+        match rng.below(if depth < 2 { 12 } else { 6 }) {
+            0..=2 => {
+                let words = rng.pick(&[3, 20, 60, 150]);
+                let dir = if rng.one_in(8) { " dir=\"rtl\"" } else { "" };
+                format!("<p{dir}>{}</p>", any_words(rng, "Text", words))
+            }
+            3 => format!(
+                "<pre>{}</pre>",
+                "a line of code\n".repeat(1 + rng.below(30))
+            ),
+            4 => any_table(rng, &format!("Q{n}q")),
+            5 => {
+                let image = rng.pick(&["20", "60", "200", "250", "600"]);
+                let caption = |rng: &mut Lcg, mark| match rng.below(3) {
+                    0 => format!("<figcaption>{}</figcaption>", any_words(rng, mark, 9)),
+                    _ => String::new(),
+                };
+                let (over, under) = (caption(rng, "Over"), caption(rng, "Under"));
+                let under = if over.is_empty() {
+                    under
+                } else {
+                    String::new()
+                };
+                format!("<figure>{over}<img src=\"{image}.png\"/>{under}</figure>")
+            }
+            6..=8 => {
+                let level = 1 + rng.below(4);
+                // Now and then taller than a page.
+                let words = rng.pick(&[1, 1, 1, 4, 4, 12, 12, 12, 200]);
+                format!("<h{level}>{}</h{level}>", any_words(rng, "Title", words))
+            }
+            kind => {
+                let mut inner = String::new();
+                for i in 0..1 + rng.below(3) {
+                    let block = any_block(rng, 10 * n + i, depth + 1);
+                    inner.push_str(&match kind {
+                        9 | 10 => format!("<li>{block}</li>"),
+                        _ => block,
+                    });
+                }
+                match kind {
+                    9 => format!("<ul>{inner}</ul>"),
+                    10 => format!("<ol>{inner}</ol>"),
+                    _ => format!("<blockquote>{inner}</blockquote>"),
+                }
+            }
+        }
+    }
+
+    fn any_document(rng: &mut Lcg) -> String {
+        let blocks = 1 + rng.below(9);
+        let mut out = String::new();
+        for n in 1..=blocks {
+            out.push_str(&any_block(rng, n, 0));
+        }
+        if rng.one_in(3) {
+            let words = rng.pick(&[10, 120]);
+            out.push_str(&format!(
+                "<p>Noted.<a epub:type=\"noteref\" href=\"#n\">1</a></p>\
+                 <aside epub:type=\"footnote\" id=\"n\"><p>{}</p></aside>",
+                any_words(rng, "Note", words)
+            ));
+        }
+        out
+    }
+
+    /// What holds for the pages of any document, on small and large paper.
+    ///
+    /// `NOIDO_SEEDS=0..5000` runs those documents instead, by hand.
+    #[test]
+    fn random_documents_break_over_pages_by_the_rules() {
+        let papers = [
+            ("small", Style::from(&smallest(11.0))),
+            ("Pocketbook", Style::pocketbook()),
+            ("A4", Style::from(&Typography::a4())),
+        ];
+        let mut seen = [0; 5];
+        let seeds = seeds(0..90);
+        for seed in seeds.clone() {
+            let mut rng = Lcg::of_seed(seed);
+            let (paper, style) = &papers[(seed % 3) as usize];
+            let body = any_document(&mut rng);
+            let case = format!("seed {seed}, {paper} paper: {body}");
+            let html = format!(
+                "<html xmlns=\"http://www.w3.org/1999/xhtml\" \
+                 xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>t</title></head>\
+                 <body>{body}</body></html>"
+            );
+            let x = noido_blocks::xhtml::parse(html.as_bytes()).unwrap();
+            let mut images = Images::of_heights(&[20, 60, 200, 250, 600]);
+            let parts = [Content::Blocks(&x.tree, None)];
+            let set = super::set_parts(style, &parts, Lang::English, &mut images);
+            for (seen, now) in seen.iter_mut().zip(check_pages(style, &set, &case)) {
+                *seen += now;
+            }
+        }
+        let kinds = ["broken text", "headings", "captions", "headers", "sideways"];
+        for (kind, n) in kinds.iter().zip(seen) {
+            assert!(n > 0 || seeds.end - seeds.start < 90, "no {kind} at all");
+        }
+    }
+
+    /// Checks the pages of the only part of `set`; how many paragraphs broken
+    /// over pages, headings, captions, repeated headers and sideways tables
+    /// that was.
+    fn check_pages(style: &Style, set: &SetBook, case: &str) -> [usize; 5] {
+        let part = &set.parts[0];
+        let mut seen = [0; 5];
+
+        let lines: Vec<(usize, usize)> = part.placed.iter().map(|at| (at.flow, at.line)).collect();
+        let each = (part.set.iter().enumerate())
+            .flat_map(|(flow, lines)| (0..lines.len()).map(move |line| (flow, line)));
+        assert_eq!(lines, each.collect::<Vec<_>>(), "every line once, {case}");
+        assert!(
+            part.placed.is_sorted_by_key(|at| at.page),
+            "in order, {case}"
+        );
+
+        let texts: Vec<String> = (set.pages.iter())
+            .map(|page| page.glyphs(style).into_iter().map(|g| g.text).collect())
+            .collect();
+        let column = style.column();
+        for page in 0..set.pages.len() {
+            let on: Vec<&Placed> = part.placed.iter().filter(|at| at.page == page).collect();
+            assert!(!on.is_empty(), "page {page} is empty, {case}");
+            for (n, at) in on.iter().enumerate() {
+                for other in &on[..n] {
+                    let apart = apart(text_box(part, other), text_box(part, at));
+                    assert!(apart, "page {page}: {other:?} and {at:?} overlap, {case}");
+                }
+            }
+            for at in on {
+                let height = match part.paras[at.flow].role {
+                    Role::Figure { height, .. } => height,
+                    _ => part.set[at.flow][at.line].height,
+                };
+                let end = if part.turned[at.flow] {
+                    style.measure
+                } else {
+                    style.top + column
+                };
+                assert!(
+                    at.y + height <= end + 0.05,
+                    "page {page}: {} below {end}, line {} of {}, {case}",
+                    at.y + height,
+                    at.line,
+                    at.flow
+                );
+            }
+        }
+
+        let pages_of = |flow: usize| -> Vec<usize> {
+            let of = part.placed.iter().filter(|at| at.flow == flow);
+            of.map(|at| at.page).collect()
+        };
+        for (i, para) in part.paras.iter().enumerate() {
+            let pages = pages_of(i);
+            let (Some(&first), Some(&last)) = (pages.first(), pages.last()) else {
+                continue;
+            };
+            let on = |page| pages.iter().filter(|p| **p == page).count();
+            match para.role {
+                Role::Body { .. } | Role::Code if first < last => {
+                    seen[0] += 1;
+                    assert!(on(first) > 1 && on(last) > 1, "{i} on {pages:?}, {case}");
+                }
+                Role::Heading(_) => {
+                    let next = (i + 1..part.paras.len()).find(|&j| !part.set[j].is_empty());
+                    let Some(next) = next.filter(|&j| !part.paras[j].new_page) else {
+                        continue;
+                    };
+                    let role = &part.paras[next].role;
+                    if part.turned[next] || !matches!(role, Role::Body { .. } | Role::Code) {
+                        continue;
+                    }
+                    let height: f32 = part.set[i].iter().map(|l| l.height).sum();
+                    if height + 5.0 * style.leading <= column {
+                        seen[1] += 1;
+                        assert_eq!(pages_of(next)[0], last, "heading {i}, {case}");
+                    }
+                }
+                Role::Table(_) => {
+                    seen[4] += usize::from(part.turned[i]);
+                    // On a page of few lines, a header is too tall to repeat.
+                    if first == last || style.lines <= 10 {
+                        continue;
+                    }
+                    let words = &para.text.string;
+                    let mark = words.find('Q').zip(words.find('q'));
+                    let Some(mark) = mark.map(|(from, to)| &words[from..=to]) else {
+                        continue;
+                    };
+                    for (page, text) in texts.iter().enumerate().take(last + 1).skip(first) {
+                        seen[3] += 1;
+                        assert!(text.contains(mark), "{mark} on page {page}, {case}");
+                    }
+                }
+                // On a page of few lines, a row has no room beside it.
+                Role::Caption { .. } if part.set[i].len() <= 2 && style.lines > 10 => {
+                    let owns = |j: usize| {
+                        matches!(part.paras[j].role, Role::Figure { .. } | Role::Table(_))
+                    };
+                    let over = i > 0 && owns(i - 1);
+                    let under = i + 1 < part.paras.len() && owns(i + 1);
+                    let near = |j: usize| part.paras.get(j).is_some_and(|p| is_caption(&p.role));
+                    // Next to another caption, it may be of what is past that.
+                    if near(i + 1) || i > 0 && near(i - 1) || !over && !under {
+                        continue;
+                    }
+                    seen[2] += 1;
+                    // Between two, it is of either.
+                    let with_over = over && pages_of(i - 1).last() == Some(&first);
+                    let with_under = under && pages_of(i + 1)[0] == last;
+                    assert!(
+                        first == last && (with_over || with_under),
+                        "caption {i}, {case}"
+                    );
+                }
+                _ => {}
+            }
+        }
+        seen
+    }
+
+    /// The left, right, top and bottom of a line's text or image.
+    fn text_box(part: &SetPart, at: &Placed) -> [f32; 4] {
+        let line = &part.set[at.flow][at.line];
+        let seen = line.glyphs.iter().filter(|g| !g.text.trim().is_empty());
+        let (left, right) = seen.fold((f32::MAX, f32::MIN), |(left, right), g| {
+            (left.min(g.x), right.max(g.x + g.advance))
+        });
+        [left, right, at.y, at.y + line.height]
+    }
+
+    /// Whether two boxes have nothing in common, but for rounding.
+    fn apart(a: [f32; 4], b: [f32; 4]) -> bool {
+        let beside = |from, to| a[to] <= b[from] + 0.05 || b[to] <= a[from] + 0.05;
+        beside(0, 1) || beside(2, 3)
     }
 }
