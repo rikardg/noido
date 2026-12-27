@@ -445,7 +445,7 @@ fn mark_x(line: &SetLine, cell: &str, mark: char, start: usize) -> f32 {
     let at = start + mark_at(cell, mark);
     line.glyphs
         .iter()
-        .find(|g| g.drawn.as_ref().is_some_and(|d| d.start == at))
+        .find(|g| g.drawn().is_some_and(|d| d.start == at))
         .map_or_else(|| right_of(line), |g| g.x)
 }
 
@@ -504,8 +504,8 @@ pub(crate) fn set_table(
                         shaper.set_cell(&para, notes, lang, widths[c] + style.scaled(SLACK));
                     for line in &mut lines {
                         for g in &mut line.glyphs {
-                            if let Some(d) = &mut g.drawn {
-                                *d = d.start + range.start..d.end + range.start;
+                            if let Some(d) = g.drawn() {
+                                g.drawn = Some((d.start + range.start..d.end + range.start).into());
                             }
                         }
                     }
@@ -949,7 +949,7 @@ mod tests {
         for unit in &t.units {
             for &(i, _) in &unit.lines {
                 for g in &t.lines[i].glyphs {
-                    if let Some(d) = &g.drawn {
+                    if let Some(d) = g.drawn() {
                         assert!(d.start >= at, "{}", text_of(&t.lines[i]));
                         at = d.end;
                     }
@@ -1006,7 +1006,7 @@ mod tests {
             for &(i, dy) in &unit.lines {
                 seen[i] += 1;
                 assert!(dy + t.lines[i].height <= unit.height + 1e-3);
-                for d in t.lines[i].glyphs.iter().filter_map(|g| g.drawn.clone()) {
+                for d in t.lines[i].glyphs.iter().filter_map(|g| g.drawn()) {
                     assert!(d.start >= at);
                     at = d.end;
                 }

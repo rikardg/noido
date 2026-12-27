@@ -18,6 +18,7 @@ use crate::house::{CODE_SCALE, INDENT_EM, Style as House};
 use crate::images::{ImageId, fit};
 use crate::kp::{self, INFINITY, Item};
 use crate::paragraphs::{Notes, Para, Role};
+use crate::short::Short;
 use crate::signs;
 use crate::tables::{Want, spacing};
 
@@ -34,13 +35,44 @@ pub(crate) struct SetGlyph {
     /// Baseline shift (footnote numbers), 0 otherwise.
     pub rise: f32,
     /// What it stands for: " " for a space, "\u{ad}" for an added hyphen.
-    pub text: String,
+    pub text: Short,
     /// Bytes of the paragraph's drawn text; `None` for a prefix and an
     /// added hyphen.
-    pub drawn: Option<Range<usize>>,
+    pub drawn: Option<Drawn>,
     /// An image's rectangle rather than a character: the image and its
     /// drawn height. `advance` is its width.
     pub image: Option<(ImageId, f32)>,
+}
+
+impl SetGlyph {
+    /// `drawn`, as a range.
+    pub(crate) fn drawn(&self) -> Option<Range<usize>> {
+        self.drawn.map(Drawn::range)
+    }
+}
+
+/// A range of a text, in half the bytes: no text of a paragraph reaches
+/// 4 GB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Drawn {
+    start: u32,
+    end: u32,
+}
+
+impl Drawn {
+    pub(crate) fn range(self) -> Range<usize> {
+        self.start as usize..self.end as usize
+    }
+}
+
+impl From<Range<usize>> for Drawn {
+    fn from(range: Range<usize>) -> Self {
+        let short = |at| u32::try_from(at).expect("a paragraph's text fits in u32");
+        Self {
+            start: short(range.start),
+            end: short(range.end),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -388,6 +420,7 @@ impl Shaper {
         for line in &mut lines {
             line.height = metrics.height;
             line.ascent = metrics.ascent;
+            line.glyphs.shrink_to_fit();
         }
         ctx.decorate(&mut lines);
         self.broken_again |= ctx.broken_again.get();
@@ -924,8 +957,8 @@ fn image_glyph(
         x,
         advance,
         rise: 0.0,
-        text,
-        drawn,
+        text: text.as_str().into(),
+        drawn: drawn.map(Drawn::from),
         image: Some((image, height)),
     }
 }
@@ -1413,7 +1446,7 @@ fn break_mark(atom: &Atom, x: f32) -> Option<SetGlyph> {
         x,
         advance: 0.0,
         rise: 0.0,
-        text: "\u{ad}".to_string(),
+        text: "\u{ad}".into(),
         drawn: None,
         image: None,
     })
@@ -1549,11 +1582,11 @@ impl Ctx<'_> {
             advance: adv,
             rise,
             text: if i == 0 {
-                text.to_string()
+                text.into()
             } else {
-                String::new()
+                Short::default()
             },
-            drawn: if i == 0 { drawn.clone() } else { None },
+            drawn: drawn.clone().filter(|_| i == 0).map(Drawn::from),
             image: None,
         };
         if let Some(advance) = advance {
@@ -2074,7 +2107,7 @@ impl Ctx<'_> {
                         x,
                         advance,
                         rise: 0.0,
-                        text: "\u{ad}".to_string(),
+                        text: "\u{ad}".into(),
                         drawn: None,
                         image: None,
                     });
@@ -2140,7 +2173,7 @@ impl Ctx<'_> {
             .iter()
             .enumerate()
             .flat_map(|(n, line)| {
-                let drawn = line.glyphs.iter().filter_map(|g| g.drawn.as_ref());
+                let drawn = line.glyphs.iter().filter_map(SetGlyph::drawn);
                 drawn.map(move |d| (d.start, n))
             })
             .collect();
@@ -2178,7 +2211,7 @@ impl Ctx<'_> {
             // earlier glyph on the line is in it (sources run forward,
             // so the glyph before the hyphen is too) and the style goes
             // on past the break.
-            let inside = match &g.drawn {
+            let inside = match g.drawn() {
                 Some(d) => {
                     before = Some(d.end);
                     d.start >= styled.drawn.start && d.end <= styled.drawn.end
@@ -2218,6 +2251,12 @@ mod tests {
     use noido_blocks::markdown::parse;
 
     #[test]
+    fn a_glyph_in_a_line_takes_at_most_64_bytes() {
+        let size = size_of::<SetGlyph>();
+        assert!(size <= 64, "{size}");
+    }
+
+    #[test]
     fn an_image_line_is_one_glyph_the_image_s_rectangle() {
         let line = image_line(
             ImageId::test(3),
@@ -2230,7 +2269,7 @@ mod tests {
         let g = &line.glyphs[0];
         assert_eq!((g.x, g.advance, g.size), (5.0, 40.0, 60.0));
         assert_eq!(g.text, "Bild ä");
-        assert_eq!(g.drawn, Some(2..9));
+        assert_eq!(g.drawn(), Some(2..9));
         assert_eq!(g.image, Some((ImageId::test(3), 60.0)));
         assert_eq!((line.height, line.ascent), (60.0, 60.0));
         assert!(line.links.is_empty() && line.decorations.is_empty());
@@ -2347,7 +2386,7 @@ mod tests {
                     "at {width}, {}: ends at {right}",
                     text_of(line)
                 );
-                ends.insert(last.text.clone());
+                ends.insert(last.text.to_string());
             }
         }
         // The cases that matter were seen: a comma, a semicolon, an added
@@ -2431,7 +2470,7 @@ mod tests {
         let drawn = |lines: &[SetLine]| -> Vec<Vec<Option<Range<usize>>>> {
             lines
                 .iter()
-                .map(|l| l.glyphs.iter().map(|g| g.drawn.clone()).collect())
+                .map(|l| l.glyphs.iter().map(|g| g.drawn()).collect())
                 .collect()
         };
         let mut moved = 0;
@@ -2786,7 +2825,7 @@ mod tests {
                     continue;
                 };
                 if mark.text == "\u{ad}" && mark.advance == 0.0 {
-                    let sign = "/.=:_,-".contains(&last.text);
+                    let sign = "/.=:_,-".contains(last.text.as_str());
                     assert!(sign, "at {width}: {}", text_of(line));
                 }
             }
@@ -3279,7 +3318,7 @@ mod tests {
         let drawn = &paras[0].text.string;
         let mut covered = vec![false; drawn.len()];
         for g in lines.iter().flat_map(|l| &l.glyphs) {
-            if let Some(r) = &g.drawn {
+            if let Some(r) = g.drawn() {
                 covered[r.clone()].fill(true);
             }
         }
@@ -3477,7 +3516,7 @@ mod tests {
         assert_eq!(text_of(&lines[0]), "1 Note.");
         let g = &lines[0].glyphs;
         assert!(g[0].drawn.is_none() && g[1].drawn.is_none());
-        assert_eq!(g[2].drawn, Some(0..1));
+        assert_eq!(g[2].drawn(), Some(0..1));
     }
 
     /// The glyphs of a line that have no source: a list's marker.
@@ -4272,7 +4311,7 @@ mod tests {
             let mut extent: Option<(f32, f32)> = None;
             let mut before = None;
             for g in &line.glyphs {
-                let inside = match &g.drawn {
+                let inside = match g.drawn() {
                     Some(d) => {
                         before = Some(d.end);
                         styled.drawn.start <= d.start && d.end <= styled.drawn.end
@@ -4345,9 +4384,7 @@ mod tests {
             for width in [60.0, 150.0, 1000.0] {
                 let lines = set_md_at(&text, width);
                 let glyphs = || lines.iter().flat_map(|l| &l.glyphs);
-                let at: Vec<usize> = (glyphs())
-                    .filter_map(|g| Some(g.drawn.as_ref()?.start))
-                    .collect();
+                let at: Vec<usize> = (glyphs()).filter_map(|g| Some(g.drawn()?.start)).collect();
                 assert!(at.len() > 8 && at.is_sorted(), "{text:?} {at:?}");
                 for line in &lines {
                     let with_text = line.glyphs.iter().filter(|g| !g.text.is_empty());
@@ -4458,10 +4495,7 @@ mod tests {
     fn an_image_is_its_alt_text_and_a_task_box_a_box() {
         let lines = set_md("![a cat](c.png) end");
         assert!(text_of(&lines[0]).starts_with("a cat end"));
-        let drawn: Vec<_> = lines[0].glyphs[..5]
-            .iter()
-            .map(|g| g.drawn.clone())
-            .collect();
+        let drawn: Vec<_> = lines[0].glyphs[..5].iter().map(|g| g.drawn()).collect();
         assert_eq!(drawn, [Some(0..3), None, None, None, None]);
         let lines = set_md("- [x] done\n");
         assert!(text_of(&lines[0]).contains('\u{2611}'));
@@ -4481,7 +4515,7 @@ mod tests {
                 let mut covered = vec![false; para.text.string.len()];
                 let mut end = 0;
                 for g in lines.iter().flat_map(|l| &l.glyphs) {
-                    let Some(r) = &g.drawn else { continue };
+                    let Some(r) = g.drawn() else { continue };
                     assert!(r.start >= end, "{r:?} after {end}: {lines:#?}");
                     end = r.end;
                     covered[r.clone()].fill(true);
@@ -4548,7 +4582,7 @@ mod tests {
                 let lines = shaper.set_at(&paras[0], &notes, Lang::English, width);
                 let mut end = 0;
                 for g in lines.iter().flat_map(|l| &l.glyphs) {
-                    let Some(r) = &g.drawn else { continue };
+                    let Some(r) = g.drawn() else { continue };
                     assert_eq!(r.start, end, "{md:?}: {lines:#?}");
                     assert!(string.get(r.clone()).is_some(), "{r:?} of {md:?}");
                     end = r.end;
@@ -4701,7 +4735,7 @@ mod tests {
             let glyphs = lines.iter().flat_map(|l| &l.glyphs);
             let missing = glyphs.filter(|g| g.id == 0);
             missing
-                .map(|g| (g.text.clone(), (g.advance * 100.0).round() as i32))
+                .map(|g| (g.text.to_string(), (g.advance * 100.0).round() as i32))
                 .collect()
         };
         for word in ["\u{706f}\u{53f0}", "\u{645}\u{64e}\u{646}", "e\u{1e8d0}"] {
@@ -5264,7 +5298,7 @@ mod tests {
             .glyphs
             .iter()
             .filter(|g| g.advance > 0.0)
-            .map(|g| (family(g), g.id, g.text.clone()))
+            .map(|g| (family(g), g.id, g.text.to_string()))
             .collect()
     }
 
@@ -5391,7 +5425,7 @@ mod tests {
                 .iter()
                 .flat_map(|l| &l.glyphs)
                 .filter(|g| family(g) == "Noto Emoji" && !g.text.is_empty())
-                .map(|g| g.text.clone())
+                .map(|g| g.text.to_string())
                 .collect();
             assert_eq!(emoji, ["2\u{fe0f}\u{20e3}"], "{md}");
         }

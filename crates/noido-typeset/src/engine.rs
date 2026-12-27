@@ -16,8 +16,8 @@ use crate::book::{Book, typeset_epub_styled, typeset_styled};
 use crate::house::Style;
 use crate::images::Images;
 
-/// The largest source laid out: a bigger file takes seconds and gigabytes
-/// on the thread that opens it. To go once layout is lean and off that
+/// The largest source laid out: one of this size takes seconds, and about
+/// a gigabyte, on the thread that opens it. To go once layout is off that
 /// thread (#120).
 const MAX_SOURCE: usize = 8 * 1024 * 1024;
 

@@ -117,7 +117,7 @@ impl Page {
             } else {
                 (at.y, at.y + line.height)
             });
-            self.points.push(match (&g.image, &g.drawn) {
+            self.points.push(match (&g.image, g.drawn()) {
                 (Some(_), Some(range)) if sourced && figure => Some(text.source_of(range.start)),
                 _ if sourced => empty.filter(|(first, _)| *first == i).map(|(_, p)| p),
                 _ => None,
@@ -1185,11 +1185,11 @@ fn unsourced(glyph: &SetGlyph) -> Vec<Option<usize>> {
 /// `PageText` counts it), each with its source character.
 fn glyph_chars(text: &Text, glyph: &SetGlyph) -> Vec<Option<usize>> {
     let shown = glyph.text.nfc().count();
-    let Some(range) = glyph.drawn.clone().filter(|r| !r.is_empty()) else {
+    let Some(range) = glyph.drawn().filter(|r| !r.is_empty()) else {
         return vec![None; shown];
     };
     let drawn = &text.string[range.clone()];
-    if glyph.text == drawn && shown == drawn.chars().count() {
+    if glyph.text == *drawn && shown == drawn.chars().count() {
         return one_by_one(text, range);
     }
     // Text that is not what was drawn (an image's alt text, a footnote's
@@ -1290,7 +1290,7 @@ mod tests {
             x: 0.0,
             advance: 10.0,
             rise: 0.0,
-            text: "\u{e4}e\u{301}".to_string(),
+            text: "\u{e4}e\u{301}".into(),
             drawn: None,
             image: None,
         };
@@ -2603,7 +2603,12 @@ mod tests {
             for g in line.glyphs.iter().filter(hung) {
                 match out.last_mut() {
                     Some(last) if (g.x - end).abs() < 0.01 => last.0.push_str(&g.text),
-                    _ => out.push((g.text.clone(), at.page, g.x, at.y + line.ascent - g.rise)),
+                    _ => out.push((
+                        g.text.to_string(),
+                        at.page,
+                        g.x,
+                        at.y + line.ascent - g.rise,
+                    )),
                 }
                 end = g.x + g.advance;
             }
@@ -2932,6 +2937,21 @@ mod tests {
         assert!(book.page_count() > 5);
         for (page, ink) in book.pages.iter().zip(&book.ink) {
             assert_eq!((page.spare(), ink.spare()), (0, 0));
+        }
+    }
+
+    #[test]
+    fn the_lines_of_a_book_are_held_without_room_to_spare() {
+        let blocks = parse(&"Some words that fill a line, and then some more. ".repeat(20));
+        let book = set_parts(
+            &[Content::Blocks(&blocks, None)],
+            Lang::English,
+            &mut Images::none(),
+        );
+        let lines: Vec<&SetLine> = book.parts[0].set.iter().flatten().collect();
+        assert!(lines.len() > 5);
+        for line in lines {
+            assert_eq!(line.glyphs.capacity(), line.glyphs.len());
         }
     }
 
