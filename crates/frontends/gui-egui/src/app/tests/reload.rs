@@ -295,56 +295,29 @@ fn reload_drops_images_past_new_count() {
 }
 
 #[test]
-fn reload_saves_under_new_key() {
+fn a_new_version_is_saved_in_the_same_state_file() {
     let dir = tempfile::TempDir::new().unwrap();
     let store = Store::at(dir.path());
     let mut h =
         Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
     h.frames(150, vec![]);
-    let state_file = |key: DocKey| dir.path().join("docs").join(key.file_name());
-    // Not loaded to see: that would open the document a second time, and
-    // the entry would be that one's.
-    store.flush();
-    assert!(state_file(test_key()).exists(), "not saved before");
+    let files = || {
+        store.flush();
+        let files = std::fs::read_dir(dir.path().join("docs")).unwrap();
+        let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(files(), [test_key().file_name()]);
     let frame = h.app.window_frame();
 
     h.reload(Arc::new(SizedEngine::letter(12)), recompiled_key());
     h.press(egui::Key::PageDown, Modifiers::NONE);
     h.frames(150, vec![]);
-    // The move and the save are made on the store's thread.
-    store.flush();
-    assert!(
-        state_file(recompiled_key()).exists(),
-        "not saved under the new key"
-    );
-    assert!(!state_file(test_key()).exists(), "old state left behind");
+    assert_eq!(files(), [test_key().file_name()]);
     let (_, saved) = store.load(recompiled_key());
-    assert_eq!(saved.map(|state| state.view), h.app.view.state());
-    assert_eq!(store.load(recompiled_key()).1.unwrap().frame, frame);
-}
-
-/// Another document with the same contents, opened later, has the entry:
-/// it stays for that one, and this one is saved though nothing changed.
-#[test]
-fn reload_without_an_entry_to_move_saves_under_new_key() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let mut h =
-        Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
-    h.frames(150, vec![]);
-    let (other, restored) = store.load(test_key());
-    assert!(restored.is_some(), "not saved before");
-
-    h.reload(Arc::new(SizedEngine::letter(12)), recompiled_key());
-    store.flush();
-    h.frames(150, vec![]);
-    store.flush();
-    assert!(store.state_path(&other).exists(), "taken from the other");
-    let file = format!("docs/{}", recompiled_key().file_name());
-    assert!(
-        dir.path().join(file).exists(),
-        "not saved under the new key"
-    );
+    let saved = saved.unwrap();
+    assert_eq!(Some(saved.view), h.app.view.state());
+    assert_eq!(saved.frame, frame);
 }
 
 #[test]

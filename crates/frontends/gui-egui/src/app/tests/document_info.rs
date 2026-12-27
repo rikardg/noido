@@ -486,27 +486,6 @@ fn the_settings_buttons_go_by_the_name_the_file_has_now() {
     }
 }
 
-#[test]
-fn the_settings_row_follows_the_document_to_its_new_hash() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let mut h = info_with_settings(dir.path(), Arc::default());
-    show_info(&mut h);
-    assert!(h.text_rect(&settings_file(dir.path())).is_some());
-    // An in-place edit refiles the state under the document's new hash.
-    let key = DocKey::new(b"new version", std::path::Path::new("/test.pdf"));
-    h.reload(Arc::new(PropsEngine), key.clone());
-    let moved = Store::at(dir.path())
-        .state_path(&Store::at(dir.path()).load(key).0)
-        .display()
-        .to_string();
-    h.until(|h| h.text_rect(&moved).is_some());
-    assert!(h.text_rect(&moved).is_some(), "the old name stays");
-    assert!(
-        h.text_rect(&settings_file(dir.path())).is_none(),
-        "the old name is still drawn"
-    );
-}
-
 /// The info page shows the pages the layout has now, not a copy taken
 /// when it opened: a version with other pages reaches its rows, and so
 /// does a page turned under the open dialog.

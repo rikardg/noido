@@ -1,6 +1,9 @@
 //! What a document's state file is called: `<document>-<id>.toml`. The id,
-//! the start of the hash, says whose it is; the document's name before it
-//! is for people, and may be an old one.
+//! the start of the hash of its path, says whose it is; the document's name
+//! before it is for people.
+//!
+//! Files from before #462 have an id of the contents, or all of their hash
+//! and nothing else. They are found by what is in them.
 
 use std::cmp::Reverse;
 use std::fs;
@@ -11,10 +14,10 @@ use std::time::SystemTime;
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
-use crate::{DocKey, STATE_SUFFIX};
+use crate::STATE_SUFFIX;
 
 /// How much of the hash's hex is in the name: 64 bits.
-const ID_LEN: usize = 16;
+pub(crate) const ID_LEN: usize = 16;
 /// How many characters of the document's name are.
 const NAME_LEN: usize = 40;
 
@@ -24,9 +27,9 @@ const NAME_LEN: usize = 40;
 pub(crate) struct StateId(PathBuf);
 
 impl StateId {
-    /// For the document `key`, whose file is in the directory `docs`.
-    pub(crate) fn new(docs: &Path, key: &DocKey) -> Self {
-        Self::named(docs, &key.hex()[..ID_LEN])
+    /// For the document at `path`, whose file is in the directory `docs`.
+    pub(crate) fn new(docs: &Path, path: &Path) -> Self {
+        Self::named(docs, &id_of(path))
     }
 
     fn named(docs: &Path, id: &str) -> Self {
@@ -43,18 +46,30 @@ impl StateId {
     fn docs(&self) -> &Path {
         self.0.parent().unwrap_or(&self.0)
     }
-
-    /// Whether it stands for the file of the document with the hash `hex`.
-    pub(crate) fn is_of(&self, hex: &str) -> bool {
-        let name = self.0.file_name().and_then(|name| name.to_str());
-        let own = name.and_then(|name| name.strip_suffix(STATE_SUFFIX));
-        own.is_some() && own == hex.get(..ID_LEN)
-    }
 }
 
-/// The file name for the state of the document `key`.
-pub(crate) fn file_name(key: &DocKey) -> String {
-    let document = key.path.file_stem().unwrap_or_default().to_string_lossy();
+/// The hex that begins the hash of `path`, a canonical one. Of all its
+/// bytes: names that aren't Unicode are told apart. macOS may give the same
+/// name composed or not, so there it is composed first.
+fn id_of(path: &Path) -> String {
+    let composed = (cfg!(target_os = "macos").then(|| path.to_str()).flatten())
+        .map(|path| path.nfc().collect::<String>());
+    let bytes = match &composed {
+        Some(path) => path.as_bytes(),
+        None => path.as_os_str().as_encoded_bytes(),
+    };
+    blake3::hash(bytes).to_hex()[..ID_LEN].to_owned()
+}
+
+/// Whether `stored`, the path in an entry, is `path`.
+pub(crate) fn is_path(stored: &str, path: &Path) -> bool {
+    let path = path.to_string_lossy();
+    stored == path || cfg!(target_os = "macos") && stored.nfc().eq(path.nfc())
+}
+
+/// The file name for the state of the document at `path`.
+pub(crate) fn file_name(path: &Path) -> String {
+    let document = path.file_stem().unwrap_or_default().to_string_lossy();
     let mut name = String::new();
     // Whether a mark that comes next is that of a letter.
     let mut in_letter = false;
@@ -68,27 +83,26 @@ pub(crate) fn file_name(key: &DocKey) -> String {
         }
     }
     let name: String = name.chars().take(NAME_LEN).collect();
-    match name.trim_end_matches('-') {
-        "" => id_name(key),
-        name => format!("{name}-{}", id_name(key)),
+    with_id(name.trim_end_matches('-'), &id_of(path))
+}
+
+fn with_id(document: &str, id: &str) -> String {
+    match document {
+        "" => format!("{id}{STATE_SUFFIX}"),
+        document => format!("{document}-{id}{STATE_SUFFIX}"),
     }
 }
 
-/// The file name with the id only.
-fn id_name(key: &DocKey) -> String {
-    format!("{}{STATE_SUFFIX}", &key.hex()[..ID_LEN])
-}
-
-/// The id in the state file name `name`, and whether it is an old name: all
-/// of the hash and nothing else. `None` for any other file.
-fn parse(name: &str) -> Option<(&str, bool)> {
+/// The hash in the state file name `name`: its start, or all of it in the
+/// oldest names. `None` for any other file.
+fn parse(name: &str) -> Option<&str> {
     let stem = name.strip_suffix(STATE_SUFFIX)?;
     let is_hex = |text: &str| text.bytes().all(|b| b.is_ascii_hexdigit());
     if stem.len() == blake3::OUT_LEN * 2 && is_hex(stem) {
-        return Some((&stem[..ID_LEN], true));
+        return Some(stem);
     }
     let id = stem.rsplit('-').next()?;
-    (id.len() == ID_LEN && is_hex(id)).then_some((id, false))
+    (id.len() == ID_LEN && is_hex(id)).then_some(id)
 }
 
 /// A state file.
@@ -96,10 +110,9 @@ pub(crate) struct Found {
     /// Its document's.
     pub(crate) id: StateId,
     pub(crate) file: PathBuf,
-    /// Has a new name. Such a file goes before one with an old name: an
-    /// older noido used alongside writes those, starting afresh, and they
-    /// must not hide the notes in the new.
-    pub(crate) new: bool,
+    /// The hash in its name, as far as it is there: that of the path, or of
+    /// the contents in a name from before.
+    pub(crate) hash: String,
     pub(crate) modified: SystemTime,
 }
 
@@ -110,25 +123,14 @@ pub(crate) fn all(docs: &Path) -> Vec<Found> {
     files
 }
 
-/// The files of the document that `id` stands for, the one to use last. An
-/// error means that there may be some.
-pub(crate) fn of(id: &StateId) -> io::Result<Vec<Found>> {
-    let mut files = list(id.docs(), |found| found == id)?;
-    files.sort_by(|a, b| (a.new, a.modified, &a.file).cmp(&(b.new, b.modified, &b.file)));
-    Ok(files)
-}
-
-/// The file to use of [`of`]'s, if there is one.
+/// The file of the document that `id` stands for: the newest, should
+/// something else than noido have put several there. An error means that
+/// there may be one.
 pub(crate) fn find(id: &StateId) -> io::Result<Option<Found>> {
-    Ok(of(id)?.pop())
-}
-
-/// The file of the document that `id` stands for, unless there are several.
-pub(crate) fn only(id: &StateId) -> io::Result<Option<PathBuf>> {
-    Ok(match &of(id)?[..] {
-        [only] => Some(only.file.clone()),
-        _ => None,
-    })
+    let files = list(id.docs(), |found| found == id)?;
+    Ok(files
+        .into_iter()
+        .max_by(|a, b| (a.modified, &a.file).cmp(&(b.modified, &b.file))))
 }
 
 fn list(docs: &Path, wanted: impl Fn(&StateId) -> bool) -> io::Result<Vec<Found>> {
@@ -150,16 +152,16 @@ fn of_entries(
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
-        let Some((id, old)) = name.to_str().and_then(parse) else {
+        let Some(hash) = name.to_str().and_then(parse) else {
             continue;
         };
-        let id = StateId::named(docs, id);
+        let id = StateId::named(docs, &hash[..ID_LEN]);
         if wanted(&id) {
             let modified = entry.metadata().and_then(|file| file.modified());
             files.push(Found {
                 id,
                 file: entry.path(),
-                new: !old,
+                hash: hash.to_owned(),
                 modified: modified.unwrap_or(SystemTime::UNIX_EPOCH),
             });
         }

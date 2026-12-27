@@ -1715,7 +1715,10 @@ width = 360.0
 page = 2";
     let expected = expected.replacen(
         "\nzoom",
-        &format!("\nanchored_in = \"{}\"\nzoom", key.hex()),
+        &format!(
+            "\ncontents = \"{0}\"\nanchored_in = \"{0}\"\nzoom",
+            key.hex()
+        ),
         1,
     );
     assert_eq!(saved_text(&store, &key), expected);
@@ -1843,7 +1846,7 @@ fn an_entry_whose_history_entries_all_fail_still_loads() {
 }
 
 /// A store holding state `page_x` under `x` and `page_y` under `y`, two
-/// keys for the same path, saved within the same second, `x`'s file
+/// documents with the same contents, saved within the same second, `x`'s file
 /// modified `x_age` and `y`'s `y_age` seconds before that second.
 fn tied_entries(
     x: &DocKey,
@@ -1854,30 +1857,12 @@ fn tied_entries(
     y_age: u64,
 ) -> TempDir {
     let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let x_file = docs(&dir).join(x.file_name());
-    let aside = dir.path().join("aside");
-    store.save(&slot(&store, x), &state(page_x)).unwrap();
-    store.flush();
-    // Set aside, or loading `y` would find it by path and re-file it.
-    fs::rename(&x_file, &aside).unwrap();
-    store.save(&slot(&store, y), &state(page_y)).unwrap();
-    store.flush();
-    fs::rename(&aside, &x_file).unwrap();
-    for (key, age) in [(x, x_age), (y, y_age)] {
-        let file = docs(&dir).join(key.file_name());
-        let text: String = fs::read_to_string(&file)
-            .unwrap()
-            .lines()
-            .map(|line| {
-                if line.starts_with("saved = ") {
-                    "saved = 1000000000\n".to_owned()
-                } else {
-                    format!("{line}\n")
-                }
-            })
-            .collect();
-        fs::write(&file, text).unwrap();
+    for (key, page, age) in [(x, page_x, x_age), (y, page_y, y_age)] {
+        plant(&dir, key, &state(page));
+        let file = file_of(&dir, key);
+        let text = fs::read_to_string(&file).unwrap();
+        let saved = text.lines().find(|line| line.starts_with("saved")).unwrap();
+        fs::write(&file, text.replace(saved, "saved = 1000000000")).unwrap();
         // A fixed instant, so equal ages give equal times to the nanosecond.
         let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000 - age);
         let handle = fs::File::options().write(true).open(&file).unwrap();
@@ -1887,39 +1872,37 @@ fn tied_entries(
 }
 
 #[test]
-fn a_path_fallback_tie_in_seconds_goes_to_the_newer_file() {
-    let x = DocKey::new(b"pdf a, first", Path::new("/papers/a.pdf"));
-    let y = DocKey::new(b"pdf a, second", Path::new("/papers/a.pdf"));
-    let edited = DocKey::new(b"pdf a, edited", Path::new("/papers/a.pdf"));
+fn of_two_saved_in_one_second_the_newer_file_is_followed() {
+    let [x, y, moved] =
+        ["x", "y", "z"].map(|name| DocKey::new(b"pdf a", &Path::new("/papers").join(name)));
     // Each way round, so the directory's order can't decide it.
     for (x_age, y_age, page) in [(200, 100, 2), (100, 200, 1)] {
         let dir = tied_entries(&x, 1, x_age, &y, 2, y_age);
         let store = Store::at(dir.path());
-        let restored = loaded(&store, &edited).unwrap();
+        let restored = loaded(&store, &moved).unwrap();
         assert_eq!(restored.view.centre.page, page, "ages {x_age}, {y_age}");
     }
 }
 
 #[test]
-fn a_path_fallback_tie_in_time_goes_to_the_greater_hash() {
+fn of_two_saved_at_one_time_the_greater_name_is_followed() {
     let keys: Vec<DocKey> = (0..5)
-        .map(|n| DocKey::new(format!("pdf a, {n}").as_bytes(), Path::new("/papers/a.pdf")))
+        .map(|n| DocKey::new(b"pdf a", Path::new(&format!("/papers/a{n}.pdf"))))
         .collect();
-    let edited = DocKey::new(b"pdf a, edited", Path::new("/papers/a.pdf"));
+    let moved = DocKey::new(b"pdf a", Path::new("/papers/b.pdf"));
     // Every pair, written each way round. A directory listed in the order
     // written fails the listing's pick either way round; one listed by a
-    // hash of the name fails it unless that order matches the hashes' own
+    // hash of the name fails it unless that order matches the names' own
     // on all five keys. Only a listing sorted by name can't tell.
     for (i, x) in keys.iter().enumerate() {
         for (j, y) in keys.iter().enumerate() {
             if i == j {
                 continue;
             }
-            let page = if x.hex() > y.hex() { i } else { j };
             let dir = tied_entries(x, i, 100, y, j, 100);
             let store = Store::at(dir.path());
-            let restored = loaded(&store, &edited).unwrap();
-            assert_eq!(restored.view.centre.page, page, "keys {i} then {j}");
+            let restored = loaded(&store, &moved).unwrap();
+            assert_eq!(restored.view.centre.page, i.max(j), "keys {i} then {j}");
         }
     }
 }
@@ -2358,25 +2341,38 @@ fn a_file_read_in_full_or_short_of_a_step_is_not_copied() {
     }
 }
 
+/// The notes are looked for as those of a new path. They aren't put in the
+/// place of the damaged file until there is something to save.
 #[test]
-fn a_damaged_file_a_move_would_replace_is_copied() {
-    let dir = TempDir::new().unwrap();
-    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
-    let (store, original) = damaged(&dir, &key, refused);
-    // Another entry for the same document: it is found by path, and moved
-    // over the one that can't be read.
-    let other = DocKey::new(b"pdf a, before", Path::new("/papers/a.pdf"));
-    let elsewhere = TempDir::new().unwrap();
-    let source = Store::at(elsewhere.path());
-    source.save(&slot(&source, &other), &state(8)).unwrap();
-    source.flush();
-    fs::copy(file_of(&elsewhere, &other), file_of(&dir, &other)).unwrap();
-
-    assert_eq!(loaded(&store, &key), Some(state(8)));
-    store.flush();
-    assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), original);
-    assert_eq!(loaded(&store, &key), Some(state(8)));
-    assert!(!file_of(&dir, &other).exists(), "not moved");
+fn a_damaged_file_stays_until_there_is_something_to_save() {
+    for old in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
+        // From before, for the same path, or for another with the contents.
+        if old {
+            plant_old(&dir, &key);
+        } else {
+            plant(
+                &dir,
+                &DocKey::new(b"pdf a", Path::new("/papers/b.pdf")),
+                &annotated(3),
+            );
+        }
+        let there = names(&docs(&dir));
+        fs::write(file_of(&dir, &key), "not toml {{").unwrap();
+        let store = Store::at(dir.path());
+        let (slot, state) = store.load(key.clone());
+        assert_eq!(state, Some(annotated(3)), "old: {old}");
+        store.flush();
+        let text = fs::read_to_string(file_of(&dir, &key)).unwrap();
+        assert_eq!(text, "not toml {{", "old: {old}");
+        assert_eq!(names(&docs(&dir)).len(), there.len() + 1, "old: {old}");
+        store.save(&slot, &annotated(4)).unwrap();
+        store.flush();
+        let text = fs::read_to_string(copy_of(&dir, &key)).unwrap();
+        assert_eq!(text, "not toml {{", "old: {old}");
+        assert_eq!(loaded(&store, &key), Some(annotated(4)), "old: {old}");
+    }
 }
 
 /// Permissions that keep a file from being read, but not from being
@@ -2407,26 +2403,6 @@ fn a_file_that_cannot_be_read_is_moved_aside_before_a_save() {
         "an earlier one"
     );
     assert_eq!(store.load(key).1, Some(annotated(6)));
-}
-
-#[cfg(unix)]
-#[test]
-fn a_file_that_cannot_be_read_is_moved_aside_before_a_move() {
-    let dir = TempDir::new().unwrap();
-    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
-    let other = DocKey::new(b"pdf a, before", Path::new("/papers/a.pdf"));
-    let original = plant(&dir, &key, &annotated(3));
-    plant(&dir, &other, &annotated(5));
-    if !lock(&file_of(&dir, &key)) {
-        return;
-    }
-    let store = Store::at(dir.path());
-    assert_eq!(loaded(&store, &key), Some(annotated(5)));
-    store.flush();
-    assert!(!file_of(&dir, &other).exists(), "not moved");
-    set_mode(&copy_of(&dir, &key), 0o600);
-    assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), original);
-    assert_eq!(loaded(&store, &key), Some(annotated(5)));
 }
 
 /// Rows that can't be read, one for each list of annotations: `text`,
@@ -2655,36 +2631,6 @@ fn a_healthy_file_that_could_not_be_read_when_opened_is_copied_before_a_save() {
 
 #[cfg(unix)]
 #[test]
-fn a_healthy_file_that_could_not_be_read_when_opened_is_copied_before_a_move() {
-    let dir = TempDir::new().unwrap();
-    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
-    let other = DocKey::new(b"pdf a, before", Path::new("/papers/a.pdf"));
-    let third = DocKey::new(b"pdf a, after", Path::new("/papers/a.pdf"));
-    let original = plant(&dir, &key, &annotated(3));
-    let store = Store::at(dir.path());
-    if !lock(&file_of(&dir, &key)) {
-        return;
-    }
-    // Not found by path either, so the document is saved as a new one.
-    let (mut slot, loaded) = store.load(other);
-    assert_eq!(loaded, None);
-    store.save(&slot, &annotated(5)).unwrap();
-    store.flush();
-    set_mode(&file_of(&dir, &key), 0o600);
-    // Its file changes back to what the first entry is for.
-    store.rekey(&mut slot, key.clone());
-    store.flush();
-    assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), original);
-    // The next move replaces nothing, and takes no copy along.
-    store.rekey(&mut slot, third.clone());
-    store.save(&slot, &annotated(6)).unwrap();
-    store.flush();
-    assert_eq!(copies(&dir).len(), 1, "{:?}", copies(&dir));
-    assert_eq!(store.load(third).1, Some(annotated(6)));
-}
-
-#[cfg(unix)]
-#[test]
 fn a_file_that_could_not_be_read_is_still_copied_after_it_moved() {
     let dir = TempDir::new().unwrap();
     let before = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
@@ -2741,72 +2687,6 @@ fn looking_a_frame_up_while_a_file_cannot_be_read_makes_no_copy() {
     assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
 }
 
-/// `cp final.pdf draft.pdf` while the draft is open: its state moves to
-/// the hash that final.pdf's annotations are under.
-#[test]
-fn another_documents_entry_is_copied_before_a_move_replaces_it() {
-    let draft = |bytes: &[u8]| DocKey::new(bytes, Path::new("/papers/draft.pdf"));
-    // Without a save the draft has no file to move, and its first one lands
-    // on the other's.
-    for saved in [true, false] {
-        let dir = TempDir::new().unwrap();
-        let store = Store::at(dir.path());
-        let last = DocKey::new(b"final", Path::new("/papers/final.pdf"));
-        store.save(&slot(&store, &last), &annotated(3)).unwrap();
-        store.flush();
-        let original = fs::read(file_of(&dir, &last)).unwrap();
-        let mut slot = slot(&store, &draft(b"draft"));
-        if saved {
-            store.save(&slot, &annotated(5)).unwrap();
-        }
-        store.rekey(&mut slot, draft(b"final"));
-        for page in [6, 7] {
-            store.save(&slot, &annotated(page)).unwrap();
-            store.flush();
-        }
-        assert_eq!(copies(&dir).len(), 1, "{saved}: {:?}", copies(&dir));
-        assert_eq!(fs::read(copy_of(&dir, &last)).unwrap(), original, "{saved}");
-        assert_eq!(loaded(&store, &last), Some(annotated(7)), "{saved}");
-    }
-}
-
-/// Final.pdf was copied over draft.pdf while noido was closed, so the draft
-/// opened with final's entry. Its old file put back, it moves onto its own
-/// entry, which it has not seen.
-#[test]
-fn a_documents_own_entry_that_it_was_not_given_is_copied_before_a_move() {
-    let draft = |bytes: &[u8]| DocKey::new(bytes, Path::new("/papers/draft.pdf"));
-    let dir = TempDir::new().unwrap();
-    let original = plant(&dir, &draft(b"draft"), &annotated(3));
-    let last = DocKey::new(b"final", Path::new("/papers/final.pdf"));
-    plant(&dir, &last, &annotated(5));
-    let store = Store::at(dir.path());
-    let (mut slot, loaded) = store.load(draft(b"final"));
-    assert_eq!(loaded, Some(annotated(5)));
-    store.rekey(&mut slot, draft(b"draft"));
-    store.flush();
-    assert_eq!(copies(&dir).len(), 1, "{:?}", copies(&dir));
-    assert_eq!(fs::read(copy_of(&dir, &draft(b"draft"))).unwrap(), original);
-    assert_eq!(store.load(draft(b"draft")).1, Some(annotated(5)));
-}
-
-#[test]
-fn an_entry_without_annotations_is_replaced_without_a_copy() {
-    let draft = |bytes: &[u8]| DocKey::new(bytes, Path::new("/papers/draft.pdf"));
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let mut slot = slot(&store, &draft(b"draft"));
-    store.save(&slot, &annotated(5)).unwrap();
-    store.flush();
-    let last = DocKey::new(b"final", Path::new("/papers/final.pdf"));
-    plant(&dir, &last, &state(3));
-    store.rekey(&mut slot, draft(b"final"));
-    store.save(&slot, &annotated(6)).unwrap();
-    store.flush();
-    assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
-    assert_eq!(loaded(&store, &draft(b"final")), Some(annotated(6)));
-}
-
 /// LaTeX output built back and forth between the same contents.
 #[test]
 fn a_document_moving_between_the_same_contents_makes_no_copy() {
@@ -2861,148 +2741,42 @@ fn opening_an_edited_document_with_a_damaged_entry_makes_no_copy() {
     assert_eq!(fs::read(file_of(&dir, &after)).unwrap(), original);
 }
 
-/// `cp final.pdf draft.pdf` with both open, noido holding annotations of
-/// each: the draft's entry has taken the place of final's. Both slots, and
-/// final's file as it was.
-fn draft_over_final(dir: &TempDir, store: &Store) -> (Slot, Slot, Vec<u8>) {
-    let last = DocKey::new(b"final", Path::new("/papers/final.pdf"));
-    let mut slots = [
-        slot(
-            store,
-            &DocKey::new(b"draft", Path::new("/papers/draft.pdf")),
-        ),
-        slot(store, &last),
-    ];
-    store.save(&slots[0], &annotated(5)).unwrap();
-    store.save(&slots[1], &annotated(3)).unwrap();
-    store.flush();
-    let original = fs::read(file_of(dir, &last)).unwrap();
-    let draft = DocKey::new(b"final", Path::new("/papers/draft.pdf"));
-    store.rekey(&mut slots[0], draft);
-    store.flush();
-    let [draft, last] = slots;
-    (draft, last, original)
-}
-
+/// The document is open twice, as may be when one was given up on; each has
+/// annotations that the other knows nothing of.
 #[test]
-fn a_document_does_not_move_the_file_another_open_one_put_in_its_place() {
+fn a_save_keeps_the_annotations_another_window_put_there() {
     let dir = TempDir::new().unwrap();
     let store = Store::at(dir.path());
-    let (draft, mut last, _) = draft_over_final(&dir, &store);
-    // final.pdf is built anew. The draft has nothing left to save.
-    let rebuilt = DocKey::new(b"final, rebuilt", Path::new("/papers/final.pdf"));
-    store.rekey(&mut last, rebuilt.clone());
-    store.flush();
-    assert!(store.take_failure(&last), "not told to save under its key");
-    store.save(&last, &annotated(3)).unwrap();
-    store.flush();
-    let store = Store::at(dir.path());
-    assert_eq!(loaded(&store, draft.key()), Some(annotated(5)));
-    assert_eq!(loaded(&store, &rebuilt), Some(annotated(3)));
-}
-
-#[test]
-fn a_save_keeps_the_annotations_another_open_document_put_there() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let (draft, last, original) = draft_over_final(&dir, &store);
-    let drafts = fs::read(store.state_path(&draft)).unwrap();
+    let key = DocKey::new(b"pdf a", key_path());
+    let [one, two] = [(); 2].map(|()| slot(&store, &key));
     // Each goes on being read, and saved in turn: the copies there are will
     // do for annotations that stay the same.
     for page in 0..5 {
-        for (slot, held) in [(&last, 3), (&draft, 5)] {
+        for (slot, held) in [(&one, 3), (&two, 5)] {
             let mut state = annotated(held);
             state.view.centre.page = page;
             store.save(slot, &state).unwrap();
             store.flush();
         }
     }
-    let kept: Vec<_> = copies(&dir)
-        .iter()
-        .map(|name| fs::read(docs(&dir).join(name)).unwrap())
-        .collect();
-    assert_eq!(kept.len(), 2, "{:?}", copies(&dir));
-    assert!(kept == [original, drafts], "not the files as they were");
+    assert_eq!(copies(&dir).len(), 2, "{:?}", copies(&dir));
 }
 
-/// Two files with the same contents, both open on the one entry.
-#[test]
-fn two_documents_that_were_given_the_same_annotations_make_no_copy() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let key = |path: &str| DocKey::new(b"pdf a", Path::new(path));
-    plant(&dir, &key("/papers/a.pdf"), &annotated(3));
-    let slots = ["/papers/a.pdf", "/papers/b.pdf"].map(|path| slot(&store, &key(path)));
-    for page in 0..5 {
-        for slot in &slots {
-            let mut state = annotated(3);
-            state.view.centre.page = page;
-            store.save(slot, &state).unwrap();
-            store.flush();
-        }
-    }
-    assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
-}
-
-/// What a newer noido wrote goes with each document that was given it.
-#[test]
-fn unknown_fields_stay_when_another_open_document_moves_away() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let key = |bytes: &[u8], path: &str| DocKey::new(bytes, Path::new(path));
-    let shared = key(b"pdf a", "/papers/a.pdf");
-    plant(&dir, &shared, &annotated(3));
-    append(&dir, &shared, "[[notes]]\nkind = \"margin\"\npart = 1\n");
-    let a = slot(&store, &shared);
-    let mut b = slot(&store, &key(b"pdf a", "/papers/b.pdf"));
-    store.rekey(&mut b, key(b"pdf b", "/papers/b.pdf"));
-    for slot in [&a, &b] {
-        store.save(slot, &annotated(4)).unwrap();
-        store.flush();
-        let text = fs::read_to_string(file_of(&dir, slot.key())).unwrap();
-        assert!(text.contains("margin"), "{text}");
-    }
-}
-
-/// What is in `dir`, copies too: every file under `docs`, end to end.
-fn all_kept(dir: &TempDir) -> String {
-    names(&docs(dir))
-        .iter()
-        .map(|name| fs::read_to_string(docs(dir).join(name)).unwrap())
-        .collect()
-}
-
-/// `cp final.pdf draft.pdf` with each open in a noido of its own: a store
-/// knows nothing of what the other wrote.
+/// The document is open in two noidos: a store knows nothing of what the
+/// other wrote.
 #[test]
 fn a_save_keeps_the_annotations_another_process_put_there() {
     let dir = TempDir::new().unwrap();
-    let (drafts, finals) = (Store::at(dir.path()), Store::at(dir.path()));
-    let last_key = DocKey::new(b"final", Path::new("/papers/final.pdf"));
-    let mut draft = slot(
-        &drafts,
-        &DocKey::new(b"draft", Path::new("/papers/draft.pdf")),
-    );
-    let last = slot(&finals, &last_key);
-    drafts.save(&draft, &annotated(5)).unwrap();
-    finals.save(&last, &annotated(3)).unwrap();
-    drafts.flush();
-    finals.flush();
-    drafts.rekey(
-        &mut draft,
-        DocKey::new(b"final", Path::new("/papers/draft.pdf")),
-    );
-    drafts.flush();
-    let moved = fs::read(file_of(&dir, &last_key)).unwrap();
-    let mut scrolled = annotated(3);
-    scrolled.view.centre.page = 9;
-    finals.save(&last, &scrolled).unwrap();
-    finals.flush();
-    let kept: Vec<_> = copies(&dir)
-        .iter()
-        .map(|name| fs::read(docs(&dir).join(name)).unwrap())
-        .collect();
-    assert!(kept.contains(&moved), "{}", all_kept(&dir));
+    let (one, two) = (Store::at(dir.path()), Store::at(dir.path()));
+    let key = DocKey::new(b"pdf a", key_path());
+    let (of_one, of_two) = (slot(&one, &key), slot(&two, &key));
+    one.save(&of_one, &annotated(5)).unwrap();
+    one.flush();
+    let first = fs::read(file_of(&dir, &key)).unwrap();
+    two.save(&of_two, &annotated(3)).unwrap();
+    two.flush();
+    assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), first);
+    assert_eq!(loaded(&one, &key), Some(annotated(3)));
 }
 
 #[test]
@@ -3034,26 +2808,6 @@ fn a_file_changed_from_outside_is_copied_before_a_save() {
     }
 }
 
-#[test]
-fn a_document_does_not_move_the_file_another_process_put_in_its_place() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let key = DocKey::new(b"pdf a", Path::new("/papers/a.pdf"));
-    let rebuilt = DocKey::new(b"pdf a, rebuilt", Path::new("/papers/a.pdf"));
-    let mut slot = slot(&store, &key);
-    store.save(&slot, &annotated(3)).unwrap();
-    store.flush();
-    let others = plant(&dir, &key, &annotated(5));
-    store.rekey(&mut slot, rebuilt.clone());
-    store.flush();
-    assert_eq!(fs::read(file_of(&dir, &key)).unwrap(), others);
-    assert!(store.take_failure(&slot), "not told to save under its key");
-    store.save(&slot, &annotated(3)).unwrap();
-    store.flush();
-    assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
-    assert_eq!(loaded(&store, &rebuilt), Some(annotated(3)));
-}
-
 /// Puts `line` at the top of `key`'s file, before its tables.
 fn prepend(dir: &TempDir, key: &DocKey, line: &str) -> Vec<u8> {
     let text = fs::read_to_string(file_of(dir, key)).unwrap();
@@ -3063,24 +2817,23 @@ fn prepend(dir: &TempDir, key: &DocKey, line: &str) -> Vec<u8> {
 
 /// Whatever a newer noido keeps at the top of an entry may be the user's.
 #[test]
-fn what_a_newer_noido_wrote_is_copied_before_a_move_replaces_it() {
-    let draft = |bytes: &[u8]| DocKey::new(bytes, Path::new("/papers/draft.pdf"));
-    let last = DocKey::new(b"final", Path::new("/papers/final.pdf"));
+fn what_a_newer_noido_wrote_is_copied_before_a_save_replaces_it() {
+    let key = DocKey::new(b"pdf a", key_path());
     // With all the annotations there are, none among them; and with the
     // same key, of another value.
     for (there, line) in [
         (state(3), ""),
         (annotated(5), ""),
-        (annotated(5), "drawings = [\"draft's\"]"),
+        (annotated(5), "drawings = [\"old\"]"),
     ] {
         let dir = TempDir::new().unwrap();
-        plant(&dir, &draft(b"draft"), &annotated(5));
-        prepend(&dir, &draft(b"draft"), line);
-        plant(&dir, &last, &there);
-        let original = prepend(&dir, &last, "drawings = [\"final's\"]");
+        plant(&dir, &key, &annotated(5));
+        prepend(&dir, &key, line);
         let store = Store::at(dir.path());
-        let mut slot = slot(&store, &draft(b"draft"));
-        store.rekey(&mut slot, draft(b"final"));
+        let slot = slot(&store, &key);
+        // Another process saves to it.
+        plant(&dir, &key, &there);
+        let original = prepend(&dir, &key, "drawings = [\"new\"]");
         for page in [6, 7] {
             let mut state = annotated(5);
             state.view.centre.page = page;
@@ -3088,7 +2841,7 @@ fn what_a_newer_noido_wrote_is_copied_before_a_move_replaces_it() {
             store.flush();
         }
         assert_eq!(copies(&dir).len(), 1, "{line}: {:?}", copies(&dir));
-        assert_eq!(fs::read(copy_of(&dir, &last)).unwrap(), original, "{line}");
+        assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), original, "{line}");
     }
 }
 
@@ -3370,32 +3123,12 @@ fn an_unread_page_goes_with_its_place() {
 }
 
 #[test]
-fn an_unread_value_that_a_move_would_replace_is_copied() {
-    let dir = TempDir::new().unwrap();
-    let key = DocKey::new(b"pdf a", key_path());
-    let (store, original) = damaged(&dir, &key, |text| {
-        with_field(&text, "zoom", "zoom = \"fit-height\"").into_bytes()
-    });
-    let mut other = slot(&store, &DocKey::new(b"pdf b", Path::new("/papers/b.pdf")));
-    // It has every annotation there, and not the zoom.
-    let (_, state) = store.load(key.clone());
-    store.save(&other, &state.unwrap()).unwrap();
-    store.rekey(
-        &mut other,
-        DocKey::new(b"pdf a", Path::new("/papers/b.pdf")),
-    );
-    store.flush();
-    assert_eq!(copies(&dir).len(), 1);
-    assert_eq!(fs::read(copy_of(&dir, &key)).unwrap(), original);
-}
-
-#[test]
 fn prune_keeps_an_old_entry_with_something_it_does_not_know() {
     let dir = TempDir::new().unwrap();
     let store = Store::at(dir.path());
     let keys: Vec<_> = ["plain", "drawn", "zoomed", "windowed", "kept"]
         .iter()
-        .map(|name| DocKey::new(name.as_bytes(), Path::new("/papers/a.pdf")))
+        .map(|name| DocKey::new(name.as_bytes(), &Path::new("/papers").join(name)))
         .collect();
     for key in &keys {
         plant(&dir, key, &state(1));
@@ -3463,24 +3196,6 @@ fn a_load_that_could_not_read_the_file_costs_no_copy() {
     assert_eq!(copies(&dir).len(), 1);
 }
 
-#[test]
-fn a_load_that_was_given_up_leaves_the_file_to_be_moved() {
-    let dir = TempDir::new().unwrap();
-    let key = DocKey::new(b"pdf a", key_path());
-    let (store, mut first) = given(&dir, &key);
-    drop(slot(&store, &key));
-    let rebuilt = DocKey::new(b"pdf a, rebuilt", key_path());
-    store.rekey(&mut first, rebuilt.clone());
-    store.flush();
-    assert!(!store.take_failure(&first), "not moved");
-    assert!(!file_of(&dir, &key).exists());
-    assert!(file_of(&dir, &rebuilt).exists());
-    // What the document was given goes along.
-    store.save(&first, &state(3)).unwrap();
-    store.flush();
-    assert!(copies(&dir).is_empty());
-}
-
 /// What `key`'s file says its annotations' places are for.
 fn anchored_in(dir: &TempDir, key: &DocKey) -> Option<String> {
     let text = fs::read_to_string(file_of(dir, key)).unwrap();
@@ -3527,7 +3242,14 @@ fn a_document_that_changes_back_is_looked_through_again() {
     for open in [false, true] {
         let dir = TempDir::new().unwrap();
         plant(&dir, &a, &annotated(3));
-        fs::rename(file_of(&dir, &a), file_of(&dir, &b)).unwrap();
+        // Saved in the contents of `b`, and not looked for there.
+        let text = fs::read_to_string(file_of(&dir, &a)).unwrap();
+        let contents = |key: &DocKey| format!("contents = \"{}\"", key.hex());
+        fs::write(
+            file_of(&dir, &a),
+            text.replace(&contents(&a), &contents(&b)),
+        )
+        .unwrap();
         let store = Store::at(dir.path());
         let first = if open {
             let mut slot = slot(&store, &b);
@@ -3753,19 +3475,24 @@ fn a_list_of_missed_pages_that_cannot_be_read_is_no_list() {
 /// `file`, an entry, without its mark, as a noido from before it wrote it.
 fn unmark(file: &Path) {
     let text = fs::read_to_string(file).unwrap();
-    let old: String = text
-        .lines()
-        .filter(|line| !line.starts_with("anchored_in = "))
-        .map(|line| format!("{line}\n"))
-        .collect();
-    fs::write(file, old).unwrap();
+    fs::write(file, without(&text, "anchored_in")).unwrap();
 }
 
-/// Gives `key`'s file the name an older noido gave it, all of the hash.
+/// Makes `key`'s file one of an older noido's: with all of the hash of the
+/// contents for a name, and not saying what they are.
 fn with_old_name(dir: &TempDir, key: &DocKey) -> PathBuf {
     let old = docs(dir).join(format!("{}.toml", key.hex()));
-    fs::rename(file_of(dir, key), &old).unwrap();
+    let text = fs::read_to_string(file_of(dir, key)).unwrap();
+    fs::remove_file(file_of(dir, key)).unwrap();
+    fs::write(&old, without(&text, "contents")).unwrap();
     old
+}
+
+/// `text`, an entry, without its line for `field`.
+fn without(text: &str, field: &str) -> String {
+    let field = format!("{field} = ");
+    let lines = text.split_inclusive('\n');
+    lines.filter(|line| !line.starts_with(&field)).collect()
 }
 
 /// [`annotated`]'s entry for `key` as a noido from before the mark left it.
@@ -3856,181 +3583,6 @@ fn a_name_that_is_not_to_be_trusted_says_nothing_of_the_places() {
     assert!(!store.load(new).0.distrust_name());
 }
 
-/// The move itself says what the places are for: noido may end, or the disk
-/// be full, before the save after it. Whatever else is in the file stays.
-#[test]
-fn an_entry_without_a_mark_gets_one_as_it_moves() {
-    let rebuilt = DocKey::new(b"pdf a, rebuilt", key_path());
-    for (mark, line) in [
-        ("", "# by hand\nfuture = 7 # odd"),
-        ("anchored_in = 3 # no hash", "future = 7"),
-    ] {
-        for open in [true, false] {
-            let dir = TempDir::new().unwrap();
-            let key = DocKey::new(b"pdf a", key_path());
-            plant(&dir, &key, &annotated(3));
-            unmark(&file_of(&dir, &key));
-            let bare = prepend(&dir, &key, line);
-            if !mark.is_empty() {
-                prepend(&dir, &key, mark);
-            }
-            with_old_name(&dir, &key);
-            let store = Store::at(dir.path());
-            if open {
-                let mut slot = slot(&store, &key);
-                store.rekey(&mut slot, rebuilt.clone());
-            } else {
-                assert!(slot(&store, &rebuilt).edited());
-            }
-            drop(store);
-            assert_eq!(names(&docs(&dir)), [rebuilt.file_name()]);
-            let text = fs::read_to_string(file_of(&dir, &rebuilt)).unwrap();
-            let expected = format!(
-                "anchored_in = \"{}\"\n{}",
-                key.hex(),
-                String::from_utf8(bare).unwrap()
-            );
-            assert_eq!(text, expected, "open: {open}");
-            let (next, loaded) = Store::at(dir.path()).load(rebuilt.clone());
-            assert!(next.edited(), "taken for anchored, open: {open}");
-            assert_eq!(loaded, Some(annotated(3)));
-        }
-    }
-}
-
-/// Where the mark can't be put in as a line of its own, the entry is written
-/// anew with it: all that is in it stays, in another form.
-#[test]
-fn an_entry_that_takes_no_line_is_marked_too() {
-    let [a, b] = [b"a", b"b"].map(|bytes| DocKey::new(bytes, key_path()));
-    let mark = |key: &DocKey| format!("anchored_in = \"{}\"\n", key.hex());
-    let line = "above\nanchored_in = \"y\"\nbelow";
-    let edits: [(&str, &dyn Fn(String) -> String); 6] = [
-        ("a line of a note", &|text| text.replace(&mark(&a), "")),
-        (
-            "the mark of the new contents, and a line of a note",
-            &|text| text.replace(&mark(&a), &mark(&b)),
-        ),
-        ("a quoted key", &|text| {
-            text.replace(&mark(&a), &format!("\"anchored_in\" = \"{}\"\n", b.hex()))
-        }),
-        ("an array", &|text| {
-            text.replace(&mark(&a), "anchored_in = [\n1,\n]\n")
-        }),
-        ("a byte order mark", &|text| {
-            format!("\u{feff}{}", text.replace(&mark(&a), ""))
-        }),
-        ("a row with a mark", &|text| {
-            text.replace(&mark(&a), "") + "anchored_in = \"x\"\n"
-        }),
-    ];
-    for (what, edit) in edits {
-        for note in ["n", line] {
-            let dir = TempDir::new().unwrap();
-            let mut state = annotated(3);
-            state.annotations[0].note = Some(Note::new(note));
-            plant(&dir, &a, &state);
-            let text = edit(fs::read_to_string(file_of(&dir, &a)).unwrap());
-            let text = format!("{text}\n[[drawings]]\nat = 1979-05-27T07:32:00Z\n");
-            fs::write(file_of(&dir, &a), &text).unwrap();
-            let mut expected = toml::from_str::<toml::Table>(&text).unwrap();
-            let is_b = expected.get("anchored_in").and_then(toml::Value::as_str) == Some(&b.hex());
-            let marked = if is_b { String::new() } else { a.hex() };
-            expected.insert("anchored_in".into(), marked.into());
-
-            // Moved, and noido ends before a save.
-            with_old_name(&dir, &a);
-            let store = Store::at(dir.path());
-            assert!(slot(&store, &b).edited(), "{what}: {note}");
-            drop(store);
-            assert_eq!(names(&docs(&dir)), [b.file_name()]);
-            let moved = fs::read_to_string(file_of(&dir, &b)).unwrap();
-            let moved = toml::from_str::<toml::Table>(&moved).unwrap();
-            assert_eq!(moved, expected, "{what}: {note}");
-            let (next, loaded) = Store::at(dir.path()).load(b.clone());
-            assert!(next.edited(), "taken for anchored, {what}: {note}");
-            assert_eq!(loaded.unwrap().annotations, state.annotations);
-        }
-    }
-}
-
-/// The document that marked the entry as it moved still knows all of it.
-#[test]
-fn an_entry_marked_as_it_moves_stays_the_documents_own() {
-    let dir = TempDir::new().unwrap();
-    let key = DocKey::new(b"pdf a", key_path());
-    plant_old(&dir, &key);
-    let store = Store::at(dir.path());
-    let mut slot = slot(&store, &key);
-    for contents in [b"two", b"tre"] {
-        store.rekey(&mut slot, DocKey::new(contents, key_path()));
-        store.flush();
-        assert!(!store.take_failure(&slot), "not moved");
-    }
-    store.save(&slot, &state(3)).unwrap();
-    store.flush();
-    assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
-}
-
-/// Two files with the same contents, one of them built anew and then back:
-/// what it dropped in between was its own, not the other's.
-#[test]
-fn a_document_back_on_an_entry_it_left_keeps_the_others_annotations() {
-    let same = |path: &str| DocKey::new(b"same", Path::new(path));
-    let (last, draft) = ("/papers/final.pdf", "/papers/draft.pdf");
-    // The entry stays when the one that opened it last is the other, and
-    // goes with the draft otherwise.
-    for draft_first in [true, false] {
-        let dir = TempDir::new().unwrap();
-        plant(&dir, &same(last), &annotated(3));
-        let store = Store::at(dir.path());
-        let (mut drafts, others) = if draft_first {
-            let drafts = slot(&store, &same(draft));
-            (drafts, slot(&store, &same(last)))
-        } else {
-            let others = slot(&store, &same(last));
-            (slot(&store, &same(draft)), others)
-        };
-        let rebuilt = DocKey::new(b"draft two", Path::new(draft));
-        store.rekey(&mut drafts, rebuilt);
-        store.flush();
-        assert_eq!(store.take_failure(&drafts), draft_first);
-        // The reader deletes the draft's annotations.
-        store.save(&drafts, &state(3)).unwrap();
-        if !draft_first {
-            store.save(&others, &annotated(3)).unwrap();
-        }
-        store.rekey(&mut drafts, same(draft));
-        store.flush();
-        assert_eq!(copies(&dir).len(), 1, "draft first: {draft_first}");
-        let kept = fs::read_to_string(copy_of(&dir, &same(last))).unwrap();
-        assert!(kept.contains("kept"), "{kept}");
-    }
-}
-
-/// The same the other way round: the document that stayed goes where the
-/// other took the entry they shared.
-#[test]
-fn a_document_that_follows_a_shared_entry_keeps_the_others_annotations() {
-    let same = |path: &str| DocKey::new(b"same", Path::new(path));
-    let (last, draft) = ("/papers/final.pdf", "/papers/draft.pdf");
-    let dir = TempDir::new().unwrap();
-    plant(&dir, &same(last), &annotated(3));
-    let store = Store::at(dir.path());
-    let mut others = slot(&store, &same(last));
-    let mut drafts = slot(&store, &same(draft));
-    store.rekey(&mut drafts, DocKey::new(b"two", Path::new(draft)));
-    store.save(&others, &state(3)).unwrap();
-    store.rekey(&mut others, DocKey::new(b"two", Path::new(last)));
-    store.flush();
-    let kept = fs::read_to_string(copy_of(&dir, drafts.key())).unwrap_or_default();
-    assert!(
-        kept.contains("kept"),
-        "the draft's are gone: {:?}",
-        copies(&dir)
-    );
-}
-
 /// What is in `docs` once a document at `path`, with contents of its own,
 /// has been saved.
 fn named_for(path: &str) -> String {
@@ -4044,7 +3596,8 @@ fn named_for(path: &str) -> String {
     };
     let rest = name.strip_suffix(".toml").unwrap();
     let (document, id) = rest.rsplit_once('-').unwrap_or(("", rest));
-    assert_eq!(id, &key.hex()[..16]);
+    assert_eq!(key.file_name(), *name);
+    assert_eq!(id.len(), 16);
     document.to_owned()
 }
 
@@ -4090,53 +3643,21 @@ fn a_file_with_an_old_name_is_found_and_renamed() {
     assert_eq!(store.load(key).1, Some(state(3)));
 }
 
+/// The name before the id is for people, who may change it.
 #[test]
-fn a_renamed_documents_file_is_renamed_when_it_is_opened() {
+fn a_file_given_another_name_is_saved_to_where_it_is() {
     let dir = TempDir::new().unwrap();
     let store = Store::at(dir.path());
-    let before = DocKey::new(b"x", Path::new("/x/draft.pdf"));
-    let after = DocKey::new(b"x", Path::new("/x/final.pdf"));
-    store.save(&slot(&store, &before), &state(3)).unwrap();
-    let (slot, loaded) = store.load(after.clone());
-    assert_eq!(loaded, Some(state(3)));
+    let key = DocKey::new(b"x", Path::new("/x/a.pdf"));
+    let slot = slot(&store, &key);
+    store.save(&slot, &state(1)).unwrap();
     store.flush();
-    assert_eq!(names(&docs(&dir)), [after.file_name()]);
-    assert!(!store.take_failure(&slot));
-}
-
-#[test]
-fn copies_of_a_document_that_are_both_open_share_one_file() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let a = DocKey::new(b"x", Path::new("/x/a.pdf"));
-    let b = DocKey::new(b"x", Path::new("/x/b.pdf"));
-    let of_a = slot(&store, &a);
-    store.save(&of_a, &state(1)).unwrap();
-    let of_b = slot(&store, &b);
-    store.save(&of_a, &state(2)).unwrap();
-    store.save(&of_b, &state(3)).unwrap();
-    store.save(&of_a, &state(4)).unwrap();
+    let mine = format!("my-{}", key.file_name());
+    fs::rename(file_of(&dir, &key), docs(&dir).join(&mine)).unwrap();
+    store.save(&slot, &state(2)).unwrap();
     store.flush();
-    assert_eq!(names(&docs(&dir)), [b.file_name()]);
-    assert_eq!(store.state_path(&of_a), docs(&dir).join(b.file_name()));
-    assert_eq!(store.load(b).1, Some(state(4)));
-}
-
-#[test]
-fn a_file_renamed_by_another_process_is_saved_to_where_it_is() {
-    let dir = TempDir::new().unwrap();
-    let (one, two) = (Store::at(dir.path()), Store::at(dir.path()));
-    let a = DocKey::new(b"x", Path::new("/x/a.pdf"));
-    let b = DocKey::new(b"x", Path::new("/x/b.pdf"));
-    let of_a = slot(&one, &a);
-    one.save(&of_a, &state(1)).unwrap();
-    one.flush();
-    two.load(b.clone());
-    two.flush();
-    one.save(&of_a, &state(2)).unwrap();
-    one.flush();
-    assert_eq!(names(&docs(&dir)), [b.file_name()]);
-    assert_eq!(two.load(b).1, Some(state(2)));
+    assert_eq!(names(&docs(&dir)), [mine]);
+    assert_eq!(loaded(&store, &key), Some(state(2)));
 }
 
 #[test]
@@ -4169,37 +3690,13 @@ fn an_older_noidos_entry_does_not_hide_the_notes_of_an_edited_document() {
     let store = Store::at(dir.path());
     let first = version(b"first");
     plant(&dir, &first, &annotated(3));
-    let file = docs(&dir).join(first.file_name());
-    let text = fs::read_to_string(&file).unwrap();
+    let text = fs::read_to_string(file_of(&dir, &first)).unwrap();
+    fs::remove_file(file_of(&dir, &first)).unwrap();
     let saved = text.lines().find(|line| line.starts_with("saved")).unwrap();
-    fs::write(&file, text.replace(saved, "saved = 1")).unwrap();
+    let text = without(&text, "contents").replace(saved, "saved = 1");
+    let file = docs(&dir).join(format!("a-{}.toml", &first.hex()[..16]));
+    fs::write(file, text).unwrap();
     assert_eq!(store.load(version(b"third")).1, Some(annotated(3)));
-}
-
-#[test]
-fn a_document_renamed_by_case_only_has_its_file_renamed() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let key = |path: &str| DocKey::new(b"x", Path::new(path));
-    plant(&dir, &key("/x/paper.pdf"), &state(3));
-    store.load(key("/x/Paper.pdf"));
-    store.flush();
-    assert_eq!(names(&docs(&dir)), [key("/x/Paper.pdf").file_name()]);
-}
-
-#[test]
-fn a_file_is_not_renamed_over_another_of_the_same_document() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::at(dir.path());
-    let key = |path: &str| DocKey::new(b"x", Path::new(path));
-    let (a, b) = (key("/x/a.pdf"), key("/x/b.pdf"));
-    plant(&dir, &a, &annotated(3));
-    let (a_file, b_file) = (file_of(&dir, &a), file_of(&dir, &b));
-    fs::write(&b_file, fs::read(&a_file).unwrap()).unwrap();
-    set_age(&a_file, 100);
-    store.load(a.clone());
-    store.flush();
-    assert!(a_file.exists() && b_file.exists());
 }
 
 /// A directory that can't be listed may hold the file, and in it what
@@ -4229,90 +3726,25 @@ fn a_save_is_held_while_the_directory_cannot_be_listed() {
     assert_eq!(loaded(&Store::at(dir.path()), &key), Some(annotated(3)));
 }
 
-/// The new name has only a part of the hash: what the old one said of the
-/// places in the entry goes into it, and nothing is made of the renaming.
+/// The new name says nothing of the contents: what the old one said of the
+/// places in the entry goes into it with the first save.
 #[test]
-fn an_old_entry_without_a_mark_gets_one_as_it_is_renamed() {
+fn an_old_entry_without_a_mark_gets_one_as_it_is_saved() {
     let dir = TempDir::new().unwrap();
     let key = DocKey::new(b"pdf a", key_path());
     let old = plant_old(&dir, &key);
-    let bare = fs::read_to_string(&old).unwrap();
     let store = Store::at(dir.path());
-    // Two windows, and only the first finds the old name.
     let (first, given) = store.load(key.clone());
-    let (second, _) = store.load(key.clone());
     assert_eq!(given, Some(annotated(3)));
+    assert!(!first.edited(), "searched for nothing");
+    store.flush();
+    assert!(old.exists(), "its name is not known to be right yet");
+    store.save(&first, &annotated(3)).unwrap();
     store.flush();
     assert_eq!(names(&docs(&dir)), [key.file_name()]);
-    let text = fs::read_to_string(file_of(&dir, &key)).unwrap();
-    assert_eq!(text, format!("anchored_in = \"{}\"\n{bare}", key.hex()));
-    for slot in [&first, &second] {
-        assert!(!slot.edited(), "searched for nothing");
-        assert!(!store.take_failure(slot), "to be saved for nothing");
-        assert!(!store.loses_work(slot, &annotated(3)));
-    }
-    // Both were given all that is in it.
-    store.save(&first, &state(3)).unwrap();
-    store.flush();
-    assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
-
-    // It is the mark that the next start goes by.
-    plant_old(&dir, &key);
+    assert_eq!(anchored_in(&dir, &key), Some(key.hex()));
     let store = Store::at(dir.path());
     assert!(!slot(&store, &key).edited());
-    assert!(!slot(&store, &key).edited());
-    let rebuilt = DocKey::new(b"pdf a, rebuilt", key_path());
-    assert!(slot(&store, &rebuilt).edited(), "taken for anchored");
-    store.flush();
-    assert_eq!(anchored_in(&dir, &rebuilt), Some(key.hex()));
-}
-
-/// As on a full disk: the old name still says what the entry is for, so it
-/// is used under that, until it can be marked.
-#[test]
-fn an_old_entry_that_cannot_be_marked_keeps_its_name() {
-    let dir = TempDir::new().unwrap();
-    let key = DocKey::new(b"pdf a", key_path());
-    let old = plant_old(&dir, &key);
-    let bare = fs::read(&old).unwrap();
-    let temp = old.with_extension(format!("tmp-{}", std::process::id()));
-    fs::create_dir(&temp).unwrap();
-    let store = Store::at(dir.path());
-    let (first, state) = store.load(key.clone());
-    store.flush();
-    assert_eq!(state, Some(annotated(3)));
-    assert_eq!(fs::read(&old).unwrap(), bare);
-    assert!(!file_of(&dir, &key).exists(), "renamed without a mark");
-    assert!(!first.edited() && !store.take_failure(&first));
-    assert!(!store.loses_work(&first, &annotated(3)));
-    assert_eq!(store.state_path(&first), old);
-    // A save marks it, and gives it its name.
-    fs::remove_dir(&temp).unwrap();
-    store.save(&first, &annotated(4)).unwrap();
-    store.flush();
-    assert_eq!(names(&docs(&dir)), [key.file_name()]);
-    let (next, state) = store.load(key.clone());
-    assert_eq!(state, Some(annotated(4)));
-    assert!(!next.edited());
-}
-
-/// noido ended when the mark was written and the file not yet renamed.
-#[test]
-fn an_old_entry_that_was_marked_and_not_renamed_loses_nothing() {
-    let key = DocKey::new(b"pdf a", key_path());
-    let rebuilt = DocKey::new(b"pdf a, rebuilt", key_path());
-    for (opened, edited) in [(&key, false), (&rebuilt, true)] {
-        let dir = TempDir::new().unwrap();
-        plant(&dir, &key, &annotated(3));
-        with_old_name(&dir, &key);
-        let store = Store::at(dir.path());
-        let (slot, state) = store.load(opened.clone());
-        assert_eq!(state, Some(annotated(3)));
-        assert_eq!(slot.edited(), edited);
-        store.flush();
-        assert_eq!(names(&docs(&dir)), [opened.file_name()]);
-        assert_eq!(anchored_in(&dir, opened), Some(key.hex()));
-    }
 }
 
 /// No noido leaves such a file, so where its places are from isn't known:
@@ -4320,27 +3752,15 @@ fn an_old_entry_that_was_marked_and_not_renamed_loses_nothing() {
 #[test]
 fn an_entry_without_a_mark_under_a_new_name_is_looked_through() {
     let [a, b] = [b"a", b"b"].map(|bytes| DocKey::new(bytes, key_path()));
-    // Unchanged; moved; and moved to where an old name says that what has
-    // it is for the contents of `b`.
-    for (opened, over) in [(&a, false), (&b, false), (&b, true)] {
+    for opened in [&a, &b] {
         let dir = TempDir::new().unwrap();
         plant(&dir, &a, &annotated(3));
         unmark(&file_of(&dir, &a));
-        let store = Store::at(dir.path());
-        let first = if over {
-            let mut slot = slot(&store, &a);
-            plant(&dir, &b, &state(1));
-            with_old_name(&dir, &b);
-            store.rekey(&mut slot, b.clone());
-            slot
-        } else {
-            slot(&store, opened)
-        };
-        assert!(first.edited(), "over: {over}");
-        drop((store, first));
-        let (next, state) = Store::at(dir.path()).load(opened.clone());
-        assert_eq!(state, Some(annotated(3)));
-        assert!(next.edited(), "taken for anchored, over: {over}");
+        for _ in 0..2 {
+            let (slot, state) = Store::at(dir.path()).load(opened.clone());
+            assert!(slot.edited(), "taken for anchored");
+            assert_eq!(state, Some(annotated(3)));
+        }
         assert!(copies(&dir).is_empty(), "{:?}", copies(&dir));
     }
 }
@@ -4361,231 +3781,4 @@ fn an_old_entry_beside_a_new_one_is_left_alone() {
         assert_eq!(fs::read(&old).unwrap(), bare);
         assert!(file_of(&dir, opened).exists());
     }
-}
-
-/// The file that goes first can't be read, and another of the same id can:
-/// that one is shown, and the other kept before a save replaces it.
-#[test]
-fn an_entry_found_behind_a_damaged_one_of_its_id_is_no_edit_of_it() {
-    // Whether that one can be read in full or not.
-    for rest in [String::new(), NEW_COLOUR.replace("\"mauve\"", "3")] {
-        let dir = TempDir::new().unwrap();
-        let key = DocKey::new(b"pdf a", key_path());
-        let old = plant_old(&dir, &key);
-        let bare = fs::read_to_string(&old).unwrap() + &rest;
-        fs::write(&old, &bare).unwrap();
-        fs::write(file_of(&dir, &key), "not toml {{").unwrap();
-        let store = Store::at(dir.path());
-        let (slot, state) = store.load(key.clone());
-        assert_eq!(state, Some(annotated(3)));
-        store.flush();
-        assert_eq!(fs::read_to_string(&old).unwrap(), bare);
-        assert!(store.take_failure(&slot), "not saved where it is found");
-        store.save(&slot, &annotated(3)).unwrap();
-        store.flush();
-        assert!(!store.loses_work(&slot, &annotated(3)));
-        assert_eq!(copies(&dir).len(), 1);
-        assert_eq!(loaded(&store, &key), Some(annotated(3)));
-    }
-}
-
-/// Two files of one id: an older noido's for `/x/a.pdf`, and a new one for
-/// `/x/b.pdf`, which had the same contents. The first is found by its path
-/// once `a` was edited, and the second is the one that goes by the id.
-#[test]
-fn a_move_leaves_a_file_other_than_the_one_that_was_found() {
-    // Whether the file of `a` can be read in full or not.
-    for rest in [String::new(), NEW_COLOUR.replace("\"mauve\"", "3")] {
-        let dir = TempDir::new().unwrap();
-        let a = DocKey::new(b"x", Path::new("/x/a.pdf"));
-        let b = DocKey::new(b"x", Path::new("/x/b.pdf"));
-        plant(&dir, &a, &annotated(3));
-        let old = with_old_name(&dir, &a);
-        let bare = fs::read_to_string(&old).unwrap() + &rest;
-        fs::remove_file(&old).unwrap();
-        plant(&dir, &b, &annotated(5));
-        fs::write(&old, &bare).unwrap();
-        let of_b = fs::read(file_of(&dir, &b)).unwrap();
-
-        let store = Store::at(dir.path());
-        let edited = DocKey::new(b"x, edited", Path::new("/x/a.pdf"));
-        let (slot, state) = store.load(edited.clone());
-        assert_eq!(state.unwrap().view, annotated(3).view, "{rest}");
-        store.flush();
-        assert_eq!(fs::read(file_of(&dir, &b)).unwrap(), of_b, "{rest}");
-        assert_eq!(fs::read_to_string(&old).unwrap(), bare, "{rest}");
-        assert!(store.take_failure(&slot), "not told to save: {rest}");
-        store.save(&slot, &annotated(3)).unwrap();
-        store.flush();
-        assert_eq!(loaded(&store, &edited), Some(annotated(3)), "{rest}");
-        assert_eq!(loaded(&store, &b), Some(annotated(5)), "{rest}");
-    }
-}
-
-/// Leaves `state` for the contents `bytes` of the document at `path` as an
-/// older noido does, in a file with an old name, beside what is there.
-fn older_noido_saves(dir: &TempDir, bytes: &[u8], path: &str, state: &DocState) -> PathBuf {
-    let key = DocKey::new(bytes, Path::new(path));
-    let apart = TempDir::new().unwrap();
-    plant(&apart, &key, state);
-    let file = with_old_name(&apart, &key);
-    let to = docs(dir).join(file.file_name().unwrap());
-    fs::create_dir_all(docs(dir)).unwrap();
-    fs::copy(file, &to).unwrap();
-    to
-}
-
-/// An older noido left an entry for each of `known`: the contents, where it
-/// had them last, and what is in the entry. From then on only this one runs,
-/// and each of `opened` is opened in turn, contents and path, by a process of
-/// its own. It is to be given what its own entry has, also the next time
-/// round, and whether it is saved again or only looked at.
-fn each_is_given_its_own(known: &[(&str, &str, DocState)], opened: &[(&str, &str)]) {
-    for save in [false, true] {
-        let dir = TempDir::new().unwrap();
-        for (contents, path, state) in known {
-            older_noido_saves(&dir, contents.as_bytes(), path, state);
-        }
-        for (contents, path) in opened.iter().chain(opened) {
-            let own = known.iter().find(|(known, ..)| known == contents).unwrap();
-            let store = Store::at(dir.path());
-            let key = DocKey::new(contents.as_bytes(), Path::new(path));
-            let (slot, state) = store.load(key);
-            let case = format!("{contents} at {path}, save: {save}");
-            assert_eq!(state.as_ref(), Some(&own.2), "{case}");
-            assert!(!slot.edited(), "{case}");
-            if save {
-                store.save(&slot, &own.2).unwrap();
-            }
-            store.flush();
-            assert_eq!(names(&docs(&dir)).len(), known.len(), "{case}");
-        }
-    }
-}
-
-/// `A` was at `paper.pdf` until it was moved aside, and `B`, known as
-/// `draft.pdf`, was put there: both entries say `paper.pdf`.
-#[test]
-fn a_document_moved_aside_for_a_known_one_keeps_its_notes() {
-    each_is_given_its_own(
-        &[
-            ("A", "/x/paper.pdf", annotated(3)),
-            ("B", "/x/paper.pdf", annotated(5)),
-        ],
-        &[("B", "/x/paper.pdf"), ("A", "/x/paper-v1.pdf")],
-    );
-}
-
-/// Two worktrees with a version each, that were both at `/a` at some time.
-#[test]
-fn versions_in_two_worktrees_keep_their_own_notes() {
-    each_is_given_its_own(
-        &[
-            ("v1", "/a/p.pdf", annotated(3)),
-            ("v2", "/a/p.pdf", annotated(5)),
-        ],
-        &[
-            ("v2", "/a/p.pdf"),
-            ("v1", "/a/p.pdf"),
-            ("v2", "/b/p.pdf"),
-            ("v1", "/b/p.pdf"),
-        ],
-    );
-}
-
-#[test]
-fn documents_that_take_turns_at_one_path_keep_their_own_notes() {
-    each_is_given_its_own(
-        &[
-            ("one", "/x/current.pdf", annotated(3)),
-            ("two", "/x/current.pdf", annotated(5)),
-        ],
-        &[
-            ("one", "/x/current.pdf"),
-            ("two", "/x/current.pdf"),
-            ("one", "/x/one.pdf"),
-            ("two", "/x/two.pdf"),
-        ],
-    );
-}
-
-/// That one has none is no sign that they are in the other's entry.
-#[test]
-fn a_document_without_notes_is_not_given_those_of_another() {
-    each_is_given_its_own(
-        &[
-            ("one", "/x/current.pdf", annotated(3)),
-            ("two", "/x/current.pdf", state(9)),
-        ],
-        &[
-            ("one", "/x/current.pdf"),
-            ("two", "/x/current.pdf"),
-            ("one", "/x/one.pdf"),
-        ],
-    );
-}
-
-/// The document was rebuilt, and an older noido, which knows nothing of the
-/// new names, started it afresh. That can't be told from a document that was
-/// put in the place of another, so it is what is used. The notes stay on
-/// disk, for the contents they were made in.
-#[test]
-fn a_fresh_start_by_an_older_noido_is_used_and_the_notes_are_left_alone() {
-    let dir = TempDir::new().unwrap();
-    let version = |bytes: &[u8]| DocKey::new(bytes, Path::new("/x/a.pdf"));
-    let notes = plant(&dir, &version(b"first"), &annotated(3));
-    older_noido_saves(&dir, b"second", "/x/a.pdf", &state(9));
-    let store = Store::at(dir.path());
-    let (slot, found) = store.load(version(b"second"));
-    assert_eq!(found, Some(state(9)));
-    store.save(&slot, &annotated(5)).unwrap();
-    store.flush();
-    let first = file_of(&dir, &version(b"first"));
-    assert_eq!(fs::read(first).unwrap(), notes);
-    assert_eq!(loaded(&store, &version(b"first")), Some(annotated(3)));
-}
-
-/// An older noido knew three versions of a document. The first was opened
-/// since, so its file has a new name, and goes before one with an old name
-/// when a fourth is looked for by the path. What was moved over the file of
-/// the third is later than that, and mustn't go behind it for its name.
-#[test]
-fn a_file_moved_over_an_old_one_is_not_hidden_by_an_earlier_version() {
-    let dir = TempDir::new().unwrap();
-    let version = |bytes: &[u8]| DocKey::new(bytes, Path::new("/x/a.pdf"));
-    for (bytes, page) in [(b"1", 1), (b"2", 2), (b"3", 3)] {
-        older_noido_saves(&dir, bytes, "/x/a.pdf", &annotated(page));
-    }
-    let store = Store::at(dir.path());
-    store.load(version(b"1"));
-    let (mut slot, _) = store.load(version(b"2"));
-    // Rebuilt while it is open.
-    store.rekey(&mut slot, version(b"3"));
-    store.flush();
-    assert!(!store.take_failure(&slot));
-    set_age(&file_of(&dir, &version(b"1")), 100);
-    assert_eq!(loaded(&store, &version(b"4")), Some(annotated(2)));
-}
-
-/// As above, with a save: the old file couldn't be renamed when the document
-/// was opened, as on a full disk.
-#[test]
-fn a_file_saved_over_an_old_one_is_not_hidden_by_an_earlier_version() {
-    let dir = TempDir::new().unwrap();
-    let version = |bytes: &[u8]| DocKey::new(bytes, Path::new("/x/a.pdf"));
-    older_noido_saves(&dir, b"1", "/x/a.pdf", &annotated(1));
-    let old = older_noido_saves(&dir, b"2", "/x/a.pdf", &annotated(2));
-    unmark(&old);
-    let temp = old.with_extension(format!("tmp-{}", std::process::id()));
-    fs::create_dir(&temp).unwrap();
-    let store = Store::at(dir.path());
-    store.load(version(b"1"));
-    let (slot, _) = store.load(version(b"2"));
-    store.flush();
-    assert!(old.exists());
-    fs::remove_dir(&temp).unwrap();
-    store.save(&slot, &annotated(5)).unwrap();
-    store.flush();
-    set_age(&file_of(&dir, &version(b"1")), 100);
-    assert_eq!(loaded(&store, &version(b"3")), Some(annotated(5)));
 }
