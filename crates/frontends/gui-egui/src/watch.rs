@@ -305,8 +305,9 @@ impl Watcher {
     /// Watches `path`, a real path, whose shown version is `current`, read from the file
     /// as stamped `before`. New versions are opened with `engine`, shown
     /// with the reader's `transforms`; `waker` is called when one is ready.
-    /// This asks nothing of the file system: the watch is set up on a thread,
-    /// which says so if that fails.
+    /// This asks nothing of the file system: the watch is set up on a thread.
+    /// If that fails, the thread says so, and only looks at the file every
+    /// [`POLL`].
     pub fn start(
         path: &Path,
         current: DocKey,
@@ -324,12 +325,14 @@ impl Watcher {
             engine,
             transforms,
             waker,
+            POLL,
             watch_folder,
         )
     }
 
-    /// [`start`](Self::start), with `set_up` watching the folder it is given
-    /// and handing the events on for as long as what it returns is there.
+    /// [`start`](Self::start), looking at the file every `poll`, with `set_up`
+    /// watching the folder it is given and handing the events on for as long as
+    /// what it returns is there.
     #[allow(clippy::too_many_arguments)]
     fn start_with<W>(
         path: &Path,
@@ -339,6 +342,7 @@ impl Watcher {
         engine: Arc<dyn PdfEngine>,
         transforms: Transforms,
         waker: Waker,
+        poll: Duration,
         set_up: impl FnOnce(&Path, OnEvent) -> notify::Result<W> + Send + 'static,
     ) -> Result<Watcher, String> {
         let engine = Arc::new(Mutex::new(engine));
@@ -371,13 +375,11 @@ impl Watcher {
                 // Here, since a share can take its time over it. The
                 // directory, since many tools replace the file by renaming
                 // a new one over it.
-                let _watch = match set_up(&dir, on_event) {
-                    Ok(watch) => watch,
-                    Err(e) => {
-                        eprintln!("noido: cannot watch {}: {e}", path.display());
-                        return;
-                    }
-                };
+                // Without a watch, as when the share is away, the poll alone
+                // follows the file: a watch would only tell sooner.
+                let _watch = set_up(&dir, on_event)
+                    .inspect_err(|e| eprintln!("noido: cannot watch {}: {e}", path.display()))
+                    .ok();
                 // Watched from here on: a write since the read either shows
                 // in the stamp now or gives an event.
                 let changed = may_have_changed(before, FileStamp::of(&path));
@@ -390,7 +392,7 @@ impl Watcher {
                 };
                 let look = || FileStamp::of(&path);
                 run(
-                    current, shown, changed, before, POLL, look, open, &waker, &events, &shared,
+                    current, shown, changed, before, poll, look, open, &waker, &events, &shared,
                     concerns,
                 );
             })
@@ -1494,6 +1496,7 @@ mod tests {
             engine(),
             Transforms::default(),
             no_waker(),
+            POLL,
             move |_, on_event| {
                 let _ = begun_tx.send(());
                 went_on.recv_timeout(GUARD).expect("waited for the watch");
@@ -1547,6 +1550,101 @@ mod tests {
             let down = hung.taken_down.recv_timeout(GUARD);
             down.expect("still watched, though closed");
         }
+    }
+
+    /// A watcher of `path` whose folder can't be watched, and which looks at
+    /// it every millisecond. The shown version is `shown`, as stamped
+    /// `before`.
+    fn unwatched(
+        path: &Path,
+        shown: PdfBytes,
+        before: FileStamp,
+        engine: Arc<dyn PdfEngine>,
+        waker: Waker,
+    ) -> Watcher {
+        let fails = |_: &Path, _| Err::<(), _>(notify::Error::generic("no such folder"));
+        Watcher::start_with(
+            path,
+            DocKey::new(b"one", path),
+            shown,
+            Some(before),
+            engine,
+            Transforms::default(),
+            waker,
+            MS,
+            fails,
+        )
+        .unwrap()
+    }
+
+    /// The document is opened as its share goes away: the folder isn't there
+    /// to be watched, nor the file to be read, until the share is back.
+    #[test]
+    fn a_file_that_cannot_be_watched_is_reloaded_when_it_is_back() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let share = dir.path().join("share");
+        let away = dir.path().join("away");
+        let path = share.join("a.pdf");
+        fs::create_dir(&share).unwrap();
+        fs::write(&path, b"one").unwrap();
+        let before = aged(&path);
+        fs::rename(&share, &away).unwrap();
+        let (shown, breaker) = PdfBytes::breakable(b"one".to_vec());
+        breaker.break_now();
+        let watcher = unwatched(&path, shown, before, engine(), no_waker());
+        assert!(watcher.changed(), "looked at before it was away");
+        assert!(watcher.try_recv().is_none());
+        fs::rename(&away, &share).unwrap();
+        let reload = next_reload(&watcher, GUARD).expect("not reloaded");
+        assert!(reload.version.bytes.readable());
+        assert_eq!(reload.version.info.page_sizes.len(), 3);
+    }
+
+    /// What is written to it later gives no event either.
+    #[test]
+    fn a_file_that_cannot_be_watched_is_reloaded_when_it_is_written() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.pdf");
+        fs::write(&path, b"one").unwrap();
+        let before = aged(&path);
+        let woken = Arc::new(AtomicUsize::new(0));
+        let waker: Waker = {
+            let woken = woken.clone();
+            Arc::new(move || {
+                woken.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let shown = PdfBytes::from(b"one".to_vec());
+        let watcher = unwatched(&path, shown, before, engine(), waker);
+        assert!(!watcher.changed());
+        // Room for looks, which find the file as it was.
+        std::thread::sleep(50 * MS);
+        assert!(watcher.try_recv().is_none());
+        assert_eq!(woken.load(Ordering::SeqCst), 0, "woke an idle window");
+        // At once: a look between a write and its time would see two.
+        let new = dir.path().join("new");
+        fs::write(&new, b"two!").unwrap();
+        aged(&new);
+        fs::rename(&new, &path).unwrap();
+        let reload = next_reload(&watcher, GUARD).expect("not reloaded");
+        assert_eq!(reload.version.info.page_sizes.len(), 4);
+    }
+
+    /// The thread has the engine for as long as it goes on.
+    #[test]
+    fn a_file_that_cannot_be_watched_is_left_alone_once_closed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.pdf");
+        fs::write(&path, b"one").unwrap();
+        let before = aged(&path);
+        let engine = engine();
+        let shown = PdfBytes::from(b"one".to_vec());
+        let watcher = unwatched(&path, shown, before, engine.clone(), no_waker());
+        assert!(!watcher.changed());
+        std::thread::sleep(20 * MS);
+        assert!(Arc::strong_count(&engine) > 1, "gave up");
+        drop(watcher);
+        wait_for(|| Arc::strong_count(&engine) == 1);
     }
 
     /// The next reload from `watcher` within `limit`.

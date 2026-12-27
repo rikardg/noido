@@ -50,7 +50,9 @@ local disk.
      when it next gets to it, if need be after a set-up that hung, and
      takes the watch down itself.
    - A watch that can't be set up is told on stderr, as before, and the
-     document is shown without one.
+     document is shown without one. The file is then only looked at every
+     3 s, on that thread, until the window closes; the watch isn't tried
+     again.
 
 ## Non-goals
 
