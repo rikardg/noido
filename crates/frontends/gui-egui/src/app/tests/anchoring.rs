@@ -1043,8 +1043,8 @@ fn opening_an_edited_file_takes_no_new_quote() {
 }
 
 /// A harness for the document `engine` has now, which was rebuilt while
-/// it was open with `highlight` in it: the entry was moved to its new
-/// key, and noido ended before the save after that.
+/// it was open with `highlight` in it: noido ended before the save after
+/// that.
 fn opened_after_a_lost_save(
     engine: &TextEngine,
     highlight: Annotation,
@@ -1052,13 +1052,12 @@ fn opened_after_a_lost_save(
     let dir = tempfile::TempDir::new().unwrap();
     let store = Store::at(dir.path());
     let old = DocKey::new(b"the old version", std::path::Path::new("/test.pdf"));
-    let mut slot = store.load(old).0;
+    let slot = store.load(old).0;
     let state = DocState {
         annotations: vec![highlight],
         ..blank_state()
     };
     store.save(&slot, &state).unwrap();
-    store.rekey(&mut slot, test_key());
     (text_opened_from(engine, &store), dir)
 }
 
@@ -1158,8 +1157,8 @@ fn a_highlight_is_looked_for_again_after_a_reload_under_the_same_key() {
 }
 
 /// An entry as an older noido left it, named by all of the hash and
-/// without a mark, gets its new name at the first opening. That is no
-/// change of the contents, at that opening or the next.
+/// without a mark, gets its new name when it is saved. That is no change of
+/// the contents, at that opening or the next.
 #[test]
 fn the_first_opening_of_an_older_noidos_entry_searches_only_what_changed() {
     let pages: Vec<[&str; 1]> = vec![["a dog sat"]; 40];
@@ -1178,7 +1177,7 @@ fn the_first_opening_of_an_older_noidos_entry_searches_only_what_changed() {
         let text = fs::read_to_string(docs.join(contents.file_name())).unwrap();
         let bare: Vec<&str> = text
             .lines()
-            .filter(|line| !line.starts_with("anchored_in"))
+            .filter(|line| !line.starts_with("anchored_in") && !line.starts_with("contents"))
             .collect();
         fs::remove_file(docs.join(contents.file_name())).unwrap();
         let old = docs.join(format!("{}.toml", contents.hex()));
@@ -1193,10 +1192,14 @@ fn the_first_opening_of_an_older_noidos_entry_searches_only_what_changed() {
             h.until(|h| h.app.anchoring.sent.is_none());
             let reads = engine.calls();
             assert_eq!(reads >= 40, changed, "{opening}: {reads} page reads");
-            drop(h);
-            assert!(!old.exists(), "not renamed");
-            assert!(docs.join(test_key().file_name()).exists());
         }
+        // Saved, though nothing changes.
+        let store = Store::at(dir.path());
+        let mut h = text_opened_from(&TextEngine::new(&pages), &store);
+        h.frames(150, vec![]);
+        store.flush();
+        assert!(!old.exists(), "not renamed");
+        assert!(docs.join(test_key().file_name()).exists());
     }
 }
 

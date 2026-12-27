@@ -2110,8 +2110,7 @@ impl NoidoApp {
         // Before the highlights are looked for: they are for the new key.
         if let Some(persistence) = &mut self.persistence {
             persistence.store.rekey(&mut persistence.slot, key);
-            // Also under the same key, where no move says so in the file: it
-            // is saved though nothing else is new.
+            // Also under the same key: it is saved though nothing else is new.
             persistence.slot.set_unanchored();
             persistence.saved = None;
         }
@@ -2265,6 +2264,8 @@ impl NoidoApp {
         mut slot: Slot,
         restored: Option<DocState>,
     ) -> Self {
+        // Not under its own name yet, as that says nothing of the places.
+        let unnamed = slot.goes_by_name();
         if let Some(state) = &restored {
             // Before the view: its saved place is on the pages as turned.
             let mut saved = state.transforms.clone();
@@ -2305,7 +2306,7 @@ impl NoidoApp {
         self.persistence = Some(Persistence {
             store,
             slot,
-            saved: restored,
+            saved: restored.filter(|_| !unnamed),
             changed: None,
             warned: false,
             unqueued: None,

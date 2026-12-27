@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use directories::ProjectDirs;
-use names::{Found, StateId};
+use lookup::{Looked, Origin, Read, is_contents, look};
+use names::{Found, ID_LEN, StateId};
 use noido_core::{
     Annotation, AnnotationTarget, Annotations, DocPoint, HighlightColour, History, Location, Note,
     PageTransform, PageTransforms, Pins, Place, PresetId, Quote, Rotation, SIDEBAR_DEFAULT_WIDTH,
@@ -18,8 +19,9 @@ use noido_core::{
 };
 use serde::{Deserialize, Serialize};
 use unknown::{Unknown, Unread};
-use writer::{DocId, ForDocument, Job, Writer};
+use writer::{DocId, ForDocument, Job, Leave, Writer};
 
+mod lookup;
 mod names;
 mod unknown;
 mod writer;
@@ -32,6 +34,8 @@ const MARK: &str = "anchored_in";
 const NOWHERE: &str = "";
 const OPEN_FILE: &str = "open.toml";
 const RECENT_FILE: &str = "recent.toml";
+/// How many of the contents that a document had before are kept.
+const BEFORE_LIMIT: usize = 200;
 /// How many recently opened files the list keeps.
 pub const RECENT_LIMIT: usize = 10;
 /// Window files written by noido before the frame moved into the entry.
@@ -42,9 +46,9 @@ const LEGACY_FRAME_SUFFIX: &str = ".frame.toml";
 /// older noido's window, can still be writing it.
 const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
 
-/// Identifies a document: the hash of its content, and its canonical path for
-/// finding the state of a file that was edited in place. The path is taken as
-/// given: looking it up can take seconds on a busy share.
+/// Identifies a document: its canonical path, and the hash of its contents
+/// for finding its state when it turns up under another one. The path is
+/// taken as given: looking it up can take seconds on a busy share.
 #[derive(Clone, Debug)]
 pub struct DocKey {
     hash: blake3::Hash,
@@ -94,12 +98,17 @@ impl DocKey {
 
     /// What the document's state file is called when it is made.
     pub fn file_name(&self) -> String {
-        names::file_name(self)
+        names::file_name(&self.path)
     }
 
     /// The hash as hex.
     pub fn hex(&self) -> String {
         self.hash.to_hex().to_string()
+    }
+
+    /// Whether there is nothing in it, which is no way to know it by.
+    fn is_empty(&self) -> bool {
+        self.hash == blake3::hash(b"")
     }
 }
 
@@ -108,6 +117,8 @@ impl DocKey {
 #[derive(Clone, Debug)]
 pub struct Slot {
     key: DocKey,
+    /// What the document contained before, the latest first; each [`short`].
+    before: Vec<String>,
     /// The hash of the contents that the annotations were last looked for
     /// in, or [`NOWHERE`]; saved with them, so that a start after a move
     /// whose save never came still looks for them.
@@ -117,6 +128,9 @@ pub struct Slot {
     unread_pages: Vec<usize>,
     /// The entry had no mark, so `anchored_in` goes by the file's name.
     by_name: bool,
+    /// What becomes of the file that the entry was read from, once the
+    /// document has been saved to its own.
+    leave: Arc<Mutex<Option<Leave>>>,
     /// Tells it from the other open documents, also one with the same key.
     /// The writer forgets the document once the last of these is gone.
     id: Arc<DocId>,
@@ -185,6 +199,13 @@ impl Slot {
     pub fn set_unanchored(&mut self) {
         self.anchored_in = NOWHERE.to_owned();
         self.unread_pages.clear();
+    }
+
+    /// Whether the entry is one from before that says only by the name of its
+    /// file which contents the places are in: it was left there, for the
+    /// first save after [`distrust_name`](Self::distrust_name) had its say.
+    pub fn goes_by_name(&self) -> bool {
+        self.by_name
     }
 
     /// For a document whose highlights an older noido didn't look for when
@@ -409,9 +430,8 @@ impl Store {
         !self.writer.has_landed(*slot.id, &Work::of(state))
     }
 
-    /// Whether `slot`'s state is to be saved again: its last write failed,
-    /// or a [`rekey`](Self::rekey) found no file of its own to move. Told
-    /// once, and only to the document whose save or move it was.
+    /// Whether `slot`'s state is to be saved again, as its last write failed.
+    /// Told once, and only to the document whose save it was.
     pub fn take_failure(&self, slot: &Slot) -> bool {
         self.writer.take_failure(*slot.id)
     }
@@ -424,9 +444,9 @@ impl Store {
         slot.wake = Some(Wake(wake));
     }
 
-    /// Whether a write or move of `slot`'s state is queued or under way.
+    /// Whether a write of `slot`'s state is queued or under way.
     pub fn pending(&self, slot: &Slot) -> bool {
-        self.writer.pending(&self.id(&slot.key))
+        self.writer.pending(&self.id(&slot.key.path))
     }
 
     /// Keeps the writer from taking jobs until [`release`](Self::release).
@@ -467,31 +487,37 @@ impl Store {
         Some(Self::at(&dir))
     }
 
-    /// The document's slot and saved state: by hash, else by path (a file
-    /// edited in place), in which case its state file is re-filed under the
-    /// new hash. Missing, unreadable or unknown entries give no state.
+    /// The document's slot and saved state: those of its path, whatever is in
+    /// it now, or else a copy of those of a document with these contents, now
+    /// or before. A document whose entry was found elsewhere, or doesn't say
+    /// what it contains now, is saved at once. Missing, unreadable or unknown
+    /// entries give no state.
     pub fn load(&self, key: DocKey) -> (Slot, Option<DocState>) {
         self.flush();
+        self.writer.unfollow(&self.id(&key.path));
+        let mut looked = look(&self.docs, &key);
+        if looked.entry.is_none() && looked.missed {
+            looked = look(&self.docs, &key);
+        }
+        #[cfg(test)]
+        writer_tests::after_read();
+        self.open(key, looked)
+    }
+
+    /// Has the document `key` start from the entry that was found for it.
+    fn open(&self, key: DocKey, looked: Looked) -> (Slot, Option<DocState>) {
         // Each opening is a document of its own, in every store.
         static OPENED: AtomicU64 = AtomicU64::new(0);
         let id = Arc::new(OPENED.fetch_add(1, Ordering::Relaxed));
         self.writer.opened(&id);
-        let own = self.id(&key);
-        let read = || {
-            let found = names::find(&own).ok()??;
-            let (entry, content) = self.read_for_document(&found)?;
-            Some((found, entry, content))
-        };
-        // Twice: another process may rename the file before it is read.
-        let by_hash = read().or_else(read);
-        let by_path = by_hash.is_none();
-        let Some((found, entry, content)) =
-            by_hash.or_else(|| self.find_by_path(&key.path, |found| self.read_for_document(found)))
-        else {
+        let hex = key.hex();
+        let Some((read, from)) = looked.entry else {
             let slot = Slot {
-                anchored_in: key.hex(),
+                before: Vec::new(),
+                anchored_in: hex,
                 unread_pages: Vec::new(),
                 by_name: false,
+                leave: Arc::default(),
                 key,
                 id,
                 unknown: Unknown::default(),
@@ -500,42 +526,30 @@ impl Store {
             };
             return (slot, None);
         };
-        #[cfg(test)]
-        writer_tests::after_read();
-        if !entry.loses_annotations() {
+        let before = before(&read, from, &hex);
+        let edited = !is_contents(read.contents(), &hex);
+        let by_name = read.is_old() && read.entry.mark().is_none();
+        let Read {
+            found,
+            entry,
+            content,
+        } = read;
+        if from == Origin::Own && !entry.loses_annotations() {
             // By what was read: another document's save may have landed since.
-            self.writer.own(&found.id, *id, content);
+            self.writer.own(&self.id(&key.path), *id, content);
         }
-        // An entry from before the mark is for the contents that name it. A
-        // name with only the start of the hash doesn't tell: no noido that
-        // gives such names leaves the mark out.
-        let mut anchored_in = entry
-            .mark()
-            .or(hash_of_name(&found.file))
-            .unwrap_or(NOWHERE)
-            .to_owned();
-        if by_path && anchored_in == key.hex() {
-            // Whatever it says, as in `marked_to_move`.
+        // An entry from before the mark is for the contents that name it, if
+        // all of their hash is there.
+        let named = (by_name && found.hash.len() > ID_LEN).then_some(found.hash.as_str());
+        let mut anchored_in = entry.mark().or(named).unwrap_or(NOWHERE).to_owned();
+        if edited && anchored_in == hex {
+            // The mark of the very contents it changed to is no proof that its
+            // places are for them: they may be from what it was in between.
             anchored_in = NOWHERE.to_owned();
         }
-        let hex = key.hex();
         let state = entry.state_in(|mark| mark.unwrap_or(&anchored_in) == hex);
-        // Before the job, which takes it back if there is nothing to move.
+        // Before the save below, which takes it back if it fails.
         self.writer.landed(*id, Work::of(&state));
-        let named = self.docs.join(key.file_name());
-        self.writer.push(if by_path {
-            // Best effort: the state is returned even if re-filing fails.
-            Job::Rename {
-                from: found.id,
-                file: Some(found.file),
-                to: own,
-                named,
-                document: *id,
-            }
-        } else {
-            Job::Name { id: own, named }
-        });
-        let by_name = entry.mark().is_none();
         let mut unknown = entry.unknown();
         unknown.anchored_in.clone_from(&anchored_in);
         if entry.has_row_for_other_than(&anchored_in) {
@@ -544,22 +558,43 @@ impl Store {
             anchored_in = NOWHERE.to_owned();
         }
         let mut unread_pages = Vec::new();
-        if anchored_in == key.hex() {
+        if anchored_in == hex {
             match entry.unread_pages() {
                 Some(pages) => unread_pages = pages,
                 None => anchored_in = NOWHERE.to_owned(),
             }
         }
+        let leave = matches!(from, Origin::OldName | Origin::Moved).then(|| Leave {
+            file: found.file,
+            id: found.id,
+            content,
+            followed_by: (from == Origin::Moved).then(|| key.path.to_string_lossy().into_owned()),
+        });
         let slot = Slot {
             key,
+            before,
             anchored_in,
             unread_pages,
             by_name,
+            leave: Arc::new(Mutex::new(leave)),
             id,
             unknown,
             unread: Arc::new(Mutex::new(entry.unread())),
             wake: None,
         };
+        let stale = match from {
+            // One that lost something to damage is left until there is
+            // something to save.
+            Origin::Own => (edited || entry.followed().is_some()) && !entry.loses_annotations(),
+            _ => true,
+        };
+        // Nor is a file replaced that may be read another time, or one saved
+        // before it is said whether its name is to be trusted.
+        if stale && !looked.unread && !by_name {
+            // Can't fail: it was just read. If it did, the next save is due
+            // with the first change, as ever.
+            let _ = self.save(&slot, &state);
+        }
         (slot, Some(state))
     }
 
@@ -580,17 +615,21 @@ impl Store {
         // Before the files: a write that lands in between is seen twice,
         // not missed.
         let queued = self.queued_entries();
-        let name = path.to_string_lossy();
-        let saved = match queued.iter().find(|(_, entry)| entry.path == name) {
+        let id = self.id(path);
+        let read = || {
+            let own = names::find(&id).ok().flatten();
+            own.and_then(|found| read_entry(&found.file)).or_else(|| {
+                // One from before files were named by the path.
+                let files = names::all(&self.docs).into_iter();
+                let files = files.filter(|found| !is_queued(&queued, found));
+                let is_old = |entry: &Entry| entry.contents().is_none();
+                (files.filter_map(|found| read_entry(&found.file)))
+                    .find(|entry| is_old(entry) && names::is_path(&entry.path, path))
+            })
+        };
+        let saved = match queued.iter().find(|(queued, _)| *queued == id) {
             Some((_, entry)) => entry.state().frame,
-            None => self
-                .find_by_path(path, |found| {
-                    if is_queued(&queued, found) {
-                        return None;
-                    }
-                    read_hashed(&fs::read_to_string(&found.file).ok()?)
-                })
-                .and_then(|(_, entry, _)| entry.state().frame),
+            None => read().and_then(|entry| entry.state().frame),
         };
         saved.or_else(|| self.last_size(&queued))
     }
@@ -629,6 +668,9 @@ impl Store {
     pub fn save(&self, slot: &Slot, state: &DocState) -> io::Result<()> {
         let key = &slot.key;
         let mut entry = Entry::new(&key.path, state);
+        entry.contents = Some(key.hex().into());
+        entry.before = (!slot.before.is_empty()).then(|| slot.before.clone().into());
+        entry.followed = self.writer.followed(&self.id(&key.path)).map(Into::into);
         entry.anchored_in = Some(slot.anchored_in.clone().into());
         entry.mark_places(&state.annotations, &key.hex());
         if !slot.unread_pages.is_empty() {
@@ -655,11 +697,19 @@ impl Store {
             temp,
             text,
             document: Some(ForDocument {
-                id: self.id(key),
+                id: self.id(&key.path),
                 document: *slot.id,
                 work: Arc::new(Work::of(state)),
             }),
         });
+        let leave = (slot.leave.lock().unwrap_or_else(PoisonError::into_inner)).take();
+        if let Some(leave) = leave {
+            self.writer.push(Job::Leave {
+                leave,
+                to: self.id(&key.path),
+                document: *slot.id,
+            });
+        }
         Ok(())
     }
 
@@ -752,29 +802,24 @@ impl Store {
         }
     }
 
-    /// Moves the slot's state to `key`, the document's new hash. Best
-    /// effort: without a file of its own that can be moved, the state is to
-    /// be saved under `key`, as [`take_failure`](Self::take_failure) tells.
-    /// The document is [`edited`](Slot::edited) until it is said that its
-    /// annotations were looked for in the new contents, also when it had
-    /// those before.
+    /// The document contains now what `key` says; its path is the same. The
+    /// next save says so in its entry. The document is
+    /// [`edited`](Slot::edited) until it is said that its annotations were
+    /// looked for in the new contents, also when it had those before.
     pub fn rekey(&self, slot: &mut Slot, key: DocKey) {
-        if key.hash == slot.key.hash {
-            slot.key = key;
-            return;
+        // It is there, whether or not it was followed when it was gone.
+        self.writer.unfollow(&self.id(&key.path));
+        if key.hash != slot.key.hash {
+            slot.unread_pages.clear();
+            let hex = key.hex();
+            // Back in the contents of its mark: as in `open`.
+            if slot.anchored_in == hex {
+                slot.anchored_in = NOWHERE.to_owned();
+            }
+            slot.before.insert(0, short(&slot.key.hex()).to_owned());
+            slot.before.retain(|before| !is_contents(before, &hex));
+            slot.before.truncate(BEFORE_LIMIT);
         }
-        slot.unread_pages.clear();
-        // Back in the contents of its mark: as in `marked_to_move`.
-        if slot.anchored_in == key.hex() {
-            slot.anchored_in = NOWHERE.to_owned();
-        }
-        self.writer.push(Job::Rename {
-            from: self.id(&slot.key),
-            file: None,
-            to: self.id(&key),
-            named: self.docs.join(key.file_name()),
-            document: *slot.id,
-        });
         slot.key = key;
     }
 
@@ -840,63 +885,43 @@ impl Store {
     /// The file `slot`'s settings are saved in, whether or not it has been
     /// written yet.
     pub fn state_path(&self, slot: &Slot) -> PathBuf {
-        names::find(&self.id(&slot.key))
+        names::find(&self.id(&slot.key.path))
             .ok()
             .flatten()
             .map(|found| found.file)
             .unwrap_or_else(|| self.docs.join(slot.key.file_name()))
     }
 
-    /// What stands for the document's file, whatever that is called.
-    fn id(&self, key: &DocKey) -> StateId {
-        StateId::new(&self.docs, key)
+    /// What stands for the file of the document at `path`, whatever that is
+    /// called.
+    fn id(&self, path: &Path) -> StateId {
+        StateId::new(&self.docs, path)
     }
+}
 
-    /// The entry in the file `found`, read to open a document, and the hash
-    /// of the text it was read from. One that is there and isn't given in
-    /// full, whether damaged or out of reach just now, isn't the document's
-    /// own: that is saved without those annotations, so the writer keeps the
-    /// file before it is replaced, however well it reads by then. Nor does
-    /// it stay one of a document that was closed, or it couldn't be moved.
-    fn read_for_document(&self, found: &Found) -> Option<(Entry, blake3::Hash)> {
-        #[cfg(test)]
-        writer_tests::before_read();
-        let entry = match fs::read_to_string(&found.file) {
-            Ok(text) => read_hashed(&text),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-            Err(_) => None,
-        };
-        if entry
-            .as_ref()
-            .is_none_or(|(entry, _)| entry.loses_annotations())
-        {
-            self.writer.disown(&found.id);
+/// What a document with the contents `hex`, which starts from the entry
+/// `read`, contained before.
+fn before(read: &Read, from: Origin, hex: &str) -> Vec<String> {
+    let mut before = read.before();
+    if !is_contents(read.contents(), hex) {
+        match from {
+            // It is another document's from when it had these contents on.
+            Origin::Copied => {
+                let at = before.iter().position(|b| is_contents(b, hex));
+                before.drain(..at.map_or(0, |at| at + 1));
+            }
+            _ => before.insert(0, read.contents().to_owned()),
         }
-        entry
     }
+    before.retain(|before| !is_contents(before, hex));
+    let before = before.iter().take(BEFORE_LIMIT);
+    before.map(|before| short(before).to_owned()).collect()
+}
 
-    /// The newest entry for `path`, with its file and the hash of its text,
-    /// as `read` gives them: it is asked for every file there is. A file
-    /// with a new name goes before one with an old name. Entries saved
-    /// within the same second go by the file's finer modification time,
-    /// then by the greater id, so the directory's order never decides.
-    fn find_by_path(
-        &self,
-        path: &Path,
-        read: impl Fn(&Found) -> Option<(Entry, blake3::Hash)>,
-    ) -> Option<(Found, Entry, blake3::Hash)> {
-        let path = path.to_string_lossy();
-        names::all(&self.docs)
-            .into_iter()
-            .filter_map(|found| {
-                let (entry, content) = read(&found)?;
-                (entry.path == path).then_some((found, entry, content))
-            })
-            .max_by(|(a, a_entry, _), (b, b_entry, _)| {
-                let a = (a.new, a_entry.saved, a.modified, &a.id);
-                a.cmp(&(b.new, b_entry.saved, b.modified, &b.id))
-            })
-    }
+/// As much of the hash `hex` as tells one version of a document from the
+/// others; [`is_contents`] knows it by that.
+fn short(hex: &str) -> &str {
+    hex.get(..ID_LEN).unwrap_or(hex)
 }
 
 /// Whether one of the `queued` writes is to replace the file `found`.
@@ -930,77 +955,21 @@ fn read_text(text: &str) -> Option<Entry> {
     parse_entry(text).filter(|entry| entry.version == VERSION)
 }
 
-/// The entry `text` holds, as [`read_text`] reads it, and the text's hash.
-fn read_hashed(text: &str) -> Option<(Entry, blake3::Hash)> {
-    read_text(text).map(|entry| (entry, blake3::hash(text.as_bytes())))
+/// `text`, an entry, with `line` before all that is in it, if that gives an
+/// entry that `says` so.
+fn with_line(text: &str, line: &str, says: impl Fn(&Entry) -> bool) -> Option<String> {
+    let text = format!("{line}\n{text}");
+    read_text(&text)
+        .is_some_and(|entry| says(&entry))
+        .then_some(text)
 }
 
-/// The document hash that names the entry `file`; `None` for another name.
-fn hash_of_name(file: &Path) -> Option<&str> {
-    let hex = file.file_name()?.to_str()?.strip_suffix(STATE_SUFFIX)?;
-    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
-}
-
-/// Whether the entry in `bytes` says which contents its places are for.
-fn is_marked(bytes: &[u8]) -> bool {
-    let entry = std::str::from_utf8(bytes).ok().and_then(read_text);
-    entry.is_some_and(|entry| entry.mark().is_some())
-}
-
-/// Whether nothing but its file's name says which contents the entry in
-/// `bytes` has places for, and there is a highlight or note without a quote:
-/// where nobody looked for it when the document was edited, the name is no
-/// proof, and what doesn't trust it has to see that there is no mark. See
-/// [`Slot::distrust_name`].
-fn goes_by_name(bytes: &[u8]) -> bool {
-    let entry = std::str::from_utf8(bytes).ok().and_then(read_text);
-    entry.is_some_and(|entry| {
-        entry.mark().is_none()
-            && (entry.highlights.iter().any(|row| row.quote.is_none())
-                || entry.notes.iter().any(|row| row.quote.is_none()))
-    })
-}
-
-/// The entry in `bytes`, whose file is `from`, with a mark that says which
-/// contents its places are for. It is to move to the id `to`, or without one
-/// to get a new name for the same contents.
-///
-/// Where it has no mark, it gets the hash that an old name has, as a new name
-/// has only a part of it; from a new name it moves with [`NOWHERE`], or an
-/// old name that it comes under would speak for it. The mark of the very
-/// contents it moves to is no proof that its places are for them: an older
-/// noido leaves the mark as it is when it moves the highlights. Such a mark
-/// becomes [`NOWHERE`] too. Nothing else in it is touched, or where the mark can't be put
-/// in as a line, as next to a note with one like it, nothing but its form.
-/// `None` when it can stay as it is, or isn't an entry that this build reads.
-fn marked_to_move(from: &Path, to: Option<&StateId>, bytes: &[u8]) -> Option<String> {
+/// The entry in `bytes`, which says as well that the document at `path`
+/// followed it.
+fn followed(bytes: &[u8], path: &str) -> Option<String> {
+    let line = format!("followed = {}", toml::Value::from(path));
     let text = std::str::from_utf8(bytes).ok()?;
-    let entry = read_text(text)?;
-    let mark = match entry.mark() {
-        None => hash_of_name(from).or(to.map(|_| NOWHERE))?,
-        Some(mark) if to.is_some_and(|to| to.is_of(mark)) => NOWHERE,
-        Some(_) => return None,
-    };
-    let line = format!("{MARK} = \"{mark}\"\n");
-    let is_mark = |line: &&str| {
-        line.split_once('=')
-            .is_some_and(|(key, _)| key.trim() == MARK)
-    };
-    let marked = match text.split_inclusive('\n').find(is_mark) {
-        Some(other) => text.replacen(other, &line, 1),
-        None => line + text,
-    };
-    // Not every entry that is read goes into a table: see `Entry::raw`.
-    let Ok(mut table) = toml::from_str::<toml::Table>(text) else {
-        return read_text(&marked)
-            .is_some_and(|entry| entry.mark() == Some(mark))
-            .then_some(marked);
-    };
-    table.insert(MARK.to_owned(), mark.into());
-    if toml::from_str::<toml::Table>(&marked).is_ok_and(|marked| marked == table) {
-        return Some(marked);
-    }
-    toml::to_string(&table).ok()
+    with_line(text, &line, |entry| entry.followed() == Some(path))
 }
 
 /// Why replacing a document's file that holds `bytes` with `new` may lose
@@ -1166,9 +1135,22 @@ struct Entry {
     path: String,
     /// Seconds since the Unix epoch.
     saved: u64,
+    /// The hash of the document's contents when it was saved. Absent from
+    /// files written before their names went by the path. Anything but a text
+    /// counts as absent, here and in what comes after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    contents: Option<toml::Value>,
+    /// What it contained before, the latest first: the [`short`] hashes, or in
+    /// the first files the whole ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before: Option<toml::Value>,
+    /// The path of the document that started from this one, when this one was
+    /// gone: it goes on with the notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    followed: Option<toml::Value>,
     /// The hash of the contents that the annotations' places are for: not
-    /// the one in the file's name when the document changed and they haven't
-    /// been looked for since, and [`NOWHERE`] when it isn't known. Absent
+    /// [`contents`](Self::contents) when the document changed and they
+    /// haven't been looked for since, and [`NOWHERE`] when it isn't known. Absent
     /// from files written before it existed; anything but a text counts as
     /// absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1565,6 +1547,9 @@ impl Entry {
             saved: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
+            contents: None,
+            before: None,
+            followed: None,
             anchored_in: None,
             unread_pages: None,
             place: StoredView::new(&doc.view, doc.anchor.as_ref()),
@@ -1609,6 +1594,14 @@ impl Entry {
             dropped: false,
             unread: toml::Table::new(),
         }
+    }
+
+    fn contents(&self) -> Option<&str> {
+        self.contents.as_ref()?.as_str()
+    }
+
+    fn followed(&self) -> Option<&str> {
+        self.followed.as_ref()?.as_str()
     }
 
     /// The hash of the contents that its annotations' places are for, where
@@ -2040,7 +2033,6 @@ mod writer_tests {
     use noido_core::{DocPoint, History, PageTransforms, Pins, SidebarState, ViewState, ZoomMode};
     use tempfile::TempDir;
 
-    use super::writer::tests::AT_ONCE;
     use super::{DocKey, DocState, Entry, Frame, Slot, Store, at_risk};
 
     thread_local! {
@@ -2064,29 +2056,32 @@ mod writer_tests {
         }
     }
 
-    /// Another process gives the file another name when this one has found
-    /// it. It has the entry of a renamed document, so nothing but the hash
-    /// leads to it.
+    /// Another process gives the entry of a document the name of its path,
+    /// when this one has found it under the name that it had.
     #[test]
-    fn a_file_renamed_before_it_is_read_is_found_again() {
+    fn an_entry_renamed_before_it_is_read_is_found_again() {
         let dir = TempDir::new().unwrap();
         let store = Store::at(dir.path());
-        let named = |name: &str| DocKey::new(b"a", &Path::new("/papers").join(name));
-        let (slot, _) = store.load(named("draft.pdf"));
+        let (slot, _) = store.load(key("a"));
         store.save(&slot, &state(3)).unwrap();
         store.flush();
-        let docs = dir.path().join("docs");
+        let (file, old) = (
+            store.state_path(&slot),
+            dir.path().join("docs/a-0123456789abcdef.toml"),
+        );
+        let text = fs::read_to_string(&file).unwrap();
+        let contents = format!("contents = \"{}\"\n", key("a").hex());
+        fs::write(&old, text.replace(&contents, "")).unwrap();
+        fs::remove_file(&file).unwrap();
         BEFORE_READ.set(Some(Box::new(move || {
-            let [from, to] = ["draft.pdf", "final.pdf"].map(|name| named(name).file_name());
-            fs::rename(docs.join(from), docs.join(to)).unwrap();
+            fs::write(file, text).unwrap();
+            fs::remove_file(old).unwrap();
         })));
-        let (slot, found) = store.load(named("final.pdf"));
-        assert_eq!(found, Some(state(3)));
-        assert!(!slot.edited());
+        assert_eq!(store.load(key("a")).1, Some(state(3)));
     }
 
-    /// Looking for an entry by its path reads them all, and is for a
-    /// document that changed.
+    /// Looking for a document by its contents reads all the entries, and is
+    /// for one that is new, or changed.
     #[test]
     fn an_unchanged_document_reads_one_state_file() {
         let dir = TempDir::new().unwrap();
@@ -2094,17 +2089,23 @@ mod writer_tests {
         let key = |contents: &str, name: &str| {
             DocKey::new(contents.as_bytes(), &Path::new("/papers").join(name))
         };
+        let reads = |key: DocKey| {
+            READS.set(0);
+            store.load(key);
+            READS.get()
+        };
         for name in ["a", "b", "c", "d"] {
             store
                 .save(&store.load(key(name, name)).0, &state(1))
                 .unwrap();
         }
-        READS.set(0);
-        assert!(!store.load(key("a", "a")).0.edited());
-        assert_eq!(READS.get(), 1);
-        assert!(store.load(key("a, edited", "a")).0.edited());
-        // Those there are: there is none for the new contents.
-        assert_eq!(READS.get(), 1 + 4);
+        assert_eq!(reads(key("a", "a")), 1);
+        // Each once.
+        assert_eq!(reads(key("a, edited", "a")), 4);
+        assert_eq!(reads(key("a, edited", "a")), 1, "looked for again");
+        assert_eq!(reads(key("b", "moved")), 4);
+        assert_eq!(reads(key("b", "moved")), 1, "looked for again");
+        assert_eq!(reads(key("new", "new")), 5);
     }
 
     pub(super) fn after_read() {
@@ -2212,24 +2213,6 @@ mod writer_tests {
         }
     }
 
-    /// The file is another document's once the write lands: one of the same
-    /// contents, say a copy, whose window it then tells of.
-    #[test]
-    fn a_frame_that_a_queued_write_replaces_is_not_given() {
-        let dir = TempDir::new().unwrap();
-        let store = Store::at(dir.path());
-        let open = |path: &str| store.load(DocKey::new(b"a", Path::new(path))).0;
-        store
-            .save(&open("/papers/a.pdf"), &in_window(500.0))
-            .unwrap();
-        let copy = open("/papers/copy.pdf");
-        store.hold();
-        store.save(&copy, &in_window(600.0)).unwrap();
-        // Only the last window's size, for want of a frame of its own.
-        let frame = store.frame_for(Path::new("/papers/a.pdf"));
-        assert_eq!(frame, Some(Frame::sized(600.0, 800.0)));
-    }
-
     #[test]
     fn a_size_that_a_queued_write_takes_away_is_not_given() {
         let dir = TempDir::new().unwrap();
@@ -2241,23 +2224,6 @@ mod writer_tests {
         store.hold();
         store.save(&slot, &state(1)).unwrap();
         assert_eq!(store.last_frame(), None);
-    }
-
-    #[test]
-    fn writes_and_renames_land_in_the_order_they_were_made() {
-        let dir = TempDir::new().unwrap();
-        let store = Store::at(dir.path());
-        let (first, _) = store.load(key("a"));
-        let mut moved = first.clone();
-        let (again, _) = store.load(key("a"));
-        store.hold();
-        store.save(&first, &state(1)).unwrap();
-        store.rekey(&mut moved, key("b"));
-        store.save(&again, &state(2)).unwrap();
-        store.save(&again, &state(3)).unwrap();
-        store.release();
-        assert_eq!(store.load(key("b")).1, Some(state(1)));
-        assert_eq!(store.load(key("a")).1, Some(state(3)));
     }
 
     #[test]
@@ -2321,40 +2287,11 @@ mod writer_tests {
             assert_eq!(given, Some(pinned(&[4], 1)), "{opened}");
             store.save(&second, &pinned(&[4], 2)).unwrap();
             store.flush();
-            // Kept in a copy, or where the first document finds it.
-            let kept = if opened == "a" {
-                file.with_extension("toml.damaged")
-            } else {
-                file
-            };
-            let kept = fs::read_to_string(kept).unwrap_or_default();
+            let kept = fs::read_to_string(file.with_extension("toml.damaged"));
+            let kept = kept.unwrap_or_default();
             assert!(kept.contains("pins = [4, 6]"), "{opened}: {kept}");
             assert_eq!(store.load(key(opened)).1, Some(pinned(&[4], 2)));
         }
-    }
-
-    /// The move of an entry that was found by its path can be done, and
-    /// have failed, before the load that asked for it goes on.
-    #[test]
-    fn work_whose_file_did_not_move_is_not_on_disk_however_soon_that_is_known() {
-        let dir = TempDir::new().unwrap();
-        let store = Store::at(dir.path());
-        let noted = changed(|s| s.annotations = vec![a_note("one")]);
-        let (first, _) = store.load(key("a"));
-        store.save(&first, &noted).unwrap();
-        // Saved to while the other opens: no longer what that was given.
-        let writing = store.clone();
-        AFTER_READ.set(Some(Box::new(move || {
-            writing.save(&first, &state(2)).unwrap();
-            writing.flush();
-        })));
-        AT_ONCE.set(true);
-        let (second, given) = store.load(key("a, rebuilt"));
-        AT_ONCE.set(false);
-        let given = given.unwrap();
-        assert_eq!(given.annotations.len(), 1);
-        assert!(store.take_failure(&second));
-        assert!(store.loses_work(&second, &given), "taken for saved");
     }
 
     /// A load can be slow enough for a save by the document that is open to
@@ -2445,54 +2382,8 @@ mod writer_tests {
         assert_eq!(store.load(key("c")).1, Some(state(2)));
     }
 
-    /// The entry the load finds by path is on its way over the file when
-    /// that can be read again.
-    #[cfg(unix)]
     #[test]
-    fn a_file_that_could_not_be_read_is_copied_before_the_load_moves_onto_it() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = TempDir::new().unwrap();
-        let elsewhere = TempDir::new().unwrap();
-        let store = Store::at(dir.path());
-        let pinned = DocState {
-            pins: Pins::from_sorted([4]),
-            ..state(1)
-        };
-        for (at, name, state) in [
-            (elsewhere.path(), "b", &pinned),
-            (dir.path(), "a", &state(2)),
-        ] {
-            let store = Store::at(at);
-            let (slot, _) = store.load(key(name));
-            store.save(&slot, state).unwrap();
-        }
-        let in_docs = |dir: &TempDir| dir.path().join("docs").join(key("b").file_name());
-        let file = in_docs(&dir);
-        fs::copy(in_docs(&elsewhere), &file).unwrap();
-        let original = fs::read(&file).unwrap();
-        let allow = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
-        allow(0o000);
-        if fs::read(&file).is_ok() {
-            return; // Run as root, which reads anything.
-        }
-        store.hold();
-        assert_eq!(store.load(key("b")).1, Some(state(2)));
-        allow(0o600);
-        store.release();
-        store.flush();
-        let copy = format!("{}.damaged", file.display());
-        assert_eq!(fs::read(copy).unwrap(), original);
-    }
-
-    /// What a closed document knew of its file no longer counts once a load
-    /// couldn't read it: the next document takes the file along when its
-    /// contents change, and has it copied before replacing it.
-    #[cfg(unix)]
-    #[test]
-    fn a_closed_documents_file_that_could_not_be_read_is_moved_and_copied() {
-        use std::os::unix::fs::PermissionsExt;
-
+    fn a_file_that_was_gone_for_a_moment_is_copied_before_a_save() {
         let dir = TempDir::new().unwrap();
         let store = Store::at(dir.path());
         let (first, _) = store.load(key("a"));
@@ -2500,48 +2391,16 @@ mod writer_tests {
         store.save(&first, &noted).unwrap();
         store.flush();
         let file = store.state_path(&first);
-        drop(first);
-        let original = fs::read(&file).unwrap();
-        let allow = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
-        allow(0o000);
-        if fs::read(&file).is_ok() {
-            return; // Run as root, which reads anything.
-        }
-        let (mut second, given) = store.load(key("a"));
-        allow(0o600);
-        assert_eq!(given, None);
-        store.rekey(&mut second, key("b"));
-        store.flush();
-        assert!(!store.take_failure(&second), "the file was not moved");
-        assert!(!file.exists());
-        store.save(&second, &state(2)).unwrap();
-        store.flush();
-        let copy = format!("{}.damaged", store.state_path(&second).display());
-        assert_eq!(fs::read(copy).unwrap(), original);
-    }
-
-    /// A sync may take the file away and put it back. It is still the closed
-    /// document's then: the one that didn't find it leaves it where it is.
-    #[test]
-    fn a_file_that_was_gone_for_a_moment_stays_the_closed_documents() {
-        let dir = TempDir::new().unwrap();
-        let store = Store::at(dir.path());
-        let (first, _) = store.load(key("a"));
-        let noted = changed(|s| s.annotations = vec![a_note("one")]);
-        store.save(&first, &noted).unwrap();
-        store.flush();
-        let file = store.state_path(&first);
-        drop(first);
         let original = fs::read(&file).unwrap();
         let taken = file.clone();
         BEFORE_READ.set(Some(Box::new(move || fs::remove_file(taken).unwrap())));
-        let (mut second, given) = store.load(key("a"));
+        let (second, given) = store.load(key("a"));
         assert_eq!(given, None);
         fs::write(&file, &original).unwrap();
-        store.rekey(&mut second, key("b"));
+        store.save(&second, &state(2)).unwrap();
         store.flush();
-        assert!(store.take_failure(&second), "moved");
-        assert_eq!(fs::read(&file).unwrap(), original);
+        let copy = file.with_extension("toml.damaged");
+        assert_eq!(fs::read(copy).unwrap(), original);
     }
 
     #[test]
@@ -2827,15 +2686,9 @@ mod writer_tests {
         assert!(!store.loses_work(&slot, &read));
         read.annotations.pop();
         assert!(store.loses_work(&slot, &read));
-        // It goes along when the file moves. With no file to move, there is
-        // nothing under the new name.
+        // Also when the document has changed.
         store.rekey(&mut slot, key("b"));
-        store.flush();
         assert!(!store.loses_work(&slot, &noted));
-        fs::remove_file(store.state_path(&slot)).unwrap();
-        store.rekey(&mut slot, key("c"));
-        store.flush();
-        assert!(store.loses_work(&slot, &noted));
     }
 
     #[test]
@@ -2955,17 +2808,6 @@ mod writer_tests {
         assert_eq!(woken.load(Ordering::SeqCst), 1);
     }
 
-    /// It is to be saved again then, too.
-    #[test]
-    fn a_move_that_finds_no_file_wakes_its_document() {
-        let dir = TempDir::new().unwrap();
-        let store = Store::at(dir.path());
-        let (mut slot, woken) = counting(&store, "a");
-        store.rekey(&mut slot, key("b"));
-        store.flush();
-        assert_eq!(woken.load(Ordering::SeqCst), 1);
-    }
-
     /// Two files with the same contents, both open on the one entry.
     #[test]
     fn a_failed_write_is_told_to_the_document_that_made_it() {
@@ -3054,20 +2896,20 @@ mod writer_tests {
 
 #[cfg(test)]
 mod path_tests {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use super::{DocKey, Store};
 
     #[test]
-    fn a_slots_state_file_ends_in_the_start_of_its_hash() {
+    fn a_slots_state_file_goes_by_its_path() {
         let store = Store::at(Path::new("/state"));
-        let (slot, _) = store.load(DocKey::new(b"x", Path::new("/docs/paper.pdf")));
-        let hex = slot.key().hex();
-        assert_eq!(hex.len(), 64, "{hex} is not a content hash");
-        assert_eq!(
-            store.state_path(&slot),
-            PathBuf::from(format!("/state/docs/paper-{}.toml", &hex[..16]))
-        );
+        let path =
+            |bytes, path| store.state_path(&store.load(DocKey::new(bytes, Path::new(path))).0);
+        let file = path(b"x", "/docs/paper.pdf");
+        let name = file.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name.len(), "paper-.toml".len() + 16, "{name}");
+        assert_eq!(path(b"y", "/docs/paper.pdf"), file);
+        assert_ne!(path(b"x", "/other/paper.pdf"), file);
     }
 }
 
