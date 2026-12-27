@@ -82,8 +82,9 @@ pub struct Margins {
 /// be, sliding the stack up to stay within the page; a stack taller than
 /// its page runs on and pushes the next page's down. A page without room
 /// gives each card the first free place below, above, right or left of
-/// its icon, or else below or above the cards in its way. That stays within
-/// `doc`: a card past its top or bottom couldn't be scrolled to.
+/// its icon, or else below or above the cards in its way, or where there is
+/// room on its page. That stays within `doc`: a card past its top or bottom
+/// couldn't be scrolled to.
 pub fn lay_out(
     pages: &[LaidPage],
     cards: &[LaidCard],
@@ -284,6 +285,24 @@ fn on_page(
             let up = !inside(&lower, doc) && inside(&higher, doc);
             if up { higher } else { lower }
         });
+    // Nothing free by its icon but on the page before: the nearest free place
+    // on its own of those above and below the other cards, and at the top and
+    // the bottom of the page. There can be room that none of them has.
+    let area = page
+        .filter(|page| area.y < page.rect.y)
+        .and_then(|page| {
+            let ends = [page.rect.y, page.rect.bottom() - h];
+            let beside = placed
+                .iter()
+                .flat_map(|(_, p)| [p.y - GAP - h, p.bottom() + GAP]);
+            let away = |a: &Area| (a.x - icon.x).abs() + (a.y - icon.y).abs();
+            beside
+                .chain(ends)
+                .flat_map(|y| [icon.x, doc.x, doc.right()].map(|x| at(x, y)))
+                .filter(|a| within(a) && free(a))
+                .min_by(|a, b| away(a).total_cmp(&away(b)))
+        })
+        .unwrap_or(area);
     placed.push((card.key, area));
 }
 
@@ -670,6 +689,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Generated notes at the end of a document of two pages.
+    #[test]
+    fn long_notes_at_the_end_stay_on_their_page_while_it_has_room() {
+        let last = page(1, 820.0, Side::Right);
+        let pages = [page(0, 0.0, Side::Right), last];
+        let mut seed: u32 = 482;
+        let mut next = |from: f32, to: f32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            from + (to - from) * (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let mut before = [0; 7];
+        for round in 0..200 {
+            for (count, before) in before.iter_mut().enumerate().skip(2) {
+                let cards: Vec<_> = (0..count)
+                    .map(|key| card(key, 1, next(100.0, 680.0), next(1400.0, 1590.0)))
+                    .collect();
+                let out = lay_out(&pages, &cards, NARROW, DOC, |_, _| 200.0);
+                apart(&out, &cards);
+                for ((_, at), card) in out.iter().zip(&cards) {
+                    assert!(!at.overlaps(&card.icon), "{round}: {at:?}");
+                    assert!(at.bottom() <= DOC.bottom(), "{round}: {at:?}");
+                }
+                *before += usize::from(out.iter().any(|(_, at)| at.y < last.rect.y));
+            }
+        }
+        // Of 200 documents with 2 to 6 notes each; six of them just fit.
+        let most = [0, 0, 0, 2, 22];
+        let kept = before[2..].iter().zip(&most).all(|(now, most)| now <= most);
+        assert!(kept, "{before:?}");
     }
 
     #[test]
