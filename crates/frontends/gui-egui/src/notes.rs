@@ -1,7 +1,8 @@
 //! Notes on the page: where a note's icon stands, and how it is drawn.
 
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2, pos2, vec2};
-use noido_core::note_layout::{MARGIN_MIN, Margins};
+use noido_core::note_layout::{Area, MARGIN_MIN, Margins};
+use noido_core::note_place::Hung;
 use noido_core::{
     Annotation, AnnotationId, Annotations, HighlightColour, Location, LocationMap, Note, Quote,
 };
@@ -130,8 +131,6 @@ pub const PEEK_GRACE: f64 = 0.3;
 /// A card's size before the reader resizes it, in points: its width, and
 /// the most it grows to before its text scrolls.
 pub const CARD_SIZE: Vec2 = vec2(330.0, 200.0);
-/// Between an icon and the card hanging from it, in points.
-pub const CARD_GAP: f32 = 4.0;
 
 /// The note cards on screen: the one peeked at, those opened, and the
 /// text being written in one.
@@ -233,37 +232,6 @@ pub struct Stand {
     /// Where the layout put it; without one it is placed by its icon.
     pub place: Option<Rect>,
     pub in_margin: bool,
-}
-
-/// Where a card is from its icon.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Side {
-    Below,
-    Above,
-    /// In a view with too little room on either side: at the top, with only
-    /// its text over the icon.
-    Over,
-    /// Where the reader moved it.
-    Moved,
-}
-
-/// How a card was placed by its icon.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Hung {
-    pub side: Side,
-    pub icon: Rect,
-    pub view: Rect,
-}
-
-impl Hung {
-    /// Whether the icon and the view are still where they were.
-    pub fn is_at(&self, icon: Rect, view: Rect) -> bool {
-        let same = |a: Rect, b: Rect| {
-            let off = (a.min - b.min).abs().max((a.max - b.max).abs());
-            off.max_elem() < 0.5
-        };
-        same(self.icon, icon) && same(self.view, view)
-    }
 }
 
 /// What dragging a card does.
@@ -805,140 +773,19 @@ fn header_inner(ctx: &egui::Context, width: f32) -> f32 {
     width - header_frame(ctx)
 }
 
-/// Where a card of `size` hangs from the icon at `icon`: off it, so that a
-/// click on the icon hits no button of the card. It is lower than `size` where
-/// `view` has no room for all of it, but no lower than `least`, the height of
-/// its header and two lines, of which `lines` are the lines. It stays on the
-/// side it was on `last`, or it would jump as it is typed in; once the icon or
-/// the view has moved it goes back below if all of it has room there.
-pub fn hang(
-    icon: Rect,
-    size: Vec2,
-    least: f32,
-    lines: f32,
-    last: Option<Hung>,
-    view: Rect,
-) -> (Hung, Rect) {
-    let top = (icon.max.y + CARD_GAP).max(view.min.y);
-    let bottom = (icon.min.y - CARD_GAP).min(view.max.y);
-    let room = |side: Side| match side {
-        Side::Below => view.max.y - top,
-        Side::Above => bottom - view.min.y,
-        Side::Over | Side::Moved => 0.0,
-    };
-    let either = [Side::Below, Side::Above];
-    let still = last.is_some_and(|last| last.is_at(icon, view));
-    let roomier = if room(Side::Below) >= room(Side::Above) {
-        Side::Below
-    } else {
-        Side::Above
-    };
-    let side = (last.map(|last| last.side))
-        .filter(|_| still || room(Side::Below) < size.y)
-        .filter(|&side| room(side) >= least)
-        .or_else(|| either.into_iter().find(|&side| room(side) >= size.y))
-        .or_else(|| Some(roomier).filter(|&side| room(side) >= least))
-        .unwrap_or(Side::Over);
-    let (y, height) = match side {
-        Side::Below => (top, size.y.min(room(side))),
-        Side::Above => {
-            let height = size.y.min(room(side));
-            (bottom - height, height)
-        }
-        Side::Over if bottom - view.min.y >= least - lines => {
-            (view.min.y, size.y.min(view.height()).max(least))
-        }
-        // Cut off by the bottom of the view rather than over the icon.
-        Side::Over | Side::Moved => (top, least),
-    };
-    let x = (icon.min.x.min(view.max.x - size.x)).max(view.min.x);
-    let hung = Hung { side, icon, view };
-    (hung, Rect::from_min_size(pos2(x, y), vec2(size.x, height)))
-}
-
-/// A card that belongs to an icon, and is placed by it.
-#[derive(Clone, Copy, Debug)]
-pub struct ByIcon {
-    pub icon: Rect,
-    /// Its size where there is room for all of it.
-    pub size: Vec2,
-    /// The height of its header and two lines, the least it gets.
-    pub least: f32,
-    /// How much of `least` the two lines take.
-    pub lines: f32,
-    /// From the icon's corner to the card's, once the reader has moved it.
-    pub offset: Option<Vec2>,
-    /// Whether it only shows while the pointer is near.
-    pub peek: bool,
-}
-
-impl ByIcon {
-    /// Where the card goes in `view`, having been placed as `last` says:
-    /// where the reader moved it, or [hanging](hang) from its icon. One that
-    /// was moved hangs too while the edge of the view would push it over its
-    /// icon, as far to the side as it was moved; and while it is peeked at
-    /// where the reader put it over the icon, until the pages move.
-    pub fn place(&self, last: Option<Hung>, view: Rect) -> (Hung, Rect) {
-        let Self { icon, size, .. } = *self;
-        let hang = |last| hang(icon, size, self.least, self.lines, last, view);
-        let Some(offset) = self.offset else {
-            return hang(last.filter(|last| last.side != Side::Moved));
-        };
-        let own = Rect::from_min_size(icon.min + offset, size);
-        let fits = vec2(size.x, size.y.min(view.height()).max(self.least));
-        let kept = card_rect(icon, fits, Some(offset), view);
-        let header = |card: Rect| {
-            let height = self.least - self.lines;
-            Rect::from_min_size(card.min, vec2(size.x, height)).intersects(icon)
-        };
-        let pushed = kept.intersects(icon)
-            && (self.peek || !own.intersects(icon) || header(kept) && kept.min != own.min);
-        let stays = last.is_some_and(|last| last.side != Side::Moved && last.is_at(icon, view));
-        if !pushed && !stays {
-            let side = Side::Moved;
-            return (Hung { side, icon, view }, kept);
-        }
-        // Pushed from the side it was moved to, it stays there if it can.
-        let last = last.map(|last| match last.side {
-            Side::Moved if own.center().y >= icon.center().y => Hung {
-                side: Side::Below,
-                ..last
-            },
-            Side::Moved => Hung {
-                side: Side::Above,
-                ..last
-            },
-            _ => last,
-        });
-        let (hung, card) = hang(last);
-        let min = pos2(kept.min.x, card.min.y);
-        (hung, Rect::from_min_size(min, card.size()))
-    }
-
-    /// Where the card would be on the side it is on, `view` being endless up
-    /// and down.
-    pub fn unbounded(&self, side: Option<Side>, view: Rect) -> Rect {
-        let aside = self.offset.map_or(0.0, |offset| offset.x);
-        let offset = match side {
-            Some(Side::Above) => Some(vec2(aside, -CARD_GAP - self.size.y)),
-            Some(Side::Below | Side::Over) => Some(vec2(aside, self.icon.height() + CARD_GAP)),
-            Some(Side::Moved) | None => self.offset,
-        };
-        let endless = Rect::from_x_y_ranges(view.x_range(), f32::NEG_INFINITY..=f32::INFINITY);
-        card_rect(self.icon, self.size, offset, endless)
+/// `rect` as the layout in core has it.
+pub fn area(rect: Rect) -> Area {
+    Area {
+        x: rect.min.x,
+        y: rect.min.y,
+        width: rect.width(),
+        height: rect.height(),
     }
 }
 
-/// Where a card of `size` goes for an icon at `icon`: below it, or at `offset`
-/// from its corner once moved; kept inside `view`, over the icon if need be.
-pub fn card_rect(icon: Rect, size: Vec2, offset: Option<Vec2>, view: Rect) -> Rect {
-    let min = match offset {
-        Some(offset) => icon.min + offset,
-        None => pos2(icon.min.x, icon.max.y + CARD_GAP),
-    };
-    let x = min.x.min(view.max.x - size.x).max(view.min.x);
-    let y = min.y.min(view.max.y - size.y).max(view.min.y);
-    Rect::from_min_size(pos2(x, y), size)
+/// `area` as the window has it.
+pub fn rect(area: Area) -> Rect {
+    Rect::from_min_size(pos2(area.x, area.y), vec2(area.width, area.height))
 }
 
 #[cfg(test)]
@@ -1002,194 +849,6 @@ mod tests {
     #[test]
     fn the_narrowest_card_is_the_least_where_its_buttons_fit_in_it() {
         assert_eq!(card_min(&button_text(11.0)), CARD_MIN);
-    }
-
-    fn view() -> Rect {
-        Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))
-    }
-
-    #[test]
-    fn a_card_hangs_below_its_icon() {
-        let icon = Rect::from_min_size(pos2(100.0, 100.0), vec2(ICON_SIZE, ICON_SIZE));
-        let card = card_rect(icon, CARD_SIZE, None, view());
-        assert_eq!(card.min, pos2(100.0, 100.0 + ICON_SIZE + CARD_GAP));
-        assert_eq!(card.size(), CARD_SIZE);
-    }
-
-    #[test]
-    fn a_moved_card_keeps_its_offset() {
-        let icon = Rect::from_min_size(pos2(100.0, 100.0), vec2(ICON_SIZE, ICON_SIZE));
-        let card = card_rect(icon, CARD_SIZE, Some(vec2(40.0, -30.0)), view());
-        assert_eq!(card.min, pos2(140.0, 70.0));
-    }
-
-    const LEAST: f32 = 80.0;
-    const LINES: f32 = 30.0;
-
-    fn icon_at(x: f32, y: f32) -> Rect {
-        Rect::from_min_size(pos2(x, y), Vec2::splat(ICON_SIZE))
-    }
-
-    fn hung(y: f32, height: f32, last: Option<Side>, view: Rect) -> (Side, Rect) {
-        let icon = icon_at(100.0, y);
-        let last = last.map(|side| Hung { side, icon, view });
-        let size = vec2(330.0, height);
-        let (hung, card) = hang(icon, size, LEAST, LINES, last, view);
-        (hung.side, card)
-    }
-
-    #[test]
-    fn a_card_above_its_icon_goes_below_once_that_moves_to_where_it_has_room() {
-        let size = vec2(330.0, 150.0);
-        let at = |y: f32, last| hang(icon_at(100.0, y), size, LEAST, LINES, last, view()).0;
-        let above = at(500.0, None);
-        assert_eq!(above.side, Side::Above);
-        assert_eq!(at(450.0, Some(above)).side, Side::Above);
-        assert_eq!(at(400.0, Some(above)).side, Side::Below);
-    }
-
-    #[test]
-    fn a_card_hangs_above_its_icon_where_there_is_no_room_below() {
-        for height in [80.0, 150.0, 200.0] {
-            // Below as long as all of it has room there.
-            let lowest = 600.0 - height - CARD_GAP - ICON_SIZE;
-            let (side, card) = hung(lowest, height, None, view());
-            assert_eq!((side, card.max.y), (Side::Below, 600.0));
-            let (side, card) = hung(lowest + 1.0, height, None, view());
-            assert_eq!(side, Side::Above);
-            assert_eq!(card.max.y, lowest + 1.0 - CARD_GAP);
-            assert_eq!(card.size(), vec2(330.0, height));
-        }
-    }
-
-    #[test]
-    fn a_card_too_high_for_either_side_is_as_high_as_the_roomier_one() {
-        let (side, card) = hung(300.0, 700.0, None, view());
-        assert_eq!((side, card.min.y, card.max.y), (Side::Above, 0.0, 296.0));
-        let (side, card) = hung(200.0, 700.0, None, view());
-        assert_eq!((side, card.min.y, card.max.y), (Side::Below, 226.0, 600.0));
-    }
-
-    #[test]
-    fn a_growing_card_stays_on_its_side() {
-        for (last, y) in [(Side::Below, 490.0), (Side::Above, 90.0)] {
-            for height in [80.0, 120.0, 200.0] {
-                let (side, card) = hung(y, height, Some(last), view());
-                assert_eq!(side, last);
-                assert!(view().contains_rect(card), "{card:?}");
-                assert!(!card.intersects(icon_at(100.0, y)), "{card:?}");
-            }
-        }
-        // Until it has no room there for two lines.
-        assert_eq!(hung(510.0, 200.0, Some(Side::Below), view()).0, Side::Above);
-        assert_eq!(hung(80.0, 200.0, Some(Side::Above), view()).0, Side::Below);
-    }
-
-    #[test]
-    fn a_card_in_a_low_view_has_only_text_over_its_icon() {
-        let low = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 150.0));
-        for y in 0..128 {
-            let icon = icon_at(100.0, y as f32);
-            let (_, card) = hung(icon.min.y, 100.0, None, low);
-            let header = Rect::from_min_size(card.min, vec2(330.0, LEAST - LINES));
-            assert!(!header.intersects(icon), "{card:?} on {icon:?}");
-            assert!(low.contains_rect(header), "{card:?}");
-        }
-    }
-
-    #[test]
-    fn a_card_whose_icon_is_out_of_view_hangs_in_it() {
-        for y in [-500.0, -30.0, 610.0, 2000.0] {
-            for last in [None, Some(Side::Below), Some(Side::Above)] {
-                let (_, card) = hung(y, 200.0, last, view());
-                assert!(view().contains_rect(card), "{y}, {last:?}: {card:?}");
-            }
-        }
-        for x in [-500.0, 780.0, 2000.0] {
-            let size = vec2(330.0, 200.0);
-            let (_, card) = hang(icon_at(x, 100.0), size, LEAST, LINES, None, view());
-            assert!(view().contains_rect(card), "{x}: {card:?}");
-        }
-    }
-
-    fn moved(y: f32, offset: Vec2, peek: bool, last: Option<Hung>) -> (Hung, Rect) {
-        let card = ByIcon {
-            icon: icon_at(300.0, y),
-            size: vec2(330.0, 150.0),
-            least: LEAST,
-            lines: LINES,
-            offset: Some(offset),
-            peek,
-        };
-        card.place(last, view())
-    }
-
-    #[test]
-    fn a_moved_card_is_where_the_reader_put_it() {
-        // Also over its icon, once it isn't only peeked at.
-        for offset in [vec2(40.0, -30.0), vec2(-200.0, 60.0), vec2(-250.0, -10.0)] {
-            let (hung, card) = moved(200.0, offset, false, None);
-            assert_eq!(hung.side, Side::Moved);
-            assert_eq!(card.min, pos2(300.0, 200.0) + offset);
-        }
-        let (hung, card) = moved(200.0, vec2(-250.0, -10.0), true, None);
-        assert_eq!(hung.side, Side::Below);
-        assert_eq!(card.min.x, 50.0);
-    }
-
-    #[test]
-    fn a_moved_card_is_pushed_off_its_icon_up_or_down() {
-        for (offset, ys) in [
-            (vec2(-200.0, 40.0), 0..578),
-            (vec2(-200.0, -160.0), 0..578),
-            // Its text over the icon, and never its header.
-            (vec2(-200.0, -120.0), 0..578),
-        ] {
-            let mut last = None;
-            for y in ys.clone().chain(ys.rev()) {
-                let (hung, card) = moved(y as f32, offset, false, last);
-                last = Some(hung);
-                let header = Rect::from_min_size(card.min, vec2(330.0, LEAST - LINES));
-                assert!(
-                    !header.intersects(icon_at(300.0, y as f32)),
-                    "{y}: {card:?}"
-                );
-                assert!(view().contains_rect(card), "{y}: {card:?}");
-                assert_eq!(card.min.x, 100.0, "{y}");
-            }
-        }
-    }
-
-    /// The reader put its header on the icon, with no button there.
-    #[test]
-    fn a_moved_card_is_pushed_by_the_edge_off_the_icon_it_was_on() {
-        for offset in [vec2(-310.0, -10.0), vec2(-310.0, 5.0)] {
-            let (hung, card) = moved(200.0, offset, false, None);
-            assert_eq!((hung.side, card.min.x), (Side::Below, 0.0));
-            assert!(!card.intersects(icon_at(300.0, 200.0)), "{card:?}");
-        }
-    }
-
-    #[test]
-    fn a_moved_card_larger_than_the_view_is_as_high_as_that() {
-        let card = ByIcon {
-            icon: icon_at(100.0, 200.0),
-            size: vec2(330.0, 900.0),
-            least: LEAST,
-            lines: LINES,
-            offset: Some(vec2(60.0, 0.0)),
-            peek: false,
-        };
-        let (_, card) = card.place(None, view());
-        assert_eq!((card.min.y, card.max.y), (0.0, 600.0));
-    }
-
-    #[test]
-    fn a_card_stays_in_the_view() {
-        let corner = Rect::from_min_size(pos2(780.0, 590.0), vec2(ICON_SIZE, ICON_SIZE));
-        let card = card_rect(corner, CARD_SIZE, None, view());
-        assert!(view().contains_rect(card), "{card:?}");
-        assert_eq!(card.max, pos2(800.0, 600.0));
     }
 
     fn list_of(n: usize) -> Annotations {

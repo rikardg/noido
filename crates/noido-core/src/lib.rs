@@ -13,6 +13,7 @@ mod keymap;
 mod layout;
 mod menu;
 pub mod note_layout;
+pub mod note_place;
 mod outline;
 mod page_numbers;
 mod paper;
