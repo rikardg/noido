@@ -450,6 +450,79 @@ fn a_card_in_a_tight_margin_is_scrolled_out_of_view_while_written_in() {
     assert!(tight > 6, "no margin");
 }
 
+/// Two pages of eight full lines, 25 points apart on the page, with a note at
+/// each of `chars` on the first page, in a window 700 points wide where cards
+/// go on the page. The first note's icon is `y` points below the top of the
+/// view.
+fn noted_lines(height: f32, y: f32, chars: &[usize]) -> Harness {
+    let line = "x".repeat(80);
+    let page: &[&str] = &[line.as_str(); 8];
+    let place = |line| (72.0, 280.0 + 25.0 * line as f32);
+    let engine = TextEngine::new(&[page, page]).placed(place);
+    let mut h = searching(&engine);
+    h.size = vec2(700.0, height);
+    h.press(egui::Key::W, Modifiers::NONE);
+    h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+    for (i, char) in chars.iter().enumerate() {
+        add_spot(&mut h, 0, *char, &format!("note {i}\nmore"));
+    }
+    h.app.anchor(false);
+    answered(&mut h);
+    let view = h.app.last_scroll.unwrap().inner;
+    let by = icon_of(&h, 0).min.y - view.min.y - y;
+    scroll_in_the_corner(&mut h, by);
+    let off = icon_of(&h, 0).min.y - view.min.y - y;
+    assert!(off.abs() <= 1.0, "{off} from {y}");
+    h
+}
+
+/// Its card goes above its icon then, and stays there.
+#[test]
+fn a_card_keeps_off_the_icon_of_the_note_below() {
+    for text in [11.0, 14.67] {
+        let (first, second) = (3 * 80 + 72, 4 * 80 + 72);
+        let mut h = noted_lines(900.0, 350.0, &[first, second]);
+        text_size(&mut h, text);
+        let (icon, other) = (icon_of(&h, 0).center(), icon_of(&h, 1));
+        hover(&mut h, icon);
+        h.frames(2, vec![]);
+        let peek = card_rect_of(&h, 0);
+        assert!(!peek.intersects(other), "{text}: {peek:?} on {other:?}");
+        h.click(icon);
+        h.frames(2, vec![]);
+        assert_eq!(card_rect_of(&h, 0).min, peek.min, "{text}: it moved");
+        for _ in 0..10 {
+            scroll_in_the_corner(&mut h, 12.0);
+            let card = card_rect_of(&h, 0);
+            assert!(card.max.y < icon_of(&h, 0).min.y, "{text}: {card:?}");
+        }
+    }
+}
+
+/// So does the card of a new note, and the cards of the others keep clear of
+/// it from the first frame.
+#[test]
+fn a_new_note_keeps_off_the_icon_of_the_note_below() {
+    for shown in [false, true] {
+        let (first, new) = (4 * 80 + 40, 3 * 80 + 40);
+        let mut h = noted_lines(900.0, 350.0, &[first]);
+        if shown {
+            showing(&mut h);
+        }
+        let at = noido_core::Location { part: 0, char: new };
+        h.app.cards.write_new(at, &mut h.app.annotations);
+        for frame in 0..10 {
+            h.frames(1, vec![]);
+            let (card, other) = (card_rect_of(&h, CardId::New), icon_of(&h, 0));
+            assert!(!card.intersects(other), "{shown}: {card:?} on {other:?}");
+            assert!(none_overlap(&cards_drawn(&h)), "{shown}, {frame}");
+        }
+        let before = card_rect_of(&h, CardId::New).max;
+        keep_typing(&mut h, CardId::New, 5);
+        assert_eq!(card_rect_of(&h, CardId::New).max, before, "{shown}");
+    }
+}
+
 /// It grows away from the icon, on the side it was on, up to the edge of
 /// the pages.
 #[test]

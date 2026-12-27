@@ -58,7 +58,7 @@ pub enum Stand {
 
 /// A card to place, and what it goes by.
 #[derive(Clone, Copy, Debug)]
-pub struct Card {
+pub struct Card<'a> {
     pub icon: Area,
     pub width: f32,
     /// Its height where there is room for all of it.
@@ -69,9 +69,12 @@ pub struct Card {
     pub lines: f32,
     /// From the icon's corner to the card's, once the reader has moved it.
     pub offset: Option<[f32; 2]>,
+    /// The icons that are drawn, which it had better not cover. Its own can be
+    /// among them.
+    pub icons: &'a [Area],
 }
 
-impl Card {
+impl Card<'_> {
     /// Where the card goes in `view`, and how it hangs from its icon there;
     /// `last` is how it did when it was last drawn, if it did.
     pub fn place(&self, stand: Stand, last: Option<Hung>, view: &Area) -> (Hung, Area) {
@@ -108,7 +111,8 @@ impl Card {
     fn by_icon(&self, peek: bool, last: Option<Hung>, view: &Area) -> (Hung, Area) {
         let Self { icon, .. } = self;
         let Some([x, y]) = self.offset else {
-            return self.hang(last.filter(|last| last.side != Side::Moved), view);
+            let last = last.filter(|last| last.side != Side::Moved);
+            return self.hang(icon.x, last, view);
         };
         let own = Area {
             x: icon.x + x,
@@ -138,17 +142,17 @@ impl Card {
             },
             _ => last,
         });
-        let (hung, area) = self.hang(last, view);
-        (hung, Area { x: kept.x, ..area })
+        self.hang(kept.x, last, view)
     }
 
-    /// Where the card hangs from its icon: off it, so that a click on the icon
+    /// Where the card hangs from its icon, at `x` or as near as it has room
+    /// for: off it, so that a click on the icon
     /// hits no button of the card. It is lower than its height where `view`
     /// has no room for all of it, but no lower than `least`. It stays on the
     /// side it was on `last`, or it would jump as it is typed in; once the
     /// icon or the view has moved it goes back below if all of it has room
-    /// there.
-    fn hang(&self, last: Option<Hung>, view: &Area) -> (Hung, Area) {
+    /// there, unless it keeps off other `icons` better above.
+    fn hang(&self, x: f32, last: Option<Hung>, view: &Area) -> (Hung, Area) {
         let Self {
             icon,
             height,
@@ -162,7 +166,24 @@ impl Card {
             Side::Above => bottom - view.y,
             Side::Over | Side::Moved => 0.0,
         };
-        let either = [Side::Below, Side::Above];
+        let x = x.min(view.right() - self.width).max(view.x);
+        // Where all of it is in view, with no icon under it if it can be, or
+        // at least none under its buttons.
+        let best = [(Side::Below, top), (Side::Above, bottom - height)]
+            .into_iter()
+            .filter(|&(side, _)| room(side) >= height)
+            .min_by_key(|&(_, y)| {
+                let width = self.width;
+                let area = Area {
+                    x,
+                    y,
+                    width,
+                    height,
+                };
+                let over = |area: Area| self.icons.iter().any(|icon| area.overlaps(icon));
+                (over(self.header(&area)), over(area))
+            })
+            .map(|(side, _)| side);
         let still = last.is_some_and(|last| last.is_at(&icon, view));
         let roomier = if room(Side::Below) >= room(Side::Above) {
             Side::Below
@@ -170,9 +191,9 @@ impl Card {
             Side::Above
         };
         let side = (last.map(|last| last.side))
-            .filter(|_| still || room(Side::Below) < height)
+            .filter(|_| still || best != Some(Side::Below))
             .filter(|&side| room(side) >= least)
-            .or_else(|| either.into_iter().find(|&side| room(side) >= height))
+            .or(best)
             .or_else(|| Some(roomier).filter(|&side| room(side) >= least))
             .unwrap_or(Side::Over);
         let (y, height) = match side {
@@ -188,7 +209,7 @@ impl Card {
             Side::Over | Side::Moved => (top, least),
         };
         let area = Area {
-            x: icon.x.min(view.right() - self.width).max(view.x),
+            x,
             y,
             width: self.width,
             height,
@@ -296,7 +317,7 @@ mod tests {
         }
     }
 
-    fn card(x: f32, y: f32, height: f32) -> Card {
+    fn card(x: f32, y: f32, height: f32) -> Card<'static> {
         Card {
             icon: icon_at(x, y),
             width: 330.0,
@@ -304,6 +325,7 @@ mod tests {
             least: LEAST,
             lines: LINES,
             offset: None,
+            icons: &[],
         }
     }
 
@@ -480,6 +502,151 @@ mod tests {
         };
         let area = kept_in(&corner, VIEW);
         assert_eq!((area.right(), area.bottom()), (800.0, 600.0));
+    }
+
+    /// Numbers that a seed gives, the same ones each time.
+    struct Dice(u32);
+
+    impl Dice {
+        fn between(&mut self, from: f32, to: f32) -> f32 {
+            self.0 = self.0.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            from + (to - from) * (self.0 >> 8) as f32 / (1u32 << 24) as f32
+        }
+    }
+
+    /// A view, and the icons of notes near each other in it. The card is that
+    /// of the first.
+    fn neighbours(dice: &mut Dice) -> (Area, Vec<Area>, Card<'static>) {
+        let view = Area {
+            x: 0.0,
+            y: 40.0,
+            width: dice.between(400.0, 1000.0),
+            height: dice.between(250.0, 1000.0),
+        };
+        let x = dice.between(0.0, view.width - ICON_SIZE);
+        let y = dice.between(view.y, view.bottom() - ICON_SIZE);
+        let mut icons = vec![icon_at(x, y)];
+        for _ in 0..1 + dice.between(0.0, 3.0) as usize {
+            let dx = dice.between(-300.0, 300.0);
+            icons.push(icon_at(x + dx, y + dice.between(-150.0, 150.0)));
+        }
+        (view, icons, card(x, y, dice.between(LEAST, 200.0)))
+    }
+
+    #[test]
+    fn a_card_covers_no_other_icon_if_it_is_clear_of_them_on_the_other_side() {
+        let mut dice = Dice(482);
+        let (mut covering, mut buttons) = (0, 0);
+        for round in 0..2000 {
+            let (view, icons, card) = neighbours(&mut dice);
+            let card = Card {
+                icons: &icons,
+                ..card
+            };
+            let (_, area) = card.place(OPEN, None, &view);
+            let name = format!("{round}: {area:?} in {view:?}, {icons:?}");
+            let on = |area: &Area| icons[1..].iter().any(|icon| area.overlaps(icon));
+            assert!(!area.overlaps(&card.icon) || view.height < 300.0, "{name}");
+            assert!(!header(&area).overlaps(&card.icon), "{name}");
+            assert!(area.height >= LEAST && area.y >= view.y, "{name}");
+            covering += usize::from(on(&area));
+            buttons += usize::from(on(&header(&area)));
+            for y in [
+                card.icon.bottom() + CARD_GAP,
+                card.icon.y - CARD_GAP - card.height,
+            ] {
+                let side = Area {
+                    y,
+                    height: card.height,
+                    ..area
+                };
+                let whole = y >= view.y && side.bottom() <= view.bottom();
+                assert!(!whole || on(&side) || !on(&area), "{name}");
+                let clear = whole && !on(&header(&side));
+                assert!(!clear || !on(&header(&area)), "{name}");
+            }
+        }
+        // Below their icons where there is room, 861 do and 447 with a button.
+        assert!(covering <= 578 && buttons <= 249, "{covering}, {buttons}");
+    }
+
+    #[test]
+    fn a_card_near_others_changes_sides_once_as_the_pages_scroll() {
+        let mut dice = Dice(4820);
+        for round in 0..200 {
+            let (view, icons, card) = neighbours(&mut dice);
+            for down in [true, false] {
+                let mut last: Option<Hung> = None;
+                let mut changes = 0;
+                let steps = (view.height - ICON_SIZE) as usize;
+                for step in 0..steps {
+                    let to = if down { step } else { steps - step };
+                    let by = view.y + to as f32 - card.icon.y;
+                    let shifted = |a: &Area| Area { y: a.y + by, ..*a };
+                    let icons: Vec<Area> = icons.iter().map(shifted).collect();
+                    let card = Card {
+                        icon: icons[0],
+                        icons: &icons,
+                        ..card
+                    };
+                    let (hung, _) = card.place(OPEN, last, &view);
+                    changes += usize::from(last.is_some_and(|last| last.side != hung.side));
+                    last = Some(hung);
+                    // Typed in, it stays there.
+                    let typed = Card {
+                        height: card.height + 50.0,
+                        ..card
+                    };
+                    assert_eq!(typed.place(OPEN, last, &view).0.side, hung.side);
+                }
+                let most = if view.height < 2.0 * LEAST + 50.0 {
+                    2
+                } else {
+                    1
+                };
+                assert!(changes <= most, "{round}, {down}: {changes} in {view:?}");
+            }
+        }
+    }
+
+    /// Another icon beside it on its side is no reason to, though the other
+    /// side has become clear.
+    #[test]
+    fn a_card_only_changes_sides_as_the_pages_scroll_when_it_has_to() {
+        let mut dice = Dice(4821);
+        let (mut changed, mut kept) = (0, 0);
+        for round in 0..2000 {
+            let (view, icons, card) = neighbours(&mut dice);
+            let at = |by: f32, last| {
+                let shifted = |a: &Area| Area { y: a.y + by, ..*a };
+                let icons: Vec<Area> = icons.iter().map(shifted).collect();
+                let card = Card {
+                    icon: icons[0],
+                    icons: &icons,
+                    ..card
+                };
+                card.place(OPEN, last, &view).0
+            };
+            let last = at(0.0, None);
+            let by = dice.between(view.y, view.bottom() - ICON_SIZE) - card.icon.y;
+            let hung = at(by, Some(last));
+            let below = view.bottom() - hung.icon.bottom() - CARD_GAP;
+            let above = hung.icon.y - CARD_GAP - view.y;
+            let too_little = match last.side {
+                Side::Below => below < LEAST,
+                Side::Above => above < LEAST,
+                _ => true,
+            };
+            if last.side == hung.side {
+                assert!(!too_little || last.side == Side::Over, "{round}");
+                kept += usize::from(at(by, None).side != hung.side);
+            } else {
+                changed += 1;
+                let fits_below = hung.side == Side::Below && below >= card.height;
+                assert!(too_little || fits_below, "{round}: {last:?}, {hung:?}");
+            }
+        }
+        assert!(changed > 100 && kept > 100, "{changed}, {kept}");
     }
 
     /// Where a card of the layout's goes to be written in; the icon is at
