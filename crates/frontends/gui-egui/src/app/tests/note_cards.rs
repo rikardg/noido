@@ -1,0 +1,2221 @@
+use super::*;
+
+// ---- Note cards ----
+
+#[test]
+fn hovering_an_icon_peeks_and_leaving_closes_after_the_grace() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "peeked at");
+    let at = icon_of(&h, index).center();
+    hover(&mut h, at);
+    h.frames(1, vec![]);
+    assert_eq!(h.app.cards.peek, Some(index));
+    assert!(
+        h.texts().iter().any(|t| t == "peeked at"),
+        "{:?}",
+        h.texts()
+    );
+    let at = away(&h);
+    hover(&mut h, at);
+    h.frames(5, vec![]);
+    assert_eq!(h.app.cards.peek, Some(index), "gone before the grace");
+    h.frames(30, vec![]);
+    assert_eq!(h.app.cards.peek, None);
+    assert!(!h.texts().iter().any(|t| t == "peeked at"));
+}
+
+#[test]
+fn the_pointer_can_move_from_icon_into_the_peek() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "a long read");
+    let at = icon_of(&h, index).center();
+    hover(&mut h, at);
+    h.frames(1, vec![]);
+    let card = controls_of(&h, index).card;
+    let at = card.center();
+    hover(&mut h, at);
+    h.frames(30, vec![]);
+    assert_eq!(h.app.cards.peek, Some(index));
+}
+
+/// With every note shown, scrolls a card's top 20 points past the top
+/// of the pages, under the title bar: a laid-out card scrolls with
+/// its page.
+fn card_under_the_bar(h: &mut Harness) -> (usize, Rect) {
+    h.app.settings.show_notes = true;
+    let index = add_spot(h, 0, 7, "under the bar");
+    h.frames(1, vec![]);
+    let view = h.app.last_scroll.unwrap().inner;
+    let card = controls_of(h, index).card;
+    scroll_by(h, card.top() - view.top() + 20.0);
+    let card = controls_of(h, index).card;
+    assert!(
+        card.top() < view.top() && card.bottom() > view.top(),
+        "not half under the bar: {card:?} in {view:?}"
+    );
+    (index, view)
+}
+
+#[test]
+fn a_card_scrolled_under_the_title_bar_is_cut_off_at_the_pages() {
+    let (mut h, _) = selecting();
+    let (index, view) = card_under_the_bar(&mut h);
+    let card = controls_of(&h, index).card;
+    // The card's frame: from its corner, as large as the card and its
+    // shadow.
+    let frame = h
+        .shapes
+        .iter()
+        .find(|s| {
+            let bounds = s.shape.visual_bounding_rect();
+            (bounds.min - card.min).length() < 3.0 && bounds.contains_rect(card)
+        })
+        .expect("the card's frame is drawn");
+    assert!(
+        frame.clip_rect.top() >= view.top() - 0.5,
+        "drawn over the title bar: clip {:?}, pages {view:?}",
+        frame.clip_rect
+    );
+}
+
+#[test]
+fn the_pointer_over_a_cards_hidden_part_is_not_on_the_card() {
+    let (mut h, _) = selecting();
+    let (index, view) = card_under_the_bar(&mut h);
+    let card = controls_of(&h, index).card;
+    hover(&mut h, pos2(card.center().x, card.bottom() - 10.0));
+    assert_eq!(h.app.cards.lit, Some(index), "not lit on its shown part");
+    hover(
+        &mut h,
+        pos2(card.center().x, (card.top() + view.top()) / 2.0),
+    );
+    assert_eq!(h.app.cards.lit, None, "lit from under the title bar");
+}
+
+/// The sidebar scrolls where a card's hidden part lies under it, and
+/// the card stays as it was: written in, or on its way somewhere.
+#[test]
+fn the_wheel_over_the_sidebar_passes_a_card_hidden_under_it() {
+    let (mut h, _) = selecting();
+    h.size = vec2(900.0, 400.0);
+    h.press(egui::Key::W, Modifiers::NONE);
+    h.press(egui::Key::F9, Modifiers::NONE);
+    h.press(egui::Key::Home, Modifiers::NONE);
+    h.frames(4, vec![]);
+    let index = add_spot(&mut h, 0, 2, "under the sidebar");
+    let view = h.app.last_scroll.unwrap().inner;
+    let to_sidebar = view.left() - icon_of(&h, index).left() - 200.0;
+    h.app
+        .annotations
+        .set_card(index, None, Some([to_sidebar, 40.0]));
+    showing(&mut h);
+    let c = controls_of(&h, index);
+    assert!(c.card.left() < view.left() && c.card.right() > view.left());
+    let under = pos2((c.card.left() + view.left()) / 2.0, c.card.center().y);
+    let before = h.app.sidebar_view.offset();
+    let shown = pos2((view.left() + c.card.right()) / 2.0, c.text.center().y);
+    h.click(shown);
+    h.frames(1, vec![]);
+    wheel_at(&mut h, under);
+    h.frames(30, vec![]);
+    assert!(h.app.sidebar_view.offset() > before + 1.0, "stayed put");
+    // Still written in.
+    h.typed("!");
+    h.frames(1, vec![]);
+    let draft = h.app.cards.draft.as_ref().expect("the field let go");
+    assert!(draft.text.contains('!'), "{draft:?}");
+    // A drag goes on out there.
+    let grip = controls_of(&h, index).grip.center();
+    let width = controls_of(&h, index).card.width();
+    h.drag(grip, pos2(view.left() - 20.0, grip.y) - grip);
+    h.frames(2, vec![]);
+    let narrower = controls_of(&h, index).card.width();
+    assert!(narrower < width - 50.0, "{narrower} from {width}");
+}
+
+#[test]
+fn a_card_under_the_title_bar_takes_no_press_there() {
+    let (mut h, _) = selecting();
+    let (index, view) = card_under_the_bar(&mut h);
+    let card = controls_of(&h, index).card;
+    // A drag on the header, hidden by the bar, doesn't move the card.
+    let from = pos2(card.center().x, (card.top() + view.top()) / 2.0);
+    h.frames(1, vec![Event::PointerMoved(from)]);
+    h.frames(
+        1,
+        vec![Event::PointerButton {
+            pos: from,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    h.frames(1, vec![Event::PointerMoved(from + vec2(0.0, 100.0))]);
+    assert_eq!(
+        h.app.cards.dragging, None,
+        "the hidden header took the drag"
+    );
+    h.frames(
+        1,
+        vec![Event::PointerButton {
+            pos: from + vec2(0.0, 100.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    h.frames(2, vec![]);
+    assert_eq!(controls_of(&h, index).card, card);
+}
+
+#[test]
+fn a_click_opens_and_a_second_closes() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "opened");
+    open_card(&mut h, index);
+    let at = away(&h);
+    hover(&mut h, at);
+    h.frames(30, vec![]);
+    assert!(h.texts().iter().any(|t| t == "opened"), "closed by leaving");
+    open_card_again_closes(&mut h, index);
+}
+
+fn open_card_again_closes(h: &mut Harness, index: usize) {
+    let icon = icon_of(h, index);
+    h.click(icon.center());
+    h.frames(1, vec![]);
+    assert!(!h.app.cards.open.contains(&index), "still open");
+}
+
+#[test]
+fn typing_and_leaving_commits_one_undo_step() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "old");
+    open_card(&mut h, index);
+    type_in(&mut h, index, "abc");
+    assert_eq!(
+        note_text(&h, index).as_deref(),
+        Some("old"),
+        "written early"
+    );
+    let at = away(&h);
+    h.click(at);
+    h.frames(1, vec![]);
+    let text = note_text(&h, index).unwrap();
+    assert!(text.contains("abc") && text.contains("old"), "{text}");
+    h.press(egui::Key::Z, Modifiers::COMMAND);
+    h.frames(1, vec![]);
+    assert_eq!(note_text(&h, index).as_deref(), Some("old"));
+}
+
+#[test]
+fn mod_z_in_the_field_undoes_typing_not_the_document() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "old");
+    open_card(&mut h, index);
+    type_in(&mut h, index, "abc");
+    h.press(egui::Key::Z, Modifiers::COMMAND);
+    h.frames(1, vec![]);
+    assert_eq!(
+        h.app.annotations.items().len(),
+        1,
+        "the document was undone"
+    );
+    assert!(h.app.cards.draft.is_some());
+}
+
+#[test]
+fn esc_in_the_field_commits_and_closes() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "old");
+    open_card(&mut h, index);
+    type_in(&mut h, index, "abc");
+    h.press(egui::Key::Escape, Modifiers::NONE);
+    h.frames(1, vec![]);
+    assert!(note_text(&h, index).unwrap().contains("abc"));
+    assert!(!h.app.cards.shown().contains(&index));
+}
+
+#[test]
+fn delete_on_a_spot_card_removes_the_spot() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "going");
+    open_card(&mut h, index);
+    let at = controls_of(&h, index).delete.center();
+    h.click(at);
+    h.frames(1, vec![]);
+    assert!(h.app.annotations.items().is_empty());
+    assert!(h.app.cards.open.is_empty());
+}
+
+#[test]
+fn deleting_an_earlier_spot_keeps_the_highlight_being_edited() {
+    let (mut h, _) = selecting();
+    let spot = add_spot(&mut h, 0, 18, "going");
+    let caret = |char| Caret { page: 0, char };
+    for (start, end) in [(0, 3), (8, 11)] {
+        h.app.annotations.add(Annotation::new(
+            caret(start),
+            caret(end),
+            HighlightColour::Yellow,
+        ));
+    }
+    let the = h.app.annotations.items()[1].clone();
+    let sat = h.app.annotations.items()[2].clone();
+    open_card(&mut h, spot);
+    past_double_click(&mut h);
+    let at = screen_pos(&h, 0, 81.0, 95.0);
+    h.click(at);
+    h.frames(1, vec![]);
+    assert_eq!(h.app.select.editing, Some(1));
+    assert!(h.app.select.bar_rect.is_some(), "the bar is open");
+    let at = controls_of(&h, spot).delete.center();
+    h.click(at);
+    h.frames(1, vec![]);
+    assert_eq!(h.app.annotations.items(), [the, sat.clone()]);
+    assert_eq!(selected_on(&h, 0), Some(0..3));
+    h.press(egui::Key::Backspace, Modifiers::NONE);
+    h.frames(1, vec![]);
+    assert_eq!(h.app.annotations.items(), [sat]);
+}
+
+#[test]
+fn delete_on_a_highlight_card_keeps_the_highlight() {
+    let (mut h, _) = selecting();
+    noted_cat(&mut h, "going");
+    open_card(&mut h, 0);
+    let at = controls_of(&h, 0).delete.center();
+    h.click(at);
+    h.frames(1, vec![]);
+    assert_eq!(h.app.annotations.items().len(), 1);
+    assert_eq!(h.app.annotations.items()[0].note, None);
+    assert!(h.app.cards.open.is_empty());
+}
+
+#[test]
+fn a_swatch_on_a_spot_card_colours_it() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "pink");
+    open_card(&mut h, index);
+    let pink = HighlightColour::ALL
+        .iter()
+        .position(|c| *c == HighlightColour::Pink)
+        .unwrap();
+    let at = controls_of(&h, index).swatches[pink].center();
+    h.click(at);
+    h.frames(1, vec![]);
+    assert_eq!(
+        h.app.annotations.items()[index].colour,
+        Some(HighlightColour::Pink)
+    );
+    assert!(h.app.cards.open.contains(&index), "the card stays open");
+}
+
+#[test]
+fn a_card_rings_its_colour_in_the_text_colour() {
+    let (mut h, _) = selecting();
+    h.ctx.set_theme(egui::ThemePreference::Light);
+    let index = add_spot(&mut h, 0, 7, "pink");
+    open_card(&mut h, index);
+    let pink = HighlightColour::ALL
+        .iter()
+        .position(|c| *c == HighlightColour::Pink)
+        .unwrap();
+    let at = controls_of(&h, index).swatches[pink].center();
+    h.click(at);
+    // The card may fade in; let it reach full strength.
+    h.frames(20, vec![]);
+    let ring = h.ctx.global_style().visuals.text_color();
+    let circles = stroked_circles(&h, ring);
+    for (i, swatch) in controls_of(&h, index).swatches.iter().enumerate() {
+        let ringed = circles
+            .iter()
+            .any(|(centre, _)| centre.distance(swatch.center()) < 0.5);
+        assert_eq!(ringed, i == pink, "swatch {i}: {circles:?}");
+    }
+}
+
+#[test]
+fn hovering_a_card_brightens_its_icon() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "lit");
+    open_card(&mut h, index);
+    let full = h.ctx.global_style().visuals.window_fill;
+    let at = away(&h);
+    hover(&mut h, at);
+    h.frames(1, vec![]);
+    let icon = icon_of(&h, index);
+    let lit = |h: &Harness| filled_with(h, full).iter().any(|r| icon.contains_rect(*r));
+    assert!(!lit(&h), "lit without the pointer");
+    let at = controls_of(&h, index).card.center();
+    hover(&mut h, at);
+    h.frames(1, vec![]);
+    assert!(lit(&h), "not lit with the pointer on the card");
+}
+
+#[test]
+fn an_open_card_scrolls_with_the_page() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 15, "scrolls");
+    open_card(&mut h, index);
+    let at = away(&h);
+    hover(&mut h, at);
+    let (card, icon) = (controls_of(&h, index).card, icon_of(&h, index));
+    h.press(egui::Key::ArrowDown, Modifiers::NONE);
+    h.frames(10, vec![]);
+    let moved = icon_of(&h, index).min - icon.min;
+    assert!(moved.y < -1.0, "the page did not scroll: {moved:?}");
+    let card_moved = controls_of(&h, index).card.min - card.min;
+    assert!(
+        (card_moved - moved).length() < 0.5,
+        "{card_moved:?} vs {moved:?}"
+    );
+}
+
+#[test]
+fn undo_outside_the_field_closes_cards() {
+    let (mut h, _) = selecting();
+    let first = add_spot(&mut h, 0, 7, "first");
+    let second = add_spot(&mut h, 0, 15, "second");
+    open_card(&mut h, first);
+    open_card(&mut h, second);
+    let at = away(&h);
+    hover(&mut h, at);
+    h.press(egui::Key::Z, Modifiers::COMMAND);
+    h.frames(1, vec![]);
+    assert_eq!(h.app.annotations.items().len(), 1, "the second was undone");
+    assert!(h.app.cards.open.is_empty(), "{:?}", h.app.cards.open);
+    h.press(egui::Key::Z, Modifiers::COMMAND.plus(Modifiers::SHIFT));
+    h.frames(1, vec![]);
+    assert_eq!(h.app.annotations.items().len(), 2);
+    assert!(h.app.cards.open.is_empty());
+}
+
+// ---- Moving and resizing cards; drafts kept ----
+
+fn card_of(h: &Harness, index: usize) -> Option<noido_core::Note> {
+    h.app.annotations.get(index).and_then(|a| a.note.clone())
+}
+
+#[test]
+fn dragging_an_open_cards_header_moves_it_and_draws_a_line() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "moved");
+    open_card(&mut h, index);
+    let before = controls_of(&h, index).card;
+    let icon = icon_of(&h, index);
+    assert!(!line_from(&h, icon.center()), "a line before moving");
+    let at = header_of(&h, index);
+    h.drag(at, vec2(60.0, 40.0));
+    h.frames(1, vec![]);
+    let after = controls_of(&h, index).card;
+    assert!(
+        (after.min - before.min - vec2(60.0, 40.0)).length() < 1.0,
+        "{before:?} to {after:?}"
+    );
+    assert!(card_of(&h, index).unwrap().offset.is_some());
+    assert!(line_from(&h, icon.center()), "no line to the icon");
+    // Where a card sits is no undo step: undo takes the note's writing,
+    // and redo brings the card back where it was moved to.
+    let offset = card_of(&h, index).unwrap().offset;
+    let at = away(&h);
+    hover(&mut h, at);
+    h.press(egui::Key::Z, Modifiers::COMMAND);
+    h.frames(1, vec![]);
+    assert_eq!(card_of(&h, index), None, "undo took the move");
+    h.press(egui::Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+    h.frames(1, vec![]);
+    assert_eq!(card_of(&h, index).unwrap().offset, offset);
+}
+
+#[test]
+fn the_line_to_a_moved_card_is_clipped_to_the_view() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "tied");
+    open_card(&mut h, index);
+    let at = header_of(&h, index);
+    h.drag(at, vec2(60.0, 40.0));
+    h.frames(1, vec![]);
+    let view = h.app.last_scroll.unwrap().inner;
+    let from = icon_of(&h, index).center();
+    let clips: Vec<Rect> = h
+        .shapes
+        .iter()
+        .filter(|c| match &c.shape {
+            egui::Shape::LineSegment { points, .. } => {
+                points.iter().any(|p| p.distance(from) < 1.0)
+            }
+            _ => false,
+        })
+        .map(|c| c.clip_rect)
+        .collect();
+    assert!(!clips.is_empty(), "no line");
+    for clip in clips {
+        assert!(view.contains_rect(clip), "{clip:?} beyond {view:?}");
+    }
+}
+
+#[test]
+fn a_card_moved_past_the_view_stays_in_it_while_moving() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "far");
+    open_card(&mut h, index);
+    let view = h.app.last_scroll.unwrap().inner;
+    let at = header_of(&h, index);
+    let past = at + vec2(view.width() * 2.0, view.height() * 2.0);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    h.frames(1, vec![Event::PointerMoved(at)]);
+    h.frames(1, vec![button(at, true)]);
+    for step in 1..=4 {
+        let pos = at + (past - at) * (step as f32 / 4.0);
+        h.frames(1, vec![Event::PointerMoved(pos)]);
+    }
+    let moving = controls_of(&h, index).card;
+    assert!(view.contains_rect(moving), "{moving:?} out of {view:?}");
+    h.frames(1, vec![button(past, false)]);
+    h.frames(1, vec![]);
+    let placed = controls_of(&h, index).card;
+    assert!(
+        (placed.min - moving.min).length() < 1.0,
+        "jumped from {moving:?} to {placed:?}"
+    );
+}
+
+/// Makes the window `height` high, at the top of the document.
+fn at_the_top(h: &mut Harness, height: f32) {
+    h.size.y = height;
+    h.frames(2, vec![]);
+    h.press(egui::Key::Home, Modifiers::NONE);
+    h.frames(2, vec![]);
+}
+
+/// Makes the window so low that `index`'s open card has no room where
+/// it was, and is held at the bottom of the view.
+fn hold_at_the_bottom(h: &mut Harness, index: usize) {
+    let before = from_icon(h, index).y;
+    let room = h.app.last_scroll.unwrap().inner.max.y - controls_of(h, index).card.max.y;
+    let height = h.size.y - room - 20.0;
+    at_the_top(h, height);
+    let held = from_icon(h, index).y;
+    assert!(held < before - 5.0, "not held: {before} to {held}");
+}
+
+#[test]
+fn a_press_on_a_cards_header_leaves_it_placed_automatically() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "pressed");
+    open_card(&mut h, index);
+    let height = h.size.y;
+    let before = from_icon(&h, index);
+    hold_at_the_bottom(&mut h, index);
+    let at = header_of(&h, index);
+    h.click(at);
+    h.frames(1, vec![]);
+    assert_eq!(h.app.cards.dragging, None, "still dragged");
+    assert_eq!(card_of(&h, index).unwrap().offset, None, "a press moved it");
+    assert_eq!(controls_of(&h, index).auto.map(|(_, lit)| lit), Some(true));
+    // With room again it hangs below its icon, as before the press.
+    at_the_top(&mut h, height);
+    let after = from_icon(&h, index);
+    assert!((after - before).length() < 0.1, "{before:?} to {after:?}");
+}
+
+#[test]
+fn a_press_on_a_laid_out_cards_header_leaves_it_to_the_layout() {
+    let mut h = three_notes(vec2(700.0, 1000.0), egui::Key::W);
+    showing(&mut h);
+    let before = cards_drawn(&h);
+    let at = header_of(&h, 1);
+    h.click(at);
+    h.frames(2, vec![]);
+    assert_eq!(card_of(&h, 1).unwrap().offset, None, "a press moved it");
+    assert_eq!(cards_drawn(&h), before);
+}
+
+/// The place a card was given is kept while the view has no room for
+/// it there: a press on it held at the edge doesn't make that its place.
+#[test]
+fn a_press_on_a_moved_card_keeps_the_place_it_was_given() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "pressed");
+    open_card(&mut h, index);
+    let at = header_of(&h, index);
+    h.drag(at, vec2(30.0, 40.0));
+    h.frames(1, vec![]);
+    let offset = card_of(&h, index).unwrap().offset;
+    assert!(offset.is_some(), "not moved");
+    hold_at_the_bottom(&mut h, index);
+    let at = header_of(&h, index);
+    h.click(at);
+    h.frames(1, vec![]);
+    assert_eq!(card_of(&h, index).unwrap().offset, offset);
+}
+
+#[test]
+fn a_card_dragged_out_and_back_is_not_moved() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "back");
+    open_card(&mut h, index);
+    let before = controls_of(&h, index).card;
+    let at = header_of(&h, index);
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    h.frames(1, vec![Event::PointerMoved(at)]);
+    h.frames(1, vec![button(true)]);
+    // Steps that don't add up to exactly nothing.
+    for by in [vec2(20.1, 10.7), vec2(47.3, 33.3), vec2(0.7, 0.1)] {
+        h.frames(1, vec![Event::PointerMoved(at + by)]);
+    }
+    assert_ne!(controls_of(&h, index).card, before, "not dragged");
+    h.frames(1, vec![Event::PointerMoved(at)]);
+    h.frames(1, vec![button(false)]);
+    h.frames(1, vec![]);
+    assert_eq!(card_of(&h, index).unwrap().offset, None, "kept as moved");
+    assert_eq!(controls_of(&h, index).card, before);
+}
+
+#[test]
+fn a_card_dragged_against_the_edge_that_holds_it_is_not_moved() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "pressed");
+    open_card(&mut h, index);
+    hold_at_the_bottom(&mut h, index);
+    let at = header_of(&h, index);
+    h.drag(at, vec2(0.0, 15.0));
+    h.frames(1, vec![]);
+    assert_eq!(card_of(&h, index).unwrap().offset, None, "it never moved");
+    // Along the edge it does move, and is kept where it was put.
+    let before = controls_of(&h, index).card;
+    h.drag(at, vec2(15.0, 15.0));
+    h.frames(1, vec![]);
+    assert!(card_of(&h, index).unwrap().offset.is_some(), "not kept");
+    let after = controls_of(&h, index).card;
+    assert!(
+        (after.min - before.min - vec2(15.0, 0.0)).length() < 1.0,
+        "{before:?} to {after:?}"
+    );
+}
+
+#[test]
+fn a_card_dragged_by_one_point_is_kept_there() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "nudged");
+    open_card(&mut h, index);
+    let at = header_of(&h, index);
+    h.drag(at, vec2(1.0, 0.0));
+    h.frames(1, vec![]);
+    assert!(card_of(&h, index).unwrap().offset.is_some(), "not kept");
+}
+
+/// Presses and releases `index`'s resize grip without moving.
+fn press_the_grip(h: &mut Harness, index: usize) {
+    let grip = controls_of(h, index).grip.center();
+    h.click(grip);
+    h.frames(2, vec![]);
+    assert_eq!(h.app.cards.dragging, None, "still dragged");
+}
+
+#[test]
+fn a_press_on_a_cards_grip_leaves_it_fitting_its_text() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "pressed");
+    open_card(&mut h, index);
+    let before = controls_of(&h, index).card;
+    // Lower than a card is resized to: a press doesn't make it that.
+    let min = crate::notes::card_min(&h.ctx);
+    assert!(before.height() < min.y - 1.0, "not low: {before:?}");
+    press_the_grip(&mut h, index);
+    assert_eq!(card_of(&h, index).unwrap().size, None, "a press sized it");
+    assert_eq!(controls_of(&h, index).auto.map(|(_, lit)| lit), Some(true));
+    assert_eq!(controls_of(&h, index).card, before);
+}
+
+#[test]
+fn a_press_on_a_peeked_cards_grip_leaves_it_fitting_its_text() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "peeked");
+    let at = icon_of(&h, index).center();
+    hover(&mut h, at);
+    h.frames(1, vec![]);
+    assert_eq!(h.app.cards.peek, Some(index));
+    press_the_grip(&mut h, index);
+    assert_eq!(card_of(&h, index).unwrap().size, None, "a press sized it");
+}
+
+/// The size a card was given is kept while it is shown at another: a
+/// press on its grip doesn't make the one shown its size.
+#[test]
+fn a_press_on_a_sized_cards_grip_keeps_the_size_it_was_given() {
+    // Narrower than its buttons need, so shown wider.
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "narrow");
+    let given = Some([150.0, 120.0]);
+    h.app.annotations.set_card(index, given, None);
+    open_card(&mut h, index);
+    assert!(controls_of(&h, index).card.width() > 160.0);
+    press_the_grip(&mut h, index);
+    assert_eq!(card_of(&h, index).unwrap().size, given);
+    // Wider than the margin has room for, so shown narrower.
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    let given = Some([900.0, 200.0]);
+    h.app.annotations.set_card(1, given, None);
+    showing(&mut h);
+    let shown = controls_of(&h, 1).card;
+    assert!(shown.width() < 800.0, "not held narrower: {shown:?}");
+    press_the_grip(&mut h, 1);
+    assert_eq!(card_of(&h, 1).unwrap().size, given);
+}
+
+/// How much of the text `text` shows, top to bottom, and how tall it is.
+fn text_shown(h: &Harness, text: &str) -> (f32, f32) {
+    h.shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => {
+                let rect = Rect::from_min_size(t.pos, t.galley.size());
+                Some((rect.intersect(c.clip_rect).height(), rect.height()))
+            }
+            _ => None,
+        })
+        .expect("the text is not drawn")
+}
+
+/// Lines numbered from one, as many as `count`.
+fn numbered(count: usize) -> String {
+    let lines: Vec<String> = (1..=count).map(|n| format!("line {n}")).collect();
+    lines.join("\n")
+}
+
+#[test]
+fn a_sized_card_shows_all_the_text_it_has_room_for() {
+    for peek in [false, true] {
+        let (mut h, _) = selecting();
+        let text = numbered(10);
+        let index = add_spot(&mut h, 0, 7, &text);
+        let given = Some([330.0, 300.0]);
+        h.app.annotations.set_card(index, given, None);
+        if peek {
+            let at = icon_of(&h, index).center();
+            hover(&mut h, at);
+            h.frames(2, vec![]);
+            assert_eq!(h.app.cards.peek, Some(index));
+        } else {
+            open_card(&mut h, index);
+        }
+        let (shown, tall) = text_shown(&h, &text);
+        assert!(shown >= tall - 0.5, "peek {peek}: {shown} of {tall}");
+        let controls = controls_of(&h, index);
+        assert!(!controls.scrolls, "peek {peek}: it scrolls");
+        assert!(
+            (controls.card.size() - vec2(330.0, 300.0)).length() < 1.0,
+            "peek {peek}: {:?}",
+            controls.card
+        );
+    }
+}
+
+#[test]
+fn a_sized_cards_long_text_scrolls_in_all_the_room_it_has() {
+    let (mut h, _) = selecting();
+    let text = numbered(60);
+    let index = add_spot(&mut h, 0, 7, &text);
+    let given = Some([330.0, 300.0]);
+    h.app.annotations.set_card(index, given, None);
+    open_card(&mut h, index);
+    let controls = controls_of(&h, index);
+    assert!(controls.scrolls);
+    assert!(
+        (controls.card.size() - vec2(330.0, 300.0)).length() < 1.0,
+        "{:?}",
+        controls.card
+    );
+    let (shown, _) = text_shown(&h, &text);
+    let room = controls.card.bottom() - controls.delete.bottom();
+    assert!(shown > room - 20.0, "{shown} of {room}");
+}
+
+#[test]
+fn a_card_keeps_showing_its_text_while_its_grip_is_pressed() {
+    let (mut h, _) = selecting();
+    let text = numbered(5);
+    let index = add_spot(&mut h, 0, 7, &text);
+    open_card(&mut h, index);
+    let before = text_shown(&h, &text);
+    let card = controls_of(&h, index).card;
+    let at = controls_of(&h, index).grip.center();
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    h.frames(1, vec![Event::PointerMoved(at)]);
+    h.frames(1, vec![button(true)]);
+    h.frames(2, vec![]);
+    assert!(h.app.cards.dragging.is_some(), "not pressed");
+    assert_eq!(text_shown(&h, &text), before);
+    assert_eq!(controls_of(&h, index).card, card);
+    h.frames(1, vec![button(false)]);
+}
+
+#[test]
+fn a_card_resized_out_and_back_is_not_resized() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "back");
+    open_card(&mut h, index);
+    let before = controls_of(&h, index).card;
+    let at = controls_of(&h, index).grip.center();
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    h.frames(1, vec![Event::PointerMoved(at)]);
+    h.frames(1, vec![button(true)]);
+    // Steps that don't add up to exactly nothing.
+    for by in [vec2(20.1, 10.7), vec2(47.3, 33.3), vec2(0.7, 0.1)] {
+        h.frames(1, vec![Event::PointerMoved(at + by)]);
+    }
+    assert_ne!(controls_of(&h, index).card, before, "not dragged");
+    h.frames(1, vec![Event::PointerMoved(at)]);
+    h.frames(1, vec![button(false)]);
+    h.frames(2, vec![]);
+    assert_eq!(card_of(&h, index).unwrap().size, None, "kept as resized");
+    assert_eq!(controls_of(&h, index).card, before);
+}
+
+#[test]
+fn a_card_resized_by_one_point_is_kept_so() {
+    for by in [vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0)] {
+        let (mut h, _) = selecting();
+        let index = add_spot(&mut h, 0, 7, "one\ntwo\nthree\nfour\nfive");
+        open_card(&mut h, index);
+        let before = controls_of(&h, index).card.size();
+        let grip = controls_of(&h, index).grip.center();
+        h.drag(grip, by);
+        h.frames(2, vec![]);
+        let [w, height] = card_of(&h, index).unwrap().size.expect("not kept");
+        let size = vec2(w, height);
+        assert!((size - before - by).length() < 0.1, "{by:?} gave {size:?}");
+    }
+}
+
+/// Two fingers on a trackpad are never quite level: a sideways drag
+/// wobbles by a point or two.
+#[test]
+fn a_low_card_dragged_sideways_keeps_its_height() {
+    for text in ["one", "one\ntwo"] {
+        for by in [vec2(40.0, 0.0), vec2(40.0, 1.0), vec2(40.0, -2.0)] {
+            let (mut h, _) = selecting();
+            let index = add_spot(&mut h, 0, 7, text);
+            open_card(&mut h, index);
+            let before = controls_of(&h, index).card.size();
+            let min = crate::notes::card_min(&h.ctx);
+            assert!(before.y < min.y - 1.0, "not low: {before:?}");
+            let shown = text_shown(&h, text);
+            let grip = controls_of(&h, index).grip.center();
+            h.drag(grip, by);
+            h.frames(2, vec![]);
+            let want = before + vec2(by.x, 0.0);
+            let [w, height] = card_of(&h, index).unwrap().size.expect("not kept");
+            assert!((vec2(w, height) - want).length() < 0.1, "{w} × {height}");
+            let after = controls_of(&h, index).card.size();
+            assert!((after - want).length() < 0.6, "{after:?} for {want:?}");
+            assert_eq!(text_shown(&h, text), shown, "the text is cut");
+        }
+    }
+}
+
+/// A card of one line fits it by itself. Made narrow, its buttons take
+/// a second row: where the layout places it, it can't be as low.
+#[test]
+fn a_low_card_laid_out_shows_two_lines_below_its_buttons() {
+    let (mut h, _) = selecting();
+    let text = "one\ntwo";
+    let index = add_spot(&mut h, 0, 7, text);
+    open_card(&mut h, index);
+    let grip = controls_of(&h, index).grip.center();
+    h.drag(grip, vec2(-400.0, 0.0));
+    h.frames(2, vec![]);
+    let given = card_of(&h, index).unwrap().size.expect("not kept");
+    assert!(given[1] < crate::notes::CARD_MIN.y, "{given:?}");
+    h.app.settings.show_notes = true;
+    h.frames(3, vec![]);
+    let c = controls_of(&h, index);
+    assert!(c.delete.top() > c.swatches[0].top() + 10.0, "one row");
+    let (shown, whole) = text_shown(&h, text);
+    assert!(shown > whole - 0.5, "{shown} of {whole}, {:?}", c.card);
+    assert_eq!(card_of(&h, index).unwrap().size, Some(given), "written");
+    // Pulled lower, it stays so while it is dragged and after.
+    let button = |at, pressed| Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let at = c.grip.center();
+    let to = at - vec2(0.0, 60.0);
+    h.frames(1, vec![Event::PointerMoved(at)]);
+    h.frames(1, vec![button(at, true)]);
+    h.frames(2, vec![Event::PointerMoved(to)]);
+    assert!(h.app.cards.dragging.is_some(), "not dragged");
+    let dragged = controls_of(&h, index).card;
+    h.frames(1, vec![button(to, false)]);
+    h.frames(2, vec![]);
+    assert_eq!(dragged.height(), c.card.height());
+    assert_eq!(controls_of(&h, index).card.height(), c.card.height());
+    assert_eq!(text_shown(&h, text).0, shown);
+}
+
+/// What a drag shows is what the card is once it is let go, also on
+/// the axis left alone: that keeps the size it was given, which may be
+/// lower than the card is shown, or wider.
+#[test]
+fn a_resized_laid_out_card_keeps_its_size_as_it_is_let_go() {
+    let page = vec2(700.0, 1000.0);
+    let margin = vec2(1600.0, 1000.0);
+    for (what, window, given, by) in [
+        // Made wide, its buttons need one row and no longer two.
+        ("wider", page, [200.0, 60.0], vec2(200.0, 0.0)),
+        ("narrower", page, [400.0, 60.0], vec2(-190.0, 0.0)),
+        (
+            "higher, in a margin",
+            margin,
+            [500.0, 90.0],
+            vec2(0.0, 50.0),
+        ),
+        ("past the margin", margin, [300.0, 90.0], vec2(250.0, 0.0)),
+    ] {
+        let mut h = three_notes(window, egui::Key::F);
+        h.app.annotations.set_card(1, Some(given), None);
+        showing(&mut h);
+        let before = controls_of(&h, 1);
+        let button = |at, pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let at = before.grip.center();
+        h.frames(1, vec![Event::PointerMoved(at)]);
+        h.frames(1, vec![button(at, true)]);
+        h.frames(3, vec![Event::PointerMoved(at + by)]);
+        assert!(h.app.cards.dragging.is_some(), "{what}: not dragged");
+        let dragged = controls_of(&h, 1).card.size();
+        assert_ne!(dragged, before.card.size(), "{what}: not resized");
+        h.frames(1, vec![button(at + by, false)]);
+        h.frames(2, vec![]);
+        let after = controls_of(&h, 1).card.size();
+        assert!(
+            (dragged - after).length() < 0.1,
+            "{what}: {dragged} {after}"
+        );
+    }
+}
+
+#[test]
+fn a_low_card_dragged_past_the_minimum_height_is_that_high() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "one");
+    open_card(&mut h, index);
+    let before = controls_of(&h, index).card.size();
+    let grip = controls_of(&h, index).grip.center();
+    h.drag(grip, vec2(30.0, 60.0));
+    h.frames(2, vec![]);
+    let [w, height] = card_of(&h, index).unwrap().size.expect("not kept");
+    assert!((vec2(w, height) - before - vec2(30.0, 60.0)).length() < 0.1);
+}
+
+/// The axis a drag leaves alone keeps the size it was given, not the
+/// one it is shown at.
+#[test]
+fn dragging_one_axis_saves_only_that_one() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "narrow");
+    // Narrower than its buttons need, so shown wider.
+    let given = Some([150.0, 120.0]);
+    h.app.annotations.set_card(index, given, None);
+    open_card(&mut h, index);
+    let before = controls_of(&h, index).card;
+    assert!(before.width() > 160.0);
+    let grip = controls_of(&h, index).grip.center();
+    h.drag(grip, vec2(0.0, 30.0));
+    h.frames(2, vec![]);
+    let [w, height] = card_of(&h, index).unwrap().size.unwrap();
+    assert_eq!(w, 150.0);
+    assert!((height - before.height() - 30.0).abs() < 0.1, "{height}");
+    let now = controls_of(&h, index).card;
+    assert!((now.width() - before.width()).abs() < 0.1, "{now:?}");
+}
+
+#[test]
+fn a_smallest_card_dragged_smaller_is_not_resized() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "small");
+    // Narrower than it is shown, as an earlier version could leave it.
+    let given = Some([150.0, 80.0]);
+    h.app.annotations.set_card(index, given, None);
+    open_card(&mut h, index);
+    let before = controls_of(&h, index).card;
+    let grip = controls_of(&h, index).grip.center();
+    h.drag(grip, vec2(-30.0, 0.0));
+    h.frames(2, vec![]);
+    assert_eq!(card_of(&h, index).unwrap().size, given);
+    assert_eq!(controls_of(&h, index).card, before);
+}
+
+#[test]
+fn the_grip_resizes_a_peek_card_but_its_header_does_not_move_it() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "peeked");
+    let at = icon_of(&h, index).center();
+    hover(&mut h, at);
+    h.frames(1, vec![]);
+    assert_eq!(h.app.cards.peek, Some(index));
+    let before = controls_of(&h, index).card;
+    let grip = controls_of(&h, index).grip.center();
+    h.drag(grip, vec2(40.0, 30.0));
+    h.frames(1, vec![]);
+    let size = card_of(&h, index).unwrap().size.expect("resized");
+    assert!(
+        (size[0] - (before.width() + 40.0)).abs() < 1.0,
+        "{size:?} from {before:?}"
+    );
+    assert!(h.app.cards.peek == Some(index), "the peek closed");
+    let at = header_of(&h, index);
+    h.drag(at, vec2(60.0, 40.0));
+    h.frames(1, vec![]);
+    assert_eq!(card_of(&h, index).unwrap().offset, None, "a peek moved");
+}
+
+#[test]
+fn a_card_keeps_its_offset_when_reopened() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "here");
+    open_card(&mut h, index);
+    let at = header_of(&h, index);
+    h.drag(at, vec2(50.0, 30.0));
+    h.frames(1, vec![]);
+    let moved = controls_of(&h, index).card;
+    let close = controls_of(&h, index).close.center();
+    h.click(close);
+    h.frames(1, vec![]);
+    assert!(h.app.cards.open.is_empty());
+    open_card(&mut h, index);
+    assert!((controls_of(&h, index).card.min - moved.min).length() < 1.0);
+}
+
+#[test]
+fn deleting_a_highlight_closes_its_card_not_another() {
+    let (mut h, _) = selecting();
+    noted_cat(&mut h, "on the cat");
+    let spot = add_spot(&mut h, 0, 15, "on the mat");
+    open_card(&mut h, 0);
+    open_card(&mut h, spot);
+    let at = away(&h);
+    hover(&mut h, at);
+    click_the_highlight(&mut h);
+    h.press(egui::Key::Backspace, Modifiers::NONE);
+    h.frames(2, vec![]);
+    assert_eq!(h.app.annotations.items().len(), 1);
+    assert_eq!(h.app.cards.open, vec![0]);
+    assert!(h.texts().iter().any(|t| t == "on the mat"));
+    assert!(!h.texts().iter().any(|t| t == "on the cat"));
+}
+
+/// The page beside it was never in view, so the window hasn't its text.
+#[test]
+fn a_new_note_has_its_quote_while_it_is_written() {
+    for from_menu in [false, true] {
+        let (mut h, _) = selecting();
+        assert!(!matches!(h.app.texts.get(1), PageTextState::Known(_)));
+        if from_menu {
+            h.right_click(screen_pos(&h, 0, 95.0, 95.0));
+            h.click_text("Add note here");
+            h.frames(2, vec![]);
+        } else {
+            begin_note_unread(&mut h, "x");
+        }
+        let quoted = |h: &Harness| {
+            let draft = h.app.cards.draft.as_ref().expect("no draft");
+            draft.spot().unwrap().quote.is_some()
+        };
+        h.until(quoted);
+    }
+}
+
+// ---- Making notes ----
+
+#[test]
+fn note_on_a_fresh_selection_makes_a_highlight_and_opens_its_note() {
+    let (mut h, _) = selecting();
+    select_the_cat(&mut h);
+    h.frames(1, vec![]);
+    press_note(&mut h);
+    assert_eq!(h.app.annotations.items().len(), 1);
+    assert!(focused_on(&h, 0), "the note's field has no focus");
+    write_and_leave(&mut h, "x");
+    let item = &h.app.annotations.items()[0];
+    assert_eq!(item.colour, Some(HighlightColour::Yellow));
+    assert_eq!(item.note.as_ref().map(|n| n.text.as_str()), Some("x"));
+    assert!(item.is_highlight());
+    h.press(egui::Key::Z, Modifiers::COMMAND);
+    h.frames(1, vec![]);
+    assert_eq!(h.app.annotations.items()[0].note, None);
+    h.press(egui::Key::Z, Modifiers::COMMAND);
+    h.frames(1, vec![]);
+    assert!(h.app.annotations.items().is_empty());
+}
+
+#[test]
+fn note_uses_the_colour_last_picked() {
+    let (mut h, _) = selecting();
+    highlight_the_cat_in(&mut h, HighlightColour::Pink);
+    h.press(egui::Key::Backspace, Modifiers::NONE);
+    h.frames(1, vec![]);
+    assert!(h.app.annotations.items().is_empty());
+    select_the_cat(&mut h);
+    h.frames(1, vec![]);
+    press_note(&mut h);
+    assert_eq!(
+        h.app.annotations.items()[0].colour,
+        Some(HighlightColour::Pink)
+    );
+}
+
+#[test]
+fn note_on_a_selected_highlight_opens_its_card_with_its_text() {
+    let (mut h, _) = selecting();
+    noted_cat(&mut h, "hello");
+    click_the_highlight(&mut h);
+    assert_eq!(h.app.select.editing, Some(0));
+    press_note(&mut h);
+    assert_eq!(h.app.select.editing, None, "the bar stayed");
+    assert!(h.app.cards.open.contains(&0));
+    assert_eq!(h.app.cards.draft_on(), Some(0));
+    assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "hello");
+    assert!(focused_on(&h, 0));
+}
+
+#[test]
+fn n_then_a_click_on_text_starts_a_note_there() {
+    let (mut h, _) = selecting();
+    h.press(egui::Key::N, Modifiers::NONE);
+    assert!(h.app.placing_note);
+    let at = screen_pos(&h, 0, 112.0, 95.0);
+    h.click(at);
+    h.frames(1, vec![]);
+    assert!(!h.app.placing_note);
+    let draft = h.app.cards.draft.clone().expect("a draft");
+    let cat = noido_core::Location { part: 0, char: 7 };
+    assert_eq!(draft.target, crate::notes::DraftTarget::NewSpot(cat));
+    assert!(
+        focused_on(&h, crate::notes::NEW),
+        "the new note's field has no focus"
+    );
+    assert_eq!(h.app.select.selection, None, "the click selected");
+    write_and_leave(&mut h, "here");
+    let item = &h.app.annotations.items()[0];
+    assert_eq!(item.span(), (cat, cat));
+    assert_eq!(item.note.as_ref().unwrap().text, "here");
+}
+
+#[test]
+fn n_then_a_click_on_a_note_opens_it_and_places_nothing() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "there");
+    h.press(egui::Key::N, Modifiers::NONE);
+    h.click(icon_of(&h, index).center());
+    h.frames(1, vec![]);
+    assert!(!h.app.placing_note, "still placing");
+    assert_eq!(h.app.cards.draft, None, "a new note was started");
+    assert!(h.app.cards.open.contains(&index), "the note did not open");
+    assert_eq!(h.app.annotations.items().len(), 1);
+}
+
+/// Whether no two of `cards` share more than an edge.
+fn none_overlap(cards: &[(usize, Rect)]) -> bool {
+    cards.iter().enumerate().all(|(i, (_, a))| {
+        cards[i + 1..]
+            .iter()
+            .all(|(_, b)| !a.shrink(0.5).intersects(b.shrink(0.5)))
+    })
+}
+
+#[test]
+fn the_wheel_over_a_short_card_scrolls_the_document() {
+    let (mut h, _) = selecting();
+    h.size = vec2(700.0, 500.0);
+    h.press(egui::Key::W, Modifiers::NONE);
+    h.press(egui::Key::Home, Modifiers::NONE);
+    h.frames(2, vec![]);
+    let index = add_spot(&mut h, 0, 2, "short");
+    open_card(&mut h, index);
+    let before = h.app.view.offset().1;
+    let controls = controls_of(&h, index);
+    wheel_at(&mut h, controls.text.intersect(controls.card).center());
+    assert!(h.app.view.offset().1 > before, "the document stayed put");
+}
+
+#[test]
+fn scrolling_over_a_card_is_the_reader_moving() {
+    let (mut h, _) = selecting();
+    h.size = vec2(700.0, 500.0);
+    h.press(egui::Key::W, Modifiers::NONE);
+    h.press(egui::Key::Home, Modifiers::NONE);
+    h.frames(2, vec![]);
+    let index = add_spot(&mut h, 0, 2, "short");
+    open_card(&mut h, index);
+    // As after going to a search hit.
+    h.app.searched_away = true;
+    h.app.search_state.at_hit = true;
+    let spread = h.app.view.current_spread();
+    let before = h.app.view.offset().1;
+    let controls = controls_of(&h, index);
+    wheel_at(&mut h, controls.text.intersect(controls.card).center());
+    assert!(h.app.view.offset().1 > before, "no scroll");
+    assert_eq!(h.app.view.current_spread(), spread, "the spread changed");
+    assert!(!h.app.searched_away);
+    assert!(!h.app.search_state.at_hit);
+}
+
+#[test]
+fn the_wheel_over_a_long_cards_text_scrolls_the_text() {
+    let (mut h, _) = selecting();
+    h.size = vec2(700.0, 500.0);
+    h.press(egui::Key::W, Modifiers::NONE);
+    h.press(egui::Key::Home, Modifiers::NONE);
+    h.frames(2, vec![]);
+    let long = (1..=30).map(|n| format!("line {n}")).collect::<Vec<_>>();
+    let index = add_spot(&mut h, 0, 2, &long.join("\n"));
+    open_card(&mut h, index);
+    let before = h.app.view.offset().1;
+    let controls = controls_of(&h, index);
+    wheel_at(&mut h, controls.text.intersect(controls.card).center());
+    assert_eq!(h.app.view.offset().1, before, "the document scrolled");
+}
+
+#[test]
+fn the_wheel_over_a_long_card_on_top_of_a_short_one_scrolls_only_the_text() {
+    let (mut h, _) = selecting();
+    h.size = vec2(700.0, 500.0);
+    h.press(egui::Key::W, Modifiers::NONE);
+    h.press(egui::Key::Home, Modifiers::NONE);
+    h.frames(2, vec![]);
+    let short = add_spot(&mut h, 0, 2, "short");
+    open_card(&mut h, short);
+    let long = (1..=30).map(|n| format!("line {n}")).collect::<Vec<_>>();
+    let long = add_spot(&mut h, 0, 3, &long.join("\n"));
+    open_card(&mut h, long);
+    let under = controls_of(&h, short).card;
+    let top = controls_of(&h, long);
+    let both = top.text.intersect(top.card).intersect(under);
+    assert!(both.is_positive(), "the cards don't overlap");
+    let before = h.app.view.offset().1;
+    wheel_at(&mut h, both.center());
+    assert_eq!(h.app.view.offset().1, before, "the document scrolled");
+}
+
+#[test]
+fn shift_n_shows_every_card_and_hides_them_all() {
+    let (mut h, _) = selecting();
+    let a = add_spot(&mut h, 0, 2, "one");
+    let b = add_spot(&mut h, 0, 7, "two");
+    open_card(&mut h, a);
+    h.press(egui::Key::N, Modifiers::SHIFT);
+    h.frames(2, vec![]);
+    assert!(h.app.settings.show_notes);
+    let drawn: Vec<usize> = cards_drawn(&h).iter().map(|(i, _)| *i).collect();
+    assert!(drawn.contains(&a) && drawn.contains(&b), "{drawn:?}");
+    let at = away(&h);
+    hover(&mut h, at);
+    h.press(egui::Key::N, Modifiers::SHIFT);
+    h.frames(30, vec![]);
+    assert!(!h.app.settings.show_notes);
+    assert!(cards_drawn(&h).is_empty(), "{:?}", cards_drawn(&h));
+    assert!(h.app.cards.open.is_empty(), "a card opened by hand stayed");
+}
+
+#[test]
+fn with_room_cards_sit_beside_the_page() {
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    showing(&mut h);
+    let page = page_on_screen(&h, 0);
+    let drawn = cards_drawn(&h);
+    assert_eq!(drawn.len(), 3, "{drawn:?}");
+    for (i, card) in &drawn {
+        assert!(card.min.x >= page.max.x, "{i}: {card:?} beside {page:?}");
+        let text = controls_of(&h, *i).text;
+        assert!(text.height() >= 30.0, "{i}: its text has {text:?}");
+        assert!(
+            card.contains_rect(text),
+            "{i}: text {text:?} out of {card:?}"
+        );
+    }
+    assert!(none_overlap(&drawn), "{drawn:?}");
+}
+
+#[test]
+fn without_room_cards_sit_on_the_page_apart() {
+    let mut h = three_notes(vec2(700.0, 1000.0), egui::Key::W);
+    showing(&mut h);
+    let page = page_on_screen(&h, 0);
+    let drawn = cards_drawn(&h);
+    assert_eq!(drawn.len(), 3, "{drawn:?}");
+    for (i, card) in &drawn {
+        assert!(card.intersects(page), "{i}: {card:?} off {page:?}");
+    }
+    assert!(none_overlap(&drawn), "{drawn:?}");
+}
+
+#[test]
+fn clicking_an_icon_hides_and_shows_its_card() {
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    showing(&mut h);
+    h.click(icon_of(&h, 1).center());
+    h.frames(1, vec![]);
+    // Off the icon, so its card isn't peeked at.
+    let at = away(&h);
+    hover(&mut h, at);
+    h.frames(30, vec![]);
+    let drawn: Vec<usize> = cards_drawn(&h).iter().map(|(i, _)| *i).collect();
+    assert_eq!(drawn.len(), 2, "{drawn:?}");
+    assert!(!drawn.contains(&1));
+    h.click(icon_of(&h, 1).center());
+    h.frames(1, vec![]);
+    assert_eq!(cards_drawn(&h).len(), 3);
+}
+
+#[test]
+fn the_close_button_hides_a_laid_out_card() {
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    showing(&mut h);
+    h.click(controls_of(&h, 2).close.center());
+    h.frames(1, vec![]);
+    let drawn: Vec<usize> = cards_drawn(&h).iter().map(|(i, _)| *i).collect();
+    assert_eq!(drawn, vec![0, 1]);
+    assert!(h.app.cards.hidden.contains(&2));
+}
+
+#[test]
+fn esc_in_a_laid_out_card_hides_it() {
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    showing(&mut h);
+    type_in(&mut h, 2, "!");
+    h.press(egui::Key::Escape, Modifiers::NONE);
+    h.frames(2, vec![]);
+    let drawn: Vec<usize> = cards_drawn(&h).iter().map(|(i, _)| *i).collect();
+    assert_eq!(drawn, vec![0, 1]);
+    assert!(h.app.cards.hidden.contains(&2));
+    assert_eq!(card_of(&h, 2).unwrap().text, "three!", "not written");
+}
+
+#[test]
+fn show_notes_switched_in_another_window_starts_the_cards_afresh() {
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    showing(&mut h);
+    h.click(controls_of(&h, 2).close.center());
+    h.frames(1, vec![]);
+    assert!(h.app.cards.hidden.contains(&2));
+    let mut off = h.app.settings;
+    off.show_notes = false;
+    change_elsewhere(&h, off);
+    h.frames(1, vec![]);
+    let mut on = off;
+    on.show_notes = true;
+    change_elsewhere(&h, on);
+    h.frames(2, vec![]);
+    assert!(h.app.cards.hidden.is_empty(), "{:?}", h.app.cards.hidden);
+    assert_eq!(cards_drawn(&h).len(), 3);
+    // Off hides every card, those opened by hand too.
+    let mut off = h.app.settings;
+    off.show_notes = false;
+    change_elsewhere(&h, off);
+    h.frames(1, vec![]);
+    open_card(&mut h, 0);
+    change_elsewhere(&h, on);
+    h.frames(1, vec![]);
+    change_elsewhere(&h, off);
+    let at = away(&h);
+    hover(&mut h, at);
+    h.frames(30, vec![]);
+    assert!(cards_drawn(&h).is_empty(), "{:?}", cards_drawn(&h));
+}
+
+/// Unsaved here, Show notes stays over what another noido saves, and so
+/// do the cards; switched in another window, they follow it.
+#[test]
+fn show_notes_kept_over_what_is_saved_elsewhere_leaves_the_cards_alone() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = SettingsFile::at(dir.path());
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    let mut none = h.app.settings;
+    none.show_notes = false;
+    file.save(&none).unwrap();
+    h.app.choices = choices_in(dir.path());
+    h.frames(1, vec![]);
+    failed_show_notes(&mut h, dir.path());
+    h.frames(2, vec![]);
+    h.click(controls_of(&h, 2).close.center());
+    h.frames(1, vec![]);
+    assert!(h.app.cards.hidden.contains(&2));
+    none.paper = noido_core::Paper::Sepia;
+    file.save(&none).unwrap();
+    switch_away_and_back(&mut h);
+    assert_eq!(h.app.settings.paper, none.paper);
+    assert!(h.app.settings.show_notes, "undone");
+    assert!(h.app.cards.hidden.contains(&2), "started afresh");
+    let mut all = none;
+    all.show_notes = true;
+    file.save(&all).unwrap();
+    switch_away_and_back(&mut h);
+    assert!(h.app.cards.hidden.contains(&2), "started afresh");
+    change_elsewhere(&h, none);
+    h.frames(1, vec![]);
+    assert!(!h.app.settings.show_notes);
+    assert!(h.app.cards.hidden.is_empty(), "not started afresh");
+}
+
+/// Off macOS another window's change comes by way of the file.
+#[test]
+fn show_notes_reread_from_the_file_starts_the_cards_afresh() {
+    fn comes_back(h: &mut Harness) {
+        h.focus(false);
+        h.focus(true);
+    }
+    fn opens_settings(h: &mut Harness) {
+        open_settings(h);
+        h.press(egui::Key::Escape, Modifiers::NONE);
+    }
+    for reread in [comes_back, opens_settings] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = SettingsFile::at(dir.path());
+        let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+        h.focus(true);
+        h.app.choices = choices_in(dir.path());
+        showing(&mut h);
+        h.click(controls_of(&h, 2).close.center());
+        h.frames(1, vec![]);
+        assert!(h.app.cards.hidden.contains(&2));
+        let shown = h.app.settings;
+        let mut none = shown;
+        none.show_notes = false;
+        file.save(&none).unwrap();
+        reread(&mut h);
+        assert!(!h.app.settings.show_notes, "not reread");
+        file.save(&shown).unwrap();
+        reread(&mut h);
+        h.frames(2, vec![]);
+        assert_eq!(cards_drawn(&h).len(), 3, "one stayed hidden");
+    }
+}
+
+#[test]
+fn scrolling_moves_cards_with_the_page() {
+    let mut h = three_notes(vec2(700.0, 1000.0), egui::Key::W);
+    showing(&mut h);
+    let offsets = |h: &Harness| -> Vec<Vec2> {
+        cards_drawn(h)
+            .iter()
+            .map(|(i, card)| card.min - icon_of(h, *i).min)
+            .collect()
+    };
+    let before = offsets(&h);
+    let icon = icon_of(&h, 0);
+    h.press(egui::Key::ArrowDown, Modifiers::NONE);
+    h.frames(3, vec![]);
+    assert_ne!(icon_of(&h, 0), icon, "did not scroll");
+    // Equal but for float rounding, which differs with how far down
+    // the pages start: under a taller title bar on macOS.
+    let after = offsets(&h);
+    assert_eq!(after.len(), before.len());
+    assert!(
+        after
+            .iter()
+            .zip(&before)
+            .all(|(a, b)| (*a - *b).length() < 0.01),
+        "{after:?} from {before:?}"
+    );
+}
+
+#[test]
+fn undo_while_shown_keeps_every_card_shown() {
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    showing(&mut h);
+    h.click(controls_of(&h, 0).close.center());
+    h.frames(1, vec![]);
+    assert!(h.app.cards.hidden.contains(&0));
+    h.click(controls_of(&h, 1).delete.center());
+    h.frames(1, vec![]);
+    assert_eq!(cards_drawn(&h).len(), 1);
+    let at = away(&h);
+    hover(&mut h, at);
+    h.press(egui::Key::Z, Modifiers::COMMAND);
+    h.frames(2, vec![]);
+    assert_eq!(cards_drawn(&h).len(), 3, "{:?}", cards_drawn(&h));
+    assert!(h.app.cards.hidden.is_empty());
+}
+
+#[test]
+fn a_newer_settings_file_is_not_saved_over_by_shift_n() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("settings.toml");
+    let newer = "version = 2\nshow_notes = true\n";
+    std::fs::write(&path, newer).unwrap();
+    let mut h = settings_in(dir.path());
+    let was = h.app.settings.show_notes;
+    h.press(egui::Key::N, Modifiers::SHIFT);
+    h.frames(2, vec![]);
+    assert_eq!(h.app.settings.show_notes, !was, "not toggled for this run");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+}
+
+#[test]
+fn the_toggle_is_saved_and_shared() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut windows = two_windows(dir.path());
+    assert!(windows[0].app.settings.show_notes);
+    windows[0].press(egui::Key::N, Modifiers::SHIFT);
+    assert_eq!(hand_over(&mut windows), 1);
+    let saved = SettingsFile::at(dir.path()).load().unwrap();
+    assert!(!saved.show_notes, "not saved");
+    let other = windows[1].app.settings;
+    assert!(!other.show_notes, "other windows not told");
+}
+
+#[test]
+fn a_moved_card_on_the_page_stays_where_it_was_put() {
+    let mut h = three_notes(vec2(700.0, 1000.0), egui::Key::W);
+    showing(&mut h);
+    let laid = controls_of(&h, 1).card;
+    let by = vec2(40.0, 300.0);
+    let at = header_of(&h, 1);
+    h.drag(at, by);
+    h.frames(2, vec![]);
+    assert!(card_of(&h, 1).unwrap().offset.is_some(), "no offset kept");
+    let moved = controls_of(&h, 1).card;
+    assert!(
+        (moved.min - laid.min - by).length() < 1.0,
+        "{laid:?} to {moved:?}"
+    );
+    assert!(none_overlap(&cards_drawn(&h)), "{:?}", cards_drawn(&h));
+    // Undo leaves it: where a card sits is no undo step.
+    let at = away(&h);
+    hover(&mut h, at);
+    h.press(egui::Key::Z, Modifiers::COMMAND);
+    h.frames(3, vec![]);
+    assert_eq!(controls_of(&h, 1).card.min, moved.min, "undo moved it");
+}
+
+#[test]
+fn the_a_button_is_lit_until_a_card_is_moved_and_puts_it_back() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "placed");
+    open_card(&mut h, index);
+    let auto = controls_of(&h, index).card;
+    assert_eq!(controls_of(&h, index).auto.map(|(_, lit)| lit), Some(true));
+    let at = header_of(&h, index);
+    h.drag(at, vec2(60.0, 40.0));
+    h.frames(1, vec![]);
+    assert_eq!(controls_of(&h, index).auto.map(|(_, lit)| lit), Some(false));
+    let (button, _) = controls_of(&h, index).auto.unwrap();
+    h.click(button.center());
+    h.frames(2, vec![]);
+    let note = card_of(&h, index).unwrap();
+    assert_eq!((note.offset, note.size), (None, None));
+    assert_eq!(controls_of(&h, index).card, auto, "not back in place");
+    assert_eq!(controls_of(&h, index).auto.map(|(_, lit)| lit), Some(true));
+}
+
+#[test]
+fn a_default_cards_header_is_one_row() {
+    for size in [11.0, 14.67, 20.0] {
+        let (mut h, _) = selecting();
+        text_size(&mut h, size);
+        let index = add_spot(&mut h, 0, 7, "default");
+        open_card(&mut h, index);
+        let c = controls_of(&h, index);
+        let (auto, _) = c.auto.expect("no A");
+        assert!(
+            auto.min.x >= c.swatches[4].max.x,
+            "{size}: {auto:?} on the colours"
+        );
+        assert!(
+            auto.top() < c.swatches[4].bottom(),
+            "{size}: the buttons on a second row"
+        );
+        assert!(c.card.contains_rect(auto), "{size}: {auto:?} outside");
+    }
+}
+
+#[test]
+fn a_narrowest_cards_header_controls_do_not_overlap() {
+    for size in [11.0, 14.67, 20.0] {
+        let (mut h, _) = selecting();
+        text_size(&mut h, size);
+        let index = add_spot(&mut h, 0, 7, "narrow");
+        open_card(&mut h, index);
+        let grip = controls_of(&h, index).grip.center();
+        h.drag(grip, vec2(-400.0, 0.0));
+        h.frames(2, vec![]);
+        let c = controls_of(&h, index);
+        assert!(
+            (c.card.width() - crate::notes::card_min(&h.ctx).x).abs() < 1.0,
+            "{size}: {:?}",
+            c.card
+        );
+        let mut rects: Vec<Rect> = c.swatches.to_vec();
+        rects.extend([c.delete, c.close, c.auto.expect("no A").0]);
+        for (i, a) in rects.iter().enumerate() {
+            assert!(
+                c.card.contains_rect(*a),
+                "{size}: {a:?} outside {:?}",
+                c.card
+            );
+            for b in &rects[i + 1..] {
+                assert!(
+                    !a.intersects(*b) || a.intersect(*b).area() < 0.01,
+                    "{size}: {a:?} on {b:?}"
+                );
+            }
+        }
+        assert!(
+            !c.text.intersects(c.delete),
+            "{size}: the text under the buttons"
+        );
+    }
+}
+
+/// The window made narrower until the cards leave the margin: the last
+/// card in it, the narrowest there is, still has room for its header.
+#[test]
+fn the_narrowest_margin_cards_header_fits_at_any_text_size() {
+    for size in [11.0, 14.67, 20.0] {
+        let mut h = three_notes(vec2(1200.0, 700.0), egui::Key::F);
+        text_size(&mut h, size);
+        showing(&mut h);
+        let mut last = None;
+        while in_the_margin(&h, 1) {
+            let room = h.size.x - page_on_screen(&h, 0).right();
+            last = Some((controls_of(&h, 1), room));
+            h.size.x -= 4.0;
+            h.frames(3, vec![]);
+        }
+        let (c, room) = last.expect("never in the margin");
+        assert!(c.card.width() < 200.0, "{size}: {:?}", c.card);
+        // Buttons too wide for a card push its edge out.
+        assert!(
+            c.card.width() <= room - 2.0 * noido_core::note_layout::GAP,
+            "{size}: {:?} in {room}",
+            c.card
+        );
+        let mut rects: Vec<Rect> = c.swatches.to_vec();
+        rects.extend([c.delete, c.close]);
+        for (i, a) in rects.iter().enumerate() {
+            assert!(
+                c.card.contains_rect(*a),
+                "{size}: {a:?} outside {:?}",
+                c.card
+            );
+            for b in &rects[i + 1..] {
+                assert!(
+                    !a.intersects(*b) || a.intersect(*b).area() < 0.01,
+                    "{size}: {a:?} on {b:?}"
+                );
+            }
+        }
+        assert!(!c.text.intersects(c.delete), "{size}: text under a button");
+    }
+}
+
+/// Two pages side by side, the left one with a note, whose card goes in
+/// the left margin.
+fn note_in_the_left_margin() -> Harness {
+    let size = |height| Size {
+        width: 612.0,
+        height,
+    };
+    let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"]])
+        .with_sizes(vec![size(792.0), size(500.0)]);
+    let mut h = searching(&engine);
+    h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+    h.size = vec2(2200.0, 700.0);
+    h.press(egui::Key::D, Modifiers::NONE);
+    h.press(egui::Key::F, Modifiers::NONE);
+    h.frames(3, vec![]);
+    add_spot(&mut h, 0, 2, "left");
+    h
+}
+
+/// Makes the window as narrow as it can be with `index`'s card still in
+/// the margin.
+fn narrowest_margin(h: &mut Harness, index: usize) {
+    assert!(in_the_margin(h, index), "never in the margin");
+    while in_the_margin(h, index) {
+        h.size.x -= 4.0;
+        h.frames(3, vec![]);
+    }
+    h.size.x += 4.0;
+    h.frames(3, vec![]);
+    assert!(in_the_margin(h, index), "not back in the margin");
+}
+
+/// Written in, and resized meanwhile, a card in the narrowest margin
+/// stays as wide as the margin has room for, and where it was.
+#[test]
+fn a_card_written_in_stays_within_a_narrow_margin() {
+    for size in [11.0, 14.67, 20.0] {
+        let right = three_notes(vec2(1200.0, 700.0), egui::Key::F);
+        for (side, mut h, index) in [("right", right, 1), ("left", note_in_the_left_margin(), 0)] {
+            let what = format!("{side}, {size}");
+            text_size(&mut h, size);
+            showing(&mut h);
+            narrowest_margin(&mut h, index);
+            let before = controls_of(&h, index).card;
+            assert!(before.width() < 200.0, "{what}: {before:?}");
+            let kept = |h: &Harness, when: &str| {
+                let c = controls_of(h, index);
+                let near = |a: f32, b: f32| (a - b).abs() < 1.0;
+                assert!(
+                    near(c.card.left(), before.left())
+                        && near(c.card.right(), before.right())
+                        && near(c.card.top(), before.top()),
+                    "{what}, {when}: {:?}, not {before:?}",
+                    c.card
+                );
+                for button in [c.close, c.delete] {
+                    assert!(c.card.contains_rect(button), "{what}, {when}: {button:?}");
+                }
+                c.card.height()
+            };
+            type_in(&mut h, index, "x");
+            h.frames(2, vec![]);
+            assert!(focused_on(&h, index), "{what}: not writing");
+            let height = kept(&h, "writing");
+            assert!((height - before.height()).abs() < 1.0, "{what}: {height}");
+            let grip = controls_of(&h, index).grip.center();
+            h.drag(grip, vec2(60.0, 30.0));
+            h.frames(2, vec![]);
+            assert!(focused_on(&h, index), "{what}: writing ended");
+            let resized = kept(&h, "resized");
+            assert!(resized > height + 20.0, "{what}: not resized");
+            let at = away(&h);
+            h.click(at);
+            h.frames(2, vec![]);
+            assert!(!focused_on(&h, index), "{what}: still writing");
+            assert!((kept(&h, "written") - resized).abs() < 1.0, "{what}");
+        }
+    }
+}
+
+/// A card made narrower or wider while it is written in stays beside
+/// its page in the left margin, as one that isn't.
+#[test]
+fn a_card_resized_while_written_in_stays_beside_its_page() {
+    let mut h = note_in_the_left_margin();
+    showing(&mut h);
+    type_in(&mut h, 0, "x");
+    for by in [-80.0, 60.0] {
+        let width = controls_of(&h, 0).card.width();
+        let grip = controls_of(&h, 0).grip.center();
+        h.drag(grip, vec2(by, 0.0));
+        h.frames(2, vec![]);
+        assert!(focused_on(&h, 0), "writing ended");
+        let card = controls_of(&h, 0).card;
+        assert!((card.width() - width - by).abs() < 1.0, "{card:?}");
+        let gap = page_on_screen(&h, 0).left() - card.right();
+        assert!((gap - noido_core::note_layout::GAP).abs() < 1.0, "{gap}");
+    }
+}
+
+#[test]
+fn a_card_kept_narrower_than_its_buttons_need_is_shown_wide_enough() {
+    for size in [11.0, 14.67] {
+        let (mut h, _) = selecting();
+        text_size(&mut h, size);
+        let index = add_spot(&mut h, 0, 7, "narrow");
+        // Resized by an earlier version, at a smaller text size.
+        h.app
+            .annotations
+            .set_card(index, Some([150.0, 120.0]), None);
+        open_card(&mut h, index);
+        let c = controls_of(&h, index);
+        assert!(
+            c.card.width() >= crate::notes::card_min(&h.ctx).x - 0.5,
+            "{size}: {:?}",
+            c.card
+        );
+        let mut rects: Vec<Rect> = c.swatches.to_vec();
+        rects.extend([c.delete, c.close, c.auto.expect("no A").0]);
+        for r in rects {
+            assert!(
+                c.card.contains_rect(r),
+                "{size}: {r:?} outside {:?}",
+                c.card
+            );
+        }
+        // Shown so, not written so.
+        let note = card_of(&h, index).unwrap();
+        assert_eq!(note.size, Some([150.0, 120.0]), "{size}");
+    }
+}
+
+#[test]
+fn the_a_button_puts_back_a_resized_card() {
+    let (mut h, _) = selecting();
+    let index = add_spot(&mut h, 0, 7, "sized");
+    open_card(&mut h, index);
+    let auto = controls_of(&h, index).card;
+    let grip = controls_of(&h, index).grip.center();
+    h.drag(grip, vec2(40.0, 30.0));
+    h.frames(1, vec![]);
+    assert!(card_of(&h, index).unwrap().size.is_some(), "not resized");
+    assert_eq!(controls_of(&h, index).auto.map(|(_, lit)| lit), Some(false));
+    let (button, _) = controls_of(&h, index).auto.unwrap();
+    h.click(button.center());
+    h.frames(2, vec![]);
+    assert_eq!(card_of(&h, index).unwrap().size, None);
+    assert_eq!(controls_of(&h, index).card, auto);
+}
+
+#[test]
+fn a_card_in_the_margin_stays_put_when_dragged_and_has_no_a() {
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    showing(&mut h);
+    let page = page_on_screen(&h, 0);
+    let laid = controls_of(&h, 1).card;
+    assert!(laid.min.x >= page.max.x, "not in the margin: {laid:?}");
+    assert_eq!(controls_of(&h, 1).auto, None, "an A in the margin");
+    let at = header_of(&h, 1);
+    h.drag(at, vec2(-300.0, 60.0));
+    h.frames(2, vec![]);
+    assert_eq!(card_of(&h, 1).unwrap().offset, None);
+    assert_eq!(controls_of(&h, 1).card, laid, "it moved");
+}
+
+#[test]
+fn a_moved_card_goes_to_the_margin_when_there_is_room_and_back_when_not() {
+    let mut h = three_notes(vec2(700.0, 1000.0), egui::Key::F);
+    showing(&mut h);
+    let at = header_of(&h, 1);
+    h.drag(at, vec2(40.0, 300.0));
+    h.frames(2, vec![]);
+    let offset = card_of(&h, 1).unwrap().offset.expect("not moved");
+    let from_icon = |h: &Harness| controls_of(h, 1).card.min - icon_of(h, 1).min;
+    assert!((from_icon(&h) - vec2(offset[0], offset[1])).length() < 1.0);
+    h.size = vec2(1600.0, 1000.0);
+    h.frames(4, vec![]);
+    let page = page_on_screen(&h, 0);
+    let card = controls_of(&h, 1).card;
+    assert!(card.min.x >= page.max.x, "not in the margin: {card:?}");
+    assert!(none_overlap(&cards_drawn(&h)), "{:?}", cards_drawn(&h));
+    h.size = vec2(700.0, 1000.0);
+    h.frames(4, vec![]);
+    assert!(
+        (from_icon(&h) - vec2(offset[0], offset[1])).length() < 1.0,
+        "not back where it was put"
+    );
+}
+
+#[test]
+fn a_peek_beside_a_margin_goes_to_the_margin_without_an_a() {
+    let mut h = three_notes(vec2(700.0, 1000.0), egui::Key::F);
+    showing(&mut h);
+    let at = header_of(&h, 1);
+    h.drag(at, vec2(40.0, 300.0));
+    h.frames(2, vec![]);
+    assert!(card_of(&h, 1).unwrap().offset.is_some(), "not moved");
+    h.size = vec2(1600.0, 1000.0);
+    h.frames(4, vec![]);
+    h.click(controls_of(&h, 1).close.center());
+    h.frames(1, vec![]);
+    let icon = icon_of(&h, 1);
+    hover(&mut h, icon.center());
+    h.frames(1, vec![]);
+    assert_eq!(h.app.cards.peek, Some(1), "no peek");
+    assert_eq!(controls_of(&h, 1).auto, None, "an A beside a margin");
+    assert!(in_the_margin(&h, 1), "{:?}", controls_of(&h, 1).card);
+    assert!(none_overlap(&cards_drawn(&h)), "{:?}", cards_drawn(&h));
+}
+
+#[test]
+fn with_notes_hidden_an_opened_card_goes_to_the_margin() {
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    assert!(!h.app.settings.show_notes);
+    open_card(&mut h, 1);
+    open_card(&mut h, 2);
+    assert!(in_the_margin(&h, 1), "{:?}", controls_of(&h, 1).card);
+    assert!(in_the_margin(&h, 2), "{:?}", controls_of(&h, 2).card);
+    assert_eq!(controls_of(&h, 1).auto, None, "an A in the margin");
+    assert!(none_overlap(&cards_drawn(&h)), "{:?}", cards_drawn(&h));
+    assert_eq!(cards_drawn(&h).len(), 2, "more than the opened ones");
+}
+
+/// A card on a wide page, moved to beside the narrow page under it,
+/// which has room there for its own.
+#[test]
+fn with_notes_hidden_margin_cards_keep_clear_of_one_hanging_on_a_page() {
+    let size = |width, height| Size { width, height };
+    let engine = TextEngine::new(&[&["the cat sat"], &["a dog"]])
+        .with_sizes(vec![size(1200.0, 200.0), size(400.0, 900.0)]);
+    // Whichever is opened first.
+    for hanging_first in [true, false] {
+        let mut h = searching(&engine);
+        h.size = vec2(1200.0, 700.0);
+        h.press(egui::Key::W, Modifiers::NONE);
+        h.press(egui::Key::Home, Modifiers::NONE);
+        h.until(|h| {
+            (0..2).all(|page| matches!(h.app.texts.get(page), noido_core::PageTextState::Known(_)))
+        });
+        let hanging = add_spot(&mut h, 0, 2, "hanging");
+        let margin = add_spot(&mut h, 1, 2, "in the margin");
+        let icons = icon_of(&h, margin).min - icon_of(&h, hanging).min;
+        let beside = page_on_screen(&h, 1).right() - icon_of(&h, hanging).left() + 20.0;
+        let offset = [beside, icons.y - 30.0];
+        h.app.annotations.set_card(hanging, None, Some(offset));
+        for index in if hanging_first {
+            [hanging, margin]
+        } else {
+            [margin, hanging]
+        } {
+            open_card(&mut h, index);
+        }
+        let card = |h: &Harness, index| controls_of(h, index).card;
+        let place = card(&h, hanging).min - icon_of(&h, hanging).min;
+        assert!((place - Vec2::from(offset)).length() < 1.0, "{place}");
+        let at = card(&h, margin);
+        assert!(at.left() > page_on_screen(&h, 1).right(), "{at:?}");
+        assert!(none_overlap(&cards_drawn(&h)), "{:?}", cards_drawn(&h));
+        // A scroll takes it along with its page, and no further.
+        let from_page = |h: &Harness| card(h, margin).min - page_on_screen(h, 1).min;
+        let before = from_page(&h);
+        scroll_by(&mut h, 40.0);
+        assert!((from_page(&h) - before).length() < 1.0, "it moved");
+        // Closed, it is no more in the way.
+        let close = controls_of(&h, hanging).close.center();
+        h.click(close);
+        h.frames(2, vec![]);
+        let icon = icon_of(&h, margin);
+        assert!((card(&h, margin).top() - icon.top()).abs() < 1.0);
+    }
+}
+
+#[test]
+fn with_notes_hidden_a_card_in_the_margin_closes_every_time() {
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    for round in 0..3 {
+        open_card(&mut h, 1);
+        assert!(in_the_margin(&h, 1), "round {round}");
+        h.click(controls_of(&h, 1).close.center());
+        h.frames(2, vec![]);
+        assert!(!h.app.cards.open.contains(&1), "still open, round {round}");
+        assert!(
+            !cards_drawn(&h).iter().any(|(i, _)| *i == 1),
+            "still drawn, round {round}"
+        );
+    }
+}
+
+#[test]
+fn closing_a_peek_at_a_hidden_card_in_the_margin_keeps_it_hidden() {
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    showing(&mut h);
+    h.click(controls_of(&h, 1).close.center());
+    h.frames(1, vec![]);
+    assert!(h.app.cards.hidden.contains(&1), "not hidden");
+    let icon = icon_of(&h, 1);
+    hover(&mut h, icon.center());
+    h.frames(1, vec![]);
+    assert_eq!(h.app.cards.peek, Some(1), "no peek");
+    let close = controls_of(&h, 1).close.center();
+    h.click(close);
+    h.frames(2, vec![]);
+    assert!(h.app.cards.hidden.contains(&1), "shown again");
+}
+
+#[test]
+fn a_peek_in_the_margin_moves_no_other_card() {
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    open_card(&mut h, 2);
+    let at = icon_of(&h, 1).center();
+    let before = controls_of(&h, 2).card;
+    hover(&mut h, at);
+    h.frames(1, vec![]);
+    assert_eq!(h.app.cards.peek, Some(1), "no peek");
+    assert!(in_the_margin(&h, 1), "{:?}", controls_of(&h, 1).card);
+    assert_eq!(controls_of(&h, 2).card, before, "moved by the peek");
+    assert!(none_overlap(&cards_drawn(&h)), "{:?}", cards_drawn(&h));
+    // Opened, it stays where it peeked, and the other card too.
+    let peeked = controls_of(&h, 1).card;
+    h.click(at);
+    h.frames(2, vec![]);
+    assert_eq!(controls_of(&h, 1).card, peeked);
+    assert_eq!(controls_of(&h, 2).card, before);
+}
+
+#[test]
+fn a_peek_in_the_margin_can_be_reached_slowly_past_other_icons() {
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    let from = icon_of(&h, 1).center();
+    hover(&mut h, from);
+    h.frames(1, vec![]);
+    assert!(in_the_margin(&h, 1), "{:?}", controls_of(&h, 1).card);
+    let to = controls_of(&h, 1).card.center();
+    // Over the next note's icon on the way, slower than the grace.
+    let past = icon_of(&h, 2).center();
+    assert!(past.x > from.x && past.x < to.x, "{from:?} {past:?} {to:?}");
+    let steps = 20;
+    let mut path = vec![past];
+    path.extend((1..=steps).map(|k| from + (to - from) * (k as f32 / steps as f32)));
+    for at in path {
+        hover(&mut h, at);
+        h.frames(2, vec![]);
+        assert_eq!(h.app.cards.peek, Some(1), "lost at {at:?}");
+    }
+}
+
+#[test]
+fn with_notes_hidden_a_peek_goes_to_the_margin() {
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    let icon = icon_of(&h, 1);
+    hover(&mut h, icon.center());
+    h.frames(1, vec![]);
+    assert_eq!(h.app.cards.peek, Some(1), "no peek");
+    assert!(in_the_margin(&h, 1), "{:?}", controls_of(&h, 1).card);
+    // Opening it doesn't move it.
+    let peeked = controls_of(&h, 1).card;
+    h.click(icon.center());
+    h.frames(2, vec![]);
+    assert!(h.app.cards.open.contains(&1), "not opened");
+    assert_eq!(controls_of(&h, 1).card, peeked);
+}
+
+#[test]
+fn with_notes_hidden_and_no_margin_an_opened_card_hangs_from_its_icon() {
+    let mut h = three_notes(vec2(700.0, 1000.0), egui::Key::F);
+    open_card(&mut h, 1);
+    let icon = icon_of(&h, 1);
+    let card = controls_of(&h, 1);
+    let view = h.app.last_scroll.unwrap().inner;
+    let hanging = crate::notes::card_rect(icon, card.card.size(), None, view);
+    assert!(
+        (card.card.min - hanging.min).length() < 1.0,
+        "{:?}, not {:?}",
+        card.card,
+        hanging
+    );
+    assert!(card.auto.is_some(), "no A on the page");
+}
+
+#[test]
+fn a_card_being_written_does_not_move_when_a_note_is_added() {
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    showing(&mut h);
+    type_in(&mut h, 2, "x");
+    assert!(focused_on(&h, 2), "not writing");
+    let writing = controls_of(&h, 2).card;
+    // First in reading order: the stack would push the others down.
+    let first = add_spot(&mut h, 0, 0, "first");
+    h.frames(2, vec![]);
+    assert!(focused_on(&h, 2), "the field lost focus");
+    assert_eq!(controls_of(&h, 2).card.min, writing.min, "it moved");
+    assert!(cards_drawn(&h).iter().any(|(i, _)| *i == first));
+    assert!(none_overlap(&cards_drawn(&h)), "{:?}", cards_drawn(&h));
+}
+
+#[test]
+fn a_card_rejoins_the_layout_when_writing_ends_without_an_offset() {
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    showing(&mut h);
+    type_in(&mut h, 2, "x");
+    add_spot(&mut h, 0, 0, "first");
+    h.frames(2, vec![]);
+    let at = away(&h);
+    h.click(at);
+    h.frames(2, vec![]);
+    assert!(!focused_on(&h, 2));
+    assert_eq!(card_of(&h, 2).unwrap().offset, None, "kept as moved");
+    assert!(none_overlap(&cards_drawn(&h)), "{:?}", cards_drawn(&h));
+}
+
+#[test]
+fn a_note_deleted_from_its_card_keeps_the_others_shown() {
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    showing(&mut h);
+    h.click(controls_of(&h, 2).close.center());
+    h.frames(1, vec![]);
+    h.click(controls_of(&h, 0).delete.center());
+    h.frames(2, vec![]);
+    let drawn: Vec<usize> = cards_drawn(&h).iter().map(|(i, _)| *i).collect();
+    assert_eq!(drawn, vec![0], "the note after it was lost");
+    assert_eq!(h.app.cards.hidden, vec![1], "the hidden one moved");
+}
+
+#[test]
+fn hiding_an_emptied_card_hides_no_other() {
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    showing(&mut h);
+    backspace_in(&mut h, 1);
+    for _ in 0..3 {
+        h.press(egui::Key::Backspace, Modifiers::NONE);
+    }
+    h.frames(1, vec![]);
+    h.click(controls_of(&h, 1).close.center());
+    h.frames(2, vec![]);
+    assert_eq!(
+        h.app.annotations.items().len(),
+        2,
+        "the emptied spot stayed"
+    );
+    assert!(h.app.cards.hidden.is_empty(), "{:?}", h.app.cards.hidden);
+    let drawn: Vec<usize> = cards_drawn(&h).iter().map(|(i, _)| *i).collect();
+    assert_eq!(drawn, vec![0, 1]);
+}
+
+#[test]
+fn a_hidden_card_peeked_at_can_be_written_in() {
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    showing(&mut h);
+    h.click(controls_of(&h, 1).close.center());
+    h.frames(1, vec![]);
+    let icon = icon_of(&h, 1).center();
+    hover(&mut h, icon);
+    h.frames(1, vec![]);
+    assert_eq!(h.app.cards.peek, Some(1), "no peek");
+    type_in(&mut h, 1, "z");
+    let at = away(&h);
+    hover(&mut h, at);
+    h.frames(30, vec![]);
+    assert!(focused_on(&h, 1), "the field lost focus");
+    assert!(
+        cards_drawn(&h).iter().any(|(i, _)| *i == 1),
+        "the card being written vanished"
+    );
+}
+
+#[test]
+fn the_left_page_of_a_spread_of_unequal_pages_uses_the_left_margin() {
+    let size = |height| Size {
+        width: 612.0,
+        height,
+    };
+    let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"]])
+        .with_sizes(vec![size(792.0), size(500.0)]);
+    let mut h = searching(&engine);
+    h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+    h.size = vec2(2200.0, 1000.0);
+    h.press(egui::Key::D, Modifiers::NONE);
+    h.press(egui::Key::F, Modifiers::NONE);
+    h.frames(3, vec![]);
+    let (left, right) = (page_on_screen(&h, 0), page_on_screen(&h, 1));
+    assert!(
+        left.max.x <= right.min.x,
+        "not a spread: {left:?} {right:?}"
+    );
+    let index = add_spot(&mut h, 0, 2, "left");
+    showing(&mut h);
+    let card = controls_of(&h, index).card;
+    assert!(card.max.x <= left.min.x, "{card:?} not left of {left:?}");
+}
+
+#[test]
+fn a_new_note_near_the_bottom_opens_in_view() {
+    let (mut h, _) = selecting();
+    h.size = vec2(700.0, 260.0);
+    h.press(egui::Key::W, Modifiers::NONE);
+    h.frames(2, vec![]);
+    showing(&mut h);
+    h.press(egui::Key::Home, Modifiers::NONE);
+    h.frames(3, vec![]);
+    let at = screen_pos(&h, 0, 112.0, 95.0);
+    let view = h.app.last_scroll.unwrap().inner;
+    assert!(
+        view.contains(at) && at.y > view.center().y,
+        "{at:?} in {view:?}"
+    );
+    h.press(egui::Key::N, Modifiers::NONE);
+    h.click(at);
+    h.frames(2, vec![]);
+    assert!(h.app.cards.draft.is_some(), "no note started");
+    let card = controls_of(&h, crate::notes::NEW).card;
+    let view = h.app.last_scroll.unwrap().inner;
+    assert!(view.contains_rect(card), "{card:?} out of {view:?}");
+}
+
+#[test]
+fn narrowing_the_window_moves_cards_onto_the_page() {
+    let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
+    showing(&mut h);
+    h.size = vec2(700.0, 1000.0);
+    h.press(egui::Key::W, Modifiers::NONE);
+    h.frames(3, vec![]);
+    let page = page_on_screen(&h, 0);
+    let drawn = cards_drawn(&h);
+    assert_eq!(drawn.len(), 3, "{drawn:?}");
+    for (i, card) in &drawn {
+        assert!(card.intersects(page), "{i}: {card:?} off {page:?}");
+    }
+    assert!(none_overlap(&drawn), "{drawn:?}");
+}
+
+#[test]
+fn n_then_esc_places_nothing() {
+    let (mut h, _) = selecting();
+    h.press(egui::Key::N, Modifiers::NONE);
+    h.press(egui::Key::Escape, Modifiers::NONE);
+    h.frames(1, vec![]);
+    assert!(!h.app.placing_note);
+    let at = screen_pos(&h, 0, 112.0, 95.0);
+    h.click(at);
+    h.frames(1, vec![]);
+    assert_eq!(h.app.cards.draft, None);
+}
+
+#[test]
+fn n_then_a_click_on_a_page_without_text_keeps_placing() {
+    let mut h = textless();
+    h.press(egui::Key::N, Modifiers::NONE);
+    let at = screen_pos(&h, 0, 300.0, 400.0);
+    h.click(at);
+    h.frames(1, vec![]);
+    assert!(h.app.placing_note);
+    assert_eq!(h.app.cards.draft, None);
+}
+
+#[test]
+fn a_new_note_left_empty_leaves_nothing() {
+    let (mut h, _) = selecting();
+    h.press(egui::Key::N, Modifiers::NONE);
+    let at = screen_pos(&h, 0, 112.0, 95.0);
+    h.click(at);
+    h.frames(1, vec![]);
+    assert!(h.app.cards.draft.is_some());
+    write_and_leave(&mut h, "");
+    assert_eq!(h.app.cards.draft, None);
+    assert!(h.app.annotations.items().is_empty());
+    assert!(!h.app.annotations.undo(), "an undo step for nothing");
+}
+
+#[test]
+fn add_note_here_places_at_the_right_click() {
+    let (mut h, _) = selecting();
+    let at = screen_pos(&h, 0, 112.0, 95.0);
+    h.right_click(at);
+    let entry = h.text_rect("Add note here").expect("the menu offers it");
+    h.click(entry.center());
+    h.frames(1, vec![]);
+    let draft = h.app.cards.draft.clone().expect("a draft");
+    let cat = noido_core::Location { part: 0, char: 7 };
+    assert_eq!(draft.target, crate::notes::DraftTarget::NewSpot(cat));
+    assert!(focused_on(&h, crate::notes::NEW));
+}
