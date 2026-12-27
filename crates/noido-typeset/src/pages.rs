@@ -358,6 +358,7 @@ pub(crate) fn paginate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chance::{Lcg, seeds};
     use crate::house::LEADING;
 
     fn paginate(flows: &[Flow], top: f32, height: f32, turned: f32) -> (Vec<Placed>, usize) {
@@ -964,38 +965,27 @@ mod tests {
         assert_eq!(per_page(&placed, pages), [9, 4]);
     }
 
-    struct Lcg(u64);
-    impl Lcg {
-        fn next(&mut self, n: usize) -> usize {
-            self.0 = self
-                .0
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((self.0 >> 33) as usize) % n
-        }
-    }
-
     #[test]
     fn invariants_hold_over_many_shapes() {
         let heights = [14.0, 14.0, 14.0, 30.0, 200.0];
         let (top, height) = (20.0, 140.0);
         let mut rng = Lcg(7);
         for case in 0..400 {
-            let count = 1 + rng.next(7);
+            let count = 1 + rng.below(7);
             let flows: Vec<Flow> = (0..count)
                 .map(|_| {
-                    let heading = rng.next(3) == 0;
-                    let whole = heading || rng.next(4) == 0;
-                    let n = rng.next(13);
+                    let heading = rng.below(3) == 0;
+                    let whole = heading || rng.below(4) == 0;
+                    let n = rng.below(13);
                     Flow {
                         lines: (0..if whole { n.min(2) } else { n })
-                            .map(|_| heights[rng.next(heights.len())])
+                            .map(|_| heights[rng.below(heights.len())])
                             .collect(),
-                        before: [0.0, 7.0, 14.0][rng.next(3)],
-                        after: [0.0, 7.0][rng.next(2)],
+                        before: [0.0, 7.0, 14.0][rng.below(3)],
+                        after: [0.0, 7.0][rng.below(2)],
                         split: !whole,
-                        keep: heading || (whole && rng.next(2) == 0),
-                        new_page: rng.next(5) == 0,
+                        keep: heading || (whole && rng.below(2) == 0),
+                        new_page: rng.below(5) == 0,
                         ..Flow::plain(Vec::new(), false, false, false)
                     }
                 })
@@ -1067,5 +1057,202 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Paragraphs, headings (some taller than a page), captions and tables,
+    /// upright and sideways.
+    fn any_flows(rng: &mut Lcg) -> Vec<Flow> {
+        let mut flows = Vec::new();
+        for _ in 0..1 + rng.below(8) {
+            let mut flow = match rng.below(6) {
+                0 | 1 => para(rng.below(25)),
+                2 => Flow {
+                    after: 7.0,
+                    ..heading(rng.one_in(6))
+                },
+                3 => Flow {
+                    tall: true,
+                    split: true,
+                    keep: true,
+                    ..para(11 + rng.below(12))
+                },
+                4 => caption(1 + rng.below(3), rng.one_in(2)),
+                _ => {
+                    let head = rng.one_in(2);
+                    let mut units = vec![if head { 26.0 } else { 2.0 }];
+                    for _ in 0..1 + rng.below(20) {
+                        units.push(rng.pick(&[19.0, 19.0, 19.0, 33.0, 47.0]));
+                    }
+                    Flow {
+                        min_start: 3,
+                        keep: rng.one_in(3),
+                        grid_after: true,
+                        turned: rng.one_in(3),
+                        ..table(&units, head)
+                    }
+                }
+            };
+            flow.before = rng.pick(&[0.0, 7.0, 14.0]);
+            flows.push(flow);
+        }
+        flows
+    }
+
+    /// Whether it can go on without its last two lines, to leave them with
+    /// what it keeps.
+    fn gives_lines(f: &Flow) -> bool {
+        f.split && f.lines.len() >= f.min_start + 2
+    }
+
+    /// What must be on the page where `flows` start, at most: the lines that
+    /// open one that is split, all of another, and what it then keeps.
+    fn opening(flows: &[Flow]) -> f32 {
+        let Some(f) = flows.first() else { return 0.0 };
+        let n = f.lines.len();
+        let (lines, all) = if gives_lines(f) {
+            (f.min_start, false)
+        } else {
+            (n, true)
+        };
+        let own = f.before + f.lines[..lines].iter().sum::<f32>();
+        let rest = if all && f.keep {
+            f.after + L + opening(&flows[1..])
+        } else {
+            0.0
+        };
+        own + rest
+    }
+
+    /// As [`any_flows`] has them, on pages of ten lines, sideways of eight.
+    #[test]
+    fn tables_and_tall_headings_break_by_the_rules() {
+        let (top, height, turned_height) = (20.0, 10.0 * L, 8.0 * L);
+        let (mut broken, mut kept) = (0, 0);
+        let seeds = seeds(0..3000);
+        for seed in seeds.clone() {
+            let flows: Vec<Flow> = any_flows(&mut Lcg::of_seed(seed))
+                .into_iter()
+                .filter(|f| !f.lines.is_empty())
+                .collect();
+            if flows.is_empty() {
+                continue;
+            }
+            let (placed, pages) = paginate(&flows, top, height, turned_height);
+            let case = || {
+                let flows = flows.iter().enumerate().map(|(i, f)| {
+                    format!(
+                        "{i}: {:?}{}{}{}{}{} before {}: pages {:?}\n",
+                        f.lines,
+                        if f.is_table() { " table" } else { "" },
+                        if f.head.is_some() { " head" } else { "" },
+                        if f.keep { " keep" } else { "" },
+                        if f.turned { " turned" } else { "" },
+                        if f.new_page { " new page" } else { "" },
+                        f.before,
+                        pages_of(&placed, i),
+                    )
+                });
+                format!("seed {seed}\n{}", flows.collect::<String>())
+            };
+
+            let lines = placed.iter().filter(|p| !p.repeat);
+            let lines: Vec<(usize, usize)> = lines.map(|p| (p.flow, p.line)).collect();
+            let each = (flows.iter().enumerate())
+                .flat_map(|(i, f)| (0..f.lines.len()).map(move |line| (i, line)));
+            assert_eq!(lines, each.collect::<Vec<_>>(), "once each, {}", case());
+            assert!(placed.is_sorted_by_key(|p| p.page), "in order, {}", case());
+
+            for page in 0..pages {
+                let on: Vec<&Placed> = placed.iter().filter(|p| p.page == page).collect();
+                assert!(!on.is_empty(), "page {page} is empty, {}", case());
+                let turned = flows[on[0].flow].turned;
+                let (start, end) = if turned {
+                    (0.0, turned_height)
+                } else {
+                    (top, top + height)
+                };
+                assert_eq!(on[0].y, start, "page {page}, {}", case());
+                for p in &on {
+                    assert_eq!(flows[p.flow].turned, turned, "page {page}, {}", case());
+                    let foot = p.y + flows[p.flow].lines[p.line];
+                    assert!(foot <= end + 0.01, "page {page} is too full, {}", case());
+                }
+                for two in on.windows(2) {
+                    let foot = two[0].y + flows[two[0].flow].lines[two[0].line];
+                    assert!(foot <= two[1].y + 0.01, "over each other, {}", case());
+                }
+                // A header again, only where its table goes on.
+                let goes_on = on.iter().find(|p| !p.repeat).unwrap();
+                let again = flows[goes_on.flow].head.is_some() && goes_on.line > 0;
+                let repeats: Vec<bool> = on.iter().map(|p| p.repeat).collect();
+                assert_eq!(repeats[0], again, "page {page}'s header, {}", case());
+                assert!(!repeats[1..].contains(&true), "page {page}, {}", case());
+            }
+
+            for (i, f) in flows.iter().enumerate() {
+                let at = pages_of(&placed, i);
+                let (first, last) = (at[0], *at.last().unwrap());
+                let on = |page| at.iter().filter(|&&p| p == page).count();
+                if first < last {
+                    broken += 1;
+                    let opens = placed.iter().find(|p| p.page == first).unwrap().flow;
+                    let led = flows[opens..i].iter().all(|f| f.keep);
+                    let least = if led { f.least() } else { f.min_start };
+                    // Its two tallest rows have room under its header.
+                    let mut rows = f.lines[1..].to_vec();
+                    rows.sort_by(|a, b| b.total_cmp(a));
+                    let full = if f.turned { turned_height } else { height };
+                    let roomy =
+                        !f.is_table() || f.lines[0] + rows.iter().take(2).sum::<f32>() <= full;
+                    if roomy {
+                        assert!(on(first) >= least, "{i} opens short, {}", case());
+                    }
+                    // One goes on alone only if the page before had none to
+                    // give it: of three rows, two have room there.
+                    let whole = if last - 1 == first { f.min_start } else { 2 };
+                    let to_spare = on(last - 1) > whole;
+                    if roomy && !f.keep && to_spare {
+                        assert!(on(last) >= 2, "{i} ends short, {}", case());
+                    }
+                }
+                let Some(next) = flows.get(i + 1) else {
+                    continue;
+                };
+                if !f.keep || next.new_page || next.turned != f.turned {
+                    continue;
+                }
+                // All that goes to the next page if this does.
+                let mut together = opening(&flows[i + 1..]) + f.after + L;
+                let mut from = i;
+                while !gives_lines(&flows[from])
+                    && !flows[from].new_page
+                    && from > 0
+                    && flows[from - 1].keep
+                    && flows[from - 1].turned == f.turned
+                {
+                    from -= 1;
+                }
+                for f in &flows[from..=i] {
+                    together += if gives_lines(f) {
+                        // Not two of the last three lines of a heading.
+                        let ends = if f.tall { 3 } else { 2 };
+                        let ends = &f.lines[f.lines.len() - ends..];
+                        f.head.unwrap_or(0.0) + ends.iter().sum::<f32>() + f.after
+                    } else {
+                        f.before + f.lines.iter().sum::<f32>() + f.after
+                    };
+                }
+                if together <= if f.turned { turned_height } else { height } {
+                    kept += 1;
+                    let next = pages_of(&placed, i + 1)[0];
+                    assert_eq!(next, last, "{i} is left behind, {}", case());
+                }
+            }
+        }
+        let few = seeds.end - seeds.start < 3000;
+        assert!(
+            few || broken > 0 && kept > 0,
+            "{broken} broken, {kept} kept"
+        );
     }
 }

@@ -2,6 +2,8 @@
 //! line breaker and page maker.
 
 mod book;
+#[cfg(test)]
+mod chance;
 mod draw;
 mod engine;
 mod folio;
