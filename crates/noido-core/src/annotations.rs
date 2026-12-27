@@ -1634,6 +1634,148 @@ mod tests {
         assert!(late > 1000, "{late}");
     }
 
+    /// Random changes, undos and redos, with edits of the file in between
+    /// that move the words about and take some away. Each highlight is on one
+    /// word, and is where that word is once the text has answered.
+    #[test]
+    fn whatever_moves_each_step_finds_its_own_words() {
+        const WORDS: usize = 8;
+        /// Where each word is, if it is there.
+        type Text = [Option<usize>; WORDS];
+        fn place(at: usize) -> (usize, usize) {
+            (at / 4, at % 4 * 5)
+        }
+        fn word(a: &Annotation) -> usize {
+            a.quote.as_ref().unwrap().exact.parse().unwrap()
+        }
+        /// Gives those just made the word they are on.
+        fn read(list: &mut Annotations, text: &Text) {
+            list.fill_quotes(|a| {
+                let at = a.span().0.part * 4 + a.span().0.char / 5;
+                let word = text.iter().position(|&there| there == Some(at));
+                Some(quote(&word.unwrap().to_string()))
+            });
+        }
+        let made = |list: &Annotations| -> Vec<_> {
+            (list.iter())
+                .map(|(id, a)| (id, word(a), a.colour))
+                .collect()
+        };
+        /// The text's answer: each is where its word is, or hidden. Of a step
+        /// on the same text as one in the list, it says nothing.
+        fn find(list: &mut Annotations, text: &Text) {
+            let found = |a: &Annotation| {
+                let at = text[word(a)].map(place);
+                let mut a = a.clone();
+                a.orphaned = at.is_none();
+                if let Some((part, char)) = at {
+                    let end = char + 3;
+                    a.set_span(Location { part, char }, Location { part, char: end });
+                }
+                a
+            };
+            let items: Vec<_> = list.items().iter().map(found).collect();
+            let is_listed = |a: &Annotation| {
+                (list.items().iter()).any(|b| (a.target, &a.quote) == (b.target, &b.quote))
+            };
+            let steps: Vec<_> = (list.in_steps().filter(|a| !is_listed(a)))
+                .map(|a| (a.clone(), found(a)))
+                .collect();
+            list.anchored(items, &steps);
+        }
+        // Steps that brought one to another place than it had in the text
+        // before, and those with one hidden.
+        let (mut followed, mut hidden) = (0, 0);
+        for seed in 0..600_u32 {
+            let mut random = seed.wrapping_mul(2_654_435_761).wrapping_add(12345);
+            let mut next = |below: usize| {
+                random = random.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                (random >> 16) as usize % below
+            };
+            let mut text: Text = std::array::from_fn(Some);
+            let mut list = Annotations::from_items(vec![
+                highlight((0, 0), (0, 3), HighlightColour::ALL[0]),
+                highlight((1, 5), (1, 8), HighlightColour::ALL[1]),
+            ]);
+            read(&mut list, &text);
+            let first = made(&list);
+            let mut asked = false;
+            for n in 0..60 {
+                let shown: Vec<_> = (list.iter())
+                    .filter(|(_, a)| !a.orphaned)
+                    .map(|(id, _)| id)
+                    .collect();
+                let there: Vec<_> = text.iter().flatten().map(|&at| place(at)).collect();
+                let on = (!there.is_empty()).then(|| there[next(there.len())]);
+                let did = next(9);
+                match (did, on) {
+                    (0, Some((part, char))) => {
+                        let colour = HighlightColour::ALL[next(5)];
+                        list.add(highlight((part, char), (part, char + 3), colour));
+                    }
+                    (1..=3, Some((part, char))) if !shown.is_empty() => {
+                        let id = shown[next(shown.len())];
+                        match did {
+                            1 => drop(list.remove(id)),
+                            2 => drop(list.set_colour(id, HighlightColour::ALL[next(5)])),
+                            _ => {
+                                let ends = (at(part, char), at(part, char + 3));
+                                list.set_range(id, ends.0, ends.1, &fixed(), unknown);
+                            }
+                        }
+                    }
+                    (4..=7, _) => press(&mut list, did < 7, asked),
+                    (8, _) => {
+                        // Shuffled over more places than there are words.
+                        let mut places: Vec<_> = (0..2 * WORDS).collect();
+                        text = std::array::from_fn(|_| {
+                            let at = places.swap_remove(next(places.len()));
+                            (next(4) > 0).then_some(at)
+                        });
+                        list.contents_changed();
+                        asked = true;
+                    }
+                    _ => {}
+                }
+                read(&mut list, &text);
+                if next(2) == 0 {
+                    continue;
+                }
+                if std::mem::take(&mut asked) {
+                    let steps: Vec<_> = list.in_steps().cloned().collect();
+                    find(&mut list, &text);
+                    for (was, now) in steps.iter().zip(list.in_steps()) {
+                        followed += usize::from(!now.orphaned && was.span() != now.span());
+                        hidden += usize::from(now.orphaned);
+                    }
+                }
+                release(&mut list);
+                for item in list.items() {
+                    let start = (item.span().0.part, item.span().0.char);
+                    let is_at = (!item.orphaned).then_some(start);
+                    let word_at = text[word(item)].map(place);
+                    assert_eq!(is_at, word_at, "seed {seed}, {n}: {item:?}");
+                }
+            }
+            // With every word there again, so is every step, and in order.
+            text = std::array::from_fn(|n| Some(2 * WORDS - 1 - n));
+            list.contents_changed();
+            find(&mut list, &text);
+            let all = |list: &mut Annotations, back| {
+                while if back { list.undo() } else { list.redo() } {}
+                made(list)
+            };
+            let last = all(&mut list, false);
+            assert!(list.undo.len() < UNDO_LIMIT);
+            assert_eq!(all(&mut list, true), first, "seed {seed}");
+            assert_eq!(all(&mut list, false), last, "seed {seed}");
+        }
+        assert!(
+            followed > 1000 && hidden > 1000,
+            "{followed} followed, {hidden} hidden"
+        );
+    }
+
     #[test]
     fn anchored_keeps_history() {
         let mut highlights = Annotations::default();
