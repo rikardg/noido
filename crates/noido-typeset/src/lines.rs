@@ -125,6 +125,7 @@ pub(crate) struct Shaper {
     style: House,
     reordered: bool,
     broken_again: bool,
+    code_in_block: bool,
 }
 
 impl Shaper {
@@ -141,6 +142,7 @@ impl Shaper {
             style,
             reordered: false,
             broken_again: false,
+            code_in_block: false,
         }
     }
 
@@ -155,6 +157,12 @@ impl Shaper {
     /// lines were too long or, for the code in them, poor.
     pub(crate) fn broken_again(&self) -> bool {
         self.broken_again
+    }
+
+    /// Whether any code block so far had text marked as code of its own, as
+    /// `<pre><code>` has: that was once made smaller a second time.
+    pub(crate) fn code_in_block(&self) -> bool {
+        self.code_in_block
     }
 
     /// The style it sets by.
@@ -474,7 +482,12 @@ impl Shaper {
                         StyleProperty::FontFamily(FontFamily::from(Family::Code.stack(faces))),
                         range.clone(),
                     );
-                    b.push(StyleProperty::FontSize(size * CODE_SCALE), range);
+                    // A code block has the size of code already.
+                    if para.role == Role::Code {
+                        self.code_in_block = true;
+                    } else {
+                        b.push(StyleProperty::FontSize(size * CODE_SCALE), range);
+                    }
                 }
                 Style::FootnoteRef { .. } | Style::Superscript | Style::Subscript => {
                     b.push(StyleProperty::FontSize(size * NOTE_SCALE), range)

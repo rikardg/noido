@@ -219,6 +219,9 @@ impl Document for TypesetDocument {
         if self.0.broken_again {
             key.push_str(" code-breaks");
         }
+        if self.0.code_in_block {
+            key.push_str(" code-size");
+        }
         // The pages depend on the image files too, which change without the
         // document's bytes.
         Some(match self.0.images.files_mark() {
