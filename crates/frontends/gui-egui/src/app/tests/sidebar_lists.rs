@@ -742,7 +742,8 @@ fn reload_drops_lowres_thumbnails_of_reshaped_pages() {
         ids.sort_by_key(|&(page, _)| page);
         ids
     };
-    h.until(|h| !lowres(h).is_empty());
+    // All of them: one still on its way would come in with the reload.
+    h.until(|h| lowres(h).len() == 10);
     let before = lowres(&h);
     // Pages of the same size keep theirs until new ones arrive.
     h.reload_with_sidebar(
@@ -776,11 +777,11 @@ fn reload_drops_lowres_thumbnails_of_reshaped_pages() {
 #[test]
 fn reload_drops_sharp_thumbnails_of_reshaped_pages() {
     let mut h = with_sidebar(RecordingEngine::default());
-    h.until(|h| !h.app.sidebar_view.sharp_pages().is_empty());
+    // All of them: one still on its way would come in with the reload.
+    let kept = sharp_settled(&mut h);
     // Pages of the same size keep theirs until new ones arrive. The
     // reload's frame takes in renders before the reload, so none from
     // the new renderer is in yet.
-    let kept = h.app.sidebar_view.sharp_pages();
     h.reload_with_sidebar(
         Arc::new(SizedEngine::letter(10)),
         RecordingEngine::default(),
