@@ -2,6 +2,11 @@
 //! through a `.desktop` file, so file managers offer it for PDFs and comics.
 //! The default apps are the user's to choose; this never touches them.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "for --install, which has no window"
+)]
+
 use std::io;
 use std::path::{Path, PathBuf};
 

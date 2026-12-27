@@ -490,6 +490,7 @@ impl Shell {
         Shell {
             open_doc,
             spawn: on_a_thread(),
+            #[allow(clippy::disallowed_methods, reason = "called on a thread of its own")]
             look_up: Arc::new(Windows::<Window>::canonical),
             look_up_wait: LOOK_UP_WAIT,
             close_wait: CLOSE_WAIT,
@@ -1273,6 +1274,10 @@ impl Shell {
         // The states know real paths, and this may not be one yet. At worst
         // the folded one is another file's: a place is all it gives.
         let store = self.open_list.as_ref();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "on the window thread, for a small file of noido's own, or a few"
+        )]
         let frame = store.and_then(|store| store.frame_for(&folded(&found)));
         let activation = Activation::default();
         let pane = Pane::opening(
@@ -1327,6 +1332,10 @@ impl Shell {
     /// process may end as soon as this returns. What can't be saved is said
     /// on stderr: this is past asking. Some quits come here twice; with
     /// something left unsaved, the disk may hang, and is waited for once.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "on the window thread: quitting waits for the saves"
+    )]
     fn shut_down(&mut self) {
         if let Some(requests) = &self.requests.app_requests {
             requests.quit();
@@ -1362,6 +1371,10 @@ impl Shell {
 
     /// Puts `path` at the front of the recently opened files, and tells
     /// the windows and, on macOS, the system.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "on the window thread, for a small file of noido's own"
+    )]
     fn note_recent(&mut self, ctx: &egui::Context, path: &Path) {
         let Some(store) = &self.open_list else {
             return;
@@ -1383,6 +1396,10 @@ impl Shell {
         let Some(store) = &self.open_list else {
             return;
         };
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "on the window thread, for a small file of noido's own"
+        )]
         let mut recent = store.recent();
         if recent.is_empty() {
             return;
@@ -1391,12 +1408,17 @@ impl Shell {
         let look = self.looks;
         let requests = self.requests.clone();
         (self.spawn)(Box::new(move || {
+            #[allow(clippy::disallowed_methods, reason = "on a worker")]
             recent.retain(|path| !path.exists());
             requests.send(Request::RecentGone { look, gone: recent });
         }));
     }
 
     /// Takes the recent files as last saved, without the ones gone.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "on the window thread, for a small file of noido's own"
+    )]
     fn offer_recent(&mut self) {
         if let Some(store) = &self.open_list {
             self.recent = store.recent();

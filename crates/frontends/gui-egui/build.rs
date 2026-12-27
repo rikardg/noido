@@ -13,6 +13,8 @@
 //! how two versions compare, so a snapshot is still "0.1.0" to anything
 //! that cares.
 
+#![allow(clippy::disallowed_methods, reason = "a build has no window")]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

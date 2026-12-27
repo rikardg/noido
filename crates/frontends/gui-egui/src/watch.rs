@@ -252,6 +252,10 @@ impl FileStamp {
 
     /// The stamp of the file at `path`, following links; `None` if it
     /// cannot be looked at.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "on the thread of the watcher, or that loads the document"
+    )]
     pub fn of(path: &Path) -> Option<FileStamp> {
         let meta = std::fs::metadata(path).ok()?;
         #[cfg(unix)]

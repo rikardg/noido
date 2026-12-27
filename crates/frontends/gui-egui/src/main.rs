@@ -1,6 +1,11 @@
 //! `noido <file.pdf>`: open a document in the egui frontend; also
 //! `noido 'noido:///path/file.pdf#page=12'` and `noido file.pdf --page 12`.
 
+#![cfg_attr(
+    test,
+    allow(clippy::disallowed_methods, reason = "tests make their own files")
+)]
+
 mod app;
 mod app_bundle;
 mod desktop;
@@ -385,6 +390,7 @@ fn run_from_finder(exe: &Path) -> Result<(), LaunchError> {
 /// Starts this executable's app detached from the terminal and hands it
 /// `request` once it listens; `None` if it never answered.
 #[cfg(target_os = "macos")]
+#[allow(clippy::disallowed_methods, reason = "at launch, before the window")]
 fn start_app(
     exe: &Path,
     request: &instance::OpenRequest,
@@ -620,7 +626,10 @@ fn run_app(
         let restored = open_list
             .as_ref()
             .filter(|_| noido_macos::keeps_windows())
-            .map(|s| s.load_open())
+            .map(
+                #[allow(clippy::disallowed_methods, reason = "before there is a window")]
+                |s| s.load_open(),
+            )
             .unwrap_or_default();
         if let Some(store) = open_list {
             shell = shell.with_open_list(store);
@@ -731,7 +740,9 @@ fn run(opening: Opening) -> Result<(), LaunchError> {
     let ending = Arc::default();
     interrupt::close_on_interrupt(ctx.clone(), Arc::clone(&ending));
     let name = shell::name_of(&path);
+    #[allow(clippy::disallowed_methods, reason = "at launch, before the window")]
     let real = windows::Windows::<()>::canonical(&path);
+    #[allow(clippy::disallowed_methods, reason = "at launch, before the window")]
     let frame = shared.store.as_ref().and_then(|s| s.frame_for(&real));
     let options = eframe::NativeOptions {
         viewport: crate::frame::window_builder(
@@ -794,6 +805,10 @@ fn run(opening: Opening) -> Result<(), LaunchError> {
 /// opened now, and the ones opened before, from `store`; and, when there is
 /// a desktop list, `path` noted there too.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "on the worker that loads the document"
+)]
 fn with_recent(
     mut app: app::NoidoApp,
     store: Option<&Store>,

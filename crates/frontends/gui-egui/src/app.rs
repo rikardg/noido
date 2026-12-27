@@ -1642,6 +1642,10 @@ impl NoidoApp {
     /// Puts `path` at the front of the menu's recent files, in the store
     /// when the window has one. A window with a shell leaves the list to
     /// the shell, which notes the document as its window comes up.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "on the window thread, for a small file of noido's own"
+    )]
     fn note_recent(&mut self, path: &Path) {
         let Some(persistence) = &self.persistence else {
             return;
@@ -1706,6 +1710,10 @@ impl NoidoApp {
     /// more if it failed: why the state isn't on disk even so. The first
     /// write is waited for as long as it takes, or for `limit`, past which
     /// it is left to go on; the second for [`RETRY_WAIT`].
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "on the window thread: closing waits for the save"
+    )]
     pub fn save_or_why(&mut self, limit: Option<Duration>) -> Option<Unsaved> {
         self.save_now();
         let persistence = self.persistence.as_ref()?;
@@ -1730,6 +1738,10 @@ impl NoidoApp {
 
     /// Why the state isn't on disk once the save under way has landed or
     /// failed, or hasn't done either within `limit`.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "on the window thread: closing waits for the save"
+    )]
     pub fn unsaved_after(&self, limit: Duration) -> Option<Unsaved> {
         let Persistence {
             store,
@@ -1776,6 +1788,10 @@ impl NoidoApp {
     }
 
     /// Waits until the saves made so far have landed: for a quit.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "on the window thread: closing waits for the save"
+    )]
     pub fn flush_saves(&self) {
         if let Some(persistence) = &self.persistence {
             persistence.store.flush();
@@ -2346,6 +2362,10 @@ impl NoidoApp {
         if let Some(state) = &restored {
             self.restore(state, &mut slot);
         }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "on the worker that loads the document"
+        )]
         let frame = restored
             .as_ref()
             .and_then(|state| state.frame)
@@ -2966,6 +2986,10 @@ impl NoidoApp {
                     {
                         eprintln!("noido: cannot clear the recent files: {e}");
                     }
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "on the window thread, for one file and only when asked for"
+                    )]
                     if let Some(recents) = &self.desktop_recents
                         && let Err(e) = recents.clear()
                     {
@@ -6806,6 +6830,10 @@ impl NoidoApp {
 
     /// The file the document's state is saved in. Finding it lists a
     /// directory: not for every frame.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "on the window thread, for a look in noido's own folder"
+    )]
     fn state_path(&self) -> Option<PathBuf> {
         let persistence = self.persistence.as_ref()?;
         Some(persistence.store.state_path(&persistence.slot))

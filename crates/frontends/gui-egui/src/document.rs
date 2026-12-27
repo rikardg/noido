@@ -97,6 +97,7 @@ pub struct Shared {
 }
 
 impl Shared {
+    #[allow(clippy::disallowed_methods, reason = "at launch, before the window")]
     pub fn load() -> Self {
         let store = Store::open_default();
         if let Some(store) = &store {
@@ -127,6 +128,10 @@ pub fn shared_waker(ctx: &egui::Context, viewport: egui::ViewportId) -> watch::W
 /// Where the state of the document `key` is saved, and the one saved last.
 /// `wake` wakes its window when a save fails: the next try is then timed
 /// from the failure, not from whatever pass comes next.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "on the worker that loads the document"
+)]
 fn session(store: &Store, key: DocKey, wake: watch::Waker) -> (Store, Slot, Option<DocState>) {
     let (mut slot, restored) = store.load(key);
     store.wake_on_failure(&mut slot, wake);

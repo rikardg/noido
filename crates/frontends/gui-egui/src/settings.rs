@@ -42,10 +42,12 @@ impl Kept for SettingsFile {
         self.path()
     }
 
+    #[allow(clippy::disallowed_methods, reason = "on the thread of the feed")]
     fn load(&self) -> Result<Settings, LoadError> {
         self.load()
     }
 
+    #[allow(clippy::disallowed_methods, reason = "on the thread of the feed")]
     fn save(&self, change: &Change, all: &Settings) -> Result<Settings, SaveError> {
         // Where there is no file to make the change in, all are written, and
         // not as they were when it was made.
@@ -53,6 +55,7 @@ impl Kept for SettingsFile {
         self.save_changes(&from, &from.with_changes(&change.from, &change.to))
     }
 
+    #[allow(clippy::disallowed_methods, reason = "on the thread of the feed")]
     fn replace(&self, settings: &Settings) -> io::Result<()> {
         self.save(settings)
     }

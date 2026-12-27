@@ -59,6 +59,10 @@ impl<W> Windows<W> {
 
     /// The real path: symlinks resolved, else made absolute. It asks the file
     /// system, which can take seconds on a share.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the lint is for those who call it"
+    )]
     pub fn canonical(path: &Path) -> PathBuf {
         std::fs::canonicalize(path)
             .or_else(|_| std::path::absolute(path))
