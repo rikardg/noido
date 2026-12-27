@@ -143,7 +143,6 @@ fn highlights_notes_and_undo_survive_a_new_layout() {
     assert_eq!(words(&h), covered);
     assert_eq!(h.app.annotations.items(), items);
     assert_eq!(h.app.anchoring.sent, None);
-    assert!(!h.app.old_steps);
     assert_eq!(edited(&h), before);
     h.app.apply(&h.ctx.clone(), None, Action::Undo);
     assert!(h.app.annotations.items().is_empty());

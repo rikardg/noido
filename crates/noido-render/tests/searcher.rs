@@ -1006,6 +1006,13 @@ fn a_page_that_cannot_be_read_hides_no_highlight_in_text_that_reflows() {
     assert!(answer.unsettled, "its quote is not all checked");
     searcher.anchor(vec![on_flowing(15, "words")], true, true);
     assert!(!until_anchored(&searcher).1.unsettled);
+    // Undo doesn't bring back what is gone, but may what wasn't read.
+    for (step, unsettled) in [(on_flowing(15, "other"), false), (asked[0].clone(), true)] {
+        searcher.find_again(vec![on_flowing(15, "words")], vec![step], Vec::new());
+        let (_, answer) = until_anchored(&searcher);
+        assert_eq!(answer.unsettled, unsettled);
+        assert_eq!(answer.steps[0].1.orphaned, !unsettled);
+    }
 }
 
 #[test]
@@ -1227,12 +1234,16 @@ fn a_search_is_not_made_again_while_the_same_pages_cannot_be_read() {
         let mut orphan = highlight((5, 0), (5, 5), Some(("xyzzy", "", "")));
         orphan.orphaned = true;
         let asked = vec![orphan];
-        searcher.anchor_after_unread(asked.clone(), vec![40]);
+        searcher.find_again(asked.clone(), Vec::new(), vec![40]);
         let (_, answer) = until_anchored(&searcher);
         if broken {
             assert_eq!(answer.items, asked);
             assert_eq!(answer.unread, [40]);
             assert!(engine.calls() <= 4, "{} page reads", engine.calls());
+            // One of the steps has not been searched for before.
+            let step = highlight((5, 0), (5, 4), Some(("gone", "", "")));
+            searcher.find_again(asked.clone(), vec![step], vec![40]);
+            assert!(until_anchored(&searcher).1.steps[0].1.orphaned);
         } else {
             assert_eq!(answer.items[0].span().0.part, 40);
             assert!(answer.unread.is_empty());
@@ -1281,6 +1292,86 @@ fn what_is_nowhere_in_the_text_is_searched_for_once() {
         assert_eq!(until_anchored(&searcher).1.unread, [30]);
         assert!(engine.calls() - before >= 49);
     }
+}
+
+/// They come back in the answer, with no say in where the others are.
+#[test]
+fn those_of_the_steps_are_looked_for_too() {
+    let taken = highlight((5, 0), (5, 5), Some(("xyzzy", "", "")));
+    let gone = highlight((6, 0), (6, 5), Some(("gone", "", "")));
+    let stands = highlight((7, 0), (7, 4), Some(("page", "", " 7 text")));
+    let apart = highlight((9, 0), (9, 5), Some(("xyzzy", "see ", " now")));
+    let engine = numbered(50, Some("see xyzzy now"));
+    let searcher = start(&engine);
+    let steps = [
+        &gone,
+        &stands,
+        &apart,
+        &taken,
+        &gone,
+        &highlight((8, 0), (8, 4), None),
+    ];
+    let steps = steps.map(Annotation::clone).to_vec();
+    searcher.find_again(vec![taken.clone()], steps, Vec::new());
+    let (asked, answer) = until_anchored(&searcher);
+    assert_eq!(asked, [taken]);
+    assert_eq!(answer.items.len(), 1);
+    assert_eq!(answer.items[0].span().0.part, 40);
+    let [(a, no), (b, same), (c, moved)] = &answer.steps[..] else {
+        panic!("not each once: {:?}", answer.steps);
+    };
+    assert_eq!([a, b, c], [&gone, &stands, &apart]);
+    assert!(no.orphaned && !same.orphaned && !moved.orphaned);
+    assert_eq!(same.span(), stands.span());
+    assert_eq!(moved.span(), answer.items[0].span(), "the same words");
+    // One time through the text, and the pages beside each before that.
+    assert!(
+        engine.calls() < 50 + 6 * 3 + 5,
+        "{} page reads",
+        engine.calls()
+    );
+}
+
+/// Two highlights are not put on the same words, unless the neighbours
+/// say that it is the place. One inside another is no reason to doubt.
+#[test]
+fn a_step_takes_no_place_from_one_on_the_same_words() {
+    let before = "and there you see ";
+    let engine = numbered(50, Some("and there you see xyzzy now for good"));
+    let on = |to, words| highlight((40, 18), (40, to), Some((words, before, "")));
+    let step = |after| highlight((5, 0), (5, 5), Some(("xyzzy", before, after)));
+    let half = step(" later on that day");
+    let full = step(" now for good");
+    let hidden = |listed: Annotation| {
+        let searcher = start(&engine);
+        let steps = vec![half.clone(), full.clone()];
+        searcher.find_again(vec![listed], steps, Vec::new());
+        let steps = until_anchored(&searcher).1.steps;
+        [steps[0].1.orphaned, steps[1].1.orphaned]
+    };
+    assert_eq!(hidden(on(23, "xyzzy")), [true, false]);
+    assert_eq!(hidden(on(27, "xyzzy now")), [false, false]);
+}
+
+/// The step needs the page after those that the others are looked for on.
+#[test]
+fn a_step_over_more_pages_than_the_others_is_found() {
+    let mut pages = vec!["filler here"; 9];
+    (pages[5], pages[6], pages[7]) = ("start of it", "all of this", "and its end");
+    let engine = TextEngine::new(&pages);
+    let searcher = start(&engine);
+    searcher.anchor(vec![highlight((5, 0), (7, 11), None)], true, false);
+    let mut long = until_anchored(&searcher).1.items.remove(0);
+    long.set_span(
+        Location { part: 1, char: 0 },
+        Location { part: 3, char: 11 },
+    );
+    let short = highlight((2, 0), (2, 4), Some(("nope", "", "")));
+    searcher.find_again(vec![short], vec![long], Vec::new());
+    let steps = until_anchored(&searcher).1.steps;
+    assert!(!steps[0].1.orphaned);
+    assert_eq!(steps[0].1.span().0.part, 5);
+    assert_eq!(steps[0].1.span().1.part, 7);
 }
 
 #[test]
