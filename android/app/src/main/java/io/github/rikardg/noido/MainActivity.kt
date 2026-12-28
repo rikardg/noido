@@ -14,9 +14,33 @@ import androidx.activity.viewModels
 
 class MainActivity : ComponentActivity() {
     private val opened: Opened by viewModels()
+    private val library: Library by viewModels()
 
-    private val picker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) opened.open(uri, screen())
+    private val picker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        library.add(uris, screen(), opened::show)
+    }
+
+    private val actions = object : ListActions {
+        override fun add() = pick()
+
+        override fun stop(file: Adding) = library.stop(file)
+
+        override fun open(entry: Entry) {
+            opened.open(entry, screen())
+            library.read(entry.id)
+        }
+
+        override fun remove(entry: Entry) {
+            opened.forget(entry.id)
+            library.remove(entry)
+        }
+
+        override fun forgetFailures() {
+            library.forgetFailures()
+            opened.forgetFailure()
+        }
+
+        override fun cover(id: String) = library.cover(id)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -25,12 +49,19 @@ class MainActivity : ComponentActivity() {
         setContent {
             App(
                 showing = opened.showing,
-                place = opened.place,
+                listed = Listed(library.entries, library.adding, library.failures + listOfNotNull(opened.failure)),
+                actions = actions,
+                place = { opened.place },
                 onMoved = { opened.place = it },
-                onOpen = ::pick,
                 onLeave = opened::leave,
             )
         }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // Lower levels only say that the app isn't in view.
+        if (level >= TRIM_MEMORY_BACKGROUND) opened.release()
     }
 
     private fun pick() = try {

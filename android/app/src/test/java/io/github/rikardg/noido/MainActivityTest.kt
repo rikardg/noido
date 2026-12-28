@@ -30,10 +30,11 @@ class MainActivityTest {
             lateinit var before: Showing
             scenario.onActivity { activity ->
                 val opened = showing(activity)
-                opened.open(uri, ScreenSize(80.0, 160.0))
-                // Opened on another thread; the time only guards against a hang.
+                ViewModelProvider(activity)[Library::class.java]
+                    .add(listOf(uri), ScreenSize(80.0, 160.0), opened::show)
+                // Added on another thread; the time only guards against a hang.
                 val end = System.nanoTime() + 30_000_000_000
-                while (opened.showing == Showing.Opening && System.nanoTime() < end) {
+                while (opened.showing !is Showing.Pages && System.nanoTime() < end) {
                     Thread.sleep(5)
                     shadowOf(Looper.getMainLooper()).idle()
                 }
