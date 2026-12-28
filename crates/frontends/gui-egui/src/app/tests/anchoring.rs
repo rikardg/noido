@@ -1329,7 +1329,7 @@ fn quoted_cat() -> Annotation {
         quote: Some(noido_core::Quote {
             exact: "the cat".into(),
             prefix: String::new(),
-            suffix: " sat".into(),
+            suffix: " sat on the mat".into(),
         }),
         ..the_cat()
     }
@@ -1342,7 +1342,7 @@ fn a_highlight_is_looked_for_again_after_a_save_that_was_lost() {
     h.until(|h| h.app.annotations.items()[0].orphaned);
     assert!(h.app.annotations.items()[0].orphaned, "over other text");
 
-    let moved = TextEngine::new(&[&["a dog"], &["so the cat sat"], &["one more"]]);
+    let moved = TextEngine::new(&[&["a dog"], &["so the cat sat on the mat"], &["one more"]]);
     let (mut h, _dir) = opened_after_a_lost_save(&moved, quoted_cat());
     h.until(|h| h.app.annotations.items()[0].span().0.part == 1);
     let item = &h.app.annotations.items()[0];
@@ -1389,7 +1389,7 @@ fn a_highlight_is_looked_for_again_after_a_reload_under_the_same_key() {
     h.until(|h| h.app.anchoring.sent.is_none());
     h.frames(3, vec![]);
     assert!(!edited_on_disk(&mut h, &dir));
-    let pages: &[&[&str]] = &[&["a dog"], &["so the cat sat"], &["one more"]];
+    let pages: &[&[&str]] = &[&["a dog"], &["so the cat sat on the mat"], &["one more"]];
     let gated = TextEngine::new(pages).gated();
     h.reload(Arc::new(gated.clone()), test_key());
     assert!(edited_on_disk(&mut h, &dir), "taken for anchored");
@@ -1470,8 +1470,13 @@ fn anchoring_that_changes_nothing_is_saved_too() {
 /// to be done still.
 #[test]
 fn a_highlight_found_beside_unread_pages_moves() {
-    let moved = TextEngine::new(&[&["a dog"], &["so the cat sat"], &["one more"], &["the end"]])
-        .unreadable(&[3]);
+    let moved = TextEngine::new(&[
+        &["a dog"],
+        &["so the cat sat on the mat"],
+        &["one more"],
+        &["the end"],
+    ])
+    .unreadable(&[3]);
     let (mut h, dir) = opened_after_a_lost_save(&moved, quoted_cat());
     h.until(|h| h.app.anchoring.sent.is_none());
     let item = &h.app.annotations.items()[0];
@@ -1490,7 +1495,7 @@ fn a_highlight_found_beside_unread_pages_moves() {
 #[test]
 fn a_highlight_that_may_be_on_an_unread_page_is_found_once_it_reads() {
     let mut pages: Vec<&[&str]> = vec![&["a dog sat"]; 40];
-    pages[30] = &["so the cat sat"];
+    pages[30] = &["so the cat sat on the mat"];
     let engine = TextEngine::new(&pages);
     let broken = engine.clone().unreadable(&[30]);
     let (mut h, dir) = opened_after_a_lost_save(&broken, quoted_cat());
@@ -1545,7 +1550,7 @@ fn a_highlight_undone_after_a_reload_is_looked_for() {
     assert!(h.app.annotations.items().is_empty(), "over other text");
     assert!(!edited_on_disk(&mut h, &dir));
 
-    let moved = TextEngine::new(&[&["a dog"], &["so the cat sat"], &["one more"]]);
+    let moved = TextEngine::new(&[&["a dog"], &["so the cat sat on the mat"], &["one more"]]);
     let (mut h, _dir) = rebuilt_after_a_deletion(&moved, quoted_cat());
     h.press(UNDO.0, UNDO.1);
     h.until(|h| h.app.anchoring.sent.is_none());
@@ -1624,7 +1629,7 @@ fn a_highlight_deleted_during_the_search_is_looked_for_once_undone() {
 /// not all of it is read.
 #[test]
 fn undo_reads_no_more_once_the_old_lists_are_gone() {
-    let pages: Vec<[&str; 1]> = vec![["the cat sat"]; 40];
+    let pages: Vec<[&str; 1]> = vec![["the cat sat on the mat"]; 40];
     let pages: Vec<&[&str]> = pages.iter().map(|page| &page[..]).collect();
     let engine = TextEngine::new(&pages);
     let (mut h, _dir) = opened_after_a_lost_save(&engine, quoted_cat());
@@ -1677,6 +1682,11 @@ fn quoted_dog(page: usize) -> Annotation {
 
 /// A line with neighbours enough for a quote of "the cat" to go by.
 const CAT_LINE: &str = "the cat sat on the mat until the day was done";
+
+/// "dog" on page 1, where [`CAT_LINE`] is on the page before.
+fn dog_after_the_cat() -> Annotation {
+    quoted_on(1, 2..5, ("day was done a ", "dog", " ran"))
+}
 
 /// Has the document rebuilt with other words where "the cat" was, and
 /// waits until its highlights are looked for.
@@ -2010,7 +2020,7 @@ fn rebuilt_after_two_deletions(engine: &TextEngine) -> (Harness, tempfile::TempD
         ..quoted_on(0, 0..7, ("", "the cat", " sat on the mat"))
     };
     let (mut h, dir) = opened_with(before, cat, false);
-    h.app.annotations.add(quoted_dog(1));
+    h.app.annotations.add(dog_after_the_cat());
     h.until(|h| h.app.anchoring.sent.is_none());
     h.app.annotations.remove(h.app.annotations.ids()[0]);
     h.app.annotations.remove(h.app.annotations.ids()[0]);
@@ -2079,7 +2089,7 @@ fn a_colour_changed_before_the_answer_leaves_the_steps() {
     let before = TextEngine::new(&[&[CAT_LINE], &["a dog ran"], &["end"]]);
     let cat = quoted_on(0, 0..7, ("", "the cat", " sat on the mat"));
     let (mut h, _dir) = opened_with(before, cat, false);
-    let dog = h.app.annotations.add(quoted_dog(1)).unwrap();
+    let dog = h.app.annotations.add(dog_after_the_cat()).unwrap();
     answered(&mut h);
     h.app.annotations.remove(h.app.annotations.ids()[0]);
     let engine = with_a_preface().gated();
@@ -2200,8 +2210,8 @@ fn a_step_back_after_a_reload_keeps_each_card_with_its_note() {
         "cat",
     );
     let (mut h, _dir) = opened_with(before, cat, false);
-    h.app.annotations.add(noted(quoted_dog(1), "dog"));
-    let end = quoted_on(2, 0..3, ("ran ", "end", ""));
+    h.app.annotations.add(noted(dog_after_the_cat(), "dog"));
+    let end = quoted_on(2, 0..3, ("done a dog ran ", "end", ""));
     h.app.annotations.add(noted(end, "end"));
     h.until(|h| h.app.anchoring.sent.is_none());
     h.app.annotations.remove(h.app.annotations.ids()[2]);
@@ -2264,7 +2274,7 @@ fn steps_after_a_reload_search_no_more_for_an_orphan() {
 #[test]
 fn undo_beside_unread_pages_reads_no_more_and_keeps_what_was_missed() {
     let mut pages: Vec<&[&str]> = vec![&["a dog ran"]; 40];
-    pages[30] = &["so the cat sat"];
+    pages[30] = &["so the cat sat on the mat"];
     let engine = TextEngine::new(&pages).unreadable(&[30]);
     let (mut h, dir) = opened_after_a_lost_save(&engine, quoted_cat());
     h.until(|h| h.app.anchoring.sent.is_none());

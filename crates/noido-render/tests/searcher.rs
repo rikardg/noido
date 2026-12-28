@@ -1298,14 +1298,18 @@ fn an_orphan_whose_page_cannot_be_read_is_found_elsewhere() {
 /// that wasn't read.
 #[test]
 fn a_highlight_found_beside_an_unread_page_keeps_its_quote() {
-    let mut engine = numbered(50, Some("see xyzzy now"));
+    let mut engine = numbered(50, Some("here we see xyzzy now and again"));
     engine.failing = Some(39);
     let searcher = start(&engine);
-    let asked = vec![highlight((5, 0), (5, 5), Some(("xyzzy", "see ", " now")))];
+    let asked = vec![highlight(
+        (5, 0),
+        (5, 5),
+        Some(("xyzzy", "here we see ", " now and again")),
+    )];
     searcher.anchor(asked.clone(), false, true);
     let (_, answer) = until_anchored(&searcher);
     let start = answer.items[0].span().0;
-    assert_eq!((start.part, start.char), (40, 4));
+    assert_eq!((start.part, start.char), (40, 12));
     assert_eq!(answer.items[0].quote, asked[0].quote);
     assert_eq!(answer.unread, [39]);
 }
@@ -1315,14 +1319,14 @@ fn a_highlight_found_beside_an_unread_page_keeps_its_quote() {
 #[test]
 fn a_twin_does_not_take_a_highlight_that_may_be_on_an_unread_page() {
     let quotes = [
-        ("xyzzy", "see ", " then"),
-        ("xyzzy", "saw ", " now"),
-        ("xyzzy", "see ", " now"),
-        ("xyzzy", "see ", ""),
-        ("xyzzy", "", " now"),
+        ("xyzzy", "here we see ", " then"),
+        ("xyzzy", "here we saw ", " now and again"),
+        ("xyzzy", "here we see ", " now and again"),
+        ("xyzzy", "here we see ", ""),
+        ("xyzzy", "", " now and again"),
     ];
     for (broken, found) in [(true, [false, false, true, true, true]), (false, [true; 5])] {
-        let mut engine = numbered(50, Some("see xyzzy now"));
+        let mut engine = numbered(50, Some("here we see xyzzy now and again"));
         engine.failing = broken.then_some(20);
         let searcher = start(&engine);
         for (quote, found) in quotes.into_iter().zip(found) {
@@ -1415,8 +1419,12 @@ fn those_of_the_steps_are_looked_for_too() {
     let taken = highlight((5, 0), (5, 5), Some(("xyzzy", "", "")));
     let gone = highlight((6, 0), (6, 5), Some(("gone", "", "")));
     let stands = highlight((7, 0), (7, 4), Some(("page", "", " 7 text")));
-    let apart = highlight((9, 0), (9, 5), Some(("xyzzy", "see ", " now")));
-    let engine = numbered(50, Some("see xyzzy now"));
+    let apart = highlight(
+        (9, 0),
+        (9, 5),
+        Some(("xyzzy", "here we see ", " now and again")),
+    );
+    let engine = numbered(50, Some("here we see xyzzy now and again"));
     let searcher = start(&engine);
     let steps = [
         &gone,
@@ -1511,11 +1519,16 @@ fn newer_anchor_replaces_one_under_way() {
 
 #[test]
 fn the_thread_agrees_with_anchoring_in_memory() {
-    let engine = TextEngine::new(&["so the cat sat. one", "other page", "gone entirely", "tail"]);
+    let engine = TextEngine::new(&[
+        "so the cat sat on the mat. one",
+        "other page",
+        "gone entirely",
+        "tail",
+    ]);
     let searcher = start(&engine);
     let asked = vec![
         // Moved on its page.
-        highlight((0, 0), (0, 7), Some(("the cat", "", " sat"))),
+        highlight((0, 0), (0, 7), Some(("the cat", "", " sat on the mat"))),
         // Not there any more.
         highlight((2, 2), (2, 9), Some(("the dog", "x ", " ran"))),
         // Where it was.
@@ -1615,14 +1628,18 @@ fn an_orphan_does_not_make_edits_walk() {
 
 #[test]
 fn a_page_failing_mid_walk_is_told_beside_what_was_found() {
-    let mut engine = numbered(50, Some("see xyzzy now"));
+    let mut engine = numbered(50, Some("here we see xyzzy now and again"));
     engine.failing = Some(30);
     let searcher = start(&engine);
-    let asked = vec![highlight((5, 0), (5, 5), Some(("xyzzy", "see ", "")))];
+    let asked = vec![highlight(
+        (5, 0),
+        (5, 5),
+        Some(("xyzzy", "here we see ", "")),
+    )];
     searcher.anchor(asked, false, true);
     let (_, answer) = until_anchored(&searcher);
     let start = answer.items[0].span().0;
-    assert_eq!((start.part, start.char), (40, 4));
+    assert_eq!((start.part, start.char), (40, 12));
     assert!(!answer.items[0].orphaned);
     assert_eq!(answer.unread, [30]);
 }

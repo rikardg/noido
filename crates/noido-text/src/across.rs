@@ -23,6 +23,15 @@ pub struct Span {
     pub end: Place,
 }
 
+/// How a quote's neighbours on one side agree with a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Agreed {
+    /// The folded characters that agree, counting from the match.
+    pub chars: usize,
+    /// The text has nothing beyond those.
+    pub at_edge: bool,
+}
+
 /// Some text to find a quote in, with its folded forms.
 pub struct Passage {
     chars: Vec<char>,
@@ -95,7 +104,7 @@ impl Passage {
     /// may or may not take in the space next to it, and its copied text is
     /// trimmed. A hyphen that broke a word just before the match, which
     /// the text's fold drops, agrees with a prefix ending on it.
-    pub fn agreement(&self, span: Span, prefix: &[char], suffix: &[char]) -> (usize, usize) {
+    pub fn agreement(&self, span: Span, prefix: &[char], suffix: &[char]) -> (Agreed, Agreed) {
         let (start, end) = (self.index_of(span.start), self.index_of(span.end));
         let (chars, source) = (&self.folds.plain, &self.folds.plain_source);
         let mut before = source.partition_point(|&s| s < start);
@@ -136,14 +145,22 @@ impl Passage {
             .rev()
             .zip(window_before.iter().rev())
             .take_while(|(a, b)| a == b)
-            .count()
-            + dropped;
+            .count();
         let forward = suffix
             .iter()
             .zip(window_after)
             .take_while(|(a, b)| a == b)
             .count();
-        (back, forward)
+        let is_blank = |rest: &[char]| rest.iter().all(|&c| c == ' ');
+        let before = Agreed {
+            chars: back + dropped,
+            at_edge: is_blank(&window_before[..window_before.len() - back]),
+        };
+        let after = Agreed {
+            chars: forward,
+            at_edge: is_blank(&window_after[forward..]),
+        };
+        (before, after)
     }
 
     /// `end`, where a match ends, moved past the space after it, if there is
@@ -164,10 +181,12 @@ impl Passage {
     }
 
     /// `start`, where a match starts, moved before the space before it, if
-    /// there is one with a place.
+    /// there is one: to right after the character before it, if the space has
+    /// no place.
     pub fn before_space(&self, start: Place) -> Place {
         match self.index_of(start).checked_sub(1) {
-            Some(last) if self.chars[last] == ' ' && !self.is_break(last) => self.places[last],
+            Some(last) if self.is_break(last) => (self.places[last].0, self.places[last].1 + 1),
+            Some(last) if self.chars[last].is_whitespace() => self.places[last],
             _ => start,
         }
     }
@@ -229,7 +248,8 @@ impl<'a> Joined<'a> {
     /// How many folded characters before `span` agree with `prefix`, and how
     /// many after it with `suffix`: see [`Passage::agreement`].
     pub fn agreement(&self, span: Span, prefix: &[char], suffix: &[char]) -> (usize, usize) {
-        self.passage.agreement(span, prefix, suffix)
+        let (before, after) = self.passage.agreement(span, prefix, suffix);
+        (before.chars, after.chars)
     }
 
     /// `span` taking in the space just before it (with `before`) and just

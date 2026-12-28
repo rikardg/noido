@@ -173,6 +173,45 @@ fn a_short_word_is_not_put_on_another_one() {
     follows("wall", old, &format!("Added.\n\n{old}\n{new}"));
 }
 
+/// The few letters next to it are beside other words too.
+#[test]
+fn a_short_neighbour_at_the_edge_of_the_text_moves_nothing_to_other_text() {
+    let note = |words: &str, old: &str, new: &str, there: Option<&str>| {
+        goes(LaidOut::note, words, old.as_bytes(), new.as_bytes(), there);
+    };
+    let body = "Buy the milk today and the bread.\n\nThings we have to do later: paint.\n";
+    let old = format!("# To do\n\n{body}");
+    // The title has another name, and then its text is gone too.
+    let renamed = format!("# Tasks for the week\n\n{body}");
+    note("Buy", &old, &renamed, Some("Buy"));
+    follows("Buy", &old, &renamed);
+    let gone = "# Plan\n\nWe have to do it. Nothing else.\n";
+    note("Buy", &old, gone, None);
+    note(
+        "Buy",
+        "I\n\nBuy the milk.\n",
+        "# Diary\n\nI was here.\n",
+        None,
+    );
+    // The text starts there still.
+    note("Buy", &old, "To do\n\nPaint.\n", Some("Paint"));
+
+    let old = "The cat is black and sleeps.\n\nIn spring all is well.\n";
+    is_hidden(
+        "cat",
+        old,
+        "In spring all is well. Then came the cat of my aunt.\n",
+    );
+    follows("cat", old, &format!("Added.\n\n{old}"));
+    let old = "Read this. Things to do: all done.\n";
+    is_hidden(
+        "done",
+        old,
+        "Read this. I was done. Then more things came along.\n",
+    );
+    follows("done", old, &format!("Added.\n\n{old}"));
+}
+
 /// There is nothing before it to go by, and what is after it is other text.
 /// Enough of the old text right after it is.
 #[test]
@@ -219,7 +258,7 @@ fn text_in_lists_tables_and_broken_words_is_found() {
 fn a_chapter_may_be_added_changed_or_moved() {
     let one = "<p>The first line is here.</p><p>A fox jumps over the lazy dog today.</p>";
     let two = "<h1>Harbour</h1><p>The wall was built to last a hundred years.</p>";
-    let three = "<p>The last words are said.</p>";
+    let three = "<p>The last words are said by the keeper.</p>";
     let old = epub(&[one, two, three]);
     for new in [
         epub(&["<p>A preface.</p>", one, two, three]),
