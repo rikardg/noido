@@ -195,6 +195,13 @@ impl Book {
         &self.page_sizes
     }
 
+    /// Whether the reader turns the pages, until they choose: in books and
+    /// comics. Other documents are scrolled.
+    pub fn is_turned(&self) -> bool {
+        // Both are ZIP archives, and nothing else that opens is.
+        self.desk.bytes.starts_with(b"PK\x03\x04")
+    }
+
     /// The title the document gives itself. Slow for a long PDF.
     pub fn title(&self) -> Option<String> {
         self.ask(|document| Ok(document.properties().title))
@@ -297,6 +304,16 @@ mod tests {
             assert!(size.width > 0.0 && size.height > 0.0, "{name}");
             let page = book.draw_page(0, 200, 300).unwrap();
             assert!(has_ink(&page), "{name} is blank");
+        }
+    }
+
+    #[test]
+    fn books_and_comics_are_turned_and_the_rest_is_scrolled() {
+        for name in ["book.epub", "comic.cbz"] {
+            assert!(open(name).unwrap().is_turned(), "{name}");
+        }
+        for name in ["text.pdf", "sample.md"] {
+            assert!(!open(name).unwrap().is_turned(), "{name}");
         }
     }
 

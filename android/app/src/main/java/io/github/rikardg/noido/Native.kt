@@ -110,4 +110,14 @@ internal object Native {
     /** The place that was saved last, or null. */
     @JvmStatic
     external fun place(shelf: Long, id: String): String?
+
+    @JvmStatic
+    external fun isTurned(handle: Long): Boolean
+
+    @JvmStatic
+    external fun setTurning(shelf: Long, id: String, turning: Boolean)
+
+    /** 1 for turning pages, 0 for scrolling, and -1 before the reader chose. */
+    @JvmStatic
+    external fun turning(shelf: Long, id: String): Int
 }

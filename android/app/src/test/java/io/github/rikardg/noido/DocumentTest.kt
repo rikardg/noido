@@ -170,4 +170,10 @@ class DocumentTest {
 
     @Test
     fun whatIsNoPlaceIsNotFound() = open("text.pdf").use { assertEquals(null, it.find("here")) }
+
+    @Test
+    fun booksAreTurnedAndOtherDocumentsScrolled() {
+        open("book.epub").use { assertTrue(it.isTurned()) }
+        open("text.pdf").use { assertTrue(!it.isTurned()) }
+    }
 }

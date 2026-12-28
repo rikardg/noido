@@ -44,6 +44,9 @@ class Document private constructor(private val handle: Long, val pages: List<Pag
     /** The title the document gives itself. Slow for a long PDF. */
     fun title(): String? = Native.title(handle)
 
+    /** Whether the reader turns the pages, until they choose. */
+    fun isTurned(): Boolean = Native.isTurned(handle)
+
     /** A place as text to save. */
     fun save(place: Place): String = Native.placeAt(handle, place.page, place.y)
 

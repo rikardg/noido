@@ -101,4 +101,14 @@ class ShelfTest {
         assertNull(shelf.place(id))
         assertThrows(IOException::class.java) { shelf.setPlace(id, "3 12.5", 0.25f) }
     }
+
+    @Test
+    fun theChoiceToTurnPagesIsKept() {
+        val id = add("words", null)
+        assertNull(shelf.turning(id))
+        shelf.setTurning(id, true)
+        assertEquals(true, Shelf(dir).turning(id))
+        shelf.setTurning(id, false)
+        assertEquals(false, shelf.turning(id))
+    }
 }

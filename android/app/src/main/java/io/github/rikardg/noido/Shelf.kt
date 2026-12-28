@@ -73,6 +73,12 @@ class Shelf(dir: File, private val now: () -> Long = System::currentTimeMillis) 
     /** Null before the first is saved, or if the document is gone. */
     fun place(id: String): String? = Native.place(handle, id)
 
+    /** Saves whether the reader turns the pages or scrolls. */
+    fun setTurning(id: String, turning: Boolean) = Native.setTurning(handle, id, turning)
+
+    /** Null before the reader chose, or if the document is gone. */
+    fun turning(id: String): Boolean? = Native.turning(handle, id).takeIf { it >= 0 }?.let { it == 1 }
+
     fun remove(id: String) = Native.remove(handle, id)
 
     private companion object {
