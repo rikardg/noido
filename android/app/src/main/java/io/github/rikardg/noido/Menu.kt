@@ -8,6 +8,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
@@ -29,6 +30,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -41,7 +43,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,26 +75,57 @@ interface MenuActions {
     fun goBack()
 }
 
+/** A new version of the file that is read, and what the reader can do with it. */
+interface NewVersion {
+    fun open()
+
+    fun passOver()
+}
+
 /**
- * The menu over the pages. The button that goes back to the page [from] is
- * there also without it.
+ * The menu over the pages. The button that goes back to the page [from] and
+ * the [news] are there also without it.
  */
 @Composable
-fun Menu(shown: Boolean, state: MenuState, from: Int?, actions: MenuActions) = Column(Modifier.fillMaxSize()) {
+fun Menu(
+    shown: Boolean,
+    state: MenuState,
+    from: Int?,
+    actions: MenuActions,
+    news: NewVersion? = null,
+) = Column(Modifier.fillMaxSize()) {
     AnimatedVisibility(shown, enter = slideInVertically { -it } + fadeIn(), exit = slideOutVertically { -it } + fadeOut()) {
         TitleBar(state, actions)
     }
     // Taps go through to the pages here.
     Box(Modifier.weight(1f).fillMaxWidth(), Alignment.BottomCenter) {
-        if (from != null) {
-            val clear = if (shown) Modifier else Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
-            FilledTonalButton(actions::goBack, clear.padding(16.dp)) {
-                Text(stringResource(R.string.back_to_page, from + 1))
+        val clear = if (shown) Modifier else Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
+        Column(clear.padding(16.dp), Arrangement.spacedBy(16.dp), Alignment.CenterHorizontally) {
+            if (from != null) {
+                FilledTonalButton(actions::goBack) { Text(stringResource(R.string.back_to_page, from + 1)) }
             }
+            if (news != null) NewsCard(news)
         }
     }
     AnimatedVisibility(shown, enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
         ReadingBar(state, actions)
+    }
+}
+
+@Composable
+private fun NewsCard(news: NewVersion) = Surface(
+    Modifier.widthIn(max = 480.dp).semantics { liveRegion = LiveRegionMode.Polite },
+    MaterialTheme.shapes.medium,
+    MaterialTheme.colorScheme.surfaceContainerHigh,
+    shadowElevation = 3.dp,
+) {
+    Column(Modifier.padding(16.dp, 16.dp, 8.dp, 4.dp)) {
+        Text(stringResource(R.string.new_version), Modifier.padding(end = 8.dp))
+        // Below each other if the letters are large.
+        FlowRow(Modifier.align(Alignment.End)) {
+            TextButton(news::passOver) { Text(stringResource(R.string.keep_version)) }
+            TextButton(news::open) { Text(stringResource(R.string.open_new_version)) }
+        }
     }
 }
 

@@ -59,7 +59,12 @@ class ListScreenTest {
 
     private fun show(shown: Listed) {
         listed = shown
-        compose.setContent { MaterialTheme { ListScreen(listed, actions) } }
+        compose.setContent {
+            MaterialTheme {
+                ListScreen(listed, actions)
+                if (listed.failures.isNotEmpty()) Failures(listed.failures, actions::forgetFailures)
+            }
+        }
     }
 
     private val two = listOf(Entry("7", "A Novel", 1_000_000, 2), Entry("8", "", 5, 1))

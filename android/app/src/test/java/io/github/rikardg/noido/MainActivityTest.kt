@@ -176,4 +176,33 @@ class MainActivityTest {
         assertEquals(Showing.List, showing(activity.get()).showing)
         assertEquals(1, library(activity.get()).failures.size)
     }
+
+    @Test
+    fun theNewVersionOfAFileIsOfferedAndOpened() {
+        val files = Robolectric.setupContentProvider(LibraryTest.Files::class.java, "mail")
+        files.changed = 5
+        val uri = Uri.parse("content://mail/a.pdf")
+        var name = "two-pages.pdf"
+        shadowOf(RuntimeEnvironment.getApplication().contentResolver)
+            .registerInputStreamSupplier(uri) { fixture(name).inputStream() }
+        val activity = Robolectric.buildActivity(MainActivity::class.java, Intent(Intent.ACTION_VIEW, uri)).setup().get()
+        waitUntil { showing(activity).showing is Showing.Pages }
+        showing(activity).leave()
+        waitUntil { library(activity).entries?.size == 1 }
+        name = "mixed-sizes.pdf"
+        files.changed = 9
+        activity.actions.open(library(activity).entries!!.single())
+        waitUntil { activity.newVersion() != null }
+        val offer = activity.newVersion()!!
+        // Not over another document.
+        showing(activity).leave()
+        add(activity)
+        assertEquals(null, activity.newVersion())
+        showing(activity).leave()
+        activity.actions.open(library(activity).entries!!.single { it.fromOtherApp })
+        waitUntil { activity.newVersion() != null }
+        offer.open()
+        waitUntil { (showing(activity).showing as? Showing.Pages)?.document?.pages?.size == 4 }
+        assertEquals(null, activity.newVersion())
+    }
 }

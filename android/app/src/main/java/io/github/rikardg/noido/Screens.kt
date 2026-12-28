@@ -61,6 +61,7 @@ fun App(
     listed: Listed,
     actions: ListActions,
     reader: Reader,
+    news: NewVersion? = null,
 ) {
     // Outlives the document that is shown, so the list is where it was.
     val screens = rememberSaveableStateHolder()
@@ -71,9 +72,15 @@ fun App(
                 is Showing.Opening -> Opening(reader::leave)
                 is Showing.Pages -> key(showing.id) {
                     val title = listed.entries?.find { it.id == showing.id }?.title.orEmpty()
-                    Pages(showing.document, title, reader)
+                    // A new version starts afresh. The first one has no key of its
+                    // own, to be known again after Android closed the app.
+                    val first = remember { showing.document }
+                    key(showing.document.takeIf { it !== first }) {
+                        Pages(showing.document, title, reader, news)
+                    }
                 }
             }
+            if (listed.failures.isNotEmpty()) Failures(listed.failures, actions::forgetFailures)
         }
     }
 }
@@ -106,7 +113,7 @@ private fun Opening(onLeave: () -> Unit) {
 }
 
 @Composable
-private fun Pages(document: Document, title: String, reader: Reader) {
+private fun Pages(document: Document, title: String, reader: Reader, news: NewVersion?) {
     var menu by rememberSaveable { mutableStateOf(false) }
     var page by remember { mutableIntStateOf(reader.place.page) }
     // Where the button goes that is shown after a jump.
@@ -216,7 +223,7 @@ private fun Pages(document: Document, title: String, reader: Reader) {
     }
     if (reader.hint && !menu) TapAreas(reader::hintSeen)
     val state = MenuState(title, page, document.pages.size, reader.turning, !headings.isNullOrEmpty())
-    Menu(menu, state, from?.page, actions)
+    Menu(menu, state, from?.page, actions, news)
     // What was unfolded before the device was turned belongs to the headings.
     AnimatedVisibility(
         outlineShown && headings != null,

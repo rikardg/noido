@@ -21,7 +21,7 @@ class MainActivity : ComponentActivity() {
         library.add(uris, screen(), ready = opened::show)
     }
 
-    private val actions = object : ListActions {
+    internal val actions = object : ListActions {
         override fun add() = pick()
 
         override fun stop(file: Adding) = library.stop(file)
@@ -29,6 +29,7 @@ class MainActivity : ComponentActivity() {
         override fun open(entry: Entry) {
             opened.open(entry, screen())
             library.read(entry.id)
+            library.look(entry.id)
         }
 
         override fun remove(entries: List<Entry>) {
@@ -60,6 +61,7 @@ class MainActivity : ComponentActivity() {
                 listed = Listed(library.entries, library.adding, library.failures + listOfNotNull(opened.failure)),
                 actions = actions,
                 reader = opened,
+                news = newVersion(),
             )
         }
     }
@@ -67,6 +69,25 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         receive(intent)
+    }
+
+    /** The new version of the document that is shown, if there is one. */
+    internal fun newVersion(): NewVersion? {
+        val shown = (opened.showing as? Showing.Pages)?.id ?: return null
+        if (library.newer?.id != shown) return null
+        return object : NewVersion {
+            override fun open() {
+                val renewing = opened.renew() ?: return
+                library.renew(screen(), renewing::fail) { document, same ->
+                    renewing.show(document)
+                    if (same) {
+                        Toast.makeText(this@MainActivity, R.string.same_version, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+
+            override fun passOver() = library.passOver()
+        }
     }
 
     /** Opens what another app sent, if it did. */

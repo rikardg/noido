@@ -1,6 +1,7 @@
 package io.github.rikardg.noido
 
 import android.app.Application
+import android.content.Intent
 import android.database.Cursor
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -16,6 +17,7 @@ import android.util.LruCache
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.net.toUri
 import androidx.lifecycle.AndroidViewModel
 import java.io.File
 import java.io.IOException
@@ -24,8 +26,11 @@ import java.io.OutputStream
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
-/** A file on its way into the list. [name] is null until it is known. */
-class Adding internal constructor() {
+/**
+ * A file on its way into the list. [name] is null until it is known, and
+ * [renews] is the document that it is a new version of.
+ */
+class Adding internal constructor(internal val renews: String? = null) {
     var name: String? by mutableStateOf(null)
         internal set
 
@@ -35,6 +40,9 @@ class Adding internal constructor() {
 
 /** Why a file couldn't be opened or removed. [name] is null if it has none. */
 data class Failure(val name: String?, val why: String, val removing: Boolean = false)
+
+/** A document whose file has another version, from [changed]. */
+data class Newer(val id: String, val changed: Long)
 
 /** The documents in the app, and those that are being added. */
 class Library(app: Application, private val shelf: () -> Shelf, private val background: Executor) :
@@ -49,11 +57,19 @@ class Library(app: Application, private val shelf: () -> Shelf, private val back
     var failures: List<Failure> by mutableStateOf(emptyList())
         private set
 
+    /** The document whose file has changed, until the reader has chosen. */
+    var newer: Newer? by mutableStateOf(null)
+        private set
+    private var looking: String? = null
+
     private val covers = LruCache<String, Bitmap>(60)
     private val main = Handler(Looper.getMainLooper())
 
     /** One file is laid out at a time: several long ones would fill the memory. */
     private val opening = Any()
+
+    /** Held so that access to a file isn't given back while it is being added. */
+    private val accesses = Any()
 
     init {
         background.execute { refresh() }
@@ -76,27 +92,42 @@ class Library(app: Application, private val shelf: () -> Shelf, private val back
             val file = Adding()
             adding += file
             // Each on its own: a file from the network may never arrive.
-            background.execute { add(uri, file, screen, fromOtherApp, failed.takeIf { single }, ready.takeIf { single }) }
+            background.execute {
+                val name = name(uri)
+                main.post { file.name = name }
+                bring(uri, file, name, screen, { if (single) failed() }, finish = { copy, document ->
+                    val origin = Origin(name, uri.toString(), fromOtherApp, changed(uri))
+                    val id = synchronized(accesses) {
+                        if (!fromOtherApp) keepAccess(uri)
+                        copy.finish(document.title(), origin)
+                    }
+                    id to kept(shelf, id, document)
+                }) { (id, kept), document ->
+                    if (single) ready(id, document, kept) else document.close()
+                }
+            }
         }
     }
 
-    private fun add(
+    /**
+     * Copies the file at [uri] and opens it. [finish] gives the copy its
+     * place, and [done] gets what that gives and the document.
+     */
+    private fun <T> bring(
         uri: Uri,
         file: Adding,
+        name: String?,
         screen: ScreenSize,
-        fromOtherApp: Boolean,
-        failed: (() -> Unit)?,
-        ready: ((String, Document, Kept) -> Unit)?,
+        failed: () -> Unit,
+        finish: (Shelf.Copy, Document) -> T,
+        done: (T, Document) -> Unit,
     ) {
-        val name = name(uri)
-        main.post { file.name = name }
         try {
-            val (id, document) = keep(uri, file, name, screen, fromOtherApp)
-            val kept = kept(shelf, id, document)
+            val (result, document) = copy(uri, file, screen, finish)
             main.post {
                 val wanted = !file.stopped
                 adding -= file
-                if (wanted && ready != null) ready(id, document, kept) else document.close()
+                if (wanted) done(result, document) else document.close()
             }
         } catch (why: Exception) {
             // The other app may throw anything.
@@ -104,7 +135,7 @@ class Library(app: Application, private val shelf: () -> Shelf, private val back
             main.post {
                 if (!file.stopped) {
                     failures += failure
-                    failed?.invoke()
+                    failed()
                 }
                 adding -= file
             }
@@ -112,13 +143,12 @@ class Library(app: Application, private val shelf: () -> Shelf, private val back
         refresh()
     }
 
-    private fun keep(
+    private fun <T> copy(
         uri: Uri,
         file: Adding,
-        name: String?,
         screen: ScreenSize,
-        fromOtherApp: Boolean,
-    ): Pair<String, Document> {
+        finish: (Shelf.Copy, Document) -> T,
+    ): Pair<T, Document> {
         val copy = shelf().begin()
         try {
             val from = getApplication<Application>().contentResolver.openInputStream(uri)
@@ -129,10 +159,8 @@ class Library(app: Application, private val shelf: () -> Shelf, private val back
                 val document = Document.open(copy.file, screen)
                 try {
                     drawCover(document, copy.cover)
-                    val title = document.title()
                     if (file.stopped) throw IOException("stopped")
-                    val origin = Origin(name, uri.toString(), fromOtherApp, changed(uri))
-                    return copy.finish(title, origin) to document
+                    return finish(copy, document) to document
                 } catch (why: Exception) {
                     document.close()
                     throw why
@@ -140,6 +168,87 @@ class Library(app: Application, private val shelf: () -> Shelf, private val back
             }
         } finally {
             copy.giveUp()
+        }
+    }
+
+    /** Asks Android to let the app read the file later too, for new versions. */
+    private fun keepAccess(uri: Uri) = try {
+        getApplication<Application>().contentResolver
+            .takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    } catch (_: SecurityException) {
+        // Not every app for files gives that.
+    }
+
+    /** Gives back the access to files whose documents are gone. */
+    private fun giveBackAccess() = synchronized(accesses) {
+        val resolver = getApplication<Application>().contentResolver
+        try {
+            val links = shelf().entries().mapNotNull { shelf().original(it.id)?.link }.toSet()
+            for (access in resolver.persistedUriPermissions.toList()) {
+                if (access.uri.toString() in links) continue
+                try {
+                    resolver.releasePersistableUriPermission(access.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } catch (_: SecurityException) {
+                    // Android took it back itself.
+                }
+            }
+        } catch (_: IOException) {
+            // The next time a document is removed.
+        }
+    }
+
+    /** Looks whether the file of the document [id] has changed. */
+    fun look(id: String) {
+        newer = null
+        looking = id
+        // It is on its way already.
+        if (adding.any { it.renews == id }) return
+        background.execute {
+            val changed = try {
+                shelf().original(id)?.let { known -> changed(known.link.toUri()).takeIf { it > known.changed } }
+            } catch (_: IOException) {
+                null
+            } ?: return@execute
+            main.post { if (looking == id) newer = Newer(id, changed) }
+        }
+    }
+
+    /** The reader doesn't want the version that was found. */
+    fun passOver() {
+        val (id, changed) = newer ?: return
+        newer = null
+        background.execute {
+            try {
+                shelf().passOver(id, changed)
+            } catch (_: IOException) {
+                // It is offered again.
+            }
+        }
+    }
+
+    /**
+     * Puts the version that was found in the place of the old one. [ready]
+     * gets it, already open, and whether it has the same contents.
+     */
+    fun renew(screen: ScreenSize, failed: () -> Unit, ready: (Document, Boolean) -> Unit) {
+        val (id, changed) = newer ?: return
+        newer = null
+        val file = Adding(renews = id)
+        file.name = entries?.find { it.id == id }?.title
+        adding += file
+        background.execute {
+            try {
+                val link = shelf().original(id)?.link ?: throw IOException()
+                bring(link.toUri(), file, file.name, screen, failed, { copy, _ ->
+                    copy.replace(id, changed).also { covers.remove(id) }
+                }) { new, document -> ready(document, !new) }
+            } catch (_: IOException) {
+                // The document was removed meanwhile.
+                main.post {
+                    if (!file.stopped) failed()
+                    adding -= file
+                }
+            }
         }
     }
 
@@ -232,15 +341,19 @@ class Library(app: Application, private val shelf: () -> Shelf, private val back
     }
 
     /** The documents must be closed. */
-    fun remove(entries: List<Entry>) = background.execute {
-        for (entry in entries) {
-            try {
-                shelf().remove(entry.id)
-            } catch (why: IOException) {
-                main.post { failures += Failure(entry.title, reason(why), removing = true) }
+    fun remove(entries: List<Entry>) {
+        adding.filter { file -> entries.any { it.id == file.renews } }.forEach(::stop)
+        background.execute {
+            for (entry in entries) {
+                try {
+                    shelf().remove(entry.id)
+                } catch (why: IOException) {
+                    main.post { failures += Failure(entry.title, reason(why), removing = true) }
+                }
             }
+            giveBackAccess()
+            refresh()
         }
-        refresh()
     }
 
     /** Moves the document [id] from another app to the others. */

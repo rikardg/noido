@@ -38,6 +38,10 @@
     <string name="cannot_open">%1$s can’t be opened: %2$s</string>
     <string name="cannot_remove">%1$s can’t be removed: %2$s</string>
     <string name="no_picker">This device has no app for picking files</string>
+    <string name="new_version">The file has changed since you added it</string>
+    <string name="open_new_version">Open the new version</string>
+    <string name="keep_version">Keep this one</string>
+    <string name="same_version">The file has a new date, but nothing in it has changed</string>
     <string name="no_app">No app on this device opens %1$s</string>
     <string name="nameless">The file</string>
     <string name="no_file">the other app gave no file</string>

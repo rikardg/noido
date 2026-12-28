@@ -15,6 +15,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -94,11 +95,12 @@ class LibraryTest {
     /** Knows a name and a date, like the app for files; [strict] ones refuse to be asked for more. */
     class Files : ContentProvider() {
         var strict = false
+        var changed = 77_000L
 
         override fun onCreate() = true
 
         override fun query(uri: Uri, asked: Array<String>?, w: String?, a: Array<String>?, o: String?): Cursor {
-            val known = mapOf<String, Any>("_display_name" to "Tax.pdf", "last_modified" to 77_000L)
+            val known = mapOf<String, Any>("_display_name" to "Tax.pdf", "last_modified" to changed)
             require(!strict || asked!!.toList() == listOf("_display_name")) { "unknown column" }
             val columns = asked!!.filter { it in known }
             return MatrixCursor(columns.toTypedArray()).apply { addRow(columns.map { known[it] }) }
@@ -339,5 +341,170 @@ class LibraryTest {
         work()
         assertEquals(1, failed)
         assertEquals("gone", library.failures.single().why)
+    }
+
+    private val files by lazy { Robolectric.setupContentProvider(Files::class.java, "test") }
+
+    /** Adds a file that then changes, and looks for the new version. */
+    private fun changedFile(to: String = "mixed-sizes.pdf"): Uri {
+        files.changed = 5
+        var name = "two-pages.pdf"
+        val uri = uri("a.pdf") { fixture(name).inputStream() }
+        add(uri)
+        work()
+        name = to
+        files.changed = 9
+        library.look(ready.single().first)
+        work()
+        return uri
+    }
+
+    @Test
+    fun aFileThatChangedIsFound() {
+        changedFile()
+        val id = ready.single().first
+        assertEquals(Newer(id, 9), library.newer)
+        library.passOver()
+        assertNull(library.newer)
+        work()
+        library.look(id)
+        work()
+        assertNull("the reader said no to it", library.newer)
+        files.changed = 10
+        library.look(id)
+        work()
+        assertEquals(Newer(id, 10), library.newer)
+    }
+
+    @Test
+    fun aFileThatIsTheSameOrCannotBeReachedIsNoNews() {
+        files.changed = 5
+        add(uri("two-pages.pdf"))
+        work()
+        val id = ready.single().first
+        library.look(id)
+        work()
+        assertNull(library.newer)
+        files.strict = true
+        files.changed = 9
+        library.look(id)
+        work()
+        assertNull(library.newer)
+        assertEquals(emptyList<Failure>(), library.failures)
+    }
+
+    @Test
+    fun aSlowAnswerForAnEarlierDocumentIsNoNews() {
+        changedFile()
+        library.look(ready.single().first)
+        library.look("7")
+        work()
+        assertNull(library.newer)
+    }
+
+    @Test
+    fun theNewVersionTakesThePlaceOfTheOldOne() {
+        changedFile()
+        val id = ready.single().first
+        val pages = ready.single().second.pages.size
+        val cover = library.cover(id)
+        var new: Document? = null
+        library.renew(screen, { throw AssertionError() }) { document, same ->
+            new = document
+            assertEquals(false, same)
+        }
+        assertNull(library.newer)
+        assertEquals("it can be stopped", 1, library.adding.size)
+        work()
+        assertTrue(new!!.pages.size != pages)
+        assertNotSame(cover, library.cover(id))
+        assertEquals(fixture("mixed-sizes.pdf").length(), library.entries!!.single().bytes)
+        assertTrue(about(), "file-changed = 9" in about())
+        assertEquals(emptyList<Adding>(), library.adding)
+        assertEquals(1, folders())
+        library.look(id)
+        work()
+        assertNull(library.newer)
+    }
+
+    @Test
+    fun aFileThatOnlyHasANewDateIsTheSame() {
+        changedFile(to = "two-pages.pdf")
+        var said: Boolean? = null
+        library.renew(screen, { throw AssertionError() }) { document, same ->
+            document.close()
+            said = same
+        }
+        work()
+        assertEquals(true, said)
+    }
+
+    @Test
+    fun aNewVersionThatCannotBeOpenedLeavesTheOldOne() {
+        changedFile()
+        shadowOf(app.contentResolver).registerInputStreamSupplier(uri("a.pdf")) { throw IOException("gone") }
+        var failed = 0
+        library.renew(screen, { failed++ }) { _, _ -> throw AssertionError() }
+        work()
+        assertEquals(1, failed)
+        assertEquals("gone", library.failures.single().why)
+        assertTrue(fixture("two-pages.pdf").readBytes().contentEquals(shelf.file(ready.single().first).readBytes()))
+        assertEquals(1, folders())
+    }
+
+    private fun kept() = app.contentResolver.persistedUriPermissions.map { it.uri }
+
+    @Test
+    fun theAppKeepsItsAccessToAFileAsLongAsItHasTheDocument() {
+        files
+        val picked = uri("two-pages.pdf")
+        val sent = uri("text.pdf")
+        add(picked)
+        library.add(listOf(sent), screen, fromOtherApp = true) { _, document, _ -> document.close() }
+        work()
+        assertEquals("another app gives none", listOf(picked), kept())
+        library.remove(library.entries!!.filter { it.fromOtherApp })
+        work()
+        assertEquals(listOf(picked), kept())
+        library.remove(library.entries!!)
+        work()
+        assertEquals(emptyList<Uri>(), kept())
+    }
+
+    @Test
+    fun aNewVersionThatIsNoDocumentLeavesTheOldOne() {
+        changedFile(to = "zero-pages.pdf")
+        var failed = 0
+        library.renew(screen, { failed++ }) { _, _ -> throw AssertionError() }
+        work()
+        assertEquals(1, failed)
+        assertEquals("no pages", library.failures.single().why)
+        assertTrue(fixture("two-pages.pdf").readBytes().contentEquals(shelf.file(ready.single().first).readBytes()))
+    }
+
+    @Test
+    fun removingADocumentStopsItsNewVersion() {
+        changedFile()
+        library.renew(screen, { throw AssertionError() }) { _, _ -> throw AssertionError() }
+        val renewing = waiting.removeFirst()
+        library.remove(library.entries!!)
+        assertEquals(emptyList<Adding>(), library.adding)
+        work()
+        renewing.run()
+        work()
+        assertEquals(emptyList<Failure>(), library.failures)
+        assertEquals(0, folders())
+    }
+
+    @Test
+    fun aNewVersionOnItsWayIsNotOfferedAgain() {
+        changedFile()
+        library.renew(screen, {}) { document, _ -> document.close() }
+        val renewing = waiting.removeFirst()
+        library.look(ready.single().first)
+        work()
+        assertNull(library.newer)
+        renewing.run()
+        work()
     }
 }

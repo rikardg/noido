@@ -175,6 +175,40 @@ class Opened(
         return Arriving(++calls)
     }
 
+    /** A new version of the open document that is on its way. */
+    inner class Renewing internal constructor(private val call: Int, private val old: Showing.Pages) {
+        private val place = textOf(old.document)
+        private val turned = turning
+
+        /** Shows it where the reader is in the old one, also if they left and came back. */
+        fun show(document: Document) {
+            val id = old.id
+            val open = last?.takeIf { it.id == id }
+            val at = if (open != null) textOf(open.document) else place
+            val kept = Kept(at?.let(document::find), if (open != null) turning else turned)
+            // It isn't the document any more.
+            if (open != null) close()
+            if (idOf(showing) == id) {
+                calls++
+                start(id, "", document, kept)
+            } else {
+                document.close()
+            }
+        }
+
+        fun fail() {
+            if (call == calls) show(old, "")
+        }
+    }
+
+    /** Waits for a new version of the document that is shown. */
+    fun renew(): Renewing? {
+        val old = showing as? Showing.Pages ?: return null
+        save()
+        show(Showing.Opening(old.id), "")
+        return Renewing(++calls, old)
+    }
+
     private fun start(id: String, title: String, document: Document, kept: Kept) {
         place = kept.place ?: Place(0, 0f)
         turning = kept.turning
@@ -188,12 +222,14 @@ class Opened(
 
     private fun show(what: Showing, title: String) {
         showing = what
-        state[ID] = when (what) {
-            Showing.List -> null
-            is Showing.Opening -> what.id
-            is Showing.Pages -> what.id
-        }
+        state[ID] = idOf(what)
         state[TITLE] = title
+    }
+
+    private fun idOf(what: Showing) = when (what) {
+        Showing.List -> null
+        is Showing.Opening -> what.id
+        is Showing.Pages -> what.id
     }
 
     private fun showList() = show(Showing.List, "")
@@ -269,9 +305,12 @@ class Opened(
         failure = null
     }
 
-    /** Lets go of the document if it isn't shown: Android is short of memory. */
+    /**
+     * Lets go of the document if it isn't shown, and isn't about to be again:
+     * Android is short of memory.
+     */
     fun release() {
-        if (showing !is Showing.Pages) close()
+        if (last?.id != idOf(showing)) close()
     }
 
     /** The state stays: Android may only have closed the app for now. */
