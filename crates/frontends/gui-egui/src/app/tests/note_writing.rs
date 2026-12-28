@@ -459,12 +459,13 @@ fn a_note_finished_before_the_text_is_read_is_as_it_was_left() {
     }
 }
 
-/// Text that only moved is taken for gone there. Typed in each frame.
+/// Typed in each frame.
 #[test]
 fn a_note_being_written_in_markdown_stays_through_edits_of_the_file() {
-    for (edited, gone) in [
-        (PARAGRAPHS.replace("are said", "are written"), false),
-        (format!("Added. {PARAGRAPHS}"), true),
+    for (edited, gone, moved) in [
+        (PARAGRAPHS.replace("are said", "are written"), false, false),
+        (PARAGRAPHS.replace("A fox", "A red fox"), false, true),
+        (PARAGRAPHS.replace("lazy", "idle"), true, false),
     ] {
         let bytes = markdown_bytes(PARAGRAPHS);
         let dir = tempfile::TempDir::new().unwrap();
@@ -488,7 +489,9 @@ fn a_note_being_written_in_markdown_stays_through_edits_of_the_file() {
         }
         keep_typing(&mut h, 0, 3);
         assert_eq!(hidden(&h), [gone]);
-        assert!((card_rect_of(&h, 0).min - before).length() < 1.0);
+        // Along with its words, on the same line.
+        let by = card_rect_of(&h, 0).min - before;
+        assert!(by.y.abs() < 1.0 && (by.x > 1.0) == moved, "{by:?}");
         h.press(egui::Key::Escape, Modifiers::NONE);
         h.frames(2, vec![]);
         assert!(note_text(&h, 0).unwrap().ends_with("ddd"));

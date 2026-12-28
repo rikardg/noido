@@ -36,7 +36,9 @@ mod view;
 mod window;
 
 // The menu has a `Check` of its own, so this one leaves as `AnchorCheck`.
-pub use anchor::{Anchored, Check as AnchorCheck, Walk, anchor, check, read_quote, requote};
+pub use anchor::{
+    Anchored, Check as AnchorCheck, Walk, anchor, check, is_checked, read_quote, requote,
+};
 pub use annotations::*;
 pub use bars::*;
 pub use column::*;

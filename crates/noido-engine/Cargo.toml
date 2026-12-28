@@ -20,7 +20,8 @@ libc.workspace = true
 libc.workspace = true
 
 [features]
-# Bytes a test can make unreadable at will, as a broken mapping is.
+# Bytes a test can make unreadable at will, as a broken mapping is, and lines
+# in an order that no layout gives them.
 test-util = []
 
 [dev-dependencies]

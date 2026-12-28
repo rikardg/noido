@@ -1914,6 +1914,9 @@ struct TextEngine {
     place: Option<fn(usize) -> (f32, f32)>,
     /// Pages whose text can't be read.
     unreadable: Vec<usize>,
+    /// The pages are one text that reflows, a paragraph on each line; on
+    /// these it isn't in the order of the source.
+    disordered: Option<Vec<usize>>,
     calls: Arc<std::sync::atomic::AtomicUsize>,
     gate: Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
     /// The pages whose `text` waits for the gate; none means every page.
@@ -1950,6 +1953,7 @@ impl TextEngine {
             ),
             place: None,
             unreadable: Vec::new(),
+            disordered: None,
             calls: Arc::default(),
             gate: None,
             gate_pages: Vec::new(),
@@ -1972,6 +1976,11 @@ impl TextEngine {
 
     fn unreadable(mut self, pages: &[usize]) -> TextEngine {
         self.unreadable = pages.to_vec();
+        self
+    }
+
+    fn flowing(mut self, disordered: &[usize]) -> TextEngine {
+        self.disordered = Some(disordered.to_vec());
         self
     }
 
@@ -2069,6 +2078,39 @@ impl PdfEngine for TextEngine {
 impl Document for TextEngine {
     fn page_count(&self) -> usize {
         self.pages.len()
+    }
+    fn locations(&self) -> noido_engine::LocationMap {
+        let Some(disordered) = &self.disordered else {
+            return noido_engine::LocationMap::identity();
+        };
+        let mut start = 0;
+        let mut on = |(page, lines): (usize, &Vec<String>)| {
+            let mut offset = 0;
+            let mut runs = Vec::new();
+            for (line, text) in lines.iter().enumerate() {
+                let y = 100.0 + line as f32 * 20.0;
+                let run = noido_engine::Run {
+                    start: noido_engine::Location {
+                        part: 0,
+                        char: start,
+                    },
+                    chars: text.chars().count(),
+                    top: y - 9.6,
+                    bottom: y + 2.4,
+                };
+                runs.push((offset, run));
+                offset += run.chars + 1;
+                start += run.chars + 2;
+            }
+            if disordered.contains(&page) {
+                let first = runs[0].1.start;
+                runs[0].1.start = runs[1].1.start;
+                runs[1].1.start = first;
+            }
+            runs
+        };
+        let pages = self.pages.iter().enumerate();
+        noido_engine::LocationMap::from_disordered(pages.map(&mut on).collect())
     }
     fn page_size(&self, page: usize) -> Result<Size, EngineError> {
         match self.sizes.get(page) {
