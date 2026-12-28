@@ -49,6 +49,10 @@ is the daily driver; macOS and Windows build but are unchecked.
   neither file is ever overwritten unasked when it is damaged.
 - `frontends/android`: the crate `noido-android`, the Rust side of the
   Android app; it is tested on the desktop.
+- `android/`: the Android app, a Gradle project in Kotlin, not a crate.
+  Where pages are and what is drawn next are plain classes (`PageColumn`,
+  `PageImages`); `PagesView` shows them. Its tests run on the desktop
+  against the Rust crate.
 - `frontends/gui-egui`: the `noido` binary (eframe/egui 0.37). `app.rs`
   is the app; its tests are in `app/tests/`, one file per subject, with
   the headless harness in `mod.rs` (`Harness`: real app, fake engine, key
@@ -62,6 +66,9 @@ is the daily driver; macOS and Windows build but are unchecked.
 - The `justfile` holds the commands; `just` lists them.
 - `just test` (nextest if installed), `just lint` (clippy, must be
   clean), `just fmt`; `just check` runs all three.
+- `just android-check` tests and lints the Android app, `just android-build`
+  builds it. They need the Android SDK, and the build also the NDK and
+  `cargo-ndk`; `just check` needs none of them.
 - `just build`, then run `target/release/noido <file.pdf>`;
   `just run <file.pdf>` does both, with a scratch `XDG_STATE_HOME`.
   `~/.cargo/bin/noido` is a separate copy from `just install`;
