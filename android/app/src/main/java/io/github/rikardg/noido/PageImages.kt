@@ -1,5 +1,8 @@
 package io.github.rikardg.noido
 
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
 /** An image to draw: a page, small or in full. */
 data class Draw(val page: Int, val small: Boolean, internal val round: Int)
 
@@ -95,3 +98,19 @@ class PageImages<I>(
         const val AT_ONCE = 2
     }
 }
+
+/**
+ * The size to draw an image in, for a page of [width] × [height] pixels.
+ * It is less for a very long or large page, as Android can't show images
+ * of any size.
+ */
+fun imageSize(width: Float, height: Float, small: Boolean): Pair<Int, Int> {
+    val wanted = if (small) 0.2f else 1f
+    val scale = minOf(wanted, MOST_SIDE / maxOf(width, height), sqrt(MOST_PIXELS / width / height))
+    return maxOf(1, (width * scale).roundToInt()) to maxOf(1, (height * scale).roundToInt())
+}
+
+private const val MOST_SIDE = 8000f
+
+/** 60 MB. */
+private const val MOST_PIXELS = 15e6f

@@ -21,15 +21,21 @@ class PageColumnTest {
     @Test
     fun pagesFillTheWidthBelowEachOther() {
         val column = column()
-        assertEquals(2f, column.scale(), close)
+        assertEquals(2f, column.scale(0), close)
         assertArea(0f, 0f, 200f, 400f, column.area(0))
         assertArea(0f, 410f, 200f, 400f, column.area(1))
     }
 
     @Test
-    fun aNarrowPageIsInTheMiddle() {
-        val column = column(PageSize(100f, 200f), PageSize(50f, 50f))
-        assertArea(50f, 410f, 100f, 100f, column.area(1))
+    fun aWidePageDoesNotMakeTheOthersSmall() {
+        val column = column(PageSize(100f, 200f), PageSize(400f, 200f), PageSize(50f, 50f))
+        assertArea(0f, 0f, 200f, 400f, column.area(0))
+        assertArea(0f, 410f, 200f, 100f, column.area(1))
+        assertArea(0f, 520f, 200f, 200f, column.area(2))
+        assertEquals(0.5f, column.scale(1), close)
+        column.goTo(Place(1, 20f))
+        assertEquals(-10f, column.area(1).top, close)
+        assertEquals(Place(1, 20f), column.place())
     }
 
     @Test
@@ -76,7 +82,7 @@ class PageColumnTest {
         assertEquals((x - before.left) / before.width, (x - after.left) / after.width, close)
         assertEquals((y - before.top) / before.height, (y - after.top) / after.height, close)
         assertEquals(2f, column.zoom, close)
-        assertEquals(4f, column.scale(), close)
+        assertEquals(4f, column.scale(0), close)
         assertEquals(200f, column.maxX, close)
     }
 

@@ -134,6 +134,23 @@ class PageImagesTest {
     }
 
     @Test
+    fun aPageIsDrawnInItsSizeAndSmallInAFifth() {
+        assertEquals(1000 to 1500, imageSize(1000f, 1500f, small = false))
+        assertEquals(200 to 300, imageSize(1000f, 1500f, small = true))
+        assertEquals(1 to 1, imageSize(2f, 0.1f, small = true))
+    }
+
+    @Test
+    fun aVeryLongPageIsDrawnSmallerThanItIs() {
+        // Android refuses to show an image of 100 MB.
+        val (width, height) = imageSize(1000f, 30_000f, small = false)
+        assertTrue("$height", height <= 8192)
+        assertEquals(30f, height.toFloat() / width, 0.2f)
+        val (wide, high) = imageSize(8000f, 8000f, small = false)
+        assertTrue("$wide", 4L * wide * high <= 64L shl 20)
+    }
+
+    @Test
     fun aPageThatCouldNotBeDrawnIsTriedAgainLater() {
         // Memory may have been short for a moment.
         val images = images(count = 10)
