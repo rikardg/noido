@@ -13,6 +13,7 @@ import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -178,5 +179,20 @@ class ListScreenTest {
     fun aRemovalThatFailedSaysSo() {
         show(Listed(two, failures = listOf(Failure("A Novel", "no", removing = true))))
         compose.onNodeWithText("A Novel can’t be removed: no").assertIsDisplayed()
+    }
+
+    @Test
+    fun theListSaysHowFarTheReaderHasCome() {
+        val entries = listOf(0f, 0.004f, 0.428f, 0.999f, 1f).mapIndexed { at, progress ->
+            Entry("${at + 1}", "Book $at", 1, 1, progress)
+        }
+        show(Listed(entries + two))
+        // Only the very end is 100 %.
+        for (percent in listOf("1 %", "42 %", "99 %", "100 %")) {
+            compose.onNodeWithText("· $percent", substring = true).assertExists()
+        }
+        compose.onNodeWithText("· 0 %", substring = true).assertExists()
+        // Two that weren't moved in yet.
+        assertEquals(5, compose.onAllNodesWithText(" · ", substring = true).fetchSemanticsNodes().size)
     }
 }

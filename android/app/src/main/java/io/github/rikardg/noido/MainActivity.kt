@@ -46,16 +46,26 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        opened.onLeft = library::update
+        // The window doesn't know the camera cutout yet before Android 11.
+        opened.restore(opened.screen ?: screen())
         setContent {
             App(
                 showing = opened.showing,
                 listed = Listed(library.entries, library.adding, library.failures + listOfNotNull(opened.failure)),
                 actions = actions,
                 place = { opened.place },
-                onMoved = { opened.place = it },
+                onMoved = opened::moved,
                 onLeave = opened::leave,
             )
         }
+    }
+
+    /** Android may close the app from here on, without a word. */
+    override fun onStop() {
+        super.onStop()
+        opened.screen = screen()
+        opened.save()
     }
 
     override fun onTrimMemory(level: Int) {

@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import java.io.IOException
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
@@ -20,12 +21,23 @@ sealed interface Showing {
     data class Pages(val id: String, val document: Document) : Showing
 }
 
-/** The open document. It stays while Android makes the screen anew. */
-class Opened(app: Application, private val shelf: () -> Shelf, private val background: Executor) :
-    AndroidViewModel(app) {
+/**
+ * The open document. It stays while Android makes the screen anew, and
+ * [state] while Android closes the app in the background.
+ */
+class Opened(
+    app: Application,
+    private val state: SavedStateHandle,
+    private val shelf: () -> Shelf,
+    private val background: Executor,
+    /** One thread, so that places are written in the order they were read. */
+    private val saving: Executor,
+) : AndroidViewModel(app) {
     // A thread for each document, so that one that was left while it was
     // laid out doesn't hold up the next.
-    constructor(app: Application) : this(app, { (app as Noido).shelf }, Executors.newCachedThreadPool())
+    constructor(app: Application, state: SavedStateHandle) : this(
+        app, state, { (app as Noido).shelf }, Executors.newCachedThreadPool(), oneThread,
+    )
 
     var showing: Showing by mutableStateOf(Showing.List)
         private set
@@ -36,70 +48,152 @@ class Opened(app: Application, private val shelf: () -> Shelf, private val backg
 
     /** Where the reader is. */
     var place = Place(0, 0f)
+        private set
+    private var progress = 0f
+
+    /** The screen as it was last, also after Android closed the app. */
+    var screen: ScreenSize?
+        get() = state.get<DoubleArray>(SCREEN)?.let { (width, height, top, bottom) ->
+            ScreenSize(width, height, top, bottom)
+        }
+        set(size) {
+            state[SCREEN] = size?.run { doubleArrayOf(width, height, insetTop, insetBottom) }
+        }
+
+    /** Is told once the reader went to the list and the place is saved. */
+    var onLeft: () -> Unit = {}
 
     /** The last document. It stays open in the list, to go back to at once. */
     private var last: Showing.Pages? = null
 
+    /** The place of [last] as it was saved, or found when it was opened. */
+    private var saved: String? = null
+
     /** Goes up with each call, so that only the last one is shown. */
     private var calls = 0
     private val main = Handler(Looper.getMainLooper())
+    private val saveSoon = Runnable { save() }
+
+    /** Opens what was shown when Android closed the app, if it was a document. */
+    fun restore(screen: ScreenSize) {
+        val id: String = state[ID] ?: return
+        if (showing == Showing.List) open(Entry(id, state[TITLE] ?: "", 0, 0), screen)
+    }
 
     /** Opens a document of the shelf, laid out for [screen]. */
     fun open(entry: Entry, screen: ScreenSize) {
         val id = entry.id
         val call = ++calls
         failure = null
-        last?.takeIf { it.id == id }?.let {
-            showing = it
-            return
-        }
+        last?.takeIf { it.id == id }?.let { return show(it, entry.title) }
         close()
-        showing = Showing.Opening(id)
+        show(Showing.Opening(id), entry.title)
         background.execute {
             val result = try {
                 Result.success(Document.open(shelf().file(id), screen))
             } catch (why: IOException) {
                 Result.failure(why)
             }
-            main.post {
-                if (call != calls) {
-                    result.getOrNull()?.close()
-                    return@post
-                }
-                result.fold({ start(id, it) }) {
-                    failure = Failure(entry.title, it.message.orEmpty())
-                    showing = Showing.List
-                }
+            // After the places that are still being written.
+            saving.execute {
+                val place = result.getOrNull()?.let { placeIn(it, id) }
+                main.post { opened(call, entry, result, place) }
             }
         }
     }
 
+    private fun opened(call: Int, entry: Entry, result: Result<Document>, place: Place?) {
+        if (call != calls) {
+            result.getOrNull()?.close()
+            return
+        }
+        result.fold({ start(entry.id, entry.title, it, place) }) {
+            failure = Failure(entry.title.ifEmpty { null }, it.message.orEmpty())
+            showList()
+        }
+    }
+
+    private fun placeIn(document: Document, id: String) = try {
+        shelf().place(id)?.let(document::find)
+    } catch (_: IOException) {
+        // It is shown from the start.
+        null
+    }
+
     /**
-     * Shows a document that is open already, unless the reader has gone on
-     * to another.
+     * Shows a document that is open already, at [place] or its start, unless
+     * the reader has gone on to another.
      */
-    fun show(id: String, document: Document) {
+    fun show(id: String, document: Document, place: Place?) {
         val same = last?.takeIf { it.id == id }
         when {
             showing != Showing.List -> document.close()
             same != null -> {
                 document.close()
-                showing = same
+                show(same, "")
             }
             else -> {
                 close()
-                start(id, document)
+                start(id, "", document, place)
             }
         }
     }
 
-    private fun start(id: String, document: Document) {
-        place = Place(0, 0f)
-        last = Showing.Pages(id, document)
-        showing = last!!
+    private fun start(id: String, title: String, document: Document, place: Place?) {
+        this.place = place ?: Place(0, 0f)
+        progress = 0f
+        saved = textOf(document)
+        val pages = Showing.Pages(id, document)
+        last = pages
+        show(pages, title)
+    }
+
+    private fun show(what: Showing, title: String) {
+        showing = what
+        state[ID] = when (what) {
+            Showing.List -> null
+            is Showing.Opening -> what.id
+            is Showing.Pages -> what.id
+        }
+        state[TITLE] = title
+    }
+
+    private fun showList() = show(Showing.List, "")
+
+    /** The reader has moved to [place], which is [progress] of the way. */
+    fun moved(place: Place, progress: Float) {
+        this.place = place
+        this.progress = progress
+        main.removeCallbacks(saveSoon)
+        main.postDelayed(saveSoon, REST_MS)
+    }
+
+    /** Saves the place now, if it is another than the last time. */
+    fun save() {
+        main.removeCallbacks(saveSoon)
+        val (id, document) = last ?: return
+        val text = textOf(document) ?: return
+        if (text == saved) return
+        saved = text
+        val progress = progress
+        saving.execute {
+            try {
+                shelf().setPlace(id, text, progress)
+            } catch (_: IOException) {
+                // Tried again at the next chance.
+                main.post { if (saved == text) saved = null }
+            }
+        }
+    }
+
+    private fun textOf(document: Document) = try {
+        document.save(place)
+    } catch (_: IOException) {
+        null
     }
 
     private fun close() {
+        save()
         last?.document?.close()
         last = null
     }
@@ -107,15 +201,19 @@ class Opened(app: Application, private val shelf: () -> Shelf, private val backg
     /** Goes to the list, or stops waiting for a document. */
     fun leave() {
         calls++
-        showing = Showing.List
+        save()
+        showList()
+        saving.execute { main.post { onLeft() } }
     }
 
     /** Closes the document [id], which is about to be removed. */
     fun forget(id: String) {
-        if (last?.id == id) {
-            leave()
-            close()
-        }
+        val removed = last?.takeIf { it.id == id } ?: return
+        // Its place goes with it.
+        last = null
+        main.removeCallbacks(saveSoon)
+        removed.document.close()
+        leave()
     }
 
     fun forgetFailure() {
@@ -127,8 +225,21 @@ class Opened(app: Application, private val shelf: () -> Shelf, private val backg
         if (showing !is Showing.Pages) close()
     }
 
+    /** The state stays: Android may only have closed the app for now. */
     override fun onCleared() {
-        leave()
+        calls++
         close()
+    }
+
+    private companion object {
+        const val ID = "shown"
+        const val TITLE = "title"
+        const val SCREEN = "screen"
+
+        /** How long the reader has to rest before the place is saved. */
+        const val REST_MS = 1000L
+
+        /** For the whole app: a new screen must not overtake the last one. */
+        val oneThread: Executor by lazy { Executors.newSingleThreadExecutor() }
     }
 }

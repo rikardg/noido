@@ -34,7 +34,7 @@ class ScreensTest {
     private var place = Place(0, 0f)
 
     private fun start() = compose.setContent {
-        App(showing, Listed(emptyList()), Nothing, { place }, { place = it }, { leaves++ })
+        App(showing, Listed(emptyList()), Nothing, { place }, { moved, _ -> place = moved }, { leaves++ })
     }
 
     private fun pagesView(): PagesView? {

@@ -144,4 +144,31 @@ class PageColumnTest {
         repeat(100) { column.scrollBy(0f, 1f) }
         assertEquals(before - 100f, column.area(4000).top, 0.1f)
     }
+
+    @Test
+    fun progressGoesFromTheStartToTheEnd() {
+        val column = column()
+        assertEquals(0f, column.progress(), 0f)
+        column.scrollTo(0f, column.maxY / 2)
+        assertEquals(0.5f, column.progress(), close)
+        column.scrollTo(0f, column.maxY)
+        assertEquals(1f, column.progress(), 0f)
+        column.zoomBy(2f, 0f, 300f)
+        assertEquals(1f, column.progress(), close)
+    }
+
+    @Test
+    fun aDocumentThatFitsOnTheScreenIsReadAtOnce() =
+        assertEquals(1f, column(PageSize(100f, 50f)).progress(), 0f)
+
+    /** The scroller stops on whole pixels, and most columns end between two. */
+    @Test
+    fun aFlingToTheEndIsAllTheWay() {
+        val column = column(*Array(20) { PageSize(595.3f, 841.9f) })
+        assertTrue("${column.maxY}", column.maxY % 1 > 0.1f)
+        column.scrollTo(0f, column.maxY.toInt().toFloat())
+        assertEquals(1f, column.progress(), 0f)
+        column.scrollBy(0f, -5f)
+        assertTrue(column.progress() < 1f)
+    }
 }

@@ -2,9 +2,11 @@ package io.github.rikardg.noido
 
 import android.app.Application
 import android.os.Looper
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModelStore
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -27,7 +29,20 @@ class OpenedTest {
     private val app: Application = RuntimeEnvironment.getApplication()
     private val waiting = ArrayDeque<Runnable>()
     private val shelf by lazy { Shelf(File(folder.root, "documents")) }
-    private val opened by lazy { Opened(app, { shelf }) { waiting += it } }
+    private var state = SavedStateHandle()
+    private var lefts = 0
+    private var broken = false
+
+    /** What waits for the thread that saves. */
+    private val places = ArrayDeque<Runnable>()
+    private val opened by lazy { app() }
+
+    /** The app, as Android makes it with [state]. */
+    private fun app() = Opened(app, state, { if (broken) throw IOException("full") else shelf }, { waiting += it }, { places += it }).apply {
+        onLeft = { lefts++ }
+    }
+
+    private fun main(seconds: Long = 0) = shadowOf(Looper.getMainLooper()).idleFor(seconds, TimeUnit.SECONDS)
     private val screen = ScreenSize(80.0, 160.0)
 
     @Before
@@ -40,8 +55,11 @@ class OpenedTest {
     }
 
     private fun work() {
-        while (waiting.isNotEmpty()) waiting.removeFirst().run()
-        shadowOf(Looper.getMainLooper()).idle()
+        while (waiting.isNotEmpty() || places.isNotEmpty()) {
+            while (waiting.isNotEmpty()) waiting.removeFirst().run()
+            while (places.isNotEmpty()) places.removeFirst().run()
+        }
+        main()
     }
 
     private fun assertClosed(document: Document) {
@@ -89,7 +107,7 @@ class OpenedTest {
     fun theDocumentStaysOpenInTheListWithItsPlace() {
         val entry = open("text.pdf")
         val document = document()
-        opened.place = Place(1, 50f)
+        opened.moved(Place(1, 50f), 0.5f)
         opened.leave()
         assertEquals(Showing.List, opened.showing)
         opened.open(entry, screen)
@@ -102,7 +120,7 @@ class OpenedTest {
     fun anotherDocumentStartsAtItsTopAndClosesTheFirst() {
         open("text.pdf")
         val first = document()
-        opened.place = Place(1, 50f)
+        opened.moved(Place(1, 50f), 0.5f)
         opened.leave()
         open("two-pages.pdf")
         assertClosed(first)
@@ -131,7 +149,7 @@ class OpenedTest {
     @Test
     fun aDocumentThatWasJustAddedIsShown() {
         val document = Document.open(fixture("text.pdf"), screen)
-        opened.show("1", document)
+        opened.show("1", document, null)
         assertSame(document, document())
         assertEquals(Place(0, 0f), opened.place)
     }
@@ -141,7 +159,7 @@ class OpenedTest {
         open("text.pdf")
         val reading = opened.showing
         val added = Document.open(fixture("two-pages.pdf"), screen)
-        opened.show("99", added)
+        opened.show("99", added, null)
         assertSame(reading, opened.showing)
         assertClosed(added)
     }
@@ -150,10 +168,10 @@ class OpenedTest {
     fun theOpenDocumentAddedAgainIsAtItsPlace() {
         val entry = open("text.pdf")
         val first = document()
-        opened.place = Place(1, 50f)
+        opened.moved(Place(1, 50f), 0.5f)
         opened.leave()
         val again = Document.open(fixture("text.pdf"), screen)
-        opened.show(entry.id, again)
+        opened.show(entry.id, again, null)
         assertSame(first, document())
         assertEquals(Place(1, 50f), opened.place)
         assertClosed(again)
@@ -192,5 +210,206 @@ class OpenedTest {
         val document = document()
         store.clear()
         assertClosed(document)
+    }
+
+    private fun saved(entry: Entry): Place? {
+        while (places.isNotEmpty()) places.removeFirst().run()
+        return Document.open(shelf.file(entry.id), screen).use { document ->
+            shelf.place(entry.id)?.let(document::find)
+        }
+    }
+
+    @Test
+    fun thePlaceIsSavedASecondAfterTheLastMove() {
+        val entry = open("mixed-sizes.pdf")
+        opened.moved(Place(1, 10f), 0.2f)
+        main(seconds = 0)
+        assertNull(saved(entry))
+        opened.moved(Place(2, 20f), 0.6f)
+        main(seconds = 1)
+        assertEquals(Place(2, 20f), saved(entry))
+        assertEquals(0.6f, shelf.entries().single().progress)
+    }
+
+    @Test
+    fun aDocumentThatWasOnlyLookedAtHasNoPlace() {
+        val entry = open("mixed-sizes.pdf")
+        opened.moved(Place(0, 0f), 0f)
+        main(seconds = 1)
+        opened.leave()
+        assertNull(saved(entry))
+    }
+
+    @Test
+    fun aPlaceIsWrittenOnce() {
+        open("mixed-sizes.pdf")
+        opened.moved(Place(2, 20f), 0.6f)
+        main(seconds = 1)
+        assertEquals(1, places.size)
+        work()
+        opened.moved(Place(2, 20f), 0.6f)
+        main(seconds = 1)
+        assertEquals(0, places.size)
+    }
+
+    @Test
+    fun leavingSavesAtOnceAndThenTellsTheList() {
+        val entry = open("mixed-sizes.pdf")
+        opened.moved(Place(2, 20f), 0.6f)
+        opened.leave()
+        assertEquals(0, lefts)
+        assertEquals(Place(2, 20f), saved(entry))
+        main()
+        assertEquals(1, lefts)
+    }
+
+    @Test
+    fun anAppThatGoesToTheBackgroundSavesAtOnce() {
+        val entry = open("mixed-sizes.pdf")
+        opened.moved(Place(2, 20f), 0.6f)
+        opened.save()
+        assertEquals(Place(2, 20f), saved(entry))
+    }
+
+    @Test
+    fun theAppThatEndsSavesAtOnce() {
+        val store = ViewModelStore()
+        store.put("opened", opened)
+        val entry = open("mixed-sizes.pdf")
+        opened.moved(Place(2, 20f), 0.6f)
+        store.clear()
+        assertEquals(Place(2, 20f), saved(entry))
+    }
+
+    @Test
+    fun aDocumentOpensWhereItWasLeft() {
+        val entry = open("mixed-sizes.pdf")
+        opened.moved(Place(2, 20f), 0.6f)
+        opened.leave()
+        open("text.pdf")
+        assertEquals(Place(0, 0f), opened.place)
+        opened.leave()
+        opened.open(entry, screen)
+        work()
+        assertEquals(Place(2, 20f), opened.place)
+        // It is there already.
+        opened.moved(Place(2, 20f), 0.6f)
+        main(seconds = 1)
+        assertEquals(0, places.size)
+    }
+
+    @Test
+    fun aPlaceThatMakesNoSenseIsTheStart() {
+        val entry = entry("mixed-sizes.pdf")
+        shelf.setPlace(entry.id, "nowhere", 0.5f)
+        opened.open(entry, screen)
+        work()
+        assertEquals(4, document().pages.size)
+        assertEquals(Place(0, 0f), opened.place)
+    }
+
+    @Test
+    fun aDocumentThatWasAddedAgainIsShownAtItsPlace() {
+        opened.show("1", Document.open(fixture("mixed-sizes.pdf"), screen), Place(2, 20f))
+        assertEquals(Place(2, 20f), opened.place)
+    }
+
+    @Test
+    fun aRemovedDocumentIsNotSavedAnyMore() {
+        val entry = open("mixed-sizes.pdf")
+        opened.moved(Place(2, 20f), 0.6f)
+        opened.forget(entry.id)
+        main(seconds = 1)
+        // Only that the list is shown.
+        assertEquals(1, places.size)
+        assertNull(saved(entry))
+    }
+
+    @Test
+    fun anAppThatAndroidClosedShowsTheDocumentAgain() {
+        val entry = open("mixed-sizes.pdf")
+        opened.moved(Place(2, 20f), 0.6f)
+        opened.save()
+        work()
+        val again = app()
+        again.restore(screen)
+        assertEquals(Showing.Opening(entry.id), again.showing)
+        work()
+        assertTrue(again.showing is Showing.Pages)
+        assertEquals(Place(2, 20f), again.place)
+    }
+
+    @Test
+    fun anAppThatAndroidClosedInTheListShowsTheList() {
+        open("mixed-sizes.pdf")
+        opened.leave()
+        work()
+        val again = app()
+        again.restore(screen)
+        assertEquals(Showing.List, again.showing)
+    }
+
+    @Test
+    fun aTurnedDeviceOpensNothingAgain() {
+        open("mixed-sizes.pdf")
+        val showing = opened.showing
+        opened.restore(screen)
+        assertSame(showing, opened.showing)
+    }
+
+    @Test
+    fun aDocumentThatIsGoneIsNotTriedForEver() {
+        val entry = open("mixed-sizes.pdf")
+        shelf.remove(entry.id)
+        val again = app()
+        again.restore(screen)
+        work()
+        assertEquals("mixed-sizes.pdf", again.failure!!.name)
+        val third = app()
+        third.restore(screen)
+        assertEquals(Showing.List, third.showing)
+    }
+
+    @Test
+    fun aPlaceThatIsStillBeingSavedIsFound() {
+        val entry = open("mixed-sizes.pdf")
+        opened.moved(Place(2, 20f), 0.6f)
+        opened.leave()
+        val other = entry("text.pdf")
+        opened.open(other, screen)
+        opened.open(entry, screen)
+        // The files are read before the slow disk has written the place.
+        while (waiting.isNotEmpty()) waiting.removeFirst().run()
+        work()
+        assertEquals(Place(2, 20f), opened.place)
+    }
+
+    @Test
+    fun aPlaceThatCouldNotBeSavedIsTriedAgain() {
+        val entry = open("mixed-sizes.pdf")
+        opened.moved(Place(2, 20f), 0.6f)
+        broken = true
+        main(seconds = 1)
+        work()
+        broken = false
+        opened.leave()
+        assertEquals(Place(2, 20f), saved(entry))
+    }
+
+    @Test
+    fun theSizeOfTheScreenStaysWhenAndroidClosesTheApp() {
+        assertNull(opened.screen)
+        val withCutout = ScreenSize(80.0, 160.0, 5.5, 0.0)
+        opened.screen = withCutout
+        assertEquals(withCutout, app().screen)
+    }
+
+    @Test
+    fun aDocumentWithoutAKnownNameFailsWithoutOne() {
+        opened.show("1", Document.open(fixture("text.pdf"), screen), null)
+        val again = app()
+        again.restore(screen)
+        work()
+        assertNull(again.failure!!.name)
     }
 }

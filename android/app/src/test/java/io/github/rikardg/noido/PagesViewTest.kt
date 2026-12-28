@@ -34,7 +34,7 @@ class PagesViewTest {
         val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
         view = PagesView(activity) { if (hold) drawn += it else it.run() }
         activity.setContentView(view)
-        view.onMoved = { place = it }
+        view.onMoved = { moved, _ -> place = moved }
         settle()
         view.layout(0, 0, 400, 600)
     }
