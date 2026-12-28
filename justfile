@@ -175,3 +175,11 @@ install:
 # build noido.app into target/app (macOS)
 app: build
     target/release/noido --app-bundle target/app
+
+# Test and lint the Android app; needs the Android SDK
+android-check:
+    cd android && ./gradlew :app:testDebugUnitTest :app:lintDebug
+
+# Build the Android app; needs the Android SDK, the NDK and cargo-ndk
+android-build:
+    cd android && ./gradlew :app:assembleDebug
