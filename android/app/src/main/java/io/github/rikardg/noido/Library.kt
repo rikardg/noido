@@ -202,12 +202,24 @@ class Library(app: Application, private val shelf: () -> Shelf, private val back
         refresh()
     }
 
-    /** The document must be closed. */
-    fun remove(entry: Entry) = background.execute {
+    /** The documents must be closed. */
+    fun remove(entries: List<Entry>) = background.execute {
+        for (entry in entries) {
+            try {
+                shelf().remove(entry.id)
+            } catch (why: IOException) {
+                main.post { failures += Failure(entry.title, reason(why), removing = true) }
+            }
+        }
+        refresh()
+    }
+
+    /** Moves the document [id] from another app to the others. */
+    fun keep(id: String) = background.execute {
         try {
-            shelf().remove(entry.id)
-        } catch (why: IOException) {
-            main.post { failures += Failure(entry.title, reason(why), removing = true) }
+            shelf().keep(id)
+        } catch (_: IOException) {
+            // It stays where it is, as the list shows.
         }
         refresh()
     }

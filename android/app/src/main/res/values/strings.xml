@@ -11,6 +11,14 @@
     <string name="remove">Remove</string>
     <string name="remove_title">Remove %1$s?</string>
     <string name="remove_text">Only the copy in noido goes. The file you added it from stays.</string>
+    <string name="from_other_apps">Opened from other apps</string>
+    <string name="keep">Move to my documents</string>
+    <string name="remove_all">Remove all</string>
+    <plurals name="remove_all_title">
+        <item quantity="one">Remove %1$d document?</item>
+        <item quantity="other">Remove %1$d documents?</item>
+    </plurals>
+    <string name="remove_all_text">Only the copies in noido go. The files stay in the apps you opened them from.</string>
     <string name="cancel">Cancel</string>
     <string name="ok">OK</string>
     <string name="opening">Opening…</string>

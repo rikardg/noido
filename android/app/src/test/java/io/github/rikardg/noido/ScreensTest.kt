@@ -165,7 +165,9 @@ class ScreensTest {
 
         override fun open(entry: Entry) = Unit
 
-        override fun remove(entry: Entry) = Unit
+        override fun remove(entries: List<Entry>) = Unit
+
+        override fun keep(entry: Entry) = Unit
 
         override fun forgetFailures() = Unit
 

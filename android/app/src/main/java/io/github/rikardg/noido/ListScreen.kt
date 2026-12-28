@@ -55,8 +55,10 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -79,7 +81,10 @@ interface ListActions {
 
     fun open(entry: Entry)
 
-    fun remove(entry: Entry)
+    fun remove(entries: List<Entry>)
+
+    /** Moves one from another app to the others. */
+    fun keep(entry: Entry)
 
     fun forgetFailures()
 
@@ -92,9 +97,11 @@ interface ListActions {
 fun ListScreen(listed: Listed, actions: ListActions) {
     // The id, so that the question survives a turned device.
     var asked by rememberSaveable { mutableStateOf<String?>(null) }
+    var allAsked by rememberSaveable { mutableStateOf(false) }
     val entries = listed.entries
+    val (sent, own) = entries.orEmpty().partition { it.fromOtherApp }
     val list = rememberLazyListState()
-    KeepTopInView(list, listed)
+    KeepTopInView(list, listed.adding.size, (own + sent).firstOrNull()?.id)
     val safe = WindowInsets.safeDrawing
     Scaffold(
         contentWindowInsets = safe,
@@ -125,26 +132,58 @@ fun ListScreen(listed: Listed, actions: ListActions) {
             contentPadding = bars + PaddingValues(bottom = 88.dp),
         ) {
             items(listed.adding) { AddingRow(it) { actions.stop(it) } }
-            items(entries.orEmpty(), key = { it.id }) { entry ->
+            items(own, key = { it.id }) { entry ->
+                EntryRow(entry, actions, onRemove = { asked = entry.id })
+            }
+            if (sent.isNotEmpty()) item("sent") { SentHeading { allAsked = true } }
+            items(sent, key = { it.id }) { entry ->
                 EntryRow(entry, actions, onRemove = { asked = entry.id })
             }
         }
     }
     entries?.find { it.id == asked }?.let { entry ->
-        AlertDialog(
-            onDismissRequest = { asked = null },
-            title = { Text(stringResource(R.string.remove_title, titleOf(entry))) },
-            text = { Text(stringResource(R.string.remove_text)) },
-            confirmButton = {
-                TextButton({
-                    asked = null
-                    actions.remove(entry)
-                }) { Text(stringResource(R.string.remove)) }
-            },
-            dismissButton = { TextButton({ asked = null }) { Text(stringResource(R.string.cancel)) } },
-        )
+        val title = stringResource(R.string.remove_title, titleOf(entry))
+        RemoveQuestion(title, stringResource(R.string.remove_text), { asked = null }) {
+            actions.remove(listOf(entry))
+        }
+    }
+    if (allAsked && sent.isNotEmpty()) {
+        val title = pluralStringResource(R.plurals.remove_all_title, sent.size, sent.size)
+        RemoveQuestion(title, stringResource(R.string.remove_all_text), { allAsked = false }) {
+            actions.remove(sent)
+        }
     }
     if (listed.failures.isNotEmpty()) Failures(listed.failures, actions::forgetFailures)
+}
+
+@Composable
+private fun RemoveQuestion(title: String, text: String, onDone: () -> Unit, onRemove: () -> Unit) = AlertDialog(
+    onDismissRequest = onDone,
+    title = { Text(title) },
+    text = { Text(text) },
+    confirmButton = {
+        TextButton({
+            onDone()
+            onRemove()
+        }) { Text(stringResource(R.string.remove)) }
+    },
+    dismissButton = { TextButton(onDone) { Text(stringResource(R.string.cancel)) } },
+)
+
+/** Over the documents that other apps sent. */
+@Composable
+private fun SentHeading(onRemove: () -> Unit) = Row(
+    Modifier.fillMaxWidth().padding(16.dp, 16.dp, 4.dp, 0.dp),
+    Arrangement.spacedBy(16.dp),
+    Alignment.CenterVertically,
+) {
+    Text(
+        stringResource(R.string.from_other_apps),
+        Modifier.weight(1f).semantics { heading() },
+        MaterialTheme.colorScheme.primary,
+        style = MaterialTheme.typography.titleSmall,
+    )
+    TextButton(onRemove) { Text(stringResource(R.string.remove_all)) }
 }
 
 /**
@@ -153,16 +192,15 @@ fun ListScreen(listed: Listed, actions: ListActions) {
  */
 @SuppressLint("FrequentlyChangingValue") // Nothing follows it: see below.
 @Composable
-private fun KeepTopInView(list: LazyListState, listed: Listed) {
-    val adding = remember { mutableIntStateOf(listed.adding.size) }
-    val first = listed.entries?.firstOrNull()?.id
+private fun KeepTopInView(list: LazyListState, files: Int, first: String?) {
+    val adding = remember { mutableIntStateOf(files) }
     val before = remember { mutableStateOf(first) }
     // Before the list is laid out with them, so it still says where it was.
     Snapshot.withoutReadObservation {
-        val more = listed.adding.size > adding.intValue
+        val more = files > adding.intValue
         val atTop = list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0
         if (more || (atTop && first != before.value)) list.requestScrollToItem(0)
-        adding.intValue = listed.adding.size
+        adding.intValue = files
         before.value = first
     }
 }
@@ -226,6 +264,12 @@ private fun EntryRow(entry: Entry, actions: ListActions, onRemove: () -> Unit) {
         Box {
             IconButton({ menu = true }) { Icon(painterResource(R.drawable.ic_more), more) }
             DropdownMenu(menu, { menu = false }) {
+                if (entry.fromOtherApp) {
+                    DropdownMenuItem({ Text(stringResource(R.string.keep)) }, {
+                        menu = false
+                        actions.keep(entry)
+                    })
+                }
                 DropdownMenuItem({ Text(stringResource(R.string.remove)) }, {
                     menu = false
                     onRemove()
