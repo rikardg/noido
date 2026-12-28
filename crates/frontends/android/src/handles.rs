@@ -1,12 +1,12 @@
-//! The open books, by the number that Kotlin has for each, and the pixels
-//! it is given.
+//! The open books and the shelves, by the number that Kotlin has for each,
+//! and the pixels it is given.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use noido_engine::Rgba8Image;
 
-use crate::Book;
+use crate::{Book, Shelf};
 
 struct Books {
     open: HashMap<i64, Arc<Book>>,
@@ -46,6 +46,23 @@ pub(crate) fn close(handle: i64) {
     if let Some(book) = closed {
         book.close();
     }
+}
+
+/// The app has one, for as long as it runs. Tests have one each.
+static SHELVES: Mutex<Vec<Arc<Shelf>>> = Mutex::new(Vec::new());
+
+pub(crate) fn add_shelf(shelf: Shelf) -> i64 {
+    let mut shelves = SHELVES.lock().unwrap_or_else(PoisonError::into_inner);
+    shelves.push(Arc::new(shelf));
+    shelves.len() as i64
+}
+
+pub(crate) fn shelf(handle: i64) -> Result<Arc<Shelf>, String> {
+    let shelves = SHELVES.lock().unwrap_or_else(PoisonError::into_inner);
+    let place = usize::try_from(handle)
+        .ok()
+        .and_then(|at| at.checked_sub(1));
+    (place.and_then(|at| shelves.get(at).cloned())).ok_or_else(|| "no such shelf".into())
 }
 
 /// Copies `image` to the start of `buffer`, and gives its size as one

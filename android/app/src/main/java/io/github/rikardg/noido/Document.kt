@@ -41,6 +41,9 @@ class Document private constructor(private val handle: Long, val pages: List<Pag
         }
     }
 
+    /** The title the document gives itself. Slow for a long PDF. */
+    fun title(): String? = Native.title(handle)
+
     /** Lets go of what can be made again quickly. */
     fun releaseMemory() {
         synchronized(buffers) { buffers.clear() }

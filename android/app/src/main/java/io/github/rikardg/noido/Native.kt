@@ -51,4 +51,45 @@ internal object Native {
 
     @JvmStatic
     external fun releaseMemory(handle: Long)
+
+    /** The title in the document, or null. Slow for a long PDF. */
+    @JvmStatic
+    external fun title(handle: Long): String?
+
+    /** A number for the shelf in the folder [path], which is never closed. */
+    @JvmStatic
+    external fun openShelf(path: String): Long
+
+    /** The folder for a new copy. Times are in milliseconds since 1970. */
+    @JvmStatic
+    external fun beginCopy(shelf: Long, now: Long): String
+
+    /** Gives the id of the document. [changed] is 0 if it isn't known. */
+    @JvmStatic
+    external fun finishCopy(
+        shelf: Long,
+        begun: String,
+        title: String?,
+        name: String?,
+        link: String?,
+        fromOtherApp: Boolean,
+        changed: Long,
+        now: Long,
+    ): String
+
+    @JvmStatic
+    external fun giveUpCopy(shelf: Long, begun: String)
+
+    /** The id, title, size and time of last reading of each document in turn. */
+    @JvmStatic
+    external fun entries(shelf: Long): Array<String>
+
+    @JvmStatic
+    external fun folder(shelf: Long, id: String): String
+
+    @JvmStatic
+    external fun readNow(shelf: Long, id: String, now: Long)
+
+    @JvmStatic
+    external fun remove(shelf: Long, id: String)
 }
