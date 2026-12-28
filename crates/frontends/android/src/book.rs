@@ -12,7 +12,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 
 use memmap2::Mmap;
 use noido_core::Typography;
-use noido_engine::{Document, EngineError, PdfBytes, PdfEngine, PixelRect, Rgba8Image, Size};
+use noido_engine::{
+    Document, EngineError, LocationMap, PdfBytes, PdfEngine, PixelRect, Rgba8Image, Size,
+};
 
 use crate::engine::AnyEngine;
 
@@ -106,6 +108,11 @@ impl Desk {
 pub struct Book {
     desk: Arc<Desk>,
     page_sizes: Vec<Size>,
+    /// Where the text is on the pages.
+    pub(crate) locations: LocationMap,
+    /// What the text was laid out by; `None` for a document that has pages
+    /// of its own.
+    pub(crate) layout_key: Option<String>,
 }
 
 impl Book {
@@ -131,6 +138,8 @@ impl Book {
         let mut book = Self {
             desk,
             page_sizes: Vec::new(),
+            locations: LocationMap::default(),
+            layout_key: None,
         };
         for _ in 0..WORKERS {
             let desk = book.desk.clone();
@@ -139,10 +148,11 @@ impl Book {
                 .spawn(move || desk.work())
                 .map_err(|why| why.to_string())?;
         }
-        book.page_sizes = book.ask(|document| {
-            Ok((0..document.page_count())
+        (book.page_sizes, book.locations, book.layout_key) = book.ask(|document| {
+            let sizes = (0..document.page_count())
                 .map(|page| document.page_size(page).unwrap_or(LETTER))
-                .collect())
+                .collect();
+            Ok((sizes, document.locations(), document.layout_key()))
         })?;
         if book.page_sizes.is_empty() {
             return Err("no pages".into());
