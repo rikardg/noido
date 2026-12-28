@@ -1,6 +1,6 @@
 package io.github.rikardg.noido
 
-/** Where something is on the screen, in pixels. */
+/** Where something is: on the screen in pixels, or on a page in points. */
 data class Area(val left: Float, val top: Float, val width: Float, val height: Float)
 
 /** A page and a height on it, in points. */

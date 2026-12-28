@@ -1,5 +1,7 @@
 //! The outline and the links of a document, and where they go.
 
+use std::fmt;
+
 use noido_engine::{LinkTarget, OutlineEntry, PageStep, Rect, Size};
 
 use crate::Book;
@@ -11,6 +13,17 @@ pub enum Goes {
     To { page: usize, y: f32 },
     /// A web or mail address.
     Web(String),
+}
+
+/// The page and the height on it, or the address, which always has a colon:
+/// so `Document.kt` can tell them apart.
+impl fmt::Display for Goes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::To { page, y } => write!(f, "{page} {y}"),
+            Self::Web(address) => f.write_str(address),
+        }
+    }
 }
 
 /// An entry of the outline.
@@ -50,7 +63,7 @@ impl Book {
             .into_iter()
             .filter_map(|link| {
                 Some(PageLink {
-                    areas: link.areas,
+                    areas: usable(link.areas)?,
                     goes: resolve(link.target, Some(page), pages)?,
                 })
             })
@@ -69,6 +82,15 @@ fn list(entries: Vec<OutlineEntry>, depth: usize, pages: &[Size], headings: &mut
         });
         list(entry.children, depth + 1, pages, headings);
     }
+}
+
+/// Those of `areas` that have a place on the page, if there are any.
+fn usable(mut areas: Vec<Rect>) -> Option<Vec<Rect>> {
+    areas.retain(|area| {
+        let sides = [area.x, area.y, area.width, area.height];
+        sides.iter().all(|side| side.is_finite())
+    });
+    (!areas.is_empty()).then_some(areas)
 }
 
 /// Where `target` goes in a document of `pages` pages; `None` if the app
@@ -92,10 +114,17 @@ fn resolve(target: LinkTarget, from: Option<usize>, pages: &[Size]) -> Option<Go
     Some(Goes::To { page, y })
 }
 
+/// In bytes. Android ends an app that hands more than some hundred
+/// kilobytes to another, and servers take less than this.
+const LONGEST: usize = 16 << 10;
+
 /// What a link to `address` opens: web and mail addresses only, as on the
 /// desktop. Another could start something in another app.
 fn opened(address: &str) -> Option<String> {
     let address = address.trim_matches(|c: char| c <= ' ');
+    if address.len() > LONGEST {
+        return None;
+    }
     let (scheme, _) = address.split_once(':')?;
     ["http", "https", "mailto"]
         .iter()
@@ -228,6 +257,32 @@ mod tests {
     }
 
     #[test]
+    fn a_link_without_an_area_is_none() {
+        let area = |width| Rect {
+            x: 1.0,
+            y: 2.0,
+            width,
+            height: 4.0,
+        };
+        assert_eq!(usable(vec![]), None);
+        assert_eq!(usable(vec![area(f32::INFINITY)]), None);
+        assert_eq!(
+            usable(vec![area(f32::NAN), area(3.0)]),
+            Some(vec![area(3.0)])
+        );
+    }
+
+    #[test]
+    fn a_place_and_an_address_can_be_told_apart_as_text() {
+        assert_eq!(to(12, 192.5).to_string(), "12 192.5");
+        let web = Goes::Web("mailto:a@example.org".into());
+        assert_eq!(web.to_string(), "mailto:a@example.org");
+        for goes in [to(3, 0.0), web] {
+            assert_eq!(goes.to_string().contains(':'), matches!(goes, Goes::Web(_)));
+        }
+    }
+
+    #[test]
     fn a_place_past_the_end_is_the_top_of_the_last_page() {
         assert_eq!(place(9, 5.0), Some(to(2, 0.0)));
     }
@@ -266,6 +321,14 @@ mod tests {
         ] {
             assert_eq!(address(other), None, "{other:?}");
         }
+    }
+
+    #[test]
+    fn an_address_of_a_senseless_length_is_no_link() {
+        let long = |length: usize| format!("https://example.org/{}", "a".repeat(length));
+        assert!(address(&long(2000)).is_some());
+        // Android ends an app that hands a very long one to another.
+        assert_eq!(address(&long(100_000)), None);
     }
 
     #[test]

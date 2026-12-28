@@ -52,6 +52,20 @@ internal object Native {
     @JvmStatic
     external fun releaseMemory(handle: Long)
 
+    /**
+     * The depth, whether it is unfolded, the title, and where it goes, for
+     * each heading in turn. The last is empty if it goes nowhere.
+     */
+    @JvmStatic
+    external fun outline(handle: Long): Array<String>
+
+    /**
+     * Where each link of a page is and where it goes, in turn. An area is its
+     * left, top, width and height, in points; a link has one for each line.
+     */
+    @JvmStatic
+    external fun links(handle: Long, page: Int): Array<String>
+
     /** The title in the document, or null. Slow for a long PDF. */
     @JvmStatic
     external fun title(handle: Long): String?

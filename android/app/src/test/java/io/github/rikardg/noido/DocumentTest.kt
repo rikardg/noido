@@ -176,4 +176,38 @@ class DocumentTest {
         open("book.epub").use { assertTrue(it.isTurned()) }
         open("text.pdf").use { assertTrue(!it.isTurned()) }
     }
+
+    @Test
+    fun aDocumentGivesItsOutline() {
+        open("outline.pdf").use {
+            val outline = it.outline()
+            assertEquals(Heading(0, "Chapter 1", true, Goes.To(Place(0, 92f))), outline[0])
+            assertEquals(Heading(1, "Section 1.1", true, Goes.To(Place(1, 192f))), outline[1])
+            assertEquals(Heading(2, "Deep", false, Goes.To(Place(2, 0f))), outline[2])
+            assertEquals(Goes.Web("https://example.org/"), outline.first { it.title == "Chapter 2" }.goes)
+            assertEquals(null, outline.first { it.title == "Part" }.goes)
+            assertTrue(outline.any { it.title == "Åsa" })
+        }
+        open("comic.cbz").use { assertEquals(emptyList<Heading>(), it.outline()) }
+    }
+
+    @Test
+    fun aPageGivesItsLinks() {
+        open("links.pdf").use {
+            val links = it.links(0)
+            assertEquals(Link(listOf(Area(72f, 82f, 100f, 20f)), Goes.To(Place(1, 192f))), links[0])
+            val web = links.first { it.goes == Goes.Web("https://example.org/") }
+            assertEquals("it is over two lines", 2, web.areas.size)
+            assertEquals(emptyList<Link>(), it.links(1))
+            assertThrows(IOException::class.java) { it.links(3) }
+        }
+    }
+
+    @Test
+    fun aClosedDocumentHasNoOutlineAndNoLinks() {
+        val document = open("links.pdf")
+        document.close()
+        assertThrows(IOException::class.java) { document.outline() }
+        assertThrows(IOException::class.java) { document.links(0) }
+    }
 }

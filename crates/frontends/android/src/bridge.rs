@@ -301,8 +301,66 @@ pub fn give_up_copy<'local>(
     .resolve::<Throw>()
 }
 
-/// How many strings [`entries`] gives for a document.
-const ENTRY: usize = 5;
+/// `rows` one after the other.
+fn table<'local, const COLUMNS: usize>(
+    env: &mut Env<'local>,
+    rows: Vec<[String; COLUMNS]>,
+) -> Result<JObjectArray<'local, JString<'local>>, Failure> {
+    let array = JObjectArray::<JString>::new(env, COLUMNS * rows.len(), JString::null())?;
+    for (at, field) in rows.into_iter().flatten().enumerate() {
+        let field = env.new_string(field)?;
+        array.set_element(env, at, &field)?;
+    }
+    Ok(array)
+}
+
+/// The depth, whether it is unfolded, the title, and where it goes, for each
+/// heading in turn. The last is empty if it goes nowhere.
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn outline<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    handle: i64,
+) -> JObjectArray<'local, JString<'local>> {
+    env.with_env(|env| -> Result<_, Failure> {
+        let headings = handles::book(handle)?.outline()?;
+        let rows = headings.into_iter().map(|heading| {
+            [
+                heading.depth.to_string(),
+                heading.open.to_string(),
+                heading.title,
+                heading
+                    .goes
+                    .map(|goes| goes.to_string())
+                    .unwrap_or_default(),
+            ]
+        });
+        table(env, rows.collect())
+    })
+    .resolve::<Throw>()
+}
+
+/// Where each link of a page is and where it goes, in turn. An area is its
+/// left, top, width and height, in points; a link has one for each line.
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn links<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    handle: i64,
+    page: i32,
+) -> JObjectArray<'local, JString<'local>> {
+    env.with_env(|env| -> Result<_, Failure> {
+        let links = handles::book(handle)?.links(count(page)?)?;
+        let rows = links.into_iter().map(|link| {
+            let sides = (link.areas.iter())
+                .flat_map(|area| [area.x, area.y, area.width, area.height])
+                .map(|side| side.to_string());
+            [sides.collect::<Vec<_>>().join(" "), link.goes.to_string()]
+        });
+        table(env, rows.collect())
+    })
+    .resolve::<Throw>()
+}
 
 /// The id, title, size, time of last reading and progress of each document
 /// in turn. The progress is empty before a place was saved.
@@ -314,21 +372,16 @@ pub fn entries<'local>(
 ) -> JObjectArray<'local, JString<'local>> {
     env.with_env(|env| -> Result<_, Failure> {
         let entries = handles::shelf(shelf)?.entries();
-        let array = JObjectArray::<JString>::new(env, ENTRY * entries.len(), JString::null())?;
-        for (row, entry) in entries.into_iter().enumerate() {
-            let fields: [String; ENTRY] = [
+        let rows = entries.into_iter().map(|entry| {
+            [
                 entry.id,
                 entry.title,
                 entry.bytes.to_string(),
                 entry.last_read.to_string(),
                 entry.progress.map(|it| it.to_string()).unwrap_or_default(),
-            ];
-            for (column, field) in fields.into_iter().enumerate() {
-                let field = env.new_string(field)?;
-                array.set_element(env, ENTRY * row + column, &field)?;
-            }
-        }
-        Ok(array)
+            ]
+        });
+        table(env, rows.collect())
     })
     .resolve::<Throw>()
 }
