@@ -562,6 +562,71 @@ class PagesViewTest {
         assertEquals(0.0, difference(screen(), untouched(0)), 0.0)
     }
 
+    @Test
+    fun aPageIsShownWhenItIsAskedFor() {
+        turned(at = 1)
+        view.goTo(Place(3, 0f))
+        settle()
+        assertEquals(Place(3, 0f), place)
+        assertEquals(0.0, difference(untouched(3), screen()), 1.0)
+    }
+
+    @Test
+    fun aPageThatIsAskedForStopsAFling() {
+        show("layout.md")
+        val down = SystemClock.uptimeMillis()
+        touch(MotionEvent.ACTION_DOWN, 200f, 500f, down)
+        for (step in 1..5) {
+            settle(10)
+            touch(MotionEvent.ACTION_MOVE, 200f, 500f - 60 * step, down)
+        }
+        touch(MotionEvent.ACTION_UP, 200f, 200f, down)
+        view.goTo(Place(0, 20f))
+        view.computeScroll()
+        settle()
+        view.computeScroll()
+        assertEquals(Place(0, 20f), place)
+    }
+
+    @Test
+    fun theReaderStaysWhereTheyAreBetweenTurningAndScrolling() {
+        turned(at = 2)
+        view.turnPages(false)
+        settle()
+        assertEquals(Place(2, 0f), place)
+        tap(390f, 300f)
+        settle()
+        assertEquals(2 to 1, place.page to menus)
+        view.turnPages(true)
+        settle()
+        tap(390f, 300f)
+        settle()
+        assertEquals(3 to 1, place.page to menus)
+        assertEquals(0.0, difference(untouched(3), screen()), 1.0)
+    }
+
+    @Test
+    fun thePageThatIsReadIsTheOneThatIsTurned() {
+        val high = 0.9f
+        show("comic.cbz")
+        view.goTo(Place(1, document.pages[1].height * high))
+        view.turnPages(true)
+        assertEquals(Place(2, 0f), place)
+        view.turnPages(false)
+        view.goTo(Place(1, document.pages[1].height * (1 - high)))
+        view.turnPages(true)
+        assertEquals(1, place.page)
+    }
+
+    @Test
+    fun aChoiceThatIsTheSameChangesNothing() {
+        show("layout.md")
+        doubleTap(200f, 300f)
+        val before = screen()
+        view.turnPages(false)
+        assertEquals(0.0, difference(before, screen()), 0.0)
+    }
+
     /** A swipe that Android takes over, as for Back or the home screen. */
     private fun swipeThatIsTaken(fromX: Float, toX: Float) {
         val down = SystemClock.uptimeMillis()
