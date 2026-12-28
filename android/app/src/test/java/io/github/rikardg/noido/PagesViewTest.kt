@@ -30,6 +30,7 @@ class PagesViewTest {
     private lateinit var view: PagesView
     private var place = Place(0, 0f)
     private var menus = 0
+    private val followed = mutableListOf<Goes>()
 
     @Before
     fun setUp() {
@@ -37,6 +38,7 @@ class PagesViewTest {
         view = PagesView(activity) { if (hold) drawn += it else it.run() }
         activity.setContentView(view)
         view.onMenu = { menus++ }
+        view.onFollow = { followed += it }
         view.onMoved = { moved, _ -> place = moved }
         settle()
         view.layout(0, 0, 400, 600)
@@ -713,5 +715,197 @@ class PagesViewTest {
         fling()
         tap(200f, 300f)
         assertEquals(1, menus)
+    }
+
+    /** What a tap on the first link of links.pdf gives. */
+    private val firstLink = Goes.To(Place(1, 192f))
+
+    /** Taps in the middle of that link, which is at the left. */
+    private fun tapFirstLink() = pointOf(122f, 92f).let { (x, y) -> tap(x, y) }
+
+    /** Where a point of the first page is on the screen. */
+    private fun pointOf(x: Float, y: Float): Pair<Float, Float> {
+        val scale = 400 / document.pages[0].width
+        val above = if (whole) (600 - document.pages[0].height * scale) / 2 else 0f
+        return x * scale to above + y * scale
+    }
+
+    /** Whether the whole page is on the screen, in the middle. */
+    private var whole = true
+
+    private fun showLinks(turning: Boolean = true) {
+        whole = turning
+        show("links.pdf", turning = turning)
+    }
+
+    @Test
+    fun aTapOnALinkFollowsItAtOnce() {
+        for (turning in listOf(true, false)) {
+            showLinks(turning)
+            followed.clear()
+            val (x, y) = pointOf(122f, 92f)
+            val down = SystemClock.uptimeMillis()
+            touch(MotionEvent.ACTION_DOWN, x, y, down)
+            touch(MotionEvent.ACTION_UP, x, y, down)
+            assertEquals(listOf<Goes>(firstLink), followed)
+            settle()
+            assertEquals("no menu", 0, menus)
+            assertEquals(0, place.page)
+        }
+    }
+
+    @Test
+    fun aTapJustBesideALinkFollowsIt() {
+        showLinks()
+        val (x, y) = pointOf(172f, 82f)
+        tap(x + 5, y - 5)
+        assertEquals(listOf<Goes>(firstLink), followed)
+        settle()
+        tap(x + 30, y)
+        settle()
+        assertEquals(1, followed.size)
+        assertEquals(1, menus)
+    }
+
+    @Test
+    fun aLinkIsWhereItIsDrawnAfterAZoom() {
+        showLinks()
+        doubleTap(130f, 126f)
+        // What was tapped stays where it is, and the rest moves away from it.
+        val (x, y) = pointOf(122f, 92f)
+        val zoom = PagesView.DOUBLE_TAP_ZOOM
+        tap(130 + (x - 130) * zoom, 126 + (y - 126) * zoom)
+        assertEquals(listOf<Goes>(firstLink), followed)
+    }
+
+    @Test
+    fun aLinkIsWhereItIsDrawnOnAPageWithMargins() {
+        view.layout(0, 0, 590, 600)
+        showLinks()
+        // As high as the screen, with room at its sides that goes away.
+        val scale = 600 / document.pages[0].height
+        // Its right edge.
+        val x = (590 - document.pages[0].width * scale) / 2 + 172 * scale
+        val y = 92 * scale
+        doubleTap(230f, 110f)
+        val zoom = PagesView.DOUBLE_TAP_ZOOM
+        tap(230 + (x - 230) * zoom, 110 + (y - 110) * zoom)
+        assertEquals(listOf<Goes>(firstLink), followed)
+    }
+
+    @Test
+    fun aTapOnALinkWithTheMenuOpenOnlyClosesIt() {
+        showLinks()
+        view.menuShown = true
+        tapFirstLink()
+        assertEquals(1, menus)
+        assertEquals(emptyList<Goes>(), followed)
+    }
+
+    @Test
+    fun theSecondTapOnALinkDoesNothing() {
+        showLinks()
+        val (x, y) = pointOf(122f, 92f)
+        view.onFollow = {
+            followed += it
+            view.goTo((it as Goes.To).place)
+        }
+        doubleTap(x, y)
+        assertEquals(1, followed.size)
+        assertEquals("no menu", 0, menus)
+        assertEquals("no page is turned, and no zoom", Place(1, 192f), place)
+    }
+
+    @Test
+    fun aTapDuringAPageTurnFollowsNoLink() {
+        showLinks()
+        val down = SystemClock.uptimeMillis()
+        touch(MotionEvent.ACTION_DOWN, 390f, 300f, down)
+        touch(MotionEvent.ACTION_UP, 390f, 300f, down)
+        assertEquals(1, place.page)
+        // The first page is on its way out, with its links still there.
+        val (x, y) = pointOf(122f, 92f)
+        touch(MotionEvent.ACTION_DOWN, x, y, down)
+        touch(MotionEvent.ACTION_UP, x, y, down)
+        assertEquals(emptyList<Goes>(), followed)
+        assertEquals("it is a tap at the side", 0, place.page)
+    }
+
+    @Test
+    fun aDoubleTapZoomsAgainAfterALink() {
+        showLinks()
+        tapFirstLink()
+        settle()
+        doubleTap(200f, 300f)
+        assertTrue("${place.y}", place.y > 0)
+    }
+
+    @Test
+    fun linksAreKeptForAPageThatIsShownAgain() {
+        showLinks()
+        hold = true
+        view.goTo(Place(1, 0f))
+        settle()
+        view.goTo(Place(0, 0f))
+        settle()
+        tapFirstLink()
+        assertEquals(1, followed.size)
+    }
+
+    @Test
+    fun aTapDoesNotWaitForTheLinks() {
+        hold = true
+        showLinks()
+        tapFirstLink()
+        assertEquals(emptyList<Goes>(), followed)
+        hold = false
+        while (drawn.isNotEmpty()) drawn.removeAt(0).run()
+        settle()
+        tapFirstLink()
+        assertEquals(1, followed.size)
+    }
+
+    @Test
+    fun aPlaceIsShownWithRoomAbove() {
+        show("outline.pdf")
+        assertTrue(view.goTo(Place(1, 192f), room = true))
+        val scale = 400f / 612
+        assertEquals(1, place.page)
+        assertEquals(192f - 16 / scale, place.y, 0.01f)
+        assertTrue(view.goTo(Place(1, 5f), room = true))
+        assertEquals("it stays on its page", Place(1, 0f), place)
+    }
+
+    @Test
+    fun goingToAPlaceSaysWhetherAnythingMoved() {
+        show("outline.pdf")
+        assertTrue(view.goTo(Place(1, 100f)))
+        assertEquals(false, view.goTo(Place(1, 100f)))
+        view.turnPages(true)
+        assertTrue(view.goTo(Place(2, 0f)))
+        assertEquals("all of the page is there already", false, view.goTo(Place(2, 100f)))
+        view.turnPages(false)
+        view.goTo(Place(2, 100f))
+        // Less than a line is not worth a jump, but it goes there.
+        assertEquals(false, view.goTo(Place(2, 110f)))
+        assertEquals(110f, place.y, 0.01f)
+        assertTrue(view.goTo(Place(2, 150f)))
+    }
+
+    @Test
+    fun aPlaceInAZoomedPageCanBeFoundAgain() {
+        for (turning in listOf(true, false)) {
+            show("outline.pdf", turning = turning)
+            doubleTap(250f, 300f)
+            val (before, across) = place to view.across
+            assertTrue("$across", across > 0.3f)
+            view.goTo(Place(2, 0f))
+            view.goTo(Place(2, 0f), across = 0f)
+            assertEquals(0f, view.across, 0.01f)
+            view.goTo(before, across = across)
+            assertEquals(across, view.across, 0.01f)
+            assertEquals(before.page, place.page)
+            assertEquals(before.y, place.y, 0.5f)
+        }
     }
 }

@@ -1,6 +1,10 @@
 package io.github.rikardg.noido
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -36,6 +40,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.net.toUri
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat.Type
 import androidx.core.view.WindowInsetsControllerCompat
@@ -56,7 +61,7 @@ fun App(
             when (showing) {
                 Showing.List -> screens.SaveableStateProvider("list") { ListScreen(listed, actions) }
                 is Showing.Opening -> Opening(reader::leave)
-                is Showing.Pages -> key(showing.document) {
+                is Showing.Pages -> key(showing.id) {
                     val title = listed.entries?.find { it.id == showing.id }?.title.orEmpty()
                     Pages(showing.document, title, reader)
                 }
@@ -96,15 +101,54 @@ private fun Opening(onLeave: () -> Unit) {
 private fun Pages(document: Document, title: String, reader: Reader) {
     var menu by rememberSaveable { mutableStateOf(false) }
     var page by remember { mutableIntStateOf(reader.place.page) }
-    // Where the reader was before the slider.
+    // Where the button goes that is shown after a jump.
     var from by rememberSaveable(stateSaver = placeSaver) { mutableStateOf<Place?>(null) }
     var jumps by remember { mutableIntStateOf(0) }
+    // The last one is last.
+    var links by rememberSaveable(stateSaver = followedSaver) { mutableStateOf(emptyList<Followed>()) }
     var pages by remember { mutableStateOf<PagesView?>(null) }
+    val context = LocalContext.current
+
+    /** Offers the way back to [place], if the reader isn't on that page. */
+    fun offer(place: Place) {
+        from = place.takeIf { it.page != reader.place.page }
+        jumps++
+    }
+
+    fun follow(goes: Goes) {
+        if (goes is Goes.Web) context.openAddress(goes.address)
+        val place = (goes as? Goes.To ?: return).place
+        val here = reader.place
+        val across = pages?.across ?: 0f
+        if (pages?.goTo(place, room = true, across = 0f) != true) return
+        links = (links + Followed(here, across, reader.place.page)).takeLast(MOST_LINKS)
+        offer(here)
+    }
+
+    /** Goes to where the last link was followed from. Gives whether there was one. */
+    fun returnFromLink(): Boolean {
+        while (links.isNotEmpty()) {
+            val link = links.last()
+            links = links.dropLast(1)
+            val here = reader.place
+            // The reader may have gone back there in another way.
+            if (pages?.goTo(link.from, across = link.across) != true) continue
+            // Back is also what somebody does to leave, after reading on.
+            if (here.page != link.to) offer(here) else from = null
+            return true
+        }
+        return false
+    }
     LaunchedEffect(jumps) {
         delay(WAY_BACK_MS)
         from = null
     }
-    BackHandler { if (menu) reader.leave() else menu = true }
+    BackHandler {
+        when {
+            menu -> reader.leave()
+            !returnFromLink() -> menu = true
+        }
+    }
     SystemBars(menu)
     val behind = MaterialTheme.colorScheme.surfaceDim.toArgb()
     AndroidView(
@@ -115,6 +159,7 @@ private fun Pages(document: Document, title: String, reader: Reader) {
                     page = place.page
                 }
                 it.onMenu = { menu = !menu }
+                it.onFollow = ::follow
                 it.show(document, reader.place, reader.turning)
                 pages = it
             }
@@ -132,16 +177,17 @@ private fun Pages(document: Document, title: String, reader: Reader) {
         override fun goTo(page: Int) {
             if (page == reader.place.page) return
             // The first place counts while the reader looks around.
-            if (from == null) from = reader.place
-            jumps++
+            val first = from ?: reader.place
             pages?.goTo(Place(page, 0f))
-            if (page == from?.page) from = null
+            offer(first)
         }
 
         override fun turnPages(turning: Boolean) = reader.turnPages(turning)
 
         override fun goBack() {
-            from?.let { pages?.goTo(it) }
+            val link = links.lastOrNull()?.takeIf { it.from == from }
+            from?.let { pages?.goTo(it, across = link?.across) }
+            if (link != null) links = links.dropLast(1)
             from = null
         }
     }
@@ -153,6 +199,33 @@ private val placeSaver = listSaver<Place?, Any>(
     save = { place -> place?.run { listOf(page, y) }.orEmpty() },
     restore = { saved -> if (saved.isEmpty()) null else Place(saved[0] as Int, saved[1] as Float) },
 )
+
+/** A link that was followed [from] a place, to the page [to]. */
+private data class Followed(val from: Place, val across: Float, val to: Int)
+
+private val followedSaver = listSaver<List<Followed>, Any>(
+    save = { links -> links.flatMap { listOf(it.from.page, it.from.y, it.across, it.to) } },
+    restore = { saved ->
+        saved.chunked(4) { (page, y, across, to) ->
+            Followed(Place(page as Int, y as Float), across as Float, to as Int)
+        }
+    },
+)
+
+/** Android keeps little for an app that it closes. */
+private const val MOST_LINKS = 100
+
+private fun Context.openAddress(address: String) {
+    // Android takes a scheme in capitals for another one.
+    val uri = address.toUri().normalizeScheme()
+    val action = if (uri.scheme == "mailto") Intent.ACTION_SENDTO else Intent.ACTION_VIEW
+    try {
+        startActivity(Intent(action, uri))
+    } catch (_: ActivityNotFoundException) {
+        val shortened = if (address.length > 80) address.take(80) + "…" else address
+        Toast.makeText(this, getString(R.string.no_app, shortened), Toast.LENGTH_LONG).show()
+    }
+}
 
 /** How long the button that goes back is shown. */
 private const val WAY_BACK_MS = 6000L

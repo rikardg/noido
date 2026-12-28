@@ -44,10 +44,16 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     /** Is told when a tap asks for the menu, or to close it. */
     var onMenu: () -> Unit = {}
 
+    /** Is told where the link goes that the reader tapped. */
+    var onFollow: (Goes) -> Unit = {}
+
     /** Whether the menu is over the pages. Every tap closes it then. */
     var menuShown = false
 
-    private data class Shown(val document: Document, val column: PageLayout, val images: PageImages<Bitmap>)
+    private data class Shown(val document: Document, val column: PageLayout, val images: PageImages<Bitmap>) {
+        /** Of the pages that were on the screen for a while. */
+        val links = mutableMapOf<Int, List<Link>>()
+    }
 
     /** A part of a page, drawn for the zoom at that time. */
     private class Sharp(val page: Int, val scale: Float, val x: Int, val y: Int, val image: Bitmap)
@@ -84,12 +90,26 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
         moved()
     }
 
-    /** Goes to [place] at once. */
-    fun goTo(place: Place) {
-        val shown = shown ?: return
+    /** How far a page that is zoomed in is moved sideways, from 0 to 1. */
+    val across get() = shown?.column?.run { if (maxX > 0) x / maxX else 0f } ?: 0f
+
+    /**
+     * Goes to [place] at once, with [room] a little below the top of the
+     * screen. A page that is zoomed in is moved [across], if that is given.
+     * Gives whether the reader sees much of a difference.
+     */
+    fun goTo(place: Place, room: Boolean = false, across: Float? = null): Boolean {
+        val column = shown?.column ?: return false
         stop()
-        shown.column.goTo(place)
+        val page = column.visible.first
+        val before = column.area(page)
+        val least = ROOM_DP * resources.displayMetrics.density
+        val above = if (room) (cutout() + least) / column.scale(place.page) else 0f
+        column.goTo(if (room) place.copy(y = maxOf(0f, place.y - above)) else place)
+        if (across != null && column.zoom > 1f) column.scrollTo(across * column.maxX, column.y)
         moved()
+        val after = column.area(page)
+        return hypot(after.left - before.left, after.top - before.top) >= least
     }
 
     /** Turns the pages from now on, or scrolls them, at the same place. */
@@ -174,6 +194,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
         if (width == 0 || windowVisibility != VISIBLE) return
         val round = move
         val visible = column.visible
+        askForLinks(shown ?: return)
         sharp = sharp.filter { it.page in visible }
         for (page in visible) {
             val area = column.area(page)
@@ -199,17 +220,26 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
         }
     }
 
-    /** Gives [then] the image on the main thread, or null if there is none. */
-    private fun inBackground(draw: () -> Bitmap?, then: (Bitmap?) -> Unit) = drawing.execute {
-        val image = try {
-            draw()
+    private fun askForLinks(shown: Shown) {
+        for (page in shown.column.visible) {
+            if (page in shown.links) continue
+            // None until they are there, or if the page is damaged.
+            shown.links[page] = emptyList()
+            inBackground({ shown.document.links(page) }) { shown.links[page] = it.orEmpty() }
+        }
+    }
+
+    /** Gives [then] the result on the main thread, or null if there is none. */
+    private fun <T> inBackground(work: () -> T?, then: (T?) -> Unit) = drawing.execute {
+        val result = try {
+            work()
         } catch (_: IOException) {
             // A damaged page, or the document was closed meanwhile.
             null
         } catch (_: OutOfMemoryError) {
             null
         }
-        main.post { then(image) }
+        main.post { then(result) }
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -250,17 +280,35 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
         turning = null
     }
 
+    private fun cutout() = rootWindowInsets?.displayCutout?.safeInsetTop ?: 0
+
+    /** The link at a point of the screen. */
+    private fun linkAt(x: Float, y: Float): Link? {
+        val (_, column) = shown ?: return null
+        val reach = REACH_DP * resources.displayMetrics.density
+        return column.visible.mapNotNull { page ->
+            val (area, scale) = column.area(page) to column.scale(page)
+            val near = shown?.links?.get(page)?.nearest((x - area.left) / scale, (y - area.top) / scale, reach / scale)
+            near?.let { it.link to it.distance * scale }
+        }.minByOrNull { (_, distance) -> distance }?.first
+    }
+
     internal fun tapAt(x: Float, y: Float): Tap {
-        val cutout = rootWindowInsets?.displayCutout?.safeInsetTop ?: 0
-        val strip = stripOf(height, cutout, resources.displayMetrics.density)
+        val strip = stripOf(height, cutout(), resources.displayMetrics.density)
         return tapAt(x, y, width, height, strip, shown?.column is PageTurner)
     }
 
-    /** Does what a tap at the side or with the menu open does, if it is one. */
+    /** Does what a tap on a link, at the side or with the menu open does, if it is one. */
     private fun tapAtOnce(event: MotionEvent): Boolean {
         val tap = tapAt(event.x, event.y)
+        // Nobody can aim at a link while its page comes in.
+        val link = if (turningOn) null else linkAt(event.x, event.y)
         when {
             menuShown -> onMenu()
+            link != null -> {
+                followed = true
+                onFollow(link.goes)
+            }
             tap == Tap.Menu -> return false
             else -> turn(if (tap == Tap.Next) 1 else -1)
         }
@@ -331,18 +379,26 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
 
     /** Whether the finger came down on pages that were moving on. */
     private var stopping = false
+
+    /** Whether it came down on a page that was coming in. */
+    private var turningOn = false
+
+    /** Whether the last tap was on a link. */
+    private var followed = false
     private var lastX = 0f
     private var lastY = 0f
 
     private val drags = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(event: MotionEvent): Boolean {
             stopping = !scroller.isFinished
+            turningOn = turning?.isRunning == true
             stop()
             (shown?.column as? PageTurner)?.grab()
             return true
         }
 
         override fun onSingleTapUp(event: MotionEvent): Boolean {
+            followed = false
             // Such a tap only stops the pages, unless it closes the menu.
             tapped = (stopping && !menuShown) || tapAtOnce(event)
             return true
@@ -388,7 +444,8 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
                     lastY = event.y
                 }
                 MotionEvent.ACTION_UP -> when {
-                    swiping || tapAtOnce(event) -> {}
+                    // The first one was on a link, and this is another place.
+                    swiping || followed || tapAtOnce(event) -> {}
                     // The first one was a tap of its own, and so is this.
                     tapped -> onMenu()
                     else -> zoomTo(if (column.zoom > 1.01f) 1f else DOUBLE_TAP_ZOOM, event.x, event.y)
@@ -459,6 +516,12 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     companion object {
         const val DOUBLE_TAP_ZOOM = 2.5f
         private const val GAP_DP = 8
+
+        /** How far beside a link a tap still follows it. */
+        private const val REACH_DP = 8
+
+        /** Between the top of the screen and the place a link goes to. */
+        private const val ROOM_DP = 16
 
         /** A pinch that ends below this goes back to the whole page. */
         private const val LEAST_ZOOM = 1.05f

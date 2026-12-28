@@ -2,6 +2,7 @@ package io.github.rikardg.noido
 
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
@@ -19,6 +20,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
+import android.content.Intent
 import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -41,6 +43,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowToast
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -82,15 +85,19 @@ class ScreensTest {
 
     private val restored by lazy { StateRestorationTester(compose) }
 
+    /** What is shown once the app was closed and started again. */
+    private var next: Showing? = null
+
     private fun start(entries: List<Entry> = emptyList()) = restored.setContent {
+        val showing = remember { next } ?: showing
         App(showing, Listed(entries), Nothing, reader)
     }
 
     private lateinit var document: Document
 
-    /** Shows a document of four pages. */
-    private fun read(at: Int = 0) {
-        document = Document.open(fixture("comic.cbz"), ScreenSize(80.0, 160.0))
+    /** Shows a document, of four pages if no other is named. */
+    private fun read(at: Int = 0, name: String = "comic.cbz") {
+        document = Document.open(fixture(name), ScreenSize(80.0, 160.0))
         place = Place(at, 0f)
         showing = Showing.Pages("1", document)
         start(listOf(Entry("2", "Another", 1, 1), Entry("1", "A Title", 1, 1)))
@@ -410,5 +417,218 @@ class ScreensTest {
             val inwards = if (tap == Tap.Previous) area.right + density else area.left - density
             assertEquals(Tap.Menu, view.tapAt(inwards, area.center.y))
         }
+    }
+
+    private fun follow(page: Int, y: Float = 0f) = follow(Goes.To(Place(page, y)))
+
+    private fun follow(goes: Goes) {
+        compose.runOnUiThread { pagesView()!!.onFollow(goes) }
+        compose.waitForIdle()
+    }
+
+    private fun turnTo(page: Int) {
+        compose.runOnUiThread { pagesView()!!.goTo(Place(page, 0f)) }
+        compose.waitForIdle()
+    }
+
+    /** The first link of links.pdf, in the middle of its line. */
+    private fun tapFirstLink(page: PageSize) = compose.runOnUiThread {
+        val view = pagesView()!!
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+        val scale = minOf(view.width / page.width, view.height / page.height)
+        val x = (view.width - page.width * scale) / 2 + 122 * scale
+        val y = (view.height - page.height * scale) / 2 + 92 * scale
+        val down = SystemClock.uptimeMillis()
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            val event = MotionEvent.obtain(down, down, action, x, y, 0)
+            view.dispatchTouchEvent(event)
+            event.recycle()
+        }
+    }
+
+    @Test
+    fun aTapFollowsALinkAndBackReturns() {
+        read(name = "links.pdf")
+        val page = document.pages[0]
+        // The links come from another thread. Until then, such a tap would
+        // turn to the page before, and there is none.
+        compose.waitUntil(30_000) {
+            tapFirstLink(page)
+            place.page == 1
+        }
+        assertTrue("room above the place", place.y < 192f)
+        back()
+        assertEquals(Place(0, 0f), place)
+        assertFalse(isMenuShown())
+        back()
+        compose.waitForIdle()
+        assertTrue(isMenuShown())
+    }
+
+    @Test
+    fun backGoesThroughAllTheLinksThatWereFollowed() {
+        read(at = 1)
+        follow(3)
+        follow(0)
+        back()
+        assertEquals(3, place.page)
+        back()
+        assertEquals(1, place.page)
+        assertEquals(0, leaves)
+        assertFalse(isMenuShown())
+    }
+
+    @Test
+    fun backPassesOverAPlaceThatIsOnTheScreen() {
+        read(at = 1)
+        follow(3)
+        follow(0)
+        // The reader went back some other way.
+        turnTo(3)
+        back()
+        assertEquals(1, place.page)
+        follow(2)
+        turnTo(1)
+        back()
+        compose.waitForIdle()
+        assertTrue("nothing is left to return to", isMenuShown())
+        assertEquals(1, place.page)
+    }
+
+    @Test
+    fun aLinkToWhereTheReaderIsLeavesNothingToReturnTo() {
+        read(at = 1)
+        follow(1, 50f)
+        turnTo(2)
+        openMenu()
+        compose.onNodeWithText("Back to page 2").assertDoesNotExist()
+    }
+
+    @Test
+    fun aLinkOffersTheWayBackToo() {
+        read(at = 1)
+        follow(3)
+        compose.onNodeWithText("Back to page 2").performClick()
+        compose.waitForIdle()
+        assertEquals(1, place.page)
+        turnTo(2)
+        openMenu()
+    }
+
+    @Test
+    fun theWayBackIsToTheLastLink() {
+        read(at = 1)
+        follow(3)
+        follow(0)
+        compose.onNodeWithText("Back to page 4").performClick()
+        compose.waitForIdle()
+        assertEquals(3, place.page)
+        back()
+        assertEquals(1, place.page)
+    }
+
+    @Test
+    fun backAfterReadingOnOffersThePlaceThatWasLeft() {
+        read(at = 0)
+        follow(1)
+        turnTo(3)
+        back()
+        compose.waitForIdle()
+        assertEquals(0, place.page)
+        compose.onNodeWithText("Back to page 4").performClick()
+        compose.waitForIdle()
+        assertEquals(3, place.page)
+    }
+
+    @Test
+    fun backFromANoteOffersNothing() {
+        read(at = 1)
+        follow(3)
+        back()
+        compose.waitForIdle()
+        assertEquals(1, place.page)
+        compose.onNodeWithText("Back to page 4").assertDoesNotExist()
+        compose.onNodeWithText("Back to page 2").assertDoesNotExist()
+    }
+
+    @Test
+    fun linksThatWereFollowedAreKeptWhenTheDeviceIsTurned() {
+        read(at = 1)
+        follow(3)
+        follow(0)
+        restored.emulateSavedInstanceStateRestore()
+        back()
+        back()
+        assertEquals(1, place.page)
+    }
+
+    @Test
+    fun linksThatWereFollowedAreKeptWhenAndroidClosesTheApp() {
+        read(at = 1)
+        follow(3)
+        Document.open(fixture("comic.cbz"), ScreenSize(80.0, 160.0)).use { again ->
+            // The app has to open it again, which gives another one.
+            compose.runOnUiThread { next = Showing.Pages("1", again) }
+            restored.emulateSavedInstanceStateRestore()
+            compose.waitForIdle()
+            back()
+            compose.waitForIdle()
+            assertEquals(1, place.page)
+            showing = Showing.List
+            compose.waitForIdle()
+        }
+    }
+
+    @Test
+    fun backReturnsToTheSidewaysPlaceOfAZoomedPage() {
+        read(at = 1)
+        val view = pagesView()!!
+        compose.runOnUiThread { view.goTo(Place(1, 0f)) }
+        zoomIn()
+        val across = view.across
+        assertTrue("$across", across > 0.3f)
+        follow(3)
+        assertEquals(0f, view.across, 0.01f)
+        back()
+        assertEquals(across, view.across, 0.01f)
+    }
+
+    /** A double tap to the right of the middle. */
+    private fun zoomIn() = compose.runOnUiThread {
+        val view = pagesView()!!
+        repeat(2) {
+            val down = SystemClock.uptimeMillis()
+            for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                val event = MotionEvent.obtain(down, down, action, view.width * 0.7f, view.height / 2f, 0)
+                view.dispatchTouchEvent(event)
+                event.recycle()
+            }
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100))
+        }
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+    }
+
+    @Test
+    fun anAddressIsOpenedInAnotherApp() {
+        read(at = 1)
+        follow(Goes.Web("HTTPS://example.org/a"))
+        val opened = shadowOf(compose.activity).nextStartedActivity
+        assertEquals(Intent.ACTION_VIEW, opened.action)
+        assertEquals("https://example.org/a", opened.dataString)
+        follow(Goes.Web("mailto:a@example.org"))
+        val mail = shadowOf(compose.activity).nextStartedActivity
+        assertEquals(Intent.ACTION_SENDTO, mail.action)
+        assertEquals("mailto:a@example.org", mail.dataString)
+        openMenu()
+    }
+
+    @Test
+    fun anAddressThatNoAppOpensIsNamed() {
+        shadowOf(compose.activity.application).checkActivities(true)
+        read()
+        follow(Goes.Web("https://example.org/a"))
+        assertEquals("No app on this device opens https://example.org/a", ShadowToast.getTextOfLatestToast())
+        follow(Goes.Web("https://example.org/" + "a".repeat(2000)))
+        assertTrue(ShadowToast.getTextOfLatestToast().length < 200)
     }
 }
