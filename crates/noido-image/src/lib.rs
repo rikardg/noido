@@ -430,7 +430,29 @@ pub fn resized(image: image::RgbaImage, width: u32, height: u32) -> image::RgbaI
 /// [`resized`], from a borrowed image: its pixels are read where they
 /// are, not copied first. Always a new image, even at the same size.
 pub fn resized_from(image: &image::RgbaImage, width: u32, height: u32) -> image::RgbaImage {
+    resized_part(image, (width, height), (0, 0), (width, height))
+}
+
+/// The part at `x`, `y` with `width` x `height` pixels of what
+/// [`resized_from`] gives for `full`, without making the rest. The part has
+/// to be inside it.
+pub fn resized_part(
+    image: &image::RgbaImage,
+    full: (u32, u32),
+    (x, y): (u32, u32),
+    (width, height): (u32, u32),
+) -> image::RgbaImage {
     let (source_width, source_height) = image.dimensions();
+    // Where a side of the part starts in the source, and its length there.
+    // Rounding must not take it past the end, which the resizer refuses.
+    let side = |start: u32, length: u32, full: u32, source: u32| {
+        let scale = f64::from(source) / f64::from(full);
+        let start = f64::from(start) * scale;
+        let length = (f64::from(length) * scale).min(f64::from(source) - start);
+        (start, length)
+    };
+    let (left, source_part_width) = side(x, width, full.0, source_width);
+    let (top, source_part_height) = side(y, height, full.1, source_height);
     let source = fast_image_resize::images::ImageRef::new(
         source_width,
         source_height,
@@ -446,6 +468,7 @@ pub fn resized_from(image: &image::RgbaImage, width: u32, height: u32) -> image:
         fast_image_resize::ResizeAlg::Convolution(fast_image_resize::FilterType::CatmullRom),
     );
     options.mul_div_alpha = false;
+    let options = options.crop(left, top, source_part_width, source_part_height);
     fast_image_resize::Resizer::new()
         .resize(&source, &mut destination, Some(&options))
         .expect("both images are RGBA");

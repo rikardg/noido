@@ -204,24 +204,19 @@ impl Document for ComicDocument {
         let scale = scale.max(0.0);
         let width = ((page.size.width * scale).round() as u32).max(1);
         let height = ((page.size.height * scale).round() as u32).max(1);
-        if u64::from(width) * u64::from(height) > MAX_PIXELS {
-            return Err(EngineError::TooLarge { width, height });
-        }
-        let full = noido_image::resized(image, width, height);
-        let x = rect.x.min(full.width().saturating_sub(1));
-        let y = rect.y.min(full.height().saturating_sub(1));
-        let width = rect.width.min(full.width() - x);
-        let height = rect.height.min(full.height() - y);
-        if width == 0 || height == 0 {
+        let x = rect.x.min(width - 1);
+        let y = rect.y.min(height - 1);
+        let part = (rect.width.min(width - x), rect.height.min(height - y));
+        if part.0 == 0 || part.1 == 0 {
             return Err(EngineError::Render("empty tile".into()));
         }
-        let stride = full.width() as usize * 4;
-        let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
-        for row in y..y + height {
-            let start = row as usize * stride + x as usize * 4;
-            pixels.extend_from_slice(&full.as_raw()[start..start + width as usize * 4]);
+        if u64::from(part.0) * u64::from(part.1) > MAX_PIXELS {
+            return Err(EngineError::TooLarge { width, height });
         }
-        Rgba8Image::from_premultiplied(width, height, pixels)
+        // Only the tile is made: all of a long strip, or of a page at a deep
+        // zoom, would be far too large.
+        let tile = noido_image::resized_part(&image, (width, height), (x, y), part);
+        Rgba8Image::from_premultiplied(part.0, part.1, tile.into_raw())
             .ok_or_else(|| EngineError::Render("tile size".into()))
     }
 
