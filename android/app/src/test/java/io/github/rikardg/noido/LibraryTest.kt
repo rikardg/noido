@@ -52,9 +52,9 @@ class LibraryTest {
         return uri
     }
 
-    private fun add(vararg uris: Uri) = library.add(uris.toList(), screen) { id, document, place ->
+    private fun add(vararg uris: Uri) = library.add(uris.toList(), screen) { id, document, kept ->
         ready += id to document
-        places += place
+        places += kept.place
     }
 
     private fun main() = shadowOf(Looper.getMainLooper()).idle()

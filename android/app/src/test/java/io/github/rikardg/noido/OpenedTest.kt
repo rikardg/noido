@@ -8,6 +8,7 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
@@ -149,7 +150,7 @@ class OpenedTest {
     @Test
     fun aDocumentThatWasJustAddedIsShown() {
         val document = Document.open(fixture("text.pdf"), screen)
-        opened.show("1", document, null)
+        opened.show("1", document, Kept(null, false))
         assertSame(document, document())
         assertEquals(Place(0, 0f), opened.place)
     }
@@ -159,7 +160,7 @@ class OpenedTest {
         open("text.pdf")
         val reading = opened.showing
         val added = Document.open(fixture("two-pages.pdf"), screen)
-        opened.show("99", added, null)
+        opened.show("99", added, Kept(null, false))
         assertSame(reading, opened.showing)
         assertClosed(added)
     }
@@ -171,7 +172,7 @@ class OpenedTest {
         opened.moved(Place(1, 50f), 0.5f)
         opened.leave()
         val again = Document.open(fixture("text.pdf"), screen)
-        opened.show(entry.id, again, null)
+        opened.show(entry.id, again, Kept(null, false))
         assertSame(first, document())
         assertEquals(Place(1, 50f), opened.place)
         assertClosed(again)
@@ -310,8 +311,9 @@ class OpenedTest {
 
     @Test
     fun aDocumentThatWasAddedAgainIsShownAtItsPlace() {
-        opened.show("1", Document.open(fixture("mixed-sizes.pdf"), screen), Place(2, 20f))
+        opened.show("1", Document.open(fixture("mixed-sizes.pdf"), screen), Kept(Place(2, 20f), true))
         assertEquals(Place(2, 20f), opened.place)
+        assertTrue(opened.turning)
     }
 
     @Test
@@ -406,10 +408,55 @@ class OpenedTest {
 
     @Test
     fun aDocumentWithoutAKnownNameFailsWithoutOne() {
-        opened.show("1", Document.open(fixture("text.pdf"), screen), null)
+        opened.show("1", Document.open(fixture("text.pdf"), screen), Kept(null, false))
         val again = app()
         again.restore(screen)
         work()
         assertNull(again.failure!!.name)
+    }
+
+    @Test
+    fun aDocumentIsTurnedOrScrolledByItsKind() {
+        open("comic.cbz")
+        assertTrue(opened.turning)
+        opened.leave()
+        open("text.pdf")
+        assertFalse(opened.turning)
+    }
+
+    @Test
+    fun theChoiceBetweenTurningAndScrollingIsKept() {
+        val entry = open("text.pdf")
+        opened.turnPages(true)
+        assertTrue(opened.turning)
+        opened.leave()
+        open("two-pages.pdf")
+        assertFalse(opened.turning)
+        opened.leave()
+        opened.open(entry, screen)
+        work()
+        assertTrue(opened.turning)
+        assertEquals(true, shelf.turning(entry.id))
+    }
+
+    @Test
+    fun aDocumentIsTurnedAlsoWhenThatCannotBeSaved() {
+        open("text.pdf")
+        broken = true
+        opened.turnPages(true)
+        work()
+        assertTrue(opened.turning)
+    }
+
+    @Test
+    fun whatIsKeptOfADocumentIsFoundOnTheShelf() {
+        val entry = entry("comic.cbz")
+        Document.open(shelf.file(entry.id), screen).use { document ->
+            assertEquals(Kept(null, true), kept({ shelf }, entry.id, document))
+            shelf.setPlace(entry.id, document.save(Place(2, 0f)), 0.5f)
+            shelf.setTurning(entry.id, false)
+            assertEquals(Kept(Place(2, 0f), false), kept({ shelf }, entry.id, document))
+            assertEquals(Kept(null, true), kept({ throw IOException("full") }, entry.id, document))
+        }
     }
 }

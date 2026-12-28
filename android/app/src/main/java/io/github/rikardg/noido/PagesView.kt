@@ -84,6 +84,29 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
         moved()
     }
 
+    /** Goes to [place] at once. */
+    fun goTo(place: Place) {
+        val shown = shown ?: return
+        stop()
+        shown.column.goTo(place)
+        moved()
+    }
+
+    /** Turns the pages from now on, or scrolls them, at the same place. */
+    fun turnPages(turning: Boolean) {
+        val (document, column) = shown ?: return
+        if (turning == column is PageTurner) return
+        val place = column.place()
+        val page = if (turning) mostShown(column) else place.page
+        show(document, if (page == place.page) place else Place(page, 0f), turning)
+    }
+
+    /** The page that has the largest part of the screen: the one that is read. */
+    private fun mostShown(column: PageLayout) = column.visible.maxBy {
+        val area = column.area(it)
+        minOf(height.toFloat(), area.top + area.height) - maxOf(0f, area.top)
+    }
+
     /** An eighth of the memory of the device, and at most 256 MB. */
     private fun memoryLimit(): Long {
         val memory = ActivityManager.MemoryInfo()
@@ -227,15 +250,15 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
         turning = null
     }
 
-    private fun tapAt(event: MotionEvent): Tap {
+    internal fun tapAt(x: Float, y: Float): Tap {
         val least = (rootWindowInsets?.displayCutout?.safeInsetTop ?: 0) + STRIP_DP * resources.displayMetrics.density
         val strip = maxOf(height / 10f, least)
-        return tapAt(event.x, event.y, width, height, strip, shown?.column is PageTurner)
+        return tapAt(x, y, width, height, strip, shown?.column is PageTurner)
     }
 
     /** Does what a tap at the side or with the menu open does, if it is one. */
     private fun tapAtOnce(event: MotionEvent): Boolean {
-        val tap = tapAt(event)
+        val tap = tapAt(event.x, event.y)
         when {
             menuShown -> onMenu()
             tap == Tap.Menu -> return false

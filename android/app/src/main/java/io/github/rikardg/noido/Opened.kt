@@ -12,6 +12,16 @@ import java.io.IOException
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
+/** What the shelf knows of a document that is opened. */
+data class Kept(val place: Place?, val turning: Boolean)
+
+/** What [shelf] knows of [document]. If it can't be read, it is as new. */
+fun kept(shelf: () -> Shelf, id: String, document: Document): Kept = try {
+    Kept(shelf().place(id)?.let(document::find), shelf().turning(id) ?: document.isTurned())
+} catch (_: IOException) {
+    Kept(null, document.isTurned())
+}
+
 /** What the app shows. */
 sealed interface Showing {
     data object List : Showing
@@ -32,7 +42,7 @@ class Opened(
     private val background: Executor,
     /** One thread, so that places are written in the order they were read. */
     private val saving: Executor,
-) : AndroidViewModel(app) {
+) : AndroidViewModel(app), Reader {
     // A thread for each document, so that one that was left while it was
     // laid out doesn't hold up the next.
     constructor(app: Application, state: SavedStateHandle) : this(
@@ -46,10 +56,11 @@ class Opened(
     var failure: Failure? by mutableStateOf(null)
         private set
 
-    /** Where the reader is. */
-    var place = Place(0, 0f)
+    override var place = Place(0, 0f)
         private set
     private var progress = 0f
+    override var turning by mutableStateOf(false)
+        private set
 
     /** The screen as it was last, also after Android closed the app. */
     var screen: ScreenSize?
@@ -96,35 +107,28 @@ class Opened(
             }
             // After the places that are still being written.
             saving.execute {
-                val place = result.getOrNull()?.let { placeIn(it, id) }
-                main.post { opened(call, entry, result, place) }
+                val opening = result.map { it to kept(shelf, id, it) }
+                main.post { opened(call, entry, opening) }
             }
         }
     }
 
-    private fun opened(call: Int, entry: Entry, result: Result<Document>, place: Place?) {
+    private fun opened(call: Int, entry: Entry, result: Result<Pair<Document, Kept>>) {
         if (call != calls) {
-            result.getOrNull()?.close()
+            result.getOrNull()?.first?.close()
             return
         }
-        result.fold({ start(entry.id, entry.title, it, place) }) {
+        result.fold({ (document, kept) -> start(entry.id, entry.title, document, kept) }) {
             failure = Failure(entry.title.ifEmpty { null }, it.message.orEmpty())
             showList()
         }
     }
 
-    private fun placeIn(document: Document, id: String) = try {
-        shelf().place(id)?.let(document::find)
-    } catch (_: IOException) {
-        // It is shown from the start.
-        null
-    }
-
     /**
-     * Shows a document that is open already, at [place] or its start, unless
-     * the reader has gone on to another.
+     * Shows a document that is open already, unless the reader has gone on to
+     * another.
      */
-    fun show(id: String, document: Document, place: Place?) {
+    fun show(id: String, document: Document, kept: Kept) {
         val same = last?.takeIf { it.id == id }
         when {
             showing != Showing.List -> document.close()
@@ -134,13 +138,14 @@ class Opened(
             }
             else -> {
                 close()
-                start(id, "", document, place)
+                start(id, "", document, kept)
             }
         }
     }
 
-    private fun start(id: String, title: String, document: Document, place: Place?) {
-        this.place = place ?: Place(0, 0f)
+    private fun start(id: String, title: String, document: Document, kept: Kept) {
+        place = kept.place ?: Place(0, 0f)
+        turning = kept.turning
         progress = 0f
         saved = textOf(document)
         val pages = Showing.Pages(id, document)
@@ -160,12 +165,23 @@ class Opened(
 
     private fun showList() = show(Showing.List, "")
 
-    /** The reader has moved to [place], which is [progress] of the way. */
-    fun moved(place: Place, progress: Float) {
+    override fun moved(place: Place, progress: Float) {
         this.place = place
         this.progress = progress
         main.removeCallbacks(saveSoon)
         main.postDelayed(saveSoon, REST_MS)
+    }
+
+    override fun turnPages(turning: Boolean) {
+        val id = last?.id ?: return
+        this.turning = turning
+        saving.execute {
+            try {
+                shelf().setTurning(id, turning)
+            } catch (_: IOException) {
+                // It holds until the document is closed.
+            }
+        }
     }
 
     /** Saves the place now, if it is another than the last time. */
@@ -199,7 +215,7 @@ class Opened(
     }
 
     /** Goes to the list, or stops waiting for a document. */
-    fun leave() {
+    override fun leave() {
         calls++
         save()
         showList()

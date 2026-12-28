@@ -54,9 +54,7 @@ class MainActivity : ComponentActivity() {
                 showing = opened.showing,
                 listed = Listed(library.entries, library.adding, library.failures + listOfNotNull(opened.failure)),
                 actions = actions,
-                place = { opened.place },
-                onMoved = opened::moved,
-                onLeave = opened::leave,
+                reader = opened,
             )
         }
     }
