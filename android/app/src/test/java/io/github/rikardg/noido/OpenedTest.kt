@@ -536,4 +536,98 @@ class OpenedTest {
         opened.expect().fail()
         assertEquals(Showing.List, opened.showing)
     }
+
+    @Test
+    fun aNewVersionIsShownAtThePlaceInTheOldOne() {
+        val entry = open("mixed-sizes.pdf")
+        val before = document()
+        opened.moved(Place(2, 40f), 0.5f)
+        opened.turnPages(true)
+        val renewing = opened.renew()!!
+        assertEquals(Showing.Opening(entry.id), opened.showing)
+        val new = Document.open(fixture("outline.pdf"), screen)
+        renewing.show(new)
+        assertSame(new, document())
+        assertEquals(Place(2, 40f), opened.place)
+        assertTrue(opened.turning)
+        assertClosed(before)
+    }
+
+    @Test
+    fun withoutANewVersionTheOldOneIsShownAgain() {
+        open("mixed-sizes.pdf")
+        val before = document()
+        opened.moved(Place(2, 40f), 0.5f)
+        val late = opened.renew()!!
+        opened.leave()
+        late.fail()
+        assertEquals("the reader went to the list", Showing.List, opened.showing)
+        opened.open(shelf.entries().single(), screen)
+        opened.renew()!!.fail()
+        assertSame(before, document())
+        assertEquals(Place(2, 40f), opened.place)
+    }
+
+    @Test
+    fun theOldVersionStaysOpenUntilTheNewOneIsThere() {
+        open("mixed-sizes.pdf")
+        val before = document()
+        opened.moved(Place(2, 40f), 0.5f)
+        val failing = opened.renew()!!
+        // Android asks for memory while another app is in front.
+        opened.release()
+        failing.fail()
+        before.drawPage(0, 10, 10)
+        val renewing = opened.renew()!!
+        opened.release()
+        renewing.show(Document.open(fixture("outline.pdf"), screen))
+        assertEquals(Place(2, 40f), opened.place)
+        opened.leave()
+        val shown = opened.renew()
+        assertNull("nothing is shown", shown)
+    }
+
+    @Test
+    fun aReaderWhoLeftFindsTheNewVersionLater() {
+        val entry = open("mixed-sizes.pdf")
+        val before = document()
+        val renewing = opened.renew()!!
+        opened.leave()
+        val new = Document.open(fixture("outline.pdf"), screen)
+        renewing.show(new)
+        assertEquals(Showing.List, opened.showing)
+        assertClosed(new)
+        assertClosed(before)
+        opened.open(entry, screen)
+        assertTrue(opened.showing is Showing.Opening)
+    }
+
+    @Test
+    fun aReaderWhoWentBackIntoTheOldVersionGetsTheNewOne() {
+        val entry = open("mixed-sizes.pdf")
+        val before = document()
+        val renewing = opened.renew()!!
+        opened.leave()
+        opened.open(entry, screen)
+        assertSame(before, document())
+        opened.moved(Place(2, 40f), 0.5f)
+        val new = Document.open(fixture("outline.pdf"), screen)
+        renewing.show(new)
+        assertSame(new, document())
+        assertEquals(Place(2, 40f), opened.place)
+        assertClosed(before)
+    }
+
+    @Test
+    fun aNewVersionIsNotShownOverAnotherDocument() {
+        open("mixed-sizes.pdf")
+        val renewing = opened.renew()!!
+        opened.leave()
+        open("text.pdf")
+        val other = document()
+        val new = Document.open(fixture("outline.pdf"), screen)
+        renewing.show(new)
+        assertSame(other, document())
+        assertClosed(new)
+    }
 }

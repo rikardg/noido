@@ -8,6 +8,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.SemanticsMatcher.Companion.keyIsDefined
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.click
@@ -94,10 +95,12 @@ class ScreensTest {
 
     private fun start(entries: List<Entry> = emptyList()) = restored.setContent {
         val showing = remember { next } ?: showing
-        App(showing, Listed(entries), Nothing, reader)
+        App(showing, Listed(entries, failures = failures), Nothing, reader, news)
     }
 
     private lateinit var document: Document
+    private var failures by mutableStateOf(emptyList<Failure>())
+    private var news: NewVersion? by mutableStateOf(null)
 
     /** Shows a document, of four pages if no other is named. */
     private fun read(at: Int = 0, name: String = "comic.cbz") {
@@ -731,5 +734,49 @@ class ScreensTest {
         compose.mainClock.autoAdvance = true
         compose.waitForIdle()
         assertEquals(1, place.page)
+    }
+
+    @Test
+    fun aNewVersionIsOffered() {
+        val done = mutableListOf<String>()
+        read()
+        news = object : NewVersion {
+            override fun open() { done += "open" }
+
+            override fun passOver() { done += "pass over" }
+        }
+        compose.onNodeWithText("The file has changed since you added it").assertIsDisplayed()
+        // TalkBack says it when it comes.
+        compose.onNode(keyIsDefined(SemanticsProperties.LiveRegion)).assertExists()
+        compose.onNodeWithText("Open the new version").performClick()
+        openMenu()
+        compose.onNodeWithText("Keep this one").performClick()
+        assertEquals(listOf("open", "pass over"), done)
+        assertEquals("the page didn't get the taps", 0, place.page)
+    }
+
+    @Test
+    fun aNewVersionThatCannotBeOpenedIsSaidOverThePages() {
+        read()
+        failures = listOf(Failure("a.pdf", "no pages"))
+        compose.onNodeWithText("a.pdf can’t be opened: no pages").assertIsDisplayed()
+        assertNotNull(pagesView())
+    }
+
+    @Test
+    fun anotherVersionOfTheDocumentIsDrawnAnew() {
+        read(at = 1)
+        openMenu()
+        val before = pagesView()
+        Document.open(fixture("outline.pdf"), ScreenSize(80.0, 160.0)).use { new ->
+            showing = Showing.Pages("1", new)
+            compose.waitForIdle()
+            assertTrue(pagesView() != before)
+            openMenu()
+            compose.onNodeWithText("Page 2 of 5").assertIsDisplayed()
+            compose.waitUntil(30_000) { describes("Contents") }
+            showing = Showing.List
+            compose.waitForIdle()
+        }
     }
 }

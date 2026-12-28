@@ -153,7 +153,6 @@ fun ListScreen(listed: Listed, actions: ListActions) {
             actions.remove(sent)
         }
     }
-    if (listed.failures.isNotEmpty()) Failures(listed.failures, actions::forgetFailures)
 }
 
 @Composable
@@ -209,7 +208,7 @@ private fun KeepTopInView(list: LazyListState, files: Int, first: String?) {
 private fun titleOf(entry: Entry) = entry.title.ifEmpty { stringResource(R.string.untitled) }
 
 @Composable
-private fun Failures(failures: List<Failure>, onSeen: () -> Unit) = AlertDialog(
+fun Failures(failures: List<Failure>, onSeen: () -> Unit) = AlertDialog(
     onDismissRequest = onSeen,
     text = {
         Column(Modifier.verticalScroll(rememberScrollState()), Arrangement.spacedBy(12.dp)) {
