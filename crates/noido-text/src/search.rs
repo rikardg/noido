@@ -39,6 +39,11 @@ impl Query {
         };
         Some(Query { folded, accented })
     }
+
+    /// How many characters it is, folded.
+    pub fn size(&self) -> usize {
+        self.folded.len()
+    }
 }
 
 /// A match on a page.
@@ -125,20 +130,23 @@ pub(crate) fn fold(chars: &[char], dehyphenate: bool, marked: impl Fn(usize) -> 
             i += 1;
             continue;
         }
-        for n in std::iter::once(c).nfkc() {
-            // Decomposed, so a mark drawn or typed apart still matches.
-            for d in n.to_lowercase().nfd() {
-                out.accented.push(d);
-                out.accented_source.push(i);
-                if !is_combining_mark(d) {
-                    out.plain.push(d);
-                    out.plain_source.push(i);
-                }
+        for d in folded_char(c) {
+            out.accented.push(d);
+            out.accented_source.push(i);
+            if !is_combining_mark(d) {
+                out.plain.push(d);
+                out.plain_source.push(i);
             }
         }
         i += 1;
     }
     out
+}
+
+/// What `c` is folded to, by itself: decomposed, so a mark drawn or typed
+/// apart still matches.
+pub(crate) fn folded_char(c: char) -> impl Iterator<Item = char> {
+    (std::iter::once(c).nfkc()).flat_map(|n| n.to_lowercase().nfd())
 }
 
 pub(crate) enum Hyphen {

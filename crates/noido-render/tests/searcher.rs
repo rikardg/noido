@@ -2,7 +2,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use noido_core::{Annotation, AnnotationTarget, HighlightColour, Location, Quote, anchor};
+use noido_core::{
+    AllPages, Anchored, Annotation, AnnotationTarget, HighlightColour, Location, Quote,
+};
 use noido_engine::{
     Document, EngineError, Glyph, LocationMap, PdfBytes, PdfEngine, PixelRect, Point, Quad,
     Rgba8Image, Run, Size,
@@ -844,8 +846,19 @@ fn highlight(
     }
 }
 
+/// [`noido_core::anchor`] on fixed pages.
+fn anchor(highlights: &[Annotation], texts: &[PageText], fill_missing: bool) -> Anchored {
+    let locations = &LocationMap::identity();
+    noido_core::anchor(
+        highlights,
+        &AllPages { locations, texts },
+        fill_missing,
+        true,
+    )
+}
+
 /// The answer to the anchoring that was asked for, once it arrives.
-fn until_anchored(searcher: &TextSearcher) -> (Vec<Annotation>, noido_core::Anchored) {
+fn until_anchored(searcher: &TextSearcher) -> (Vec<Annotation>, Anchored) {
     let deadline = Instant::now() + HANG;
     loop {
         while let Some(update) = searcher.try_recv() {
@@ -1419,8 +1432,7 @@ fn the_thread_agrees_with_anchoring_in_memory() {
             PageText::new(noido_text::on_page(glyphs, size.width, size.height))
         })
         .collect();
-    let refs: Vec<&PageText> = texts.iter().collect();
-    let expected = anchor(&asked, &refs, true, true);
+    let expected = anchor(&asked, &texts, true);
     assert_eq!(answer, expected);
     assert!(expected.relocated);
     assert!(expected.items[1].orphaned);
@@ -1459,8 +1471,7 @@ fn a_quote_found_once_is_found_again_after_a_rebuild() {
     let texts: Vec<PageText> = (0..pages.len())
         .map(|p| PageText::new(engine.text(p).unwrap()))
         .collect();
-    let refs: Vec<&PageText> = texts.iter().collect();
-    assert_eq!(answer, anchor(&asked, &refs, false, true));
+    assert_eq!(answer, anchor(&asked, &texts, false));
 
     // Another may be on a page that wasn't read, or is on one that was.
     engine.failing = Some(4);
@@ -1512,4 +1523,105 @@ fn a_page_failing_mid_walk_is_told_beside_what_was_found() {
     assert_eq!((start.part, start.char), (40, 4));
     assert!(!answer.items[0].orphaned);
     assert_eq!(answer.unread, [30]);
+}
+
+/// The page may have had something else there: another word, or a figure.
+#[test]
+fn what_is_on_either_side_of_an_unread_page_is_not_joined() {
+    for (broken, found) in [(true, false), (false, true)] {
+        let mut engine = numbered(50, Some("then we see one"));
+        engine.pages[41] = String::new();
+        engine.pages[42] = "two and go".into();
+        engine.failing = broken.then_some(41);
+        let searcher = start(&engine);
+        let quote = ("one two", "then we see ", " and go");
+        searcher.anchor(vec![highlight((5, 0), (5, 7), Some(quote))], false, true);
+        let (_, answer) = until_anchored(&searcher);
+        assert_eq!(!answer.items[0].orphaned, found, "broken: {broken}");
+    }
+}
+
+/// Also where the neighbours of what is on one page are many pages back.
+#[test]
+fn a_search_past_pages_without_text_reads_each_page_once() {
+    let mut pages = vec![""; 60];
+    (pages[3], pages[50], pages[59]) = ("we see the old harbour", "wall and", "cat ran");
+    let engine = TextEngine::new(&pages);
+    let searcher = start(&engine);
+    let quote = ("cat", "we see the old harbour wall and ", " sat");
+    searcher.anchor(vec![highlight((70, 0), (70, 3), Some(quote))], false, true);
+    let (_, answer) = until_anchored(&searcher);
+    assert!(!answer.items[0].orphaned);
+    assert_eq!(answer.items[0].span().0.part, 59);
+    // And then those before its place, for its new quote.
+    assert!(engine.calls() <= 60 + 57, "{} page reads", engine.calls());
+}
+
+/// The same numbers every time.
+struct Numbers(u64);
+
+impl Numbers {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as usize % n
+    }
+}
+
+/// `words` on pages of a few each, some of which are empty.
+fn on_pages(words: &[&str], numbers: &mut Numbers) -> TextEngine {
+    let mut pages = vec![String::new()];
+    for word in words {
+        while numbers.below(3) == 0 {
+            pages.push(String::new());
+        }
+        let page = pages.last_mut().unwrap();
+        *page = format!("{page} {word}").trim().to_owned();
+    }
+    let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
+    TextEngine::new(&pages)
+}
+
+fn read_all(engine: &TextEngine) -> Vec<PageText> {
+    (0..engine.page_count())
+        .map(|page| PageText::new(engine.text(page).unwrap()))
+        .collect()
+}
+
+#[test]
+fn the_thread_agrees_with_anchoring_in_memory_at_random() {
+    let numbers = &mut Numbers(20_261_228);
+    let mut moved = 0;
+    for _ in 0..60 {
+        let some = |numbers: &mut Numbers, n: usize| -> Vec<&str> {
+            let all = ["one", "two", "three", "harbour-", "wall,", "ha"];
+            (0..n).map(|_| all[numbers.below(all.len())]).collect()
+        };
+        let mut words = some(numbers, 30);
+        let old = on_pages(&words, numbers);
+        let texts = read_all(&old);
+        let asked: Vec<Annotation> = (0..8)
+            .filter_map(|_| {
+                let from = (numbers.below(texts.len()), 0);
+                let to = numbers.below(texts.len() - from.0) + from.0;
+                let to = (to, texts[to].char_count());
+                (from < to).then(|| highlight(from, to, None))
+            })
+            .collect();
+        let asked = anchor(&asked, &texts, true).items;
+        let at = numbers.below(words.len());
+        let added = some(numbers, 3);
+        words.splice(at..at + numbers.below(2), added);
+        let new = on_pages(&words, numbers);
+        let searcher = start(&new);
+        searcher.anchor(asked.clone(), true, true);
+        let expected = anchor(&asked, &read_all(&new), true);
+        let found = expected.items.iter().zip(&asked);
+        moved += found
+            .filter(|(a, b)| !a.orphaned && a.span() != b.span())
+            .count();
+        assert_eq!(until_anchored(&searcher).1, expected);
+    }
+    assert!(moved > 50, "only {moved} moved");
 }

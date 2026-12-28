@@ -3652,8 +3652,10 @@ fn in_the_margin(h: &Harness, index: impl Which) -> bool {
 /// "the cat" three characters on, and five more in the version after it.
 /// The first is given with its gate shut.
 fn two_versions() -> (TextEngine, TextEngine) {
-    let first = TextEngine::new(&[&["so the cat sat", "on the mat"], &["a dog"]]).gated();
-    let second = TextEngine::new(&[&["and so the cat sat", "on the mat"], &["a dog"]]);
+    // All after "the cat" is as in `selecting`.
+    let (dog, end): (&[&str], &[&str]) = (&["a dog"], &["one more"]);
+    let first = TextEngine::new(&[&["so the cat sat", "on the mat"], dog, end]).gated();
+    let second = TextEngine::new(&[&["and so the cat sat", "on the mat"], dog, end]);
     (first, second)
 }
 

@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use noido_core::{
-    Annotation, HighlightColour, Location, LocationMap, Note, Quote, Typography, quote_in_flow,
+    AllPages, Annotation, HighlightColour, Location, LocationMap, Note, Quote, Typography,
+    quote_in_flow,
 };
 use noido_engine::{PdfBytes, PdfEngine};
 use noido_text::{PageText, on_page};
@@ -31,9 +32,15 @@ impl LaidOut {
         }
     }
 
+    fn pages(&self) -> AllPages<'_, PageText> {
+        AllPages {
+            locations: &self.map,
+            texts: &self.texts,
+        }
+    }
+
     fn quote(&self, annotation: &Annotation) -> Option<Quote> {
-        let text = |page: usize| self.texts.get(page);
-        quote_in_flow(annotation, &self.map, self.texts.len(), text).expect("every page is there")
+        quote_in_flow(annotation, &self.pages()).expect("every page is there")
     }
 
     /// Where the characters are that have a source.

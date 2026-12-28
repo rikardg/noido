@@ -16,6 +16,7 @@ pub mod note_layout;
 pub mod note_place;
 mod outline;
 mod page_numbers;
+mod pages;
 mod paper;
 mod pins;
 mod place;
@@ -35,7 +36,7 @@ mod view;
 mod window;
 
 // The menu has a `Check` of its own, so this one leaves as `AnchorCheck`.
-pub use anchor::{Anchored, Check as AnchorCheck, Walk, anchor, check, requote, stands};
+pub use anchor::{Anchored, Check as AnchorCheck, Walk, anchor, check, read_quote, requote};
 pub use annotations::*;
 pub use bars::*;
 pub use column::*;
@@ -49,6 +50,7 @@ pub use layout::*;
 pub use menu::*;
 pub use outline::*;
 pub use page_numbers::*;
+pub use pages::*;
 pub use paper::*;
 pub use pins::*;
 pub use place::*;

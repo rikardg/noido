@@ -3,19 +3,18 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
 use noido_core::{
     AnchorCheck, Anchored, Annotation, AnnotationTarget, FlowCheck, LocationMap, PageTransform,
-    Quote, Walk, check, check_in_flow, quote_in_flow, requote, stands,
+    Pages, Quote, Walk, check, check_in_flow, quote_in_flow, requote,
 };
 use noido_engine::{Document, PdfBytes, PdfEngine};
 
 use crate::{Transformed, Transforms, open_transformed};
-use noido_text::{Joined, PageText, Query, TextHit};
+use noido_text::{PageText, Query, TextHit};
 
 /// The most hits a search finds; past that it stops. One letter on a long
 /// book would otherwise give a million.
@@ -248,6 +247,8 @@ struct Job {
 enum Phase {
     /// Checking each highlight where it was, `next` being the one in hand.
     Check {
+        /// The highlights in the order of their places.
+        order: Vec<usize>,
         next: usize,
         pending: Vec<(usize, Annotation)>,
     },
@@ -258,29 +259,48 @@ enum Phase {
         pending: Vec<(usize, Annotation)>,
     },
     /// Walking every page for the highlights that need searching.
-    Walk {
-        walk: Walk,
-        /// For those of the steps: apart, so that they take no place from
-        /// the others.
-        steps: Walk,
-        page: usize,
-        counts: Vec<usize>,
-    },
+    Walk(Walk),
     /// Giving the highlights found a quote of their new place.
     Requote { todo: Vec<usize>, next: usize },
 }
 
-impl Phase {
-    /// A walk of all `n` pages for `pending`, of which those from `listed`
-    /// on are of the steps.
-    fn walk(pending: Vec<(usize, Annotation)>, listed: usize, n: usize) -> Phase {
-        let (pending, steps) = pending.into_iter().partition(|(i, _)| *i < listed);
-        Phase::Walk {
-            walk: Walk::new(pending),
-            steps: Walk::new(steps),
-            page: 0,
-            counts: vec![0; n],
-        }
+/// How a step of an anchoring ended.
+enum Advanced {
+    /// There is more to do, and no page before this one is needed for it.
+    On(Option<usize>),
+    /// It has its answer.
+    Done,
+}
+
+/// The pages that an anchoring has in hand.
+struct Held {
+    locations: LocationMap,
+    /// How many the document has.
+    count: usize,
+    texts: BTreeMap<usize, Arc<PageText>>,
+    /// Those that it needed and that could not be read.
+    unread: BTreeSet<usize>,
+    /// The first that was asked for since this was reset.
+    used: Cell<Option<usize>>,
+}
+
+impl Pages for Held {
+    fn count(&self) -> usize {
+        self.count
+    }
+
+    fn locations(&self) -> &LocationMap {
+        &self.locations
+    }
+
+    fn text(&self, page: usize) -> Option<&PageText> {
+        let first = self.used.get().map_or(page, |used| used.min(page));
+        self.used.set(Some(first));
+        self.texts.get(&page).map(|text| &**text)
+    }
+
+    fn is_unread(&self, page: usize) -> bool {
+        self.unread.contains(&page)
     }
 }
 
@@ -293,24 +313,19 @@ struct AnchorJob {
     items: Vec<Annotation>,
     fill_missing: bool,
     relocate: bool,
-    /// How far it is in text that reflows, where the pages aren't the parts:
-    /// there [`flow_step`](Worker::flow_step) does all of it.
+    /// How far it is in text that reflows: there
+    /// [`flow_step`](Worker::flow_step) does all of it.
     flow: Option<Flow>,
     /// The pages that could not be read in the last walk.
     retry: Vec<usize>,
-    /// The pages that it needed and that could not be read.
-    unread: BTreeSet<usize>,
     /// See [`Anchored::unsettled`].
     unsettled: bool,
-    /// The pages of the window in hand.
-    held: BTreeMap<usize, Arc<PageText>>,
+    held: Held,
     phase: Phase,
 }
 
 /// An anchoring in text that reflows: one pass over the highlights.
 struct Flow {
-    /// Where the pages' characters are.
-    map: LocationMap,
     /// The highlights in the order of their places, and the next of them.
     order: Vec<usize>,
     next: usize,
@@ -318,17 +333,12 @@ struct Flow {
     unsettled: bool,
 }
 
-impl Flow {
-    fn new(map: LocationMap, highlights: &[Annotation]) -> Flow {
-        let mut order: Vec<usize> = (0..highlights.len()).collect();
-        order.sort_by_key(|&i| highlights[i].span());
-        Flow {
-            map,
-            order,
-            next: 0,
-            unsettled: false,
-        }
-    }
+/// The highlights in the order of their places: so each page is read once
+/// for all of them.
+fn by_place(highlights: &[Annotation]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..highlights.len()).collect();
+    order.sort_by_key(|&i| highlights[i].span());
+    order
 }
 
 struct Worker<'a> {
@@ -485,8 +495,12 @@ impl<'a> Worker<'a> {
                 let mut seen: HashSet<_> = highlights.iter().map(place).collect();
                 steps.retain(|h| h.quote.is_some() && seen.insert(place(h)));
                 highlights.append(&mut steps);
-                let flow =
-                    (self.reflows).then(|| Flow::new(self.document.locations(), &highlights));
+                let order = by_place(&highlights);
+                let flow = self.reflows.then(|| Flow {
+                    order: order.clone(),
+                    next: 0,
+                    unsettled: false,
+                });
                 self.anchoring = Some(AnchorJob {
                     items: highlights.clone(),
                     asked: highlights,
@@ -495,10 +509,16 @@ impl<'a> Worker<'a> {
                     relocate,
                     flow,
                     retry: unread,
-                    unread: BTreeSet::new(),
                     unsettled: false,
-                    held: BTreeMap::new(),
+                    held: Held {
+                        locations: self.document.locations(),
+                        count: self.texts.len(),
+                        texts: BTreeMap::new(),
+                        unread: BTreeSet::new(),
+                        used: Cell::new(None),
+                    },
                     phase: Phase::Check {
+                        order,
                         next: 0,
                         pending: Vec::new(),
                     },
@@ -584,47 +604,34 @@ impl<'a> Worker<'a> {
     /// Lets go of the pages an anchoring under way holds.
     fn drop_anchoring(&mut self) {
         if let Some(job) = self.anchoring.take() {
-            for page in job.held.into_keys() {
+            for page in job.held.texts.into_keys() {
                 self.release(page);
             }
         }
     }
 
-    /// Reads `page` into the window in hand.
-    fn read_into(&mut self, job: &mut AnchorJob, page: usize) {
+    /// Reads `page` for an anchoring.
+    fn read_into(&mut self, held: &mut Held, page: usize) {
         let text = self.text(page).clone();
         if self.failed[page] {
-            job.unread.insert(page);
+            held.unread.insert(page);
+            self.release(page);
+        } else {
+            held.texts.insert(page, text);
         }
-        job.held.insert(page, text);
     }
 
     /// Lets go of the held pages before `first`.
-    fn release_before(&mut self, job: &mut AnchorJob, first: usize) {
-        let gone: Vec<usize> = job.held.range(..first).map(|(&p, _)| p).collect();
-        for page in gone {
-            job.held.remove(&page);
+    fn release_before(&mut self, held: &mut Held, first: usize) {
+        let kept = held.texts.split_off(&first);
+        for page in std::mem::replace(&mut held.texts, kept).into_keys() {
             self.release(page);
         }
     }
 
-    /// The first page of `window` not held yet.
-    fn missing(job: &AnchorJob, window: &RangeInclusive<usize>) -> Option<usize> {
-        window.clone().find(|p| !job.held.contains_key(p))
-    }
-
-    /// The held pages of `window`, joined.
-    fn joined<'j>(
-        held: &'j BTreeMap<usize, Arc<PageText>>,
-        window: &RangeInclusive<usize>,
-    ) -> Joined<'j> {
-        let pages: Vec<&PageText> = window.clone().map(|p| &*held[&p]).collect();
-        Joined::new(*window.start(), &pages)
-    }
-
     /// One step of the anchoring, reading at most one page, so a command
-    /// still cuts in. It mirrors `noido_core::anchor`, a few pages at a
-    /// time; false once nobody listens.
+    /// still cuts in. It mirrors `noido_core::anchor`, with a few pages at
+    /// hand; false once nobody listens.
     fn anchor_step(&mut self) -> bool {
         let Some(mut job) = self.anchoring.take() else {
             return true;
@@ -632,189 +639,100 @@ impl<'a> Worker<'a> {
         if let Some(flow) = job.flow.take() {
             return self.flow_step(job, flow);
         }
-        let n = self.texts.len();
         loop {
-            match &mut job.phase {
-                Phase::Check { next, pending } => {
-                    let i = *next;
-                    if i >= job.asked.len() {
-                        if pending.is_empty() || !job.relocate {
-                            return self.answer(job);
-                        }
-                        let pending = std::mem::take(pending);
-                        // Those of the steps have not been searched for.
-                        let is_new = |(i, _): &(usize, _)| *i >= job.listed;
-                        job.phase = if job.retry.is_empty() || pending.iter().any(is_new) {
-                            Phase::walk(pending, job.listed, n)
-                        } else {
-                            Phase::Retry { next: 0, pending }
-                        };
-                        continue;
-                    }
-                    let h = job.asked[i].clone();
-                    if job.relocate && self.is_nowhere(&h) {
-                        job.items[i].orphaned = true;
-                        *next += 1;
-                        continue;
-                    }
-                    let Some(window) = h.window(n) else {
-                        if h.quote.is_some() {
-                            pending.push((i, h));
-                        }
-                        *next += 1;
-                        continue;
-                    };
-                    if let Some(page) = Self::missing(&job, &window) {
-                        self.read_into(&mut job, page);
-                        break;
-                    }
-                    let joined = Self::joined(&job.held, &window);
-                    let (start, end) = h.span();
-                    let unread = |pages: RangeInclusive<usize>| {
-                        job.unread.iter().any(|page| pages.contains(page))
-                    };
-                    let beside = (
-                        unread(*window.start()..=start.part),
-                        unread(end.part..=*window.end()),
-                    );
-                    if h.quote.is_some()
-                        && !h.orphaned
-                        && (unread(start.part..=end.part)
-                            || beside != (false, false) && stands(&h, &joined, beside))
-                    {
-                        // Its text may be there still: it isn't looked for
-                        // elsewhere, where the same words may be.
-                        if let Phase::Check { next, .. } = &mut job.phase {
-                            *next += 1;
-                        }
-                        self.release_before(&mut job, usize::MAX);
-                        continue;
-                    }
-                    let checked = check(&h, &joined, job.fill_missing);
-                    if let Phase::Check { next, pending } = &mut job.phase {
-                        *next += 1;
-                        if matches!(checked, AnchorCheck::Search) {
-                            pending.push((i, h));
-                        }
-                    }
-                    if let AnchorCheck::Keep(kept) = checked {
-                        job.items[i] = kept;
-                    }
-                    self.release_before(&mut job, usize::MAX);
-                }
-                Phase::Retry { next, pending } => {
-                    let (at, pending) = (*next, std::mem::take(pending));
-                    let Some(&page) = job.retry.get(at) else {
-                        return self.answer(job);
-                    };
-                    if page < n {
-                        self.read_into(&mut job, page);
-                        self.release_before(&mut job, usize::MAX);
-                    }
-                    job.phase = if job.unread.contains(&page) {
-                        let next = at + 1;
-                        Phase::Retry { next, pending }
-                    } else {
-                        Phase::walk(pending, job.listed, n)
-                    };
-                    break;
-                }
-                // A page that can't be read has nothing on it for the walk,
-                // and is told with the answer.
-                Phase::Walk {
-                    walk, steps, page, ..
-                } => {
-                    let k = *page;
-                    if k >= n {
-                        let Phase::Walk {
-                            walk,
-                            steps,
-                            counts,
-                            ..
-                        } = std::mem::replace(
-                            &mut job.phase,
-                            Phase::Requote {
-                                todo: Vec::new(),
-                                next: 0,
-                            },
-                        )
-                        else {
-                            unreachable!("the phase was just matched");
-                        };
-                        self.release_before(&mut job, usize::MAX);
-                        let mut todo = Vec::new();
-                        let missed = !job.unread.is_empty();
-                        if !missed {
-                            let key = |h: &Annotation| (h.target, h.quote.clone());
-                            let nowhere = walk.nowhere().chain(steps.nowhere());
-                            self.nowhere.extend(nowhere.map(key));
-                        }
-                        let (listed, _) = job.items.split_at_mut(job.listed);
-                        let mut found = walk.finish(&counts, listed, missed);
-                        for (i, h) in &found {
-                            listed[*i] = h.clone();
-                        }
-                        found.extend(steps.finish_steps(&counts, listed, missed));
-                        for (i, h) in found {
-                            // Beside a page that could not be read it keeps
-                            // the neighbours it had, to be found by.
-                            let read = |mut window: RangeInclusive<usize>| {
-                                window.all(|page| !job.unread.contains(&page))
-                            };
-                            if !h.orphaned && h.window(n).is_some_and(read) {
-                                todo.push(i);
-                            }
-                            job.items[i] = h;
-                        }
-                        job.phase = Phase::Requote { todo, next: 0 };
-                        continue;
-                    }
-                    // Both start a page before `k`; one may go on further.
-                    let (window, beside) = (walk.window(k, n), steps.window(k, n));
-                    let missing = Self::missing(&job, &window);
-                    if let Some(p) = missing.or_else(|| Self::missing(&job, &beside)) {
-                        self.read_into(&mut job, p);
-                        let chars = job.held[&p].char_count();
-                        if let Phase::Walk { counts, .. } = &mut job.phase {
-                            counts[p] = chars;
-                        }
-                        break;
-                    }
-                    let joined = Self::joined(&job.held, &window);
-                    let wider = (beside != window).then(|| Self::joined(&job.held, &beside));
-                    if let Phase::Walk {
-                        walk, steps, page, ..
-                    } = &mut job.phase
-                    {
-                        walk.page(k, &joined);
-                        steps.page(k, wider.as_ref().unwrap_or(&joined));
-                        *page += 1;
-                    }
-                    // The next window starts a page before the next page.
-                    self.release_before(&mut job, k);
-                }
-                Phase::Requote { todo, next } => {
-                    let Some(&i) = todo.get(*next) else {
-                        return self.answer(job);
-                    };
-                    let window = job.items[i]
-                        .window(n)
-                        .expect("only highlights with a window are listed");
-                    if let Some(page) = Self::missing(&job, &window) {
-                        self.read_into(&mut job, page);
-                        break;
-                    }
-                    let joined = Self::joined(&job.held, &window);
-                    requote(&mut job.items[i], &joined);
-                    if let Phase::Requote { next, .. } = &mut job.phase {
-                        *next += 1;
-                    }
-                    self.release_before(&mut job, usize::MAX);
+            job.held.used.set(None);
+            match self.advance(&mut job) {
+                Ok(Advanced::On(Some(first))) => self.release_before(&mut job.held, first),
+                Ok(Advanced::On(None)) => {}
+                Ok(Advanced::Done) => return self.answer(job),
+                Err(page) => {
+                    self.read_into(&mut job.held, page);
+                    self.anchoring = Some(job);
+                    return true;
                 }
             }
         }
-        self.anchoring = Some(job);
-        true
+    }
+
+    /// Takes the anchoring on as far as the next highlight or page; `Err` is
+    /// a page that it needs for that.
+    fn advance(&mut self, job: &mut AnchorJob) -> Result<Advanced, usize> {
+        match &mut job.phase {
+            Phase::Check {
+                order,
+                next,
+                pending,
+            } => {
+                let Some(&i) = order.get(*next) else {
+                    if pending.is_empty() || !job.relocate {
+                        return Ok(Advanced::Done);
+                    }
+                    let pending = std::mem::take(pending);
+                    // Those of the steps have not been searched for.
+                    let is_new = |(i, _): &(usize, _)| *i >= job.listed;
+                    job.phase = if job.retry.is_empty() || pending.iter().any(is_new) {
+                        Phase::Walk(Walk::new(pending, job.listed))
+                    } else {
+                        Phase::Retry { next: 0, pending }
+                    };
+                    return Ok(Advanced::On(Some(usize::MAX)));
+                };
+                let h = &job.asked[i];
+                if job.relocate && self.is_nowhere(h) {
+                    job.items[i].orphaned = true;
+                } else {
+                    match check(h, &job.held, job.fill_missing)? {
+                        AnchorCheck::Keep(kept) => job.items[i] = kept,
+                        AnchorCheck::Search => pending.push((i, h.clone())),
+                    }
+                }
+                *next += 1;
+            }
+            Phase::Retry { next, pending } => {
+                let Some(&page) = job.retry.get(*next) else {
+                    return Ok(Advanced::Done);
+                };
+                if job.held.is_unread(page) {
+                    *next += 1;
+                } else {
+                    if page < job.held.count {
+                        job.held.text(page).ok_or(page)?;
+                    }
+                    job.phase = Phase::Walk(Walk::new(std::mem::take(pending), job.listed));
+                }
+                return Ok(Advanced::On(None));
+            }
+            Phase::Walk(walk) => {
+                if !walk.is_done(&job.held) {
+                    return walk.page(&job.held).map(|first| Advanced::On(Some(first)));
+                }
+                let missed = !job.held.unread.is_empty();
+                if !missed {
+                    let key = |h: &Annotation| (h.target, h.quote.clone());
+                    self.nowhere.extend(walk.nowhere().map(key));
+                }
+                let done = Phase::Requote {
+                    todo: Vec::new(),
+                    next: 0,
+                };
+                let Phase::Walk(walk) = std::mem::replace(&mut job.phase, done) else {
+                    unreachable!("the phase was just matched");
+                };
+                let mut todo = walk.finish(&mut job.items, missed);
+                todo.sort_by_key(|&i| job.items[i].span());
+                job.phase = Phase::Requote { todo, next: 0 };
+                return Ok(Advanced::On(Some(usize::MAX)));
+            }
+            Phase::Requote { todo, next } => {
+                let Some(&i) = todo.get(*next) else {
+                    return Ok(Advanced::Done);
+                };
+                requote(&mut job.items[i], &job.held)?;
+                *next += 1;
+            }
+        }
+        // The next ones start no earlier.
+        Ok(Advanced::On(job.held.used.get()))
     }
 
     /// One step of an anchoring in text that reflows, reading at most one
@@ -822,18 +740,11 @@ impl<'a> Worker<'a> {
     /// are checked, and hidden where their text isn't: it is not looked for
     /// elsewhere yet.
     fn flow_step(&mut self, mut job: AnchorJob, mut flow: Flow) -> bool {
-        let n = self.texts.len();
         while let Some(&i) = flow.order.get(flow.next) {
+            job.held.used.set(None);
             let h = &job.asked[i];
-            // The first page that the highlight in hand needs.
-            let first = Cell::new(usize::MAX);
-            let held = |page: usize| {
-                first.set(first.get().min(page));
-                job.held.get(&page).map(|text| &**text)
-            };
-            let unread = |page: usize| job.unread.contains(&page);
             let done = if h.quote.is_some() && job.relocate {
-                check_in_flow(h, &flow.map, n, held, unread).map(|found| {
+                check_in_flow(h, &job.held).map(|found| {
                     let item = &mut job.items[i];
                     match found {
                         FlowCheck::Stands(quote) => {
@@ -852,31 +763,20 @@ impl<'a> Worker<'a> {
                     }
                 })
             } else if h.quote.is_none() && job.fill_missing && !h.old_place {
-                match quote_in_flow(h, &flow.map, n, held) {
-                    Ok(quote) => {
-                        job.items[i].quote = quote;
-                        Ok(())
-                    }
-                    // None without all of its neighbours.
-                    Err(page) if unread(page) => Ok(()),
-                    Err(page) => Err(page),
-                }
+                quote_in_flow(h, &job.held).map(|quote| job.items[i].quote = quote)
             } else {
                 Ok(())
             };
             if let Err(page) = done {
-                self.read_into(&mut job, page);
-                if job.unread.contains(&page) {
-                    job.held.remove(&page);
-                }
+                self.read_into(&mut job.held, page);
                 job.flow = Some(flow);
                 self.anchoring = Some(job);
                 return true;
             }
             flow.next += 1;
             // The next ones start no earlier, so they need none before it.
-            if first.get() < usize::MAX {
-                self.release_before(&mut job, first.get());
+            if let Some(first) = job.held.used.get() {
+                self.release_before(&mut job.held, first);
             }
         }
         job.unsettled = flow.unsettled;
@@ -890,7 +790,7 @@ impl<'a> Worker<'a> {
 
     /// Sends the anchoring's one answer.
     fn answer(&mut self, mut job: AnchorJob) -> bool {
-        self.release_before(&mut job, usize::MAX);
+        self.release_before(&mut job.held, usize::MAX);
         let asked_steps = job.asked.split_off(job.listed);
         let steps = (asked_steps.into_iter())
             .zip(job.items.split_off(job.listed))
@@ -905,7 +805,7 @@ impl<'a> Worker<'a> {
             answer: Anchored {
                 items: job.items,
                 relocated,
-                unread: job.unread.into_iter().collect(),
+                unread: job.held.unread.into_iter().collect(),
                 unsettled: job.unsettled,
                 steps,
             },

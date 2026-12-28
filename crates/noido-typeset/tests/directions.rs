@@ -1,8 +1,8 @@
 //! Text with right-to-left letters is on the page in the source's order.
 
 use noido_core::{
-    Annotation, FlowCheck, HighlightColour, Location, LocationMap, Typography, check_in_flow,
-    quote_in_flow,
+    AllPages, Annotation, FlowCheck, HighlightColour, Location, LocationMap, Typography,
+    check_in_flow, quote_in_flow,
 };
 use noido_engine::{PdfBytes, PdfEngine};
 use noido_text::{PageText, Query, copy_text, on_page};
@@ -32,6 +32,13 @@ impl LaidOut {
         }
     }
 
+    fn pages(&self) -> AllPages<'_, PageText> {
+        AllPages {
+            locations: &self.map,
+            texts: &self.texts,
+        }
+    }
+
     fn copied(&self) -> String {
         let pages: Vec<_> = (self.texts.iter())
             .map(|text| (text, 0..text.char_count()))
@@ -45,8 +52,7 @@ impl LaidOut {
             ..start
         };
         let highlight = Annotation::range(start, end, HighlightColour::Yellow);
-        let text = |page: usize| self.texts.get(page);
-        let quote = quote_in_flow(&highlight, &self.map, self.texts.len(), text);
+        let quote = quote_in_flow(&highlight, &self.pages());
         let quote = quote.expect("every page is there")?;
         Some([quote.prefix, quote.exact, quote.suffix].join("|"))
     }
@@ -200,13 +206,10 @@ fn a_highlight_in_hebrew_is_there_while_its_words_are() {
     let at = |char| Location { part: 0, char };
     let highlight = Annotation::range(at(start), at(start + 9), HighlightColour::Yellow);
     let check = |highlight: &Annotation, laid_out: &LaidOut| {
-        let text = |page: usize| laid_out.texts.get(page);
-        let pages = laid_out.texts.len();
-        check_in_flow(highlight, &laid_out.map, pages, text, |_| false).unwrap()
+        check_in_flow(highlight, &laid_out.pages()).unwrap()
     };
     let [first, others @ ..] = presets().map(|t| LaidOut::new(source, &t));
-    let text = |page: usize| first.texts.get(page);
-    let quote = quote_in_flow(&highlight, &first.map, first.texts.len(), text).unwrap();
+    let quote = quote_in_flow(&highlight, &first.pages()).unwrap();
     assert_eq!(quote.as_ref().unwrap().exact, "שלום עולם");
     let highlight = Annotation { quote, ..highlight };
     for other in &others {

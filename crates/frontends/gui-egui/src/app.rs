@@ -37,7 +37,7 @@ use crate::select;
 use crate::settings;
 use crate::shrink::{self, Shrink};
 use crate::sidebar::{self, SidebarView};
-use crate::texts::Texts;
+use crate::texts::{AtHand, Texts};
 use crate::titlebar::{self, TypesetAs};
 use crate::typesetting;
 use crate::watch::{Reload, Version, Watcher};
@@ -1262,23 +1262,13 @@ impl NoidoApp {
     /// the window has it: they are found by it should the document change
     /// before the text thread gets to them.
     fn quote_at_hand(&mut self) {
-        let page_count = self.view.layout().page_count();
-        let (texts, locations) = (&self.texts, &self.locations);
         let mut new_spot = self.cards.draft.as_ref().and_then(notes::Draft::spot);
-        let known = |page| match texts.get(page) {
-            PageTextState::Known(text) => Some(text),
-            PageTextState::Unknown => None,
+        let pages = AtHand {
+            texts: &self.texts,
+            locations: &self.locations,
         };
-        let quote = |highlight: &Annotation| {
-            if locations.reflows() {
-                let quote = noido_core::quote_in_flow(highlight, locations, page_count, known);
-                return quote.ok().flatten();
-            }
-            let pages = highlight.window(page_count)?;
-            let first = *pages.start();
-            let pages: Option<Vec<_>> = pages.map(known).collect();
-            highlight.quote_in(&noido_text::Joined::new(first, &pages?))
-        };
+        let quote =
+            |highlight: &Annotation| noido_core::read_quote(highlight, &pages).ok().flatten();
         self.annotations.fill_quotes(quote);
         if let Some(spot) = &mut new_spot
             && spot.quote.is_none()

@@ -8,26 +8,26 @@
 //! spaces a line is broken at are in the text, and at a dash or inside a word
 //! there is none.
 
+use std::ops::Range;
+
 use noido_engine::Run;
-use noido_text::{PageText, QUOTE_CONTEXT, folded_prefix, folded_suffix, same_text};
+use noido_text::{PageText, QUOTE_CONTEXT, folded_prefix, folded_suffix, same_text, text_size};
 
 use crate::anchor::{LONG_QUOTE, NEAR_NEIGHBOURS, letters};
-use crate::{Annotation, Location, LocationMap, Quote};
+use crate::pages::FOR_A_QUOTE;
+use crate::{Annotation, Location, Pages, Quote};
 
-/// The quote of the text at `annotation`'s place, where `map` lays that out
-/// on the pages that `text` gives; `None` when its place isn't in the text,
-/// or the text on those pages isn't in the source's order.
-/// `Err` is a page that is needed, whose text `text` doesn't have.
-pub fn quote_in_flow<'a>(
-    annotation: &Annotation,
-    map: &LocationMap,
-    page_count: usize,
-    text: impl Fn(usize) -> Option<&'a PageText>,
-) -> Result<Option<Quote>, usize> {
-    let read = read_in_flow(annotation, map, page_count, text, |_| false)?;
-    Ok(match read {
-        Read::Text { quote, .. } => Some(quote),
-        Read::Nothing | Read::Unknown => None,
+/// The quote of the text at `annotation`'s place; `None` when its place isn't
+/// in the text, the text there isn't in the source's order, or some of it
+/// can't be read.
+/// `Err` is a page that is needed and hasn't been read.
+pub fn quote_in_flow(annotation: &Annotation, pages: &dyn Pages) -> Result<Option<Quote>, usize> {
+    Ok(match read_in_flow(annotation, pages)? {
+        Read::Text {
+            quote,
+            cut: (false, false),
+        } => Some(quote),
+        _ => None,
     })
 }
 
@@ -45,20 +45,12 @@ pub enum FlowCheck {
 }
 
 /// Whether `annotation` still has the text of its quote where it is, in text
-/// that reflows; the pages are as for [`quote_in_flow`], and those that are
-/// `unread` have a text that can't be read. It isn't looked for elsewhere.
-pub fn check_in_flow<'a>(
-    annotation: &Annotation,
-    map: &LocationMap,
-    page_count: usize,
-    text: impl Fn(usize) -> Option<&'a PageText>,
-    unread: impl Fn(usize) -> bool,
-) -> Result<FlowCheck, usize> {
+/// that reflows. It isn't looked for elsewhere.
+pub fn check_in_flow(annotation: &Annotation, pages: &dyn Pages) -> Result<FlowCheck, usize> {
     let Some(old) = &annotation.quote else {
         return Ok(FlowCheck::Unknown);
     };
-    let read = read_in_flow(annotation, map, page_count, text, unread)?;
-    Ok(match read {
+    Ok(match read_in_flow(annotation, pages)? {
         Read::Text { quote, cut } => {
             let whole = cut == (false, false);
             match agrees(annotation.is_highlight(), old, &quote, cut) {
@@ -124,62 +116,49 @@ enum Read {
     Unknown,
 }
 
-fn read_in_flow<'a>(
-    annotation: &Annotation,
-    map: &LocationMap,
-    page_count: usize,
-    text: impl Fn(usize) -> Option<&'a PageText>,
-    unread: impl Fn(usize) -> bool,
-) -> Result<Read, usize> {
-    let Some((start, end)) = annotation.carets(map) else {
+fn read_in_flow(annotation: &Annotation, pages: &dyn Pages) -> Result<Read, usize> {
+    let Some((start, end)) = annotation.carets(pages.locations()) else {
         return Ok(Read::Nothing);
     };
-    let has_text = |page: &usize| map.runs_on(*page).any(|(_, run)| run.chars > 0);
-    let (mut first, mut last) = (start.page, end.page);
-    if (first..=last).filter(has_text).any(&unread) {
+    let own = start.page..=end.page;
+    let mut with_text = Vec::new();
+    for page in own.clone() {
+        match pages.size(page)? {
+            None => return Ok(Read::Unknown),
+            Some(0) => {}
+            Some(_) => with_text.push(page),
+        }
+    }
+    let flow = pages.flow(with_text)?;
+    if flow.disordered {
         return Ok(Read::Unknown);
     }
-    let mut cut = (false, false);
-    loop {
-        let pages = (first..=last).filter(has_text);
-        let pages: Vec<(usize, &PageText)> = pages
-            .map(|page| text(page).map(|text| (page, text)).ok_or(page))
-            .collect::<Result<_, _>>()?;
-        let mut flow = Flow::default();
-        for (page, text) in pages {
-            flow.add_page(text, map.runs_on(page));
-        }
-        if flow.disordered {
-            return Ok(Read::Unknown);
-        }
-        let Some(quote) = flow.quote(annotation) else {
-            return Ok(Read::Nothing);
-        };
-        // More of the text for a side that is short of neighbours.
-        let short = |side: &str| side.chars().count() < QUOTE_CONTEXT;
-        let before = (0..first).rev().find(has_text);
-        let after = (last + 1..page_count).find(has_text);
-        match (before, after) {
-            (Some(page), _) if !cut.0 && short(&quote.prefix) => {
-                cut.0 = unread(page);
-                if !cut.0 {
-                    first = page;
-                }
-            }
-            (_, Some(page)) if !cut.1 && short(&quote.suffix) => {
-                cut.1 = unread(page);
-                if !cut.1 {
-                    last = page;
-                }
-            }
-            _ => return Ok(Read::Text { quote, cut }),
-        }
+    let Some(range) = flow.range_of(annotation) else {
+        return Ok(Read::Nothing);
+    };
+    let before = text_size(flow.text().take(range.start));
+    let after = text_size(flow.text().skip(range.end).chain(['\n']));
+    let need = (
+        FOR_A_QUOTE.0.saturating_sub(before),
+        FOR_A_QUOTE.1.saturating_sub(after),
+    );
+    let around = pages.around(own, need)?;
+    let flow = pages.flow(around.pages)?;
+    if flow.disordered {
+        return Ok(Read::Unknown);
     }
+    Ok(match flow.quote(annotation) {
+        Some(quote) => Read::Text {
+            quote,
+            cut: around.cut,
+        },
+        None => Read::Nothing,
+    })
 }
 
 /// The text of consecutive pages without what their layout added.
 #[derive(Default)]
-struct Flow {
+pub(crate) struct Flow {
     /// Each character with its place; a space for a break in the text that
     /// has no character of its own has none.
     chars: Vec<(char, Option<Location>)>,
@@ -194,7 +173,11 @@ struct Flow {
 }
 
 impl Flow {
-    fn add_page(&mut self, text: &PageText, runs: impl Iterator<Item = (usize, Run)>) {
+    pub(crate) fn text(&self) -> impl Iterator<Item = char> + '_ {
+        self.chars.iter().map(|(c, _)| *c)
+    }
+
+    pub(crate) fn add_page(&mut self, text: &PageText, runs: impl Iterator<Item = (usize, Run)>) {
         let mut sources = vec![None; text.char_count()];
         for (offset, run) in runs {
             self.disordered |= self.end.is_some_and(|end| run.start < end);
@@ -241,6 +224,34 @@ impl Flow {
         }
     }
 
+    /// The characters at `annotation`'s place; `None` for a highlight with
+    /// none here.
+    fn range_of(&self, annotation: &Annotation) -> Option<Range<usize>> {
+        let (start, end) = annotation.span();
+        // A break without a place, next to one end, is a neighbour.
+        let from = (self.chars.iter())
+            .position(|(_, at)| at.is_some_and(|at| at >= start))
+            .unwrap_or(self.chars.len());
+        let to = (self.chars.iter())
+            .rposition(|(_, at)| at.is_some_and(|at| at < end))
+            .map_or(0, |last| last + 1);
+        if annotation.is_highlight() {
+            return (from < to).then_some(from..to);
+        }
+        // A spot is right after a character or, failing that, before one.
+        let next = |at: Location| Location {
+            char: at.char + 1,
+            ..at
+        };
+        let after = to.checked_sub(1).and_then(|last| self.chars[last].1);
+        let at = if after.is_some_and(|at| next(at) == start) {
+            to
+        } else {
+            from
+        };
+        Some(at..at)
+    }
+
     /// The quote at `annotation`'s place, its neighbours as far as there are
     /// any here; `None` for a highlight with no characters here, and for text
     /// that isn't in the source's order.
@@ -248,31 +259,10 @@ impl Flow {
         if self.disordered {
             return None;
         }
-        let (start, end) = annotation.span();
-        // A break without a place, next to one end, is a neighbour.
-        let mut from = (self.chars.iter())
-            .position(|(_, at)| at.is_some_and(|at| at >= start))
-            .unwrap_or(self.chars.len());
-        let mut to = (self.chars.iter())
-            .rposition(|(_, at)| at.is_some_and(|at| at < end))
-            .map_or(0, |last| last + 1);
-        if annotation.is_highlight() {
-            if from >= to {
-                return None;
-            }
-        } else {
-            // A spot is right after a character or, failing that, before one.
-            let next = |at: Location| Location {
-                char: at.char + 1,
-                ..at
-            };
-            let after = to.checked_sub(1).and_then(|last| self.chars[last].1);
-            if after.is_some_and(|at| next(at) == start) {
-                from = to;
-            } else {
-                to = from;
-            }
-        }
+        let Range {
+            start: from,
+            end: to,
+        } = self.range_of(annotation)?;
         let text = |range: &[(char, Option<Location>)]| collapse(range.iter().map(|(c, _)| *c));
         let exact = text(&self.chars[from..to]).trim().to_owned();
         let before = text(&self.chars[..from]);
@@ -307,7 +297,41 @@ mod tests {
     use noido_text::testing::page;
 
     use super::*;
-    use crate::{HighlightColour, Note};
+    use crate::{AllPages, HighlightColour, LocationMap, Note};
+
+    /// The pages of `texts`, of which only those are at hand that are `known`,
+    /// and those that are `broken` can't be read.
+    struct SomePages<'a> {
+        texts: &'a [PageText],
+        map: &'a LocationMap,
+        known: &'a [usize],
+        broken: &'a [usize],
+    }
+
+    impl Pages for SomePages<'_> {
+        fn count(&self) -> usize {
+            self.texts.len()
+        }
+
+        fn locations(&self) -> &LocationMap {
+            self.map
+        }
+
+        fn text(&self, page: usize) -> Option<&PageText> {
+            self.known.contains(&page).then(|| &self.texts[page])
+        }
+
+        fn is_unread(&self, page: usize) -> bool {
+            self.broken.contains(&page)
+        }
+    }
+
+    fn all<'a>(texts: &'a [PageText], map: &'a LocationMap) -> AllPages<'a, PageText> {
+        AllPages {
+            locations: map,
+            texts,
+        }
+    }
 
     fn at(char: usize) -> Location {
         Location { part: 0, char }
@@ -358,7 +382,7 @@ mod tests {
 
     fn quote_of(annotation: &Annotation, pages: &[Lines]) -> Option<(String, String, String)> {
         let (texts, map) = laid_out(pages);
-        quote_in_flow(annotation, &map, texts.len(), |page| texts.get(page))
+        quote_in_flow(annotation, &all(&texts, &map))
             .expect("every page is there")
             .map(|q| (q.prefix, q.exact, q.suffix))
     }
@@ -437,9 +461,13 @@ mod tests {
         ];
         let (texts, map) = laid_out(pages);
         let ask = |annotation: &Annotation, known: &[usize]| {
-            quote_in_flow(annotation, &map, 2, |page| {
-                known.contains(&page).then(|| &texts[page])
-            })
+            let pages = SomePages {
+                texts: &texts,
+                map: &map,
+                known,
+                broken: &[],
+            };
+            quote_in_flow(annotation, &pages)
         };
         assert_eq!(ask(&on(34, 39), &[]), Err(1));
         assert_eq!(ask(&on(34, 39), &[1]), Err(0));
@@ -484,6 +512,20 @@ mod tests {
     }
 
     #[test]
+    fn a_word_broken_over_many_pages_makes_no_quote_shorter() {
+        let word = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
+        let halves: Vec<[Piece; 2]> = (0..word.len() / 2)
+            .map(|n| [(&word[2 * n..2 * n + 2], Some(2 * n)), ("\u{ad}", None)])
+            .collect();
+        let lines: Vec<&[Piece]> = halves.iter().map(<[Piece; 2]>::as_slice).collect();
+        let pages: Vec<Lines> = lines.iter().map(std::slice::from_ref).collect();
+        let on = Annotation::spot(at(0), Note::new("n"));
+        assert_eq!(quote_of(&on, &pages), quote("", "", &word[..32]));
+        let on = Annotation::spot(at(52), Note::new("n"));
+        assert_eq!(quote_of(&on, &pages), quote(&word[20..], "", ""));
+    }
+
+    #[test]
     fn a_spots_neighbours_meet_at_it() {
         let pages: &[Lines] = &[&[&[("one two", Some(0))], &[("three", Some(9))]]];
         let spot = |char| Annotation::spot(at(char), Note::new("n"));
@@ -511,15 +553,20 @@ mod tests {
             laid_out(&pages)
         };
         let (texts, map) = lay(old);
-        let quote = quote_in_flow(annotation, &map, texts.len(), |page| texts.get(page));
+        let quote = quote_in_flow(annotation, &all(&texts, &map));
         let quoted = Annotation {
             quote: Some(quote.unwrap().expect("a quote of the old text")),
             ..annotation.clone()
         };
         let (texts, map) = lay(new);
-        let unread = |page: usize| broken.contains(&page);
-        let text = |page: usize| (!unread(page)).then(|| &texts[page]);
-        check_in_flow(&quoted, &map, texts.len(), text, unread).expect("no page is missing")
+        let known: Vec<usize> = (0..texts.len()).filter(|p| !broken.contains(p)).collect();
+        let pages = SomePages {
+            texts: &texts,
+            map: &map,
+            known: &known,
+            broken,
+        };
+        check_in_flow(&quoted, &pages).expect("no page is missing")
     }
 
     /// The place of `words` in `source`, both in ASCII.
@@ -656,8 +703,13 @@ mod tests {
             ..on(9, 14)
         };
         let ask = |known: &[usize]| {
-            let text = |page: usize| known.contains(&page).then(|| &texts[page]);
-            check_in_flow(&quoted, &map, 2, text, |_| false)
+            let pages = SomePages {
+                texts: &texts,
+                map: &map,
+                known,
+                broken: &[],
+            };
+            check_in_flow(&quoted, &pages)
         };
         assert_eq!(ask(&[]), Err(1));
         assert_eq!(ask(&[1]), Err(0));
@@ -667,7 +719,7 @@ mod tests {
             quote: None,
             ..quoted.clone()
         };
-        let told = check_in_flow(&bare, &map, 2, |page| texts.get(page), |_| false);
+        let told = check_in_flow(&bare, &all(&texts, &map));
         assert_eq!(told, Ok(FlowCheck::Unknown));
     }
 }
