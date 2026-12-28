@@ -49,11 +49,20 @@ import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 
 /** What the menu shows. Pages count from 0. */
-data class MenuState(val title: String, val page: Int, val pages: Int, val turning: Boolean)
+data class MenuState(
+    val title: String,
+    val page: Int,
+    val pages: Int,
+    val turning: Boolean,
+    /** Whether the document has an outline. */
+    val outline: Boolean,
+)
 
 /** What the reader can do in the menu. */
 interface MenuActions {
     fun leave()
+
+    fun showOutline()
 
     fun goTo(page: Int)
 
@@ -69,7 +78,7 @@ interface MenuActions {
 @Composable
 fun Menu(shown: Boolean, state: MenuState, from: Int?, actions: MenuActions) = Column(Modifier.fillMaxSize()) {
     AnimatedVisibility(shown, enter = slideInVertically { -it } + fadeIn(), exit = slideOutVertically { -it } + fadeOut()) {
-        TitleBar(state.title, actions::leave)
+        TitleBar(state, actions)
     }
     // Taps go through to the pages here.
     Box(Modifier.weight(1f).fillMaxWidth(), Alignment.BottomCenter) {
@@ -87,12 +96,19 @@ fun Menu(shown: Boolean, state: MenuState, from: Int?, actions: MenuActions) = C
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun TitleBar(title: String, onLeave: () -> Unit) = TopAppBar(
+private fun TitleBar(state: MenuState, actions: MenuActions) = TopAppBar(
     title = {
-        Text(title.ifEmpty { stringResource(R.string.untitled) }, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(state.title.ifEmpty { stringResource(R.string.untitled) }, maxLines = 1, overflow = TextOverflow.Ellipsis)
     },
     navigationIcon = {
-        IconButton(onLeave) { Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back_to_list)) }
+        IconButton(actions::leave) { Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back_to_list)) }
+    },
+    actions = {
+        if (state.outline) {
+            IconButton(actions::showOutline) {
+                Icon(painterResource(R.drawable.ic_outline), stringResource(R.string.outline))
+            }
+        }
     },
     windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),

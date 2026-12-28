@@ -7,6 +7,11 @@ import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -44,7 +49,10 @@ import androidx.core.net.toUri
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat.Type
 import androidx.core.view.WindowInsetsControllerCompat
+import java.io.IOException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 /** All of the app, for what it is [showing]. */
 @Composable
@@ -108,11 +116,25 @@ private fun Pages(document: Document, title: String, reader: Reader) {
     var links by rememberSaveable(stateSaver = followedSaver) { mutableStateOf(emptyList<Followed>()) }
     var pages by remember { mutableStateOf<PagesView?>(null) }
     val context = LocalContext.current
+    var outlineShown by rememberSaveable { mutableStateOf(false) }
+    // Null until it is there, which takes a moment for a long document.
+    var headings by remember { mutableStateOf<List<Heading>?>(null) }
+    LaunchedEffect(menu) {
+        if (menu && headings == null) headings = withContext(Dispatchers.IO) { document.headings() }
+    }
 
     /** Offers the way back to [place], if the reader isn't on that page. */
     fun offer(place: Place) {
         from = place.takeIf { it.page != reader.place.page }
         jumps++
+    }
+
+    /** Goes to a place the reader chose in the menu. */
+    fun jump(place: Place, room: Boolean = false) {
+        // The first place counts while the reader looks around.
+        val first = from ?: reader.place
+        pages?.goTo(place, room, across = if (room) 0f else null)
+        offer(first)
     }
 
     fun follow(goes: Goes) {
@@ -145,6 +167,7 @@ private fun Pages(document: Document, title: String, reader: Reader) {
     }
     BackHandler {
         when {
+            outlineShown -> outlineShown = false
             menu -> reader.leave()
             !returnFromLink() -> menu = true
         }
@@ -174,12 +197,12 @@ private fun Pages(document: Document, title: String, reader: Reader) {
     val actions = object : MenuActions {
         override fun leave() = reader.leave()
 
+        override fun showOutline() {
+            outlineShown = true
+        }
+
         override fun goTo(page: Int) {
-            if (page == reader.place.page) return
-            // The first place counts while the reader looks around.
-            val first = from ?: reader.place
-            pages?.goTo(Place(page, 0f))
-            offer(first)
+            if (page != reader.place.page) jump(Place(page, 0f))
         }
 
         override fun turnPages(turning: Boolean) = reader.turnPages(turning)
@@ -192,7 +215,36 @@ private fun Pages(document: Document, title: String, reader: Reader) {
         }
     }
     if (reader.hint && !menu) TapAreas(reader::hintSeen)
-    Menu(menu, MenuState(title, page, document.pages.size, reader.turning), from?.page, actions)
+    val state = MenuState(title, page, document.pages.size, reader.turning, !headings.isNullOrEmpty())
+    Menu(menu, state, from?.page, actions)
+    // What was unfolded before the device was turned belongs to the headings.
+    AnimatedVisibility(
+        outlineShown && headings != null,
+        enter = slideInVertically { it } + fadeIn(),
+        exit = slideOutVertically { it } + fadeOut(),
+    ) {
+        val at = reader.place
+        val reach = document.pages[at.page].height / 3
+        OutlineScreen(headings.orEmpty(), at, reach, onClose = { outlineShown = false }, onGo = { goes ->
+            when {
+                // It is on its way out, and moves under the finger.
+                !outlineShown -> {}
+                goes is Goes.Web -> context.openAddress(goes.address)
+                goes is Goes.To -> {
+                    outlineShown = false
+                    menu = false
+                    jump(goes.place, room = true)
+                }
+            }
+        })
+    }
+}
+
+private fun Document.headings() = try {
+    outline()
+} catch (_: IOException) {
+    // The document has other pages to show.
+    emptyList()
 }
 
 private val placeSaver = listSaver<Place?, Any>(

@@ -14,10 +14,14 @@ import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import android.content.Intent
@@ -591,6 +595,10 @@ class ScreensTest {
         assertEquals(0f, view.across, 0.01f)
         back()
         assertEquals(across, view.across, 0.01f)
+        follow(3)
+        compose.onNodeWithText("Back to page 2").performClick()
+        compose.waitForIdle()
+        assertEquals(across, view.across, 0.01f)
     }
 
     /** A double tap to the right of the middle. */
@@ -630,5 +638,96 @@ class ScreensTest {
         assertEquals("No app on this device opens https://example.org/a", ShadowToast.getTextOfLatestToast())
         follow(Goes.Web("https://example.org/" + "a".repeat(2000)))
         assertTrue(ShadowToast.getTextOfLatestToast().length < 200)
+    }
+
+    private fun shows(text: String) = compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
+
+    private fun describes(text: String) =
+        compose.onAllNodesWithContentDescription(text).fetchSemanticsNodes().isNotEmpty()
+
+    /** Opens the menu and then the outline. */
+    private fun openOutline() {
+        openMenu()
+        compose.waitUntil(30_000) { describes("Contents") }
+        compose.onNodeWithContentDescription("Contents").performClick()
+        compose.waitUntil(30_000) { describes("Close") }
+    }
+
+    private fun scrollTo(heading: String) =
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(heading))
+
+    @Test
+    fun aHeadingLeadsToItsPlaceAndClosesTheMenu() {
+        read(at = 4, name = "outline.pdf")
+        openOutline()
+        compose.onNodeWithText("Åsa").assertIsSelected()
+        scrollTo("Section 1.1")
+        compose.onNodeWithText("Section 1.1").performClick()
+        compose.waitForIdle()
+        assertEquals(1, place.page)
+        assertTrue("room above the heading", place.y > 0 && place.y < 192)
+        assertFalse(describes("Close"))
+        assertFalse(isMenuShown())
+        compose.onNodeWithText("Back to page 5").assertIsDisplayed()
+        openOutline()
+        compose.onNodeWithText("Section 1.1").assertIsSelected()
+    }
+
+    @Test
+    fun backClosesOnlyTheOutline() {
+        read(name = "outline.pdf")
+        openOutline()
+        back()
+        compose.waitForIdle()
+        assertFalse(describes("Close"))
+        assertTrue(isMenuShown())
+        assertEquals(0, leaves)
+        back()
+        assertEquals(1, leaves)
+    }
+
+    @Test
+    fun theOutlineStaysWhenTheDeviceIsTurned() {
+        read(name = "outline.pdf")
+        openOutline()
+        // The document has it folded.
+        compose.onNodeWithContentDescription("Unfold Chapter 2").performClick()
+        compose.onNodeWithText("Hidden").assertIsDisplayed()
+        restored.emulateSavedInstanceStateRestore()
+        compose.waitUntil(30_000) { shows("Hidden") }
+    }
+
+    @Test
+    fun aHeadingWithAnAddressLeavesTheOutlineOpen() {
+        read(name = "outline.pdf")
+        openOutline()
+        compose.onNodeWithText("Chapter 2").performClick()
+        compose.waitForIdle()
+        assertEquals("https://example.org/", shadowOf(compose.activity).nextStartedActivity.dataString)
+        assertTrue(describes("Close"))
+    }
+
+    @Test
+    fun aDocumentWithoutAnOutlineHasNoButtonForIt() {
+        read()
+        openMenu()
+        // As long as it takes at most elsewhere.
+        Thread.sleep(500)
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("Contents").assertDoesNotExist()
+    }
+
+    @Test
+    fun aSecondTapWhileTheOutlineGoesAwayGoesNowhere() {
+        read(name = "outline.pdf")
+        openOutline()
+        scrollTo("Chapter 1")
+        compose.mainClock.autoAdvance = false
+        for (title in listOf("Section 1.1", "Deep")) {
+            compose.onNodeWithText(title).performSemanticsAction(SemanticsActions.OnClick) { assertTrue(it()) }
+        }
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        assertEquals(1, place.page)
     }
 }
