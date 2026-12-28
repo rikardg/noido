@@ -31,6 +31,7 @@ import kotlin.math.roundToInt
  * [drawing] runs what takes long. It should have two threads, as many as
  * a [Document] draws pages at once.
  */
+@SuppressLint("ViewConstructor") // Only made in code.
 class PagesView(context: Context, private val drawing: Executor = twoThreads) : View(context) {
     /** Is told the place at the top of the screen whenever it changes. */
     var onMoved: (Place) -> Unit = {}
