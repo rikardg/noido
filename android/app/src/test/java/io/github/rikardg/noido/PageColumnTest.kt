@@ -92,9 +92,9 @@ class PageColumnTest {
         column.zoomBy(0.1f, 0f, 0f)
         assertEquals(1f, column.zoom, close)
         column.zoomBy(1000f, 0f, 0f)
-        assertEquals(PageColumn.MOST_ZOOM, column.zoom, close)
+        assertEquals(PageLayout.MOST_ZOOM, column.zoom, close)
         column.zoomBy(Float.NaN, 0f, 0f)
-        assertEquals(PageColumn.MOST_ZOOM, column.zoom, close)
+        assertEquals(PageLayout.MOST_ZOOM, column.zoom, close)
     }
 
     @Test
