@@ -221,10 +221,9 @@ fn closing_sidebar_drops_sharp_images() {
 #[test]
 fn sharp_thumbnails_survive_other_tabs() {
     for away in [SidebarTab::Outline, SidebarTab::Results] {
-        let engine = RecordingEngine::default();
-        let mut h = with_sidebar(engine.clone());
+        let mut h = with_sidebar(RecordingEngine::default());
         let sharp = sharp_settled(&mut h);
-        let renders = engine.recorded().len();
+        let asked = h.app.sidebar_view.renders_asked();
         click_tab(&mut h, away);
         h.frames(5, vec![]);
         assert_eq!(h.app.sidebar_view.sharp_pages(), sharp, "{away:?}");
@@ -233,24 +232,19 @@ fn sharp_thumbnails_survive_other_tabs() {
         assert_eq!(h.app.sidebar_view.sharp_pages(), sharp, "{away:?}");
         assert!(!h.app.sidebar_view.drawn().is_empty());
         h.frames(5, vec![]);
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        h.frames(2, vec![]);
-        assert_eq!(engine.recorded().len(), renders, "{away:?}: rendered again");
+        assert_eq!(h.app.sidebar_view.renders_asked(), asked, "{away:?}");
     }
 }
 
 #[test]
 fn no_new_sharp_renders_off_the_thumbnails_tab() {
-    let engine = RecordingEngine::default();
-    let mut h = with_sidebar(engine.clone());
+    let mut h = with_sidebar(RecordingEngine::default());
     let sharp = sharp_settled(&mut h);
-    let renders = engine.recorded().len();
+    let asked = h.app.sidebar_view.renders_asked();
     click_tab(&mut h, SidebarTab::Outline);
     go_to(&mut h, 9);
     h.frames(10, vec![]);
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    h.frames(2, vec![]);
-    assert_eq!(engine.recorded().len(), renders, "asked for new renders");
+    assert_eq!(h.app.sidebar_view.renders_asked(), asked);
     assert_eq!(h.app.sidebar_view.sharp_pages(), sharp);
 }
 
@@ -303,11 +297,21 @@ fn closing_from_other_tabs_frees_sharp_images() {
     }
 }
 
+/// How many renders were begun, and how many can be taken in.
+struct Renders {
+    begun: Arc<AtomicUsize>,
+    done: Arc<AtomicUsize>,
+}
+
 /// A sidebar over low-res thumbnails whose sharp renders wait for the
-/// returned gate to drop.
-fn gated_over_lowres() -> (std::sync::mpsc::Sender<()>, Harness) {
-    let (gate, waiting) = std::sync::mpsc::channel::<()>();
-    let engine = Arc::new(GatedEngine(Arc::new(std::sync::Mutex::new(waiting))));
+/// returned gate to drop, and how far those renders are.
+fn gated_over_lowres() -> (std::sync::mpsc::Sender<()>, Renders, Harness) {
+    let (gate, engine) = GatedEngine::new();
+    let renders = Renders {
+        begun: engine.begun.clone(),
+        done: Arc::default(),
+    };
+    let done = renders.done.clone();
     let mut h = Harness::build(|app| {
         let thumbnailer = Thumbnailer::start(
             Arc::new(UnopenableEngine),
@@ -316,10 +320,12 @@ fn gated_over_lowres() -> (std::sync::mpsc::Sender<()>, Harness) {
             Box::new(|| {}),
         );
         let sidebar = Renderer::start_background(
-            engine,
+            Arc::new(engine),
             PdfBytes::default(),
             noido_render::Transforms::default(),
-            Box::new(|| {}),
+            Box::new(move || {
+                done.fetch_add(1, Ordering::SeqCst);
+            }),
         );
         app.with_thumbnails(thumbnailer)
             .with_sidebar_renderer(sidebar)
@@ -331,14 +337,14 @@ fn gated_over_lowres() -> (std::sync::mpsc::Sender<()>, Harness) {
     }
     h.press(egui::Key::F9, Modifiers::NONE);
     h.frames(2, vec![]);
-    (gate, h)
+    (gate, renders, h)
 }
 
 /// Renders landing while another tab shows are simply there on coming
 /// back: no fade from the low-res thumbnail, which is not drawn.
 #[test]
 fn renders_landing_off_the_tab_show_without_a_fade() {
-    let (gate, mut h) = gated_over_lowres();
+    let (gate, _, mut h) = gated_over_lowres();
     let kept: Vec<usize> = h.app.sidebar_view.kept_pages().collect();
     assert!(!kept.is_empty());
     assert!(h.app.sidebar_view.sharp_pages().is_empty());
@@ -364,14 +370,15 @@ fn renders_landing_off_the_tab_show_without_a_fade() {
 /// lets go of the pages asked for: none lands while it is closed.
 #[test]
 fn closing_with_renders_in_flight_lets_them_go() {
-    let (gate, mut h) = gated_over_lowres();
+    let (gate, renders, mut h) = gated_over_lowres();
+    h.until(|_| renders.begun.load(Ordering::SeqCst) >= 1);
     click_tab(&mut h, SidebarTab::Results);
     h.press(egui::Key::F9, Modifiers::NONE);
     h.frames(3, vec![]);
     assert_eq!(h.app.sidebar_view.kept_pages(), 0..0);
     assert_eq!(h.app.sidebar_view.renderer_keep(), 0..0);
     drop(gate);
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    h.until(|_| renders.done.load(Ordering::SeqCst) >= 1);
     h.frames(3, vec![]);
     assert!(h.app.sidebar_view.sharp_pages().is_empty());
 }
@@ -439,8 +446,8 @@ fn sidebar_draws_lowres_without_sharp() {
 
 #[test]
 fn sidebar_render_fades_in_over_lowres() {
-    let (gate, gate_rx) = std::sync::mpsc::channel::<()>();
-    let gated = Arc::new(GatedEngine(Arc::new(std::sync::Mutex::new(gate_rx))));
+    let (gate, gated) = GatedEngine::new();
+    let gated = Arc::new(gated);
     let mut h = Harness::build(|app| {
         let thumbnailer = Thumbnailer::start(
             Arc::new(UnopenableEngine),

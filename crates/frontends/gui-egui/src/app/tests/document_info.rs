@@ -309,7 +309,7 @@ fn nothing_is_counted_until_the_page_asks() {
     let engine = TextEngine::new(&[&["the cat sat"], &["a dog"]]);
     let mut h = info_with_text(&engine);
     h.frames(20, vec![]);
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(!h.app.search_state.is_counting(), "counts asked for early");
     assert!(h.app.search_state.counts().is_none(), "counted unasked");
     h.press(egui::Key::I, Modifiers::COMMAND);
     h.until(|h| h.app.search_state.counts().is_some_and(|c| c.done()));
