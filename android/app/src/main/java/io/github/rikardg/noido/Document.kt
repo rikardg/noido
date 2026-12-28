@@ -8,14 +8,6 @@ import java.nio.ByteBuffer
 /** In points. */
 data class PageSize(val width: Float, val height: Float)
 
-/** A screen held upright, in mm, and what the camera cutout takes of it. */
-data class ScreenSize(
-    val width: Double,
-    val height: Double,
-    val insetTop: Double = 0.0,
-    val insetBottom: Double = 0.0,
-)
-
 /**
  * An open document, for any thread. Two pages are drawn at once; more
  * callers wait. What goes wrong is an [java.io.IOException] with a message

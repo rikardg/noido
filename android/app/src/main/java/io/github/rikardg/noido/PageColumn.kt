@@ -9,13 +9,11 @@ data class Place(val page: Int, val y: Float)
 /**
  * The pages below each other, and which part of them is on the screen.
  *
- * The widest page fills the width of the screen, and the others are in
- * proportion. [gap] is in pixels and grows with the zoom, so that all of
- * the column is one picture that is made larger.
+ * Every page fills the width of the screen: a wide one among them must not
+ * make the others small. [gap] is in pixels and grows with the zoom, so
+ * that all of the column is one picture that is made larger.
  */
 class PageColumn(private val pages: List<PageSize>, private val gap: Float) {
-    private val widest = pages.maxOf { it.width }.toDouble()
-
     /** The top of each page without zoom, and the end of the last. */
     private val tops = DoubleArray(pages.size + 1)
     private val total get() = tops.last() - gap
@@ -44,10 +42,10 @@ class PageColumn(private val pages: List<PageSize>, private val gap: Float) {
     /** The space above a document that is shorter than the screen. */
     private fun above() = maxOf(0.0, (height - total * zoom) / 2)
 
-    /** Pixels per point. */
-    fun scale(): Float = scaled().toFloat()
+    /** Pixels per point on a page. */
+    fun scale(page: Int): Float = scaled(page).toFloat()
 
-    private fun scaled() = width / widest * zoom
+    private fun scaled(page: Int) = width.toDouble() / pages[page].width * zoom
 
     /** The pages that are at least partly on the screen. */
     val visible: IntRange
@@ -77,7 +75,7 @@ class PageColumn(private val pages: List<PageSize>, private val gap: Float) {
         this.width = width
         this.height = height
         for ((page, size) in pages.withIndex()) {
-            tops[page + 1] = tops[page] + size.height * (width / widest) + gap
+            tops[page + 1] = tops[page] + size.height * (width.toDouble() / size.width) + gap
         }
         goTo(place)
     }
@@ -112,27 +110,25 @@ class PageColumn(private val pages: List<PageSize>, private val gap: Float) {
 
     /** Where a page is on the screen. */
     fun area(page: Int): Area {
-        val scale = scaled()
-        val size = pages[page]
         return Area(
-            left = ((widest - size.width) / 2 * scale - left).toFloat(),
+            left = -left.toFloat(),
             top = (tops[page] * zoom - top + above()).toFloat(),
-            width = (size.width * scale).toFloat(),
-            height = (size.height * scale).toFloat(),
+            width = width * zoom,
+            height = (pages[page].height * scaled(page)).toFloat(),
         )
     }
 
     /** What is at the top of the screen. */
     fun place(): Place = asked ?: run {
         val page = pageAt(top)
-        Place(page, (maxOf(0.0, top - tops[page] * zoom) / scaled()).toFloat())
+        Place(page, (maxOf(0.0, top - tops[page] * zoom) / scaled(page)).toFloat())
     }
 
     /** Moves a place to the top of the screen, also before that has a size. */
     fun goTo(place: Place) {
         val page = place.page.coerceIn(pages.indices)
         asked = place.copy(page = page)
-        if (width > 0) move(left, tops[page] * zoom + place.y * scaled())
+        if (width > 0) move(left, tops[page] * zoom + place.y * scaled(page))
     }
 
     companion object {
