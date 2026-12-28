@@ -151,7 +151,7 @@ impl Book {
     }
 
     /// Has one of the threads answer `question`, and waits for it.
-    fn ask<T: Send + 'static>(
+    pub(crate) fn ask<T: Send + 'static>(
         &self,
         question: impl FnOnce(&dyn Document) -> Result<T, EngineError> + Send + 'static,
     ) -> Result<T, String> {
