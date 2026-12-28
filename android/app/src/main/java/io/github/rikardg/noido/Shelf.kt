@@ -12,6 +12,8 @@ data class Entry(
     val bytes: Long,
     val lastRead: Long,
     val progress: Float? = null,
+    /** Whether another app sent it, and the reader hasn't kept it since. */
+    val fromOtherApp: Boolean = false,
 )
 
 /**
@@ -24,6 +26,9 @@ data class Origin(
     val fromOtherApp: Boolean = false,
     val changed: Long = 0,
 )
+
+/** The file a document was copied from, and the date of its last known version. */
+data class Original(val link: String, val changed: Long)
 
 /**
  * The documents that are kept in the app, in [dir]. For any thread, but none
@@ -50,6 +55,12 @@ class Shelf(dir: File, private val now: () -> Long = System::currentTimeMillis) 
             origin.changed, now(),
         )
 
+        /**
+         * Puts it in the place of the document [id], as the file is since
+         * [changed]. Gives whether the contents are others.
+         */
+        fun replace(id: String, changed: Long): Boolean = Native.replace(handle, id, folder.path, changed)
+
         /** Does nothing once it is in the list. */
         fun giveUp() = Native.giveUpCopy(handle, folder.path)
     }
@@ -57,13 +68,24 @@ class Shelf(dir: File, private val now: () -> Long = System::currentTimeMillis) 
     fun begin() = Copy(File(Native.beginCopy(handle, now())))
 
     /** The last read first. */
-    fun entries(): List<Entry> = Native.entries(handle).toList().chunked(5) { (id, title, bytes, read, progress) ->
-        Entry(id, title, bytes.toLong(), read.toLong(), progress.toFloatOrNull())
+    fun entries(): List<Entry> = Native.entries(handle).toList().chunked(6) { row ->
+        val (id, title, bytes, read, progress) = row
+        Entry(id, title, bytes.toLong(), read.toLong(), progress.toFloatOrNull(), row[5].toBoolean())
     }
 
     fun file(id: String) = File(Native.folder(handle, id), DOCUMENT)
 
     fun cover(id: String) = File(Native.folder(handle, id), COVER)
+
+    /** Moves a document from another app to the others. */
+    fun keep(id: String) = Native.keep(handle, id)
+
+    /** Null if the file or its date isn't known, or if the document is gone. */
+    fun original(id: String): Original? =
+        Native.original(handle, id)?.let { (link, changed) -> Original(link, changed.toLong()) }
+
+    /** The reader doesn't want the version of the file from [changed]. */
+    fun passOver(id: String, changed: Long) = Native.passOver(handle, id, changed)
 
     fun readNow(id: String) = Native.readNow(handle, id, now())
 

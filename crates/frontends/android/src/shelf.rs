@@ -16,11 +16,17 @@ use crate::book::map;
 /// it.
 const COPY: &str = "document";
 const ABOUT: &str = "about.toml";
+/// The small image for the list, which the app draws.
+const COVER: &str = "cover.webp";
 
 /// What the folders of copies that aren't complete start with, and of
 /// documents that are being removed.
 const BEGUN: &str = "new-";
 const REMOVED: &str = "old-";
+
+/// Keys in the file about a document.
+const FROM_OTHER_APP: &str = "from-other-app";
+const PASSED_OVER: &str = "passed-over";
 
 /// Where a document came from.
 #[derive(Clone, Debug, Default)]
@@ -43,6 +49,8 @@ pub struct Entry {
     /// How far the reader has come, from 0 to 1. `None` before the first
     /// place is saved.
     pub progress: Option<f32>,
+    /// Whether another app sent it, and the reader hasn't kept it since.
+    pub from_other_app: bool,
 }
 
 pub struct Shelf {
@@ -98,48 +106,34 @@ impl Shelf {
         now: u64,
     ) -> Result<String, String> {
         let id = self.begun_id(begun).ok_or("not a new copy")?;
-        let copy = begun.join(COPY);
-        // Else a power cut could leave a listed document without its contents.
-        File::open(&copy)
-            .and_then(|file| file.sync_all())
-            .map_err(text)?;
-        let bytes = map(&copy)?;
-        let hash = DocKey::new(bytes.as_ref(), &copy).hex();
-        let size = bytes.as_ref().len() as u64;
-        drop(bytes);
+        let (hash, size) = contents(begun)?;
 
         let _changing = self.lock();
         if let Some(same) = self.with_hash(&hash) {
             self.give_up(begun);
             // The reader wants it now. It is there, whatever becomes of this.
-            let _ = self.set_read(&same, now);
+            let _ = self.change(&same, |about| {
+                about.insert("last-read".into(), whole(now));
+                if !origin.from_other_app {
+                    about.insert(FROM_OTHER_APP.into(), false.into());
+                    set_origin(about, origin);
+                }
+            });
             return Ok(same);
         }
         let title = title.filter(|title| !title.trim().is_empty());
         let mut about = Table::new();
-        let texts = [
-            ("title", title),
-            ("name", origin.name),
-            ("link", origin.link),
-            ("hash", Some(hash)),
-        ];
-        for (key, value) in texts {
+        for (key, value) in [("title", title), ("name", origin.name.clone())] {
             if let Some(value) = value {
-                about.insert(key.into(), Value::String(value));
+                about.insert(key.into(), value.into());
             }
         }
-        about.insert("from-other-app".into(), origin.from_other_app.into());
-        let numbers = [
-            ("size", Some(size)),
-            ("file-changed", origin.changed),
-            ("added", Some(now)),
-            ("last-read", Some(now)),
-        ];
-        for (key, value) in numbers {
-            if let Some(value) = value {
-                about.insert(key.into(), whole(value));
-            }
+        about.insert("hash".into(), hash.into());
+        about.insert(FROM_OTHER_APP.into(), origin.from_other_app.into());
+        for (key, value) in [("size", size), ("added", now), ("last-read", now)] {
+            about.insert(key.into(), whole(value));
         }
+        set_origin(&mut about, origin);
         write(begun, &about)?;
         // With all that is in it, so the list never has half a document.
         fs::rename(begun, self.dir.join(&id)).map_err(text)?;
@@ -184,10 +178,7 @@ impl Shelf {
             .abouts()
             .map(|(id, about)| {
                 let text = |key| about.get(key).and_then(Value::as_str);
-                let whole = |key| {
-                    let value = about.get(key).and_then(Value::as_integer);
-                    value.and_then(|value| value.try_into().ok()).unwrap_or(0)
-                };
+                let whole = |key| number_in(&about, key).unwrap_or(0);
                 Entry {
                     title: text("title").or(text("name")).unwrap_or_default().into(),
                     bytes: whole("size"),
@@ -195,6 +186,9 @@ impl Shelf {
                     progress: (about.get("progress").and_then(Value::as_float))
                         .filter(|progress| (0.0..=1.0).contains(progress))
                         .map(|progress| progress as f32),
+                    from_other_app: (about.get(FROM_OTHER_APP))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                     id,
                 }
             })
@@ -212,17 +206,77 @@ impl Shelf {
         }
     }
 
+    /// Changes what is known about a document.
+    fn change(&self, id: &str, change: impl FnOnce(&mut Table)) -> Result<(), String> {
+        let folder = self.folder(id)?;
+        let mut about = read(&folder)?;
+        change(&mut about);
+        write(&folder, &about)
+    }
+
     /// Remembers that the document was opened.
     pub fn read_now(&self, id: &str, now: u64) -> Result<(), String> {
         let _changing = self.lock();
-        self.set_read(id, now)
+        self.change(id, |about| {
+            about.insert("last-read".into(), whole(now));
+        })
     }
 
-    fn set_read(&self, id: &str, now: u64) -> Result<(), String> {
+    /// Moves a document from another app to the others.
+    pub fn keep(&self, id: &str) -> Result<(), String> {
+        let _changing = self.lock();
+        self.change(id, |about| {
+            about.insert(FROM_OTHER_APP.into(), false.into());
+        })
+    }
+
+    /// The link to the file that a document was copied from, and the date of
+    /// the last version that is known: the copy, or one the reader passed
+    /// over. `None` if either is missing.
+    pub fn original(&self, id: &str) -> Option<(String, u64)> {
+        let about = read(&self.folder(id).ok()?).ok()?;
+        let changed = number_in(&about, "file-changed")?;
+        let passed = number_in(&about, PASSED_OVER).unwrap_or(0);
+        let link = about.get("link")?.as_str()?;
+        Some((link.to_owned(), changed.max(passed)))
+    }
+
+    /// The reader doesn't want the version of the file from `changed`.
+    pub fn pass_over(&self, id: &str, changed: u64) -> Result<(), String> {
+        let _changing = self.lock();
+        self.change(id, |about| {
+            about.insert(PASSED_OVER.into(), whole(changed));
+        })
+    }
+
+    /// Puts a complete copy, of the file as it is since `changed`, in the
+    /// place of the one that `id` has. Gives whether that is another
+    /// document. The place and all else the reader did stays.
+    pub fn replace(&self, id: &str, begun: &Path, changed: u64) -> Result<bool, String> {
+        self.begun_id(begun).ok_or("not a new copy")?;
+        let (hash, size) = contents(begun)?;
+        let _changing = self.lock();
         let folder = self.folder(id)?;
         let mut about = read(&folder)?;
-        about.insert("last-read".into(), whole(now));
-        write(&folder, &about)
+        let new = about.get("hash").and_then(Value::as_str) != Some(&hash);
+        about.insert("hash".into(), hash.into());
+        about.insert("size".into(), whole(size));
+        about.insert("file-changed".into(), whole(changed));
+        // Before the rest, as there may be no room for it.
+        let noted = prepare(&folder, &about)?;
+        if new {
+            // Cut short after this, the file is still newer than the date
+            // that is known, and is offered again.
+            fs::rename(begun.join(COPY), folder.join(COPY)).map_err(text)?;
+            // The list does without one.
+            let cover = folder.join(COVER);
+            if fs::rename(begun.join(COVER), &cover).is_err() {
+                let _ = fs::remove_file(cover);
+            }
+        }
+        self.give_up(begun);
+        fs::rename(noted, folder.join(ABOUT)).map_err(text)?;
+        Ok(new)
     }
 
     /// Saves where the reader is, as text from
@@ -230,15 +284,14 @@ impl Shelf {
     /// 0 to 1.
     pub fn set_place(&self, id: &str, place: &str, progress: f32) -> Result<(), String> {
         let _changing = self.lock();
-        let folder = self.folder(id)?;
-        let mut about = read(&folder)?;
         let progress = match progress.is_nan() {
             true => 0.0,
             false => f64::from(progress).clamp(0.0, 1.0),
         };
-        about.insert("place".into(), place.into());
-        about.insert("progress".into(), progress.into());
-        write(&folder, &about)
+        self.change(id, |about| {
+            about.insert("place".into(), place.into());
+            about.insert("progress".into(), progress.into());
+        })
     }
 
     /// The place that was saved last.
@@ -250,10 +303,9 @@ impl Shelf {
     /// Saves whether the reader turns the pages or scrolls.
     pub fn set_turning(&self, id: &str, turning: bool) -> Result<(), String> {
         let _changing = self.lock();
-        let folder = self.folder(id)?;
-        let mut about = read(&folder)?;
-        about.insert("turning".into(), turning.into());
-        write(&folder, &about)
+        self.change(id, |about| {
+            about.insert("turning".into(), turning.into());
+        })
     }
 
     /// What the reader chose, if they did.
@@ -289,6 +341,35 @@ fn number(id: &str) -> Option<u64> {
     digits.then(|| id.parse().ok()).flatten()
 }
 
+/// The hash and the size of the copy in the folder `begun`.
+fn contents(begun: &Path) -> Result<(String, u64), String> {
+    let copy = begun.join(COPY);
+    // Else a power cut could leave a listed document without its contents.
+    File::open(&copy)
+        .and_then(|file| file.sync_all())
+        .map_err(text)?;
+    let bytes = map(&copy)?;
+    let hash = DocKey::new(bytes.as_ref(), &copy).hex();
+    Ok((hash, bytes.as_ref().len() as u64))
+}
+
+/// Where the file is that the copy was made from, and its date.
+fn set_origin(about: &mut Table, origin: Origin) {
+    // That was about another file.
+    about.remove(PASSED_OVER);
+    let link = origin.link.map(Value::String);
+    for (key, value) in [("link", link), ("file-changed", origin.changed.map(whole))] {
+        match value {
+            Some(value) => about.insert(key.into(), value),
+            None => about.remove(key),
+        };
+    }
+}
+
+fn number_in(about: &Table, key: &str) -> Option<u64> {
+    about.get(key)?.as_integer()?.try_into().ok()
+}
+
 fn whole(value: u64) -> Value {
     Value::Integer(value.try_into().unwrap_or(i64::MAX))
 }
@@ -309,11 +390,16 @@ fn read(folder: &Path) -> Result<Table, String> {
 
 /// Replaces the file once the new one is on disk.
 fn write(folder: &Path, about: &Table) -> Result<(), String> {
+    fs::rename(prepare(folder, about)?, folder.join(ABOUT)).map_err(text)
+}
+
+/// Puts the new file on disk, beside the old one.
+fn prepare(folder: &Path, about: &Table) -> Result<PathBuf, String> {
     let new = folder.join("about.new");
     let mut file = File::create(&new).map_err(text)?;
     file.write_all(about.to_string().as_bytes()).map_err(text)?;
     file.sync_all().map_err(text)?;
-    fs::rename(new, folder.join(ABOUT)).map_err(text)
+    Ok(new)
 }
 
 #[cfg(test)]
@@ -375,6 +461,7 @@ mod tests {
             bytes: 5,
             last_read: 5,
             progress: None,
+            from_other_app: false,
         };
         assert_eq!(again.entries(), [entry]);
         let folder = again.folder(&id).unwrap();
@@ -609,5 +696,163 @@ mod tests {
         }
         assert!(outside.exists());
         assert_eq!(titles(&shelf), ["stays"]);
+    }
+    fn from(link: &str, from_other_app: bool, changed: u64) -> Origin {
+        Origin {
+            name: Some("a.md".into()),
+            link: Some(link.into()),
+            changed: Some(changed),
+            from_other_app,
+        }
+    }
+
+    fn add_from(shelf: &Shelf, contents: &str, origin: Origin, now: u64) -> String {
+        let begun = begin(shelf, contents, now);
+        shelf.finish(&begun, None, origin, now).unwrap()
+    }
+
+    fn is_from_other_app(shelf: &Shelf) -> bool {
+        shelf.entries()[0].from_other_app
+    }
+
+    #[test]
+    fn a_document_from_another_app_can_be_moved_to_the_others() {
+        let (_dir, shelf) = shelf();
+        let id = add_from(&shelf, "a", from("mail", true, 1), 1);
+        assert!(is_from_other_app(&shelf));
+        shelf.keep(&id).unwrap();
+        assert!(!is_from_other_app(&shelf));
+        assert!(shelf.keep("7").is_err());
+    }
+
+    #[test]
+    fn a_document_that_is_sent_again_stays_where_it_is() {
+        let (_dir, shelf) = shelf();
+        let id = add_from(&shelf, "a", from("picked", false, 1), 1);
+        assert_eq!(add_from(&shelf, "a", from("mail", true, 2), 2), id);
+        assert!(!is_from_other_app(&shelf));
+        assert_eq!(shelf.original(&id), Some(("picked".into(), 1)));
+    }
+
+    #[test]
+    fn a_document_that_the_reader_adds_leaves_the_group_of_other_apps() {
+        let (_dir, shelf) = shelf();
+        let id = add_from(&shelf, "a", from("mail", true, 1), 1);
+        assert_eq!(add_from(&shelf, "a", from("picked", false, 2), 2), id);
+        assert!(!is_from_other_app(&shelf));
+        // This link is one that Android keeps.
+        assert_eq!(shelf.original(&id), Some(("picked".into(), 2)));
+    }
+
+    #[test]
+    fn a_document_without_a_link_or_a_date_has_no_original() {
+        let (_dir, shelf) = shelf();
+        let id = add(&shelf, "a", 1);
+        assert_eq!(shelf.original(&id), None);
+        let origin = Origin {
+            changed: None,
+            ..from("mail", true, 0)
+        };
+        let id = add_from(&shelf, "b", origin, 2);
+        assert_eq!(shelf.original(&id), None);
+        assert_eq!(shelf.original("7"), None);
+    }
+
+    #[test]
+    fn a_new_version_takes_the_place_of_the_old_one() {
+        let (_dir, shelf) = shelf();
+        let id = add_from(&shelf, "old", from("picked", false, 1), 1);
+        let folder = shelf.folder(&id).unwrap();
+        fs::write(folder.join(COVER), "old").unwrap();
+        shelf.set_place(&id, "3 4", 0.5).unwrap();
+        shelf.set_turning(&id, true).unwrap();
+        let begun = begin(&shelf, "the new one", 2);
+        fs::write(begun.join(COVER), "new").unwrap();
+        assert_eq!(shelf.replace(&id, &begun, 9), Ok(true));
+        assert_eq!(shelf.folder(&id).unwrap(), folder);
+        let text = |name| fs::read_to_string(folder.join(name)).unwrap();
+        assert_eq!(
+            (text(COPY), text(COVER)),
+            ("the new one".into(), "new".into())
+        );
+        let entry = shelf.entries().remove(0);
+        assert_eq!((entry.bytes, entry.last_read), (11, 1));
+        assert_eq!(entry.progress, Some(0.5));
+        assert_eq!(shelf.place(&id).as_deref(), Some("3 4"));
+        assert_eq!(shelf.turning(&id), Some(true));
+        assert_eq!(shelf.original(&id), Some(("picked".into(), 9)));
+        assert_eq!(folders(&shelf), 1);
+        // It is known by its new contents.
+        assert_eq!(add(&shelf, "the new one", 3), id);
+        assert_ne!(add(&shelf, "old", 4), id);
+    }
+
+    #[test]
+    fn a_new_version_without_a_cover_has_none() {
+        let (_dir, shelf) = shelf();
+        let id = add_from(&shelf, "old", from("picked", false, 1), 1);
+        let cover = shelf.folder(&id).unwrap().join(COVER);
+        fs::write(&cover, "old").unwrap();
+        let begun = begin(&shelf, "new", 2);
+        shelf.replace(&id, &begun, 9).unwrap();
+        assert!(!cover.exists());
+    }
+
+    #[test]
+    fn a_file_that_only_has_a_new_date_is_no_new_version() {
+        let (_dir, shelf) = shelf();
+        let id = add_from(&shelf, "same", from("picked", false, 1), 1);
+        let begun = begin(&shelf, "same", 2);
+        assert_eq!(shelf.replace(&id, &begun, 9), Ok(false));
+        assert_eq!(shelf.original(&id), Some(("picked".into(), 9)));
+        assert_eq!(folders(&shelf), 1);
+    }
+
+    #[test]
+    fn a_new_version_that_is_not_there_changes_nothing() {
+        let (_dir, shelf) = shelf();
+        let id = add_from(&shelf, "old", from("picked", false, 1), 1);
+        let begun = shelf.begin(2).unwrap();
+        assert!(shelf.replace(&id, &begun, 9).is_err());
+        let copy = shelf.folder(&id).unwrap().join(COPY);
+        assert_eq!(fs::read_to_string(copy).unwrap(), "old");
+        assert_eq!(shelf.original(&id), Some(("picked".into(), 1)));
+        // Nor does one for a document that was removed meanwhile.
+        shelf.remove(&id).unwrap();
+        let begun = begin(&shelf, "new", 3);
+        assert!(shelf.replace(&id, &begun, 9).is_err());
+        assert!(shelf.entries().is_empty());
+    }
+
+    #[test]
+    fn a_new_version_is_not_put_in_place_if_it_cannot_be_noted() {
+        let (_dir, shelf) = shelf();
+        let id = add_from(&shelf, "old", from("picked", false, 1), 1);
+        // As on a full device: the file about the document can't be written.
+        let folder = shelf.folder(&id).unwrap();
+        fs::create_dir(folder.join("about.new")).unwrap();
+        let begun = begin(&shelf, "new", 2);
+        assert!(shelf.replace(&id, &begun, 9).is_err());
+        assert_eq!(fs::read_to_string(folder.join(COPY)).unwrap(), "old");
+    }
+
+    #[test]
+    fn a_choice_about_one_file_does_not_count_for_another() {
+        let (_dir, shelf) = shelf();
+        let id = add_from(&shelf, "a", from("picked", false, 5), 1);
+        shelf.pass_over(&id, 9).unwrap();
+        assert_eq!(add_from(&shelf, "a", from("other", false, 6), 2), id);
+        assert_eq!(shelf.original(&id), Some(("other".into(), 6)));
+    }
+
+    #[test]
+    fn a_version_the_reader_passed_over_counts_as_known() {
+        let (_dir, shelf) = shelf();
+        let id = add_from(&shelf, "old", from("picked", false, 5), 1);
+        shelf.pass_over(&id, 9).unwrap();
+        assert_eq!(shelf.original(&id), Some(("picked".into(), 9)));
+        let about = read(&shelf.folder(&id).unwrap()).unwrap();
+        let date = about.get("file-changed").and_then(Value::as_integer);
+        assert_eq!(date, Some(5), "the copy is still from then");
     }
 }

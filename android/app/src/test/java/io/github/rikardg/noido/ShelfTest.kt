@@ -31,7 +31,10 @@ class ShelfTest {
     fun documentsAreListedWithWhatIsKnown() {
         val first = add("first", "Första 📖")
         val second = add("more", null)
-        val entries = listOf(Entry(second, "å.md", 4, 4), Entry(first, "Första 📖", 5, 2))
+        val entries = listOf(
+            Entry(second, "å.md", 4, 4, fromOtherApp = true),
+            Entry(first, "Första 📖", 5, 2, fromOtherApp = true),
+        )
         assertEquals(entries, shelf.entries())
         assertEquals("first", shelf.file(first).readText())
         assertEquals("picture of more", shelf.cover(second).readText())
@@ -110,5 +113,45 @@ class ShelfTest {
         assertEquals(true, Shelf(dir).turning(id))
         shelf.setTurning(id, false)
         assertEquals(false, shelf.turning(id))
+    }
+
+    @Test
+    fun aDocumentFromAnotherAppIsKept() {
+        val id = add("words", null)
+        assertTrue(shelf.entries().single().fromOtherApp)
+        shelf.keep(id)
+        assertFalse(Shelf(dir).entries().single().fromOtherApp)
+    }
+
+    private fun addFrom(link: String?, changed: Long, contents: String = "words"): String {
+        val copy = shelf.begin()
+        copy.file.writeText(contents)
+        return copy.finish(null, Origin("a.md", link, changed = changed))
+    }
+
+    @Test
+    fun theOriginalAndItsDateAreKnown() {
+        val id = addFrom("content://a/b", 5)
+        assertEquals(Original("content://a/b", 5), shelf.original(id))
+        shelf.passOver(id, 9)
+        assertEquals(Original("content://a/b", 9), shelf.original(id))
+        assertNull(shelf.original(addFrom(null, 5, "others")))
+        assertNull("without a date", shelf.original(addFrom("content://a/c", 0, "more")))
+    }
+
+    @Test
+    fun aNewVersionReplacesTheOldOne() {
+        val id = addFrom("content://a/b", 5)
+        val copy = shelf.begin()
+        copy.file.writeText("new words")
+        assertTrue(copy.replace(id, 9))
+        copy.giveUp()
+        assertEquals("new words", shelf.file(id).readText())
+        assertEquals(Original("content://a/b", 9), shelf.original(id))
+        assertEquals(9, shelf.entries().single().bytes)
+        val same = shelf.begin()
+        same.file.writeText("new words")
+        assertFalse(same.replace(id, 11))
+        assertThrows(IOException::class.java) { shelf.begin().replace(id, 12) }
     }
 }

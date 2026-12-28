@@ -95,8 +95,9 @@ internal object Native {
     external fun giveUpCopy(shelf: Long, begun: String)
 
     /**
-     * The id, title, size, time of last reading and progress of each document
-     * in turn. The progress is empty before a place was saved.
+     * The id, title, size, time of last reading, progress and whether another
+     * app sent it, of each document in turn. The progress is empty before a
+     * place was saved.
      */
     @JvmStatic
     external fun entries(shelf: Long): Array<String>
@@ -134,4 +135,19 @@ internal object Native {
     /** 1 for turning pages, 0 for scrolling, and -1 before the reader chose. */
     @JvmStatic
     external fun turning(shelf: Long, id: String): Int
+
+    /** Moves a document from another app to the others. */
+    @JvmStatic
+    external fun keep(shelf: Long, id: String)
+
+    /** The link to the file and the date of its last known version, or null. */
+    @JvmStatic
+    external fun original(shelf: Long, id: String): Array<String>?
+
+    @JvmStatic
+    external fun passOver(shelf: Long, id: String, changed: Long)
+
+    /** Whether the contents of [begun] are others than those of the document. */
+    @JvmStatic
+    external fun replace(shelf: Long, id: String, begun: String, changed: Long): Boolean
 }
