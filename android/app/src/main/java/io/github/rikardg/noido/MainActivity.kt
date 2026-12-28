@@ -54,7 +54,14 @@ class MainActivity : ComponentActivity() {
         // The window doesn't know the camera cutout yet before Android 11.
         opened.restore(opened.screen ?: screen())
         // Else the files were opened before the screen was made anew.
-        if (savedInstanceState == null) receive(intent)
+        if (savedInstanceState == null || opened.wasExpecting) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                receive(intent)
+            } else {
+                // Once the window is there, and knows the cutout.
+                window.decorView.post { receive(intent) }
+            }
+        }
         setContent {
             App(
                 showing = opened.showing,
@@ -68,6 +75,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        // Android gives this one again if it has to close the app.
+        setIntent(intent)
         receive(intent)
     }
 

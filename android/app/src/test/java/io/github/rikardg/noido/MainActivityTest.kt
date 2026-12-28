@@ -205,4 +205,24 @@ class MainActivityTest {
         waitUntil { (showing(activity).showing as? Showing.Pages)?.document?.pages?.size == 4 }
         assertEquals(null, activity.newVersion())
     }
+
+    @Test
+    fun aFileThatWasOnItsWayWhenAndroidClosedTheAppIsOpened() {
+        val state = Bundle()
+        val first = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val never = Uri.parse("content://mail/never")
+        val gate = java.util.concurrent.CountDownLatch(1)
+        shadowOf(RuntimeEnvironment.getApplication().contentResolver).registerInputStreamSupplier(never) {
+            gate.await()
+            fixture("text.pdf").inputStream()
+        }
+        val intent = Intent(Intent.ACTION_VIEW, never)
+        first.newIntent(intent)
+        assertEquals(Showing.Opening(null), showing(first.get()).showing)
+        first.pause().stop().saveInstanceState(state).destroy()
+        gate.countDown()
+        assertEquals("Android gives it to the next one", intent, first.get().intent)
+        val again = Robolectric.buildActivity(MainActivity::class.java, intent).setup(state)
+        waitUntil { showing(again.get()).showing is Showing.Pages }
+    }
 }
