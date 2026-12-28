@@ -61,9 +61,10 @@ class Library(app: Application, private val shelf: () -> Shelf, private val back
 
     /**
      * Copies the files at [uris] into the app. If it is one, [ready] gets
-     * it, already open: laying out a long text again would take seconds.
+     * it, already open: laying out a long text again would take seconds. The
+     * place is there if the document was in the app already.
      */
-    fun add(uris: List<Uri>, screen: ScreenSize, ready: (String, Document) -> Unit) {
+    fun add(uris: List<Uri>, screen: ScreenSize, ready: (String, Document, Place?) -> Unit) {
         val single = uris.size == 1
         for (uri in uris) {
             val file = Adding()
@@ -73,15 +74,16 @@ class Library(app: Application, private val shelf: () -> Shelf, private val back
         }
     }
 
-    private fun add(uri: Uri, file: Adding, screen: ScreenSize, ready: ((String, Document) -> Unit)?) {
+    private fun add(uri: Uri, file: Adding, screen: ScreenSize, ready: ((String, Document, Place?) -> Unit)?) {
         val name = name(uri)
         main.post { file.name = name }
         try {
             val (id, document) = keep(uri, file, name, screen)
+            val place = shelf().place(id)?.let(document::find)
             main.post {
                 val wanted = !file.stopped
                 adding -= file
-                if (wanted && ready != null) ready(id, document) else document.close()
+                if (wanted && ready != null) ready(id, document, place) else document.close()
             }
         } catch (why: Exception) {
             // The other app may throw anything.
@@ -160,6 +162,9 @@ class Library(app: Application, private val shelf: () -> Shelf, private val back
     } catch (_: Exception) {
         null
     }
+
+    /** Reads the list again. */
+    fun update() = background.execute { refresh() }
 
     private fun refresh() {
         try {

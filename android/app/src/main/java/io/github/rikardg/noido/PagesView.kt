@@ -33,8 +33,11 @@ import kotlin.math.roundToInt
  */
 @SuppressLint("ViewConstructor") // Only made in code.
 class PagesView(context: Context, private val drawing: Executor = twoThreads) : View(context) {
-    /** Is told the place at the top of the screen whenever it changes. */
-    var onMoved: (Place) -> Unit = {}
+    /**
+     * Is told the place at the top of the screen whenever it changes, and how
+     * far that is, from 0 to 1.
+     */
+    var onMoved: (Place, Float) -> Unit = { _, _ -> }
 
     private data class Shown(val document: Document, val column: PageColumn, val images: PageImages<Bitmap>)
 
@@ -106,7 +109,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
 
     private fun moved() {
         val shown = shown ?: return
-        onMoved(shown.column.place())
+        onMoved(shown.column.place(), shown.column.progress())
         move++
         main.removeCallbacks(sharpen)
         main.postDelayed(sharpen, REST_MS)

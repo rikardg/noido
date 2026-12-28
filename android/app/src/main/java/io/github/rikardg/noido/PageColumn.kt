@@ -124,6 +124,14 @@ class PageColumn(private val pages: List<PageSize>, private val gap: Float) {
         Place(page, (maxOf(0.0, top - tops[page] * zoom) / scaled(page)).toFloat())
     }
 
+    /** How far the reader has come: 0 at the start, 1 with the end on the screen. */
+    fun progress(): Float = when {
+        width == 0 -> 0f
+        // A fling stops on whole pixels, up to one before the end.
+        mostTop() - top < 1 -> 1f
+        else -> (top / mostTop()).toFloat()
+    }
+
     /** Moves a place to the top of the screen, also before that has a size. */
     fun goTo(place: Place) {
         val page = place.page.coerceIn(pages.indices)

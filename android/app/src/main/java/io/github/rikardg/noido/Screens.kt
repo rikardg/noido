@@ -39,7 +39,7 @@ fun App(
     listed: Listed,
     actions: ListActions,
     place: () -> Place,
-    onMoved: (Place) -> Unit,
+    onMoved: (Place, Float) -> Unit,
     onLeave: () -> Unit,
 ) {
     // Outlives the document that is shown, so the list is where it was.
@@ -83,7 +83,7 @@ private fun Opening(onLeave: () -> Unit) {
 }
 
 @Composable
-private fun Pages(document: Document, place: Place, onMoved: (Place) -> Unit, onLeave: () -> Unit) {
+private fun Pages(document: Document, place: Place, onMoved: (Place, Float) -> Unit, onLeave: () -> Unit) {
     BackHandler(onBack = onLeave)
     WithoutSystemBars()
     val behind = MaterialTheme.colorScheme.surfaceDim.toArgb()

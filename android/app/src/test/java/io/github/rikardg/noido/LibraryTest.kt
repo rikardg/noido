@@ -41,6 +41,7 @@ class LibraryTest {
     private val library by lazy { Library(app, { shelf }) { waiting += it } }
     private val screen = ScreenSize(80.0, 160.0)
     private val ready = mutableListOf<Pair<String, Document>>()
+    private val places = mutableListOf<Place?>()
 
     @Before
     fun bitmaps() = setUpBitmaps()
@@ -51,7 +52,10 @@ class LibraryTest {
         return uri
     }
 
-    private fun add(vararg uris: Uri) = library.add(uris.toList(), screen) { id, document -> ready += id to document }
+    private fun add(vararg uris: Uri) = library.add(uris.toList(), screen) { id, document, place ->
+        ready += id to document
+        places += place
+    }
 
     private fun main() = shadowOf(Looper.getMainLooper()).idle()
 
@@ -156,6 +160,18 @@ class LibraryTest {
         assertEquals(1, library.entries!!.size)
         assertEquals(ready[0].first, ready[1].first)
         assertEquals(1, folders())
+    }
+
+    @Test
+    fun aFileThatIsAddedAgainIsReadyAtItsPlace() {
+        add(uri("mixed-sizes.pdf"))
+        work()
+        val (id, document) = ready.single()
+        shelf.setPlace(id, document.save(Place(2, 20f)), 0.6f)
+        add(uri("mixed-sizes.pdf"))
+        work()
+        assertEquals(listOf(null, Place(2, 20f)), places)
+        assertEquals(0.6f, library.entries!!.single().progress)
     }
 
     @Test

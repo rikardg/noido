@@ -216,8 +216,9 @@ private fun EntryRow(entry: Entry, actions: ListActions, onRemove: () -> Unit) {
         Cover(entry.id, actions)
         Column(Modifier.weight(1f)) {
             Text(titleOf(entry), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            val size = Formatter.formatShortFileSize(LocalContext.current, entry.bytes)
             Text(
-                Formatter.formatShortFileSize(LocalContext.current, entry.bytes),
+                entry.progress?.let { stringResource(R.string.size_and_progress, size, percent(it)) } ?: size,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodyMedium,
             )
@@ -232,6 +233,13 @@ private fun EntryRow(entry: Entry, actions: ListActions, onRemove: () -> Unit) {
             }
         }
     }
+}
+
+/** The start alone is 0, and the end alone 100. */
+private fun percent(progress: Float) = when (progress) {
+    0f -> 0
+    1f -> 100
+    else -> (progress * 100).toInt().coerceIn(1, 99)
 }
 
 /** The first page. TalkBack passes it by, as the title says more. */

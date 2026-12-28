@@ -6,6 +6,7 @@
     <string name="stop_file">Stop %1$s</string>
     <string name="empty">noido opens PDF, EPUB, markdown, text and CBZ files. The ones you add are copied into the app.</string>
     <string name="untitled">Untitled</string>
+    <string name="size_and_progress">%1$s · %2$d %%</string>
     <string name="more">More for %1$s</string>
     <string name="remove">Remove</string>
     <string name="remove_title">Remove %1$s?</string>
