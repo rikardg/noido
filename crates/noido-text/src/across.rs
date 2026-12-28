@@ -1,6 +1,8 @@
 //! Finding text across a few consecutive pages, and taking a quote with its
 //! neighbours. Built over a small window of pages, never a whole book.
 
+use std::ops::Range;
+
 use unicode_normalization::char::is_combining_mark;
 
 use crate::search::{Folds, fold, folded_char, is_hyphen};
@@ -9,97 +11,76 @@ use crate::{PageText, Query, copy_text};
 /// Characters of a quote's prefix and suffix.
 pub const QUOTE_CONTEXT: usize = 32;
 
-/// A range of text over pages, as (document page, char): `end` is one past
-/// the last character, on that character's page.
+/// Where a character is kept, as (part, char): its page and its number there
+/// on fixed pages, its place in the source in text that reflows.
+pub type Place = (usize, usize);
+
+/// A range of text: `end` is one past the last character, in the part of that
+/// character.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Span {
-    pub start: (usize, usize),
-    pub end: (usize, usize),
+    pub start: Place,
+    pub end: Place,
 }
 
-/// Some pages' text as one, joined with `'\n'`, with its folded forms.
-/// Dropped with the window; the pages don't keep them.
-pub struct Joined<'a> {
-    /// Each with its number in the document, in order.
-    pages: Vec<(usize, &'a PageText)>,
-    /// Where each page starts in the joined characters.
-    starts: Vec<usize>,
+/// Some text to find a quote in, with its folded forms.
+pub struct Passage {
+    chars: Vec<char>,
+    /// Of each character, in order. A break in the text that has no character
+    /// of its own has the place of the character before it.
+    places: Vec<Place>,
     folds: Folds,
 }
 
-impl<'a> Joined<'a> {
-    /// `pages` have their numbers in the document, in order. Those between
-    /// that are left out are taken to have no text.
-    pub fn new(pages: Vec<(usize, &'a PageText)>) -> Joined<'a> {
-        let mut chars = Vec::new();
-        let mut starts = Vec::new();
-        for (i, (_, page)) in pages.iter().enumerate() {
-            if i > 0 {
-                chars.push('\n');
-            }
-            starts.push(chars.len());
-            chars.extend(page.text().chars());
-        }
-        let page_of = |i: usize| starts.partition_point(|&s| s <= i).saturating_sub(1);
-        let folds = fold(&chars, true, |i| pages[page_of(i)].1.marked_hyphens());
-        Joined {
-            pages,
-            starts,
-            folds,
+impl Passage {
+    /// The text of `chars`, each with its place: in order, and `None` for a
+    /// break that has no character of its own. No hyphen in it is a layout's.
+    pub fn new(chars: impl IntoIterator<Item = (char, Option<Place>)>) -> Passage {
+        let mut places = Vec::new();
+        let chars: Vec<char> = (chars.into_iter())
+            .map(|(c, place)| {
+                places.push(place.or(places.last().copied()).unwrap_or_default());
+                if c.is_whitespace() { ' ' } else { c }
+            })
+            .collect();
+        Passage {
+            folds: fold(&chars, false, |_| false),
+            chars,
+            places,
         }
     }
 
-    /// (document page, char) of joined character `i`. The separator after a
-    /// page counts as that page's last-plus-one character.
-    fn locate(&self, i: usize) -> (usize, usize) {
-        let p = self.starts.partition_point(|&s| s <= i).saturating_sub(1);
-        (self.pages[p].0, i - self.starts[p])
+    /// The first character that is at `place` or after it.
+    fn index_of(&self, place: Place) -> usize {
+        self.places.partition_point(|&p| p < place)
     }
 
-    /// The character at (page, char); `None` for a page separator, and off
-    /// the window.
-    fn char_at(&self, (page, char): (usize, usize)) -> Option<char> {
-        self.pages[self.index_of_page(page)?]
-            .1
-            .text()
-            .chars()
-            .nth(char)
+    /// Whether character `i` is a break without a place.
+    fn is_break(&self, i: usize) -> bool {
+        i > 0 && self.places.get(i) == Some(&self.places[i - 1])
     }
 
-    /// Where `page` is among those of the window.
-    fn index_of_page(&self, page: usize) -> Option<usize> {
-        self.pages.binary_search_by_key(&page, |(n, _)| *n).ok()
-    }
-
-    /// The joined index of a (page, char), if inside the window.
-    fn index_of(&self, (page, char): (usize, usize)) -> Option<usize> {
-        let p = self.index_of_page(page)?;
-        (char <= self.pages[p].1.char_count()).then(|| self.starts[p] + char)
-    }
-
-    /// The matches of `query` that start on `page`, in text order, also those
-    /// that overlap: "ha ha" is twice in "ha ha ha". A space in it matches
-    /// whitespace only, unlike in [`PageText::find`]: this finds a quote
-    /// again, and other punctuation makes it another text.
-    pub fn find_on(&self, page: usize, query: &Query) -> Vec<Span> {
+    /// The matches of `query` that start `within` these places, in text
+    /// order, also those that overlap: "ha ha" is twice in "ha ha ha". A
+    /// space in it matches whitespace only, unlike in [`PageText::find`]:
+    /// this finds a quote again, and other punctuation makes it another text.
+    pub fn find_within(&self, within: Range<Place>, query: &Query) -> Vec<Span> {
         let (chars, source) = if query.accented {
             (&self.folds.accented, &self.folds.accented_source)
         } else {
             (&self.folds.plain, &self.folds.plain_source)
         };
-        let Some(p) = self.index_of_page(page) else {
-            return Vec::new();
+        let first = |place| {
+            let index = self.index_of(place);
+            source.partition_point(|&s| s < index)
         };
-        let until = self.starts[p] + self.pages[p].1.char_count();
-        let from = source.partition_point(|&s| s < self.starts[p]);
-        let to = source.partition_point(|&s| s < until);
         let needle = &query.folded[..];
-        (from..to)
+        (first(within.start)..first(within.end))
             .filter(|&start| chars[start..].starts_with(needle))
             .map(|start| {
-                let end = self.locate(source[start + needle.len() - 1]);
+                let end = self.places[source[start + needle.len() - 1]];
                 Span {
-                    start: self.locate(source[start]),
+                    start: self.places[source[start]],
                     end: (end.0, end.1 + 1),
                 }
             })
@@ -107,30 +88,15 @@ impl<'a> Joined<'a> {
     }
 
     /// How many folded characters before the match agree with the folded
-    /// `prefix`, counting back from the match, plus how many after it agree
-    /// with `suffix`, counting forward. Stops at the window's edges.
-    pub fn context(&self, span: Span, prefix: &str, suffix: &str) -> usize {
-        self.context_folded(span, &folded_prefix(prefix), &folded_suffix(suffix))
-    }
-
-    /// [`Self::context`] with `prefix` and `suffix` already folded by
-    /// [`folded_prefix`] and [`folded_suffix`], for scoring many matches
-    /// against one quote.
-    pub fn context_folded(&self, span: Span, prefix: &[char], suffix: &[char]) -> usize {
-        let (back, forward) = self.agreement_folded(span, prefix, suffix);
-        back + forward
-    }
-
-    /// [`Self::context_folded`] for each side: how many characters of
-    /// `prefix` agree, and how many of `suffix`. A space where the match
-    /// meets its neighbours doesn't count, on either side: a selection may
-    /// or may not take in the space next to it, and its copied text is
+    /// `prefix`, counting back from the match, and how many after it agree
+    /// with `suffix`, counting forward. They are folded by [`folded_prefix`]
+    /// and [`folded_suffix`]. Stops at the text's edges. A space where the
+    /// match meets its neighbours doesn't count, on either side: a selection
+    /// may or may not take in the space next to it, and its copied text is
     /// trimmed. A hyphen that broke a word just before the match, which
-    /// the window's fold drops, agrees with a prefix ending on it.
-    pub fn agreement_folded(&self, span: Span, prefix: &[char], suffix: &[char]) -> (usize, usize) {
-        let (Some(start), Some(end)) = (self.index_of(span.start), self.index_of(span.end)) else {
-            return (0, 0);
-        };
+    /// the text's fold drops, agrees with a prefix ending on it.
+    pub fn agreement(&self, span: Span, prefix: &[char], suffix: &[char]) -> (usize, usize) {
+        let (start, end) = (self.index_of(span.start), self.index_of(span.end));
         let (chars, source) = (&self.folds.plain, &self.folds.plain_source);
         let mut before = source.partition_point(|&s| s < start);
         let mut after = source.partition_point(|&s| s < end).max(before);
@@ -156,7 +122,7 @@ impl<'a> Joined<'a> {
             && !trimmed
             && before > 0
             && source[before - 1] + 1 < start
-            && self.char_at(self.locate(source[before - 1] + 1)) == Some(hyphen)
+            && self.chars[source[before - 1] + 1] == hyphen
         {
             prefix = &prefix[..prefix.len() - 1];
             dropped = 1;
@@ -180,6 +146,92 @@ impl<'a> Joined<'a> {
         (back, forward)
     }
 
+    /// `end`, where a match ends, moved past the space after it, if there is
+    /// one: to the next character that has a place, if the space has none.
+    pub fn past_space(&self, end: Place) -> Place {
+        let mut next = self.index_of(end);
+        while self.is_break(next - 1) {
+            next -= 1;
+        }
+        if self.is_break(next) {
+            self.places.get(next + 1).copied().unwrap_or(end)
+        } else if self.chars.get(next) == Some(&' ') {
+            let space = self.places[next];
+            (space.0, space.1 + 1)
+        } else {
+            end
+        }
+    }
+
+    /// `start`, where a match starts, moved before the space before it, if
+    /// there is one with a place.
+    pub fn before_space(&self, start: Place) -> Place {
+        match self.index_of(start).checked_sub(1) {
+            Some(last) if self.chars[last] == ' ' && !self.is_break(last) => self.places[last],
+            _ => start,
+        }
+    }
+}
+
+/// Some fixed pages' text as one, joined with `'\n'`. Dropped with the
+/// window; the pages don't keep its folded forms.
+pub struct Joined<'a> {
+    /// Each with its number in the document, in order.
+    pages: Vec<(usize, &'a PageText)>,
+    /// The separator after a page counts as that page's last-plus-one
+    /// character.
+    passage: Passage,
+}
+
+impl<'a> Joined<'a> {
+    /// `pages` have their numbers in the document, in order. Those between
+    /// that are left out are taken to have no text.
+    pub fn new(pages: Vec<(usize, &'a PageText)>) -> Joined<'a> {
+        let mut chars = Vec::new();
+        let mut places = Vec::new();
+        let mut marked = Vec::new();
+        for (i, (number, page)) in pages.iter().enumerate() {
+            let last = i + 1 == pages.len();
+            let end = (!last).then_some('\n');
+            for (at, c) in page.text().chars().chain(end).enumerate() {
+                chars.push(c);
+                places.push((*number, at));
+                marked.push(page.marked_hyphens());
+            }
+        }
+        let folds = fold(&chars, true, |i| marked[i]);
+        Joined {
+            pages,
+            passage: Passage {
+                chars,
+                places,
+                folds,
+            },
+        }
+    }
+
+    pub fn into_passage(self) -> Passage {
+        self.passage
+    }
+
+    /// Where `page` is among those of the window.
+    fn index_of_page(&self, page: usize) -> Option<usize> {
+        self.pages.binary_search_by_key(&page, |(n, _)| *n).ok()
+    }
+
+    /// The character at a place; `None` for a page separator, and off the
+    /// window.
+    fn char_at(&self, (page, char): Place) -> Option<char> {
+        let (_, text) = self.pages[self.index_of_page(page)?];
+        text.text().chars().nth(char)
+    }
+
+    /// How many folded characters before `span` agree with `prefix`, and how
+    /// many after it with `suffix`: see [`Passage::agreement`].
+    pub fn agreement(&self, span: Span, prefix: &[char], suffix: &[char]) -> (usize, usize) {
+        self.passage.agreement(span, prefix, suffix)
+    }
+
     /// `span` taking in the space just before it (with `before`) and just
     /// after it (with `after`), where its page has one; a line break isn't
     /// taken in for a space.
@@ -197,8 +249,6 @@ impl<'a> Joined<'a> {
 
     /// The copied text of `span`, or `None` when it isn't inside the window.
     pub fn text_at(&self, span: Span) -> Option<String> {
-        self.index_of(span.start)?;
-        self.index_of(span.end)?;
         if span.end < span.start {
             return None;
         }
@@ -206,6 +256,10 @@ impl<'a> Joined<'a> {
             self.index_of_page(span.start.0)?,
             self.index_of_page(span.end.0)?,
         );
+        let is_in = |i: usize, char: usize| char <= self.pages[i].1.char_count();
+        if !is_in(first, span.start.1) || !is_in(last, span.end.1) {
+            return None;
+        }
         let pieces: Vec<_> = (self.pages[first..=last].iter())
             .map(|&(page, text)| {
                 let from = if page == span.start.0 {
@@ -319,7 +373,7 @@ fn folded(s: &str) -> Vec<char> {
     fold(&s.chars().collect::<Vec<_>>(), false, |_| false).plain
 }
 
-/// A quote's prefix folded the way [`Joined::context_folded`] wants it:
+/// A quote's prefix folded the way [`Passage::agreement`] wants it:
 /// without the space where it meets the match.
 pub fn folded_prefix(s: &str) -> Vec<char> {
     let mut f = folded(s);
@@ -329,7 +383,7 @@ pub fn folded_prefix(s: &str) -> Vec<char> {
     f
 }
 
-/// A quote's suffix folded the way [`Joined::context_folded`] wants it:
+/// A quote's suffix folded the way [`Passage::agreement`] wants it:
 /// without the space where it meets the match.
 pub fn folded_suffix(s: &str) -> Vec<char> {
     let mut f = folded(s);
@@ -354,16 +408,6 @@ pub fn same_text(a: &str, b: &str) -> bool {
     accented(a) == accented(b)
 }
 
-/// The length of `s` after search folding.
-pub fn folded_len(s: &str) -> usize {
-    folded(s).len()
-}
-
-/// The context a match scores when both neighbours agree in full.
-pub fn context_full(prefix: &str, suffix: &str) -> usize {
-    folded_prefix(prefix).len() + folded_suffix(suffix).len()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,10 +424,14 @@ mod tests {
     }
 
     fn find(j: &Joined, query: &Query) -> Vec<Span> {
-        let pages = j.pages.iter();
-        pages
-            .flat_map(|(page, _)| j.find_on(*page, query))
-            .collect()
+        j.passage.find_within((0, 0)..(usize::MAX, 0), query)
+    }
+
+    /// How many characters agree on both sides, and how many there are.
+    fn context(j: &Joined, span: Span, prefix: &str, suffix: &str) -> (usize, usize) {
+        let (prefix, suffix) = (folded_prefix(prefix), folded_suffix(suffix));
+        let (back, forward) = j.agreement(span, &prefix, &suffix);
+        (back + forward, prefix.len() + suffix.len())
     }
 
     fn q(s: &str) -> Query {
@@ -434,9 +482,10 @@ mod tests {
             at((3, 9), (3, 14)),
             at((3, 12), (4, 2)),
         ];
-        assert_eq!(j.find_on(3, &q("ha ha")), first);
-        assert_eq!(j.find_on(4, &q("ha ha")), [at((4, 0), (4, 5))]);
-        assert_eq!(j.find_on(5, &q("ha ha")), []);
+        let on = |page| j.passage.find_within((page, 0)..(page + 1, 0), &q("ha ha"));
+        assert_eq!(on(3), first);
+        assert_eq!(on(4), [at((4, 0), (4, 5))]);
+        assert_eq!(on(5), []);
     }
 
     #[test]
@@ -514,10 +563,10 @@ mod tests {
         let j = joined(0, &[&a]);
         let spans = find(&j, &q("the cat"));
         assert_eq!(spans.len(), 2);
-        let first = j.context(spans[0], "sat. ", " ran");
-        let second = j.context(spans[1], "sat. ", " ran");
+        let (first, _) = context(&j, spans[0], "sat. ", " ran");
+        let (second, full) = context(&j, spans[1], "sat. ", " ran");
         assert!(second > first);
-        assert_eq!(second, context_full("sat. ", " ran"));
+        assert_eq!(second, full);
     }
 
     #[test]
@@ -555,7 +604,8 @@ mod tests {
 
     /// Whether `span`'s own quote, and `quote`, score full there.
     fn scores_full(j: &Joined, span: Span, prefix: &str, suffix: &str) -> bool {
-        j.context(span, prefix, suffix) == context_full(prefix, suffix)
+        let (agree, full) = context(j, span, prefix, suffix);
+        agree == full
     }
 
     #[test]
@@ -678,10 +728,7 @@ mod tests {
         assert_eq!(exact, "NEEDLE");
         assert!(prefix.contains("magistrates"), "{prefix:?}");
         assert!(suffix.contains("magistrates"), "{suffix:?}");
-        assert_eq!(
-            j.context(span, &prefix, &suffix),
-            context_full(&prefix, &suffix)
-        );
+        assert!(scores_full(&j, span, &prefix, &suffix));
     }
 
     #[test]

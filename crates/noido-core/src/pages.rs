@@ -3,9 +3,9 @@
 //! the same text, or what one finds the next wouldn't.
 
 use std::borrow::Borrow;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 
-use noido_text::{Joined, PageText, QUOTE_CONTEXT, text_size};
+use noido_text::{Joined, PageText, Passage, Place, QUOTE_CONTEXT, text_size};
 
 use crate::LocationMap;
 use crate::quote::Flow;
@@ -157,5 +157,28 @@ impl dyn Pages + '_ {
             flow.add_page(self.read(page)?, self.locations().runs_on(page));
         }
         Ok(flow)
+    }
+
+    /// The text of `pages` as one, to search in.
+    pub(crate) fn passage(&self, pages: &[usize]) -> Result<Passage, usize> {
+        if self.locations().reflows() {
+            Ok(self.flow(pages.iter().copied())?.into_passage())
+        } else {
+            Ok(self.join(pages)?.into_passage())
+        }
+    }
+
+    /// The places of the characters on `page`, which has text.
+    pub(crate) fn places_on(&self, page: usize) -> Range<Place> {
+        let mut runs = (self.locations().runs_on(page))
+            .map(|(_, run)| run)
+            .filter(|run| run.chars > 0);
+        match runs.next() {
+            Some(first) => {
+                let end = runs.last().unwrap_or(first).end();
+                (first.start.part, first.start.char)..(end.part, end.char)
+            }
+            None => (page, 0)..(page + 1, 0),
+        }
     }
 }

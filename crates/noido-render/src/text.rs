@@ -718,7 +718,7 @@ impl<'a> Worker<'a> {
                 let Phase::Walk(walk) = std::mem::replace(&mut job.phase, done) else {
                     unreachable!("the phase was just matched");
                 };
-                let mut todo = walk.finish(&mut job.items, missed);
+                let mut todo = walk.finish(&mut job.items, &job.held, missed);
                 todo.sort_by_key(|&i| job.items[i].span());
                 job.phase = Phase::Requote { todo, next: 0 };
                 return Ok(Advanced::On(Some(usize::MAX)));
