@@ -12,6 +12,7 @@ import java.time.Duration
 import kotlin.math.ceil
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -387,6 +388,16 @@ class PagesViewTest {
         settle()
         assertEquals(0, place.page)
         assertEquals("at its end", end(), place.y, 0.5f)
+    }
+
+    /** The one beside it is then where this one was. */
+    @Test
+    fun anotherPageIsADifferenceHoweverFarThisOneIsMovedSideways() {
+        turnedOnItsSide()
+        doubleTap(300f, 200f)
+        view.goTo(Place(0, 0f), across = 600 / (600 * (PagesView.DOUBLE_TAP_ZOOM - 1)))
+        assertTrue(view.goTo(Place(1, 0f), across = 0f))
+        assertFalse(view.goTo(Place(1, 0f), across = 0f))
     }
 
     @Test

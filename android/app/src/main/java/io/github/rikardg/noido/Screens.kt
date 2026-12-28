@@ -128,8 +128,10 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
     var page by remember { mutableIntStateOf(reader.place.page) }
     // Where the button goes that is shown after a jump.
     var from by rememberSaveable(stateSaver = placeSaver) { mutableStateOf<Place?>(null) }
+    // How many of the links were followed before that. It undoes the others.
+    var linksBefore by rememberSaveable { mutableIntStateOf(0) }
     var jumps by remember { mutableIntStateOf(0) }
-    // The last one is last.
+    // The links and headings the reader went to, the latest last.
     var links by rememberSaveable(stateSaver = followedSaver) { mutableStateOf(emptyList<Followed>()) }
     var pages by remember { mutableStateOf<PagesView?>(null) }
     // How far the page was moved sideways when the reader took the slider,
@@ -149,13 +151,26 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
         jumps++
     }
 
-    /** Goes to a place the reader chose in the menu. */
-    fun jump(place: Place, room: Boolean = false) {
+    /** Goes to a place the reader chose in the menu. Gives whether that is another. */
+    fun jump(place: Place, room: Boolean = false): Boolean {
         looking = null
         // The first place counts while the reader looks around.
+        if (from == null) linksBefore = links.size
         val first = from ?: reader.place
-        pages?.goTo(place, room, across = if (room) 0f else null)
+        val another = pages?.goTo(place, room, across = if (room) 0f else null) == true
         offer(first)
+        return another
+    }
+
+    /** Has Back return to [place] from where the reader is now. */
+    fun returnTo(place: Place, across: Float) {
+        links = (links + Followed(place, across, reader.place)).takeLast(MOST_LINKS)
+    }
+
+    fun goToHeading(place: Place) {
+        val here = reader.place
+        val across = pages?.across ?: 0f
+        if (jump(place, room = true)) returnTo(here, across)
     }
 
     fun follow(goes: Goes) {
@@ -164,20 +179,30 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
         val here = reader.place
         val across = pages?.across ?: 0f
         if (pages?.goTo(place, room = true, across = 0f) != true) return
-        links = (links + Followed(here, across, reader.place.page)).takeLast(MOST_LINKS)
+        linksBefore = links.size
+        returnTo(here, across)
         offer(here)
     }
 
-    /** Goes to where the last link was followed from. Gives whether there was one. */
+    /**
+     * Goes to where the last link or heading was chosen. After reading on,
+     * it first goes to where that led. Gives whether there was one.
+     */
     fun returnFromLink(): Boolean {
         while (links.isNotEmpty()) {
             val link = links.last()
-            links = links.dropLast(1)
             val here = reader.place
+            if (here.page != link.to.page && here.page != link.from.page && pages?.goTo(link.to, across = 0f) == true) {
+                linksBefore = links.size
+                offer(here)
+                return true
+            }
+            links = links.dropLast(1)
+            linksBefore = minOf(linksBefore, links.size)
             // The reader may have gone back there in another way.
             if (pages?.goTo(link.from, across = link.across) != true) continue
-            // Back is also what somebody does to leave, after reading on.
-            if (here.page != link.to) offer(here) else from = null
+            // The way to where they read on is still offered.
+            if (from?.page == reader.place.page) from = null else jumps++
             return true
         }
         return false
@@ -241,9 +266,9 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
 
         override fun goBack() {
             looking = null
-            val link = links.lastOrNull()?.takeIf { it.from == from }
+            val link = links.getOrNull(linksBefore)?.takeIf { it.from == from }
             from?.let { pages?.goTo(it, across = link?.across) }
-            if (link != null) links = links.dropLast(1)
+            links = links.take(linksBefore)
             from = null
         }
     }
@@ -292,7 +317,7 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
                     goes is Goes.To -> {
                         outlineShown = false
                         menu = false
-                        jump(goes.place, room = true)
+                        goToHeading(goes.place)
                     }
                 }
             })
@@ -326,17 +351,23 @@ private val placeSaver = listSaver<Place?, Any>(
     restore = { saved -> if (saved.isEmpty()) null else Place(saved[0] as Int, saved[1] as Float) },
 )
 
-/** A link that was followed [from] a place, to the page [to]. */
-private data class Followed(val from: Place, val across: Float, val to: Int)
+/** A link or heading that was followed [from] a place [to] another. */
+internal data class Followed(val from: Place, val across: Float, val to: Place)
 
 private val followedSaver = listSaver<List<Followed>, Any>(
-    save = { links -> links.flatMap { listOf(it.from.page, it.from.y, it.across, it.to) } },
-    restore = { saved ->
-        saved.chunked(4) { (page, y, across, to) ->
-            Followed(Place(page as Int, y as Float), across as Float, to as Int)
-        }
-    },
+    save = { links -> links.flatMap { listOf(it.from.page, it.from.y, it.across, it.to.page, it.to.y) } },
+    restore = ::followedOf,
 )
+
+/** Passes over what another version of the app has saved in another way. */
+internal fun followedOf(saved: List<Any>) = saved.chunked(5).mapNotNull {
+    val from = placeOf(it.getOrNull(0), it.getOrNull(1)) ?: return@mapNotNull null
+    val across = it.getOrNull(2) as? Float ?: return@mapNotNull null
+    val to = placeOf(it.getOrNull(3), it.getOrNull(4)) ?: return@mapNotNull null
+    Followed(from, across, to)
+}
+
+private fun placeOf(page: Any?, y: Any?) = if (page is Int && y is Float) Place(page, y) else null
 
 /** Android keeps little for an app that it closes. */
 private const val MOST_LINKS = 100
