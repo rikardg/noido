@@ -90,7 +90,7 @@ fn a_new_note_finished_before_the_answer_follows_its_text() {
     let (mut h, _) = selecting();
     begin_note_at_the_cat(&mut h, "here");
     let from = drafted_at(&h);
-    let moved = TextEngine::new(&[&["so the cat sat", "on the mat"], &["a dog"]]).gated();
+    let moved = cat_further_on();
     h.reload(Arc::new(moved.clone()), recompiled_key());
     let app = &mut h.app;
     assert!(app.cards.commit(&mut app.annotations));
@@ -309,6 +309,7 @@ fn a_card_whose_text_moved_out_of_view_stays_until_that_is_in_view() {
     let mut pages: Vec<&[&str]> = vec![&["another"]; 6];
     pages.push(&["the cat sat", "on the mat"]);
     pages.push(&["a dog"]);
+    pages.push(&["one more"]);
     let engine = TextEngine::new(&pages).gated();
     reload_while_typing(&mut h, &engine, recompiled_key(), card);
     assert_eq!(drafted_at(&h).part, 6);
@@ -671,7 +672,7 @@ fn a_held_card_cut_off_by_the_top_of_the_view_shows_enough_to_write_in() {
 fn a_card_waits_for_the_answer_though_its_page_is_read() {
     for (name, mut h, card) in written_cards() {
         let before = card_rect_of(&h, card).min;
-        let page = ["at first", "the cat sat"];
+        let page = ["at first", "the cat sat", "on the mat"];
         let engine = TextEngine::new(&[&page, &["a dog"], &["one more"]]).gated();
         h.bring(
             Arc::new(engine.clone()),

@@ -3,13 +3,13 @@
 //! text thread can drive them with a few at hand; `anchor` drives them over
 //! pages already in memory and is the reference they must agree with.
 
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use noido_text::{
-    Joined, Passage, Place, Query, Span, folded_prefix, folded_suffix, is_hyphen, same_text,
-    text_size,
+    Agreed, Joined, Passage, Place, QUOTE_CONTEXT, Query, Span, folded_prefix, folded_suffix,
+    is_hyphen, same_text, text_size,
 };
 
 use crate::pages::FOR_A_QUOTE;
@@ -263,10 +263,34 @@ fn halves(text: &[char]) -> (&[char], &[char]) {
     text.split_at(if poorer * 4 >= total { space } else { middle })
 }
 
-/// Whether `side` has neighbours, and all of them are among the `n` that
-/// agree.
-fn all_agree(side: &[char], n: usize) -> bool {
-    !side.is_empty() && n == side.len()
+/// A quote's neighbours on one side.
+struct Side {
+    /// Folded once for scoring.
+    text: Vec<char>,
+    /// They have less than [`NEAR_NEIGHBOURS`], as the text they are from had
+    /// no more there. So few are beside other text by chance: they are only
+    /// the same where the text has no more in the new version either.
+    short: bool,
+}
+
+impl Side {
+    /// `copied` are the neighbours as they are in the quote, and `text` is
+    /// them folded.
+    fn new(copied: &str, text: Vec<char>) -> Side {
+        let short = letters(&text) < NEAR_NEIGHBOURS && copied.chars().count() < QUOTE_CONTEXT;
+        Side { text, short }
+    }
+
+    /// Whether there are any, and all of them are among those that agree.
+    fn all_agree(&self, agreed: Agreed) -> bool {
+        !self.text.is_empty() && agreed.chars == self.text.len()
+    }
+
+    /// Whether they agree in full, as `side_agrees` has it for the check in
+    /// place. The text beyond those that agree may be `cut` off.
+    fn agrees(&self, agreed: Agreed, cut: bool) -> bool {
+        self.all_agree(agreed) && (!self.short || agreed.at_edge && !cut)
+    }
 }
 
 /// A place the quote was found, and how well its neighbours agree.
@@ -277,10 +301,11 @@ struct Candidate {
     /// One side's neighbours agree in full (or the quote has none), so the
     /// highlight may move here, if all of the text was read.
     sure: bool,
-    /// Those next to it on one side do, for [`NEAR_NEIGHBOURS`]: enough if
-    /// a long quote is nowhere else.
+    /// Those next to it on one side do, for [`NEAR_NEIGHBOURS`] or as many as
+    /// there are: enough if a long quote is nowhere else.
     near: bool,
-    /// Both sides' do, where the quote has them: it may in any case.
+    /// It is sure, and all of the quote's neighbours agree: it may in any
+    /// case.
     full: bool,
 }
 
@@ -310,21 +335,26 @@ impl Edge {
     }
 }
 
-struct Pending {
-    index: usize,
-    highlight: Annotation,
+/// A text that a highlight or a spot is looked for by.
+struct Search {
+    /// Into `Walk::sought`.
+    query: usize,
     edge: Edge,
     /// A spot's text on the searched side ended in a space, which the
     /// search left off: the spot goes past it.
     spaced: bool,
-    /// Into `Walk::sought`; `None` for a quote with nothing to search for.
-    query: Option<usize>,
+}
+
+struct Pending {
+    index: usize,
+    highlight: Annotation,
+    /// None for a quote with nothing to search for.
+    searches: Vec<Search>,
     /// The quote has [`LONG_QUOTE`]. A spot's has no text, so never.
     long: bool,
-    /// The quote's prefix and suffix, folded once for scoring.
-    prefix: Vec<char>,
-    suffix: Vec<char>,
-    /// The candidates with the best context so far.
+    prefix: Side,
+    suffix: Side,
+    /// The best candidates so far: a sure one, then the most context.
     best: Vec<Candidate>,
 }
 
@@ -405,24 +435,26 @@ impl Walk {
         let pending: Vec<Pending> = pending
             .into_iter()
             .map(|(index, highlight)| {
-                // A spot has no text of its own: it is looked for by the
-                // text before it, or at the very start by the text after.
-                let (edge, text, spaced) = match &highlight.quote {
-                    Some(q) if !highlight.is_highlight() => {
-                        if q.prefix.trim().is_empty() {
-                            let spaced = q.suffix.starts_with(char::is_whitespace);
-                            (Edge::Start, q.suffix.trim().to_owned(), spaced)
-                        } else {
-                            let spaced = q.prefix.ends_with(char::is_whitespace);
-                            (Edge::End, q.prefix.trim().to_owned(), spaced)
-                        }
+                let quote = highlight.quote.clone().unwrap_or_default();
+                let prefix = Side::new(&quote.prefix, folded_prefix(&quote.prefix));
+                let suffix = Side::new(&quote.suffix, folded_suffix(&quote.suffix));
+                let mut texts = Vec::new();
+                if highlight.is_highlight() {
+                    texts.push((Edge::Whole, &*quote.exact, false));
+                } else {
+                    // A spot has no text of its own: it is looked for by the
+                    // text before it, and where that is short or there is
+                    // none, by the text after it.
+                    let spaced = quote.prefix.ends_with(char::is_whitespace);
+                    texts.push((Edge::End, quote.prefix.trim(), spaced));
+                    if prefix.short {
+                        let spaced = quote.suffix.starts_with(char::is_whitespace);
+                        texts.push((Edge::Start, quote.suffix.trim(), spaced));
                     }
-                    Some(q) => (Edge::Whole, q.exact.clone(), false),
-                    None => (Edge::Whole, String::new(), false),
-                };
-                let query = highlight.quote.as_ref().and_then(|_| {
-                    *known.entry(text.clone()).or_insert_with(|| {
-                        Query::new(&text).map(|query| {
+                }
+                let search = |(edge, text, spaced): (Edge, &str, bool)| {
+                    let query = *known.entry(text.to_owned()).or_insert_with(|| {
+                        Query::new(text).map(|query| {
                             sought.push(Sought {
                                 query,
                                 matches: 0,
@@ -432,18 +464,17 @@ impl Walk {
                             });
                             sought.len() - 1
                         })
-                    })
-                });
-                let (prefix, suffix) =
-                    highlight.quote.as_ref().map_or_else(Default::default, |q| {
-                        (folded_prefix(&q.prefix), folded_suffix(&q.suffix))
                     });
-                let exact = highlight
-                    .quote
-                    .as_ref()
-                    .map_or_else(Vec::new, |q| folded_prefix(&q.exact));
+                    query.map(|query| Search {
+                        query,
+                        edge,
+                        spaced,
+                    })
+                };
+                let searches: Vec<Search> = texts.into_iter().filter_map(search).collect();
+                let exact = folded_prefix(&quote.exact);
                 let long = letters(&exact) >= LONG_QUOTE;
-                if let Some(query) = query.filter(|_| long)
+                if let Some(&Search { query, .. }) = searches.first().filter(|_| long)
                     && sought[query].halves.is_empty()
                 {
                     let (first, second) = halves(&exact);
@@ -455,9 +486,7 @@ impl Walk {
                 Pending {
                     index,
                     highlight,
-                    edge,
-                    spaced,
-                    query,
+                    searches,
                     long,
                     prefix,
                     suffix,
@@ -466,10 +495,13 @@ impl Walk {
             })
             .collect();
         let longest = |size: &dyn Fn(&Pending) -> usize| pending.iter().map(size).max();
-        // With the spaces next to a match, or the break after a page.
-        let before = longest(&|p| p.prefix.len() + 1);
-        let after =
-            longest(&|p| p.query.map_or(0, |i| sought[i].query.size()) + p.suffix.len() + 1);
+        // With the spaces next to a match, or the break after a page, and one
+        // more that says whether the text goes on.
+        let before = longest(&|p| p.prefix.text.len() + 2);
+        let after = longest(&|p| {
+            let sizes = p.searches.iter().map(|s| sought[s.query].query.size());
+            sizes.max().unwrap_or(0) + p.suffix.text.len() + 2
+        });
         Walk {
             need: (before.unwrap_or(0), after.unwrap_or(0)),
             pending,
@@ -500,7 +532,7 @@ impl Walk {
                 WALKED.with(|c| c.set(c.get() + pages.read(page).unwrap().char_count()));
             }
             self.from = around.from;
-            self.record(pages.places_on(page), &window);
+            self.record(pages.places_on(page), &window, around.cut);
         }
         if !pages.locations().reflows() {
             let chars = pages.text(page).map_or(0, |text| text.char_count());
@@ -510,34 +542,45 @@ impl Walk {
         Ok(self.from)
     }
 
-    fn record(&mut self, within: Range<Place>, window: &Passage) {
+    /// Records what starts `within` the places of a page, in a `window` that
+    /// may be `cut` off, before it and after it, by a page that is missing.
+    fn record(&mut self, within: Range<Place>, window: &Passage, cut: (bool, bool)) {
         let found: Vec<Vec<Span>> = self
             .sought
             .iter_mut()
             .map(|sought| sought.page(within.clone(), window))
             .collect();
         for p in &mut self.pending {
-            let Some(query) = p.query else {
-                continue;
-            };
-            for &found in &found[query] {
-                let mut span = p.edge.of(found);
-                if p.spaced {
-                    span = past_space(window, span, p.edge);
-                }
-                let (back, forward) = window.agreement(span, &p.prefix, &p.suffix);
-                let context = back + forward;
-                let sure = (p.prefix.is_empty() && p.suffix.is_empty())
-                    || all_agree(&p.prefix, back)
-                    || all_agree(&p.suffix, forward);
-                let near = letters(&p.prefix[p.prefix.len() - back..]) >= NEAR_NEIGHBOURS
-                    || letters(&p.suffix[..forward]) >= NEAR_NEIGHBOURS;
-                let full = context == p.prefix.len() + p.suffix.len();
-                if p.best.first().is_some_and(|b| context < b.context) {
-                    continue;
-                }
-                if p.best.first().is_some_and(|b| context > b.context) {
-                    p.best.clear();
+            let (prefix, suffix) = (&p.prefix, &p.suffix);
+            let spans = p.searches.iter().flat_map(|search| {
+                found[search.query].iter().map(|&found| {
+                    let span = search.edge.of(found);
+                    if search.spaced {
+                        past_space(window, span, search.edge)
+                    } else {
+                        span
+                    }
+                })
+            });
+            for span in spans {
+                let (back, forward) = window.agreement(span, &prefix.text, &suffix.text);
+                let context = back.chars + forward.chars;
+                let sure = (prefix.text.is_empty() && suffix.text.is_empty())
+                    || prefix.agrees(back, cut.0)
+                    || suffix.agrees(forward, cut.1);
+                let near = letters(&prefix.text[prefix.text.len() - back.chars..])
+                    >= NEAR_NEIGHBOURS
+                    || letters(&suffix.text[..forward.chars]) >= NEAR_NEIGHBOURS
+                    || prefix.all_agree(back)
+                    || suffix.all_agree(forward);
+                let full = sure && context == prefix.text.len() + suffix.text.len();
+                let than_best = p.best.first().map_or(Ordering::Equal, |best| {
+                    (sure, context).cmp(&(best.sure, best.context))
+                });
+                match than_best {
+                    Ordering::Less => continue,
+                    Ordering::Equal => {}
+                    Ordering::Greater => p.best.clear(),
                 }
                 p.best.push(Candidate {
                     span,
@@ -562,7 +605,8 @@ impl Walk {
             return c.full;
         }
         // Only a highlight is long, so its candidate is the whole match.
-        let once = || p.query.is_some_and(|q| self.sought[q].only_at(c.span));
+        let only = |s: &Search| self.sought[s.query].only_at(c.span);
+        let once = || p.searches.iter().any(only);
         c.sure || p.long && c.near && once()
     }
 
@@ -605,15 +649,15 @@ impl Walk {
         found
     }
 
-    /// Where each of `pending` goes, if anywhere: to its best candidate, the
-    /// highest context, ties to the nearest its old start. It moves there,
-    /// un-orphaned, only if the candidate is sure, or the only one of a long
-    /// quote (see `accepts`), and no other highlight takes the span: one in
-    /// `items` that isn't pending, orphaned or at an old place, or a pending
-    /// one whose candidate there is sure where this isn't, has more context,
-    /// or then is nearer; a twin, on the same old span with the same quote,
-    /// moves with it. Otherwise it is orphaned where it was, keeping its
-    /// quote. `items` is the whole list.
+    /// Where each of `pending` goes, if anywhere: to its best candidate, a
+    /// sure one, then the highest context, then the nearest its old start. It
+    /// moves there, un-orphaned, only if the candidate is sure, or the only
+    /// one of a long quote (see `accepts`), and no other highlight takes the
+    /// span: one in `items` that isn't pending, orphaned or at an old place,
+    /// or a pending one whose candidate there is sure where this isn't, has
+    /// more context, or then is nearer; a twin, on the same old span with the
+    /// same quote, moves with it. Otherwise it is orphaned where it was,
+    /// keeping its quote. `items` is the whole list.
     fn place(
         &self,
         pending: &[Pending],
@@ -692,7 +736,8 @@ impl Walk {
             let on = words(&p.highlight);
             let is_taken =
                 |(words, span): &(Option<String>, Span)| *words == on && is_held(&[*span], c.span);
-            let free = c.full || !p.highlight.is_highlight() || !held.iter().any(is_taken);
+            let all_agree = c.context == p.prefix.text.len() + p.suffix.text.len();
+            let free = all_agree || !p.highlight.is_highlight() || !held.iter().any(is_taken);
             free.then_some(c)
         };
         pending.iter().map(|p| (p.index, choose(p))).collect()
@@ -988,13 +1033,23 @@ mod tests {
             let start = start.unwrap_or(loc(1000 + at.part, 0));
             loc(start.part, start.char + at.char)
         };
-        let (start, end) = h.span();
-        let start = place(start);
-        let end = if h.is_highlight() {
-            let last = place(loc(end.part, end.char.saturating_sub(1)));
+        let after = |at: Location| {
+            let last = place(loc(at.part, at.char.saturating_sub(1)));
             loc(last.part, last.char + 1)
+        };
+        let (start, end) = h.span();
+        // The break after a line has no place, so a spot there is after the
+        // line's last character.
+        let ends_line = |page: &&PageText| {
+            let next = page.text().chars().nth(start.char);
+            (1..=page.char_count()).contains(&start.char) && matches!(next, None | Some('\n'))
+        };
+        let (start, end) = if h.is_highlight() {
+            (place(start), after(end))
+        } else if pages.get(start.part).is_some_and(ends_line) {
+            (after(start), after(start))
         } else {
-            start
+            (place(start), place(start))
         };
         let mut h = h.clone();
         h.set_span(start, end);
@@ -1160,11 +1215,11 @@ mod tests {
 
     #[test]
     fn follows_text_moved_to_another_page() {
-        let old = [text(&["zz the cat"]), text(&["other"])];
-        let h = made(&old, (0, 3), (0, 10));
-        let new = [text(&["other"]), text(&["zz the cat"])];
+        let old = [text(&["beside it the cat"]), text(&["other"])];
+        let h = made(&old, (0, 10), (0, 17));
+        let new = [text(&["other"]), text(&["beside it the cat"])];
         let out = anchor(&[h], &refs(&new), false, true);
-        assert_eq!(span_of(&out.items[0]), ((1, 3), (1, 10)));
+        assert_eq!(span_of(&out.items[0]), ((1, 10), (1, 17)));
         assert!(out.relocated);
     }
 
@@ -1185,25 +1240,28 @@ mod tests {
     #[test]
     fn repeats_resolve_by_context() {
         let pages = [text(&["the cat sat. the cat ran."])];
-        let h = quoted((0, 0), (0, 7), "the cat", "sat. ", " ran");
+        let h = quoted((0, 0), (0, 7), "the cat", "the cat sat. ", " ran");
         let out = anchor(&[h], &refs(&pages), false, true);
         assert_eq!(span_of(&out.items[0]), ((0, 13), (0, 20)));
     }
 
     #[test]
     fn moved_to_next_page_beats_a_repeat_on_the_old_page() {
-        let pages = [text(&["the cat slept."]), text(&["sat. the cat ran."])];
-        let h = quoted((0, 13), (0, 20), "the cat", "sat. ", " ran");
+        let pages = [
+            text(&["the cat slept."]),
+            text(&["the dog sat. the cat ran."]),
+        ];
+        let h = quoted((0, 13), (0, 20), "the cat", "the dog sat. ", " ran");
         let out = anchor(&[h], &refs(&pages), false, true);
-        assert_eq!(span_of(&out.items[0]), ((1, 5), (1, 12)));
+        assert_eq!(span_of(&out.items[0]), ((1, 13), (1, 20)));
     }
 
     #[test]
     fn repeat_at_the_old_offset_does_not_hold_it() {
-        let pages = [text(&["q. the cat gone. a. the cat ran."])];
-        let h = quoted((0, 3), (0, 10), "the cat", "a. ", " ran");
+        let pages = [text(&["q. the cat gone. and later. the cat ran."])];
+        let h = quoted((0, 3), (0, 10), "the cat", "and later. ", " ran");
         let out = anchor(&[h], &refs(&pages), false, true);
-        assert_eq!(span_of(&out.items[0]), ((0, 20), (0, 27)));
+        assert_eq!(span_of(&out.items[0]), ((0, 28), (0, 35)));
         assert!(out.relocated);
     }
 
@@ -1292,15 +1350,15 @@ mod tests {
 
     #[test]
     fn anchoring_again_is_a_no_op() {
-        let old = [text(&["a the cat b"])];
-        let h = made(&old, (0, 2), (0, 9));
-        let new = [text(&["so a the cat sat"])];
+        let old = [text(&["here lies a the cat b"])];
+        let h = made(&old, (0, 12), (0, 19));
+        let new = [text(&["so here lies a the cat sat"])];
         let first = anchor(std::slice::from_ref(&h), &refs(&new), false, true);
         assert!(first.relocated);
         let quote = first.items[0].quote.as_ref().unwrap();
         assert_eq!(
             (quote.prefix.as_str(), quote.suffix.as_str()),
-            ("so a ", " sat")
+            ("so here lies a ", " sat")
         );
         let again = anchor(&first.items, &refs(&new), false, true);
         assert_eq!(again.items, first.items);
@@ -1313,13 +1371,13 @@ mod tests {
 
     #[test]
     fn one_side_agreeing_in_full_is_enough_to_move() {
-        let old = [text(&["xx aa the cat bb yy"])];
-        let h = made(&old, (0, 6), (0, 13));
-        let prefix_kept = [text(&["more xx aa the cat zz yy"])];
+        let old = [text(&["here xx aa the cat bb yy there"])];
+        let h = made(&old, (0, 11), (0, 18));
+        let prefix_kept = [text(&["more here xx aa the cat zz yy"])];
         let out = anchor(std::slice::from_ref(&h), &refs(&prefix_kept), false, true);
-        assert_eq!(span_of(&out.items[0]), ((0, 11), (0, 18)));
+        assert_eq!(span_of(&out.items[0]), ((0, 16), (0, 23)));
         assert!(!out.items[0].orphaned);
-        let suffix_kept = [text(&["more qq the cat bb yy"])];
+        let suffix_kept = [text(&["more qq the cat bb yy there"])];
         let out = anchor(&[h], &refs(&suffix_kept), false, true);
         assert_eq!(span_of(&out.items[0]), ((0, 8), (0, 15)));
         assert!(!out.items[0].orphaned);
@@ -1590,11 +1648,11 @@ mod tests {
     fn short_quote_many_times() {
         let line = "a a a a a a a a a a";
         let mut pages: Vec<PageText> = (0..300).map(|_| text(&[line; 5])).collect();
-        pages[150] = text(&["a a a x a a a"]);
-        let h = quoted((3, 0), (3, 1), "a", "a a x ", " a a");
+        pages[150] = text(&["a a a a a a a x a a a"]);
+        let h = quoted((3, 0), (3, 1), "a", "a a a a a a a x ", " a a");
         WALKED.with(|c| c.set(0));
         let out = anchor(&[h], &refs(&pages), false, true);
-        assert_eq!(span_of(&out.items[0]), ((150, 8), (150, 9)));
+        assert_eq!(span_of(&out.items[0]), ((150, 16), (150, 17)));
         // Each page joins a window of at most three pages, so a walk
         // that stays linear reads at most three times the document's
         // text, whatever its pages hold; six allows for the edges. A
@@ -1788,6 +1846,122 @@ mod tests {
         }
         assert_eq!(anchor(&out.items, &refs(new), false, true).items, out.items);
         joined(new).text_at(item.text_span())
+    }
+
+    /// The few letters before a highlight near the start of the text, or after
+    /// one near the end, are beside other words too.
+    #[test]
+    fn few_letters_beside_it_count_only_at_the_edge_of_the_text() {
+        let old = [text(&[
+            "The cat is black and sleeps.",
+            "In spring all is well.",
+        ])];
+        let cat = |new: &[&str]| after(&old, &[text(new)], "cat");
+        let other = "Then came the cat of my aunt.";
+        assert_eq!(cat(&["In spring all is well.", other]), None);
+        // The text starts there, or there is enough on the other side.
+        assert!(cat(&["", " The cat of my aunt.", other]).is_some());
+        assert!(
+            cat(&[
+                other,
+                "Now the cat is black and sleeps.",
+                "In spring all is well."
+            ])
+            .is_some()
+        );
+        let old = [text(&["Read this.", "Things to do: all done."])];
+        let done = |new: &[&str]| after(&old, &[text(&["A page."]), text(new)], "done");
+        assert_eq!(done(&["I was done. Then more came."]), None);
+        assert!(done(&["I was done."]).is_some());
+        assert!(done(&["Read this.", "Things to do: all done?"]).is_some());
+    }
+
+    /// As in a table of contents: the neighbours go on, with few letters.
+    #[test]
+    fn a_row_of_dots_beside_it_agrees_as_a_whole() {
+        let dots = ". ".repeat(20);
+        let line = |title: &str, page: &str| format!("{dots}{title} {dots}{page}");
+        let old = [text(&[&line("Needles", "4")])];
+        let new = [text(&["A page."]), text(&[&line("Needles", "5")])];
+        assert_eq!(after(&old, &new, "Needles").as_deref(), Some("Needles"));
+    }
+
+    /// Its words are found once, so a short title beside it is enough.
+    #[test]
+    fn a_long_quote_found_once_moves_with_the_few_letters_beside_it() {
+        let old = [text(&["To do", PILOTS, "zz old"])];
+        let new = [text(&["A page."]), text(&["To do", PILOTS, "qq new"])];
+        assert_eq!(after(&old, &new, PILOTS).as_deref(), Some(PILOTS));
+        let twice = [
+            text(&["A page.", "To do", PILOTS]),
+            text(&["qq", PILOTS, "x"]),
+        ];
+        assert_eq!(after(&old, &twice, PILOTS), None);
+    }
+
+    /// While a page can't be read, there is no telling whether the text
+    /// starts after it.
+    #[test]
+    fn the_text_does_not_start_at_a_page_that_cannot_be_read() {
+        let old = [text(&["The cat."])];
+        let new = [text(&["?"]), text(&["The cat."]), text(&["More."])];
+        let new = refs(&new);
+        let h = made(&old, (0, 4), (0, 7));
+        for unread in [None, Some(0)] {
+            let pages = Broken {
+                pages: fixed(&new[usize::from(unread.is_none())..]),
+                unread,
+            };
+            let mut items = [Annotation {
+                orphaned: true,
+                ..h.clone()
+            }];
+            let mut walk = Walk::new(vec![(0, items[0].clone())], 1);
+            while !walk.is_done(&pages) {
+                walk.page(&pages).unwrap();
+            }
+            walk.finish(&mut items, &pages);
+            assert_eq!(items[0].orphaned, unread.is_some());
+        }
+    }
+
+    /// The text before and after a note in `new` that was at the character `at`
+    /// of `old`, or `None` if it is hidden.
+    fn note_after(old: &[&str], at: usize, new: &[&[&str]]) -> Option<(String, String)> {
+        let old = [text(old)];
+        let new: Vec<PageText> = new.iter().map(|lines| text(lines)).collect();
+        let out = anchor(&[spot_made(&old, 0, at)], &refs(&new), false, true);
+        let found = &out.items[0];
+        assert_eq!(
+            anchor(&out.items, &refs(&new), false, true).items,
+            out.items
+        );
+        let quote = found.quote.clone().unwrap();
+        (!found.orphaned).then_some((quote.prefix, quote.suffix))
+    }
+
+    #[test]
+    fn a_note_near_the_start_is_found_by_the_text_after_it_too() {
+        let milk = "Buy the milk today and the bread.";
+        let old = ["To do", milk, "Things we have to do later: paint."];
+        let on = |at, new: &[&[&str]]| {
+            let (before, after) = note_after(&old, at, new)?;
+            let (_, before) = before.rsplit_once('.').unwrap_or(("", &before));
+            Some((before.to_owned(), after[..4].to_owned()))
+        };
+        let goes = |before: &str, after: &str| Some((before.to_owned(), after.to_owned()));
+        // The title has another name, on the page or on one before it.
+        let renamed: [&[&[&str]]; 2] = [
+            &[&["Tasks of today", milk, old[2]]],
+            &[&["Tasks of today"], &[milk, old[2]]],
+        ];
+        for new in renamed {
+            assert_eq!(on(6, new), goes("Tasks of today ", "Buy "));
+            assert_eq!(on(5, new), goes("Tasks of today", " Buy"));
+        }
+        // Both are gone, though the title's words are there.
+        assert_eq!(on(6, &[&["Plan", "We have to do it. No more."]]), None);
+        assert_eq!(on(6, &[&["Plan", old[2]]]), None);
     }
 
     #[test]
@@ -2470,7 +2644,10 @@ mod tests {
         let at = |start, end| Some((loc(0, start), loc(0, end)));
         assert_eq!(found_in(&item, pages), at(13, 21));
         assert_eq!(found_in(&cell, pages), None);
-        assert_eq!(found_in(&h("one two", "Head ", ""), pages), at(30, 38));
+        assert_eq!(
+            found_in(&h("one two", "item two Head ", ""), pages),
+            at(30, 38)
+        );
     }
 
     /// The break before it has no character of its own.
@@ -2515,17 +2692,17 @@ mod tests {
     /// of the source: much of it may be on few pages, or on none.
     #[test]
     fn how_far_it_is_is_counted_in_the_source() {
-        let h = quoted((0, 100), (0, 103), "cat", "the ", " yy");
+        let h = quoted((0, 100), (0, 103), "cat", "he saw the ", " yy");
         let pages: &[&[&[Piece]]] = &[
-            &[&[("the cat ran", Some(0))]],
+            &[&[("he saw the cat ran", Some(0))]],
             &[&[("and so", Some(60))]],
             &[&[("on it", Some(80))]],
             &[&[("went", Some(110))]],
-            &[&[("the cat sat", Some(130))]],
+            &[&[("he saw the cat sat", Some(130))]],
         ];
-        assert_eq!(found_in(&h, pages), Some((loc(0, 134), loc(0, 137))));
-        let far: &[&[&[Piece]]] = &[pages[0], pages[1], &[&[("the cat sat", Some(230))]]];
-        assert_eq!(found_in(&h, far), Some((loc(0, 4), loc(0, 7))));
+        assert_eq!(found_in(&h, pages), Some((loc(0, 141), loc(0, 144))));
+        let far: &[&[&[Piece]]] = &[pages[0], pages[1], &[&[("he saw the cat sat", Some(230))]]];
+        assert_eq!(found_in(&h, far), Some((loc(0, 11), loc(0, 14))));
     }
 
     /// `n` paragraphs of a few words, which come again and again.
@@ -2663,5 +2840,37 @@ mod tests {
         }
         let all = format!("{moved} moved, {kept} kept, {hidden} hidden");
         assert!(moved > 100 && kept > 100 && hidden > 100, "{all}");
+    }
+
+    /// A step to undo is kept from the words of a highlight in the list only
+    /// where some of its neighbours differ. How few they are doesn't matter.
+    #[test]
+    fn a_step_on_the_words_of_another_is_found_between_short_neighbours() {
+        let old = [text(&["To do", PILOTS])];
+        let new = [text(&["A page.", "To do", PILOTS])];
+        let new = refs(&new);
+        let h = made(&old, (0, 6), (0, 6 + PILOTS.chars().count()));
+        let mut items = [h.clone(), h];
+        let mut walk = Walk::new(items.iter().cloned().enumerate().collect(), 1);
+        let pages = fixed(&new);
+        while !walk.is_done(&pages) {
+            walk.page(&pages).unwrap();
+        }
+        walk.finish(&mut items, &pages);
+        assert!(!items[0].orphaned, "the one in the list");
+        assert!(!items[1].orphaned, "the one of the step");
+        assert_eq!(items[0].span(), items[1].span());
+    }
+
+    /// More of the neighbours agree at the second "the cat", but it isn't at
+    /// the start of the text.
+    #[test]
+    fn a_place_at_the_start_comes_before_one_that_only_looks_similar() {
+        let old = [text(&["The cat is black and sleeps."])];
+        let new = [text(&["The cat sleeps all day.", "Then the cat is small."])];
+        let h = made(&old, (0, 4), (0, 7));
+        let out = anchor(&[h], &refs(&new), false, true);
+        assert_eq!(span_of(&out.items[0]), ((0, 4), (0, 7)));
+        assert!(!out.items[0].orphaned);
     }
 }

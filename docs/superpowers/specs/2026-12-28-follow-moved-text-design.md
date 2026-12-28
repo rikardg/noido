@@ -29,6 +29,11 @@ neighbours agree in full on one side; or the quote is long, found once, and
 some neighbours agree. A repeated short word with changed neighbours stays
 hidden rather than move to the wrong place.
 
+Near the start or the end of a text, a side has only a few letters. With fewer
+than 8, it agrees in full only where the new text also starts or ends there,
+in PDFs too: else "The" at the start of the old text would do for any "The". It
+is still enough for a long quote that is found once.
+
 ## The change
 
 1. **Check, then look.** The check in place stays as it is, with its looser
@@ -42,10 +47,11 @@ hidden rather than move to the wrong place.
    returns are the places that highlights are saved with, so the result
    doesn't depend on the text size or the page breaks. How far apart two
    places are is counted in the characters of the source.
-3. **A note between characters** is found by the text before it, or at the
-   start of the document by the text after it. Where that text ends in a
-   break that has no character of its own, as between paragraphs, the note
-   goes to the next character that has a place. So one at the start of a
+3. **A note between characters** is found by the text before it. With fewer
+   than 8 letters before it, as under a short title at the start of the
+   document, it is looked for by the text after it too. Where that text ends
+   in a break that has no character of its own, as between paragraphs, the
+   note goes to the next character that has a place. So one at the start of a
    paragraph stays there. The check in place sees to that too: with two
    characters added above, the old place is right after the paragraph before,
    where the text around it is the same.
