@@ -149,7 +149,13 @@ impl PdfBytes {
 }
 
 /// Bytes that are being read here and there: see [`PdfBytes::scattered`].
-pub struct Scattered(PdfBytes);
+pub struct Scattered(
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", feature = "test-util")),
+        expect(dead_code, reason = "no bytes there need to know")
+    )]
+    PdfBytes,
+);
 
 impl Drop for Scattered {
     fn drop(&mut self) {
