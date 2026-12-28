@@ -28,7 +28,8 @@ fun kept(shelf: () -> Shelf, id: String, document: Document): Kept = try {
 sealed interface Showing {
     data object List : Showing
 
-    data class Opening(val id: String) : Showing
+    /** [id] is null for a file from another app, which has none yet. */
+    data class Opening(val id: String?) : Showing
 
     data class Pages(val id: String, val document: Document) : Showing
 }
@@ -141,18 +142,37 @@ class Opened(
      * another.
      */
     fun show(id: String, document: Document, kept: Kept) {
+        if (showing == Showing.List) showNow(id, document, kept) else document.close()
+    }
+
+    private fun showNow(id: String, document: Document, kept: Kept) {
         val same = last?.takeIf { it.id == id }
-        when {
-            showing != Showing.List -> document.close()
-            same != null -> {
-                document.close()
-                show(same, "")
-            }
-            else -> {
-                close()
-                start(id, "", document, kept)
-            }
+        if (same != null) {
+            document.close()
+            show(same, "")
+        } else {
+            close()
+            start(id, "", document, kept)
         }
+    }
+
+    /** A file from another app that is on its way. */
+    inner class Arriving internal constructor(private val call: Int) {
+        /** Shows it, unless the reader has gone on to something else. */
+        fun show(id: String, document: Document, kept: Kept) {
+            if (call == calls) showNow(id, document, kept) else document.close()
+        }
+
+        fun fail() {
+            if (call == calls) showList()
+        }
+    }
+
+    /** Waits for a file, in the place of what is shown. */
+    fun expect(): Arriving {
+        save()
+        show(Showing.Opening(null), "")
+        return Arriving(++calls)
     }
 
     private fun start(id: String, title: String, document: Document, kept: Kept) {

@@ -325,4 +325,19 @@ class LibraryTest {
         work()
         assertEquals(false, library.entries!!.single().fromOtherApp)
     }
+
+    @Test
+    fun aFileFromAnotherAppIsListedAsSuch() {
+        var failed = 0
+        library.add(listOf(uri("text.pdf")), screen, fromOtherApp = true, failed = { failed++ }) { _, document, _ ->
+            document.close()
+        }
+        work()
+        assertTrue(library.entries!!.single().fromOtherApp)
+        assertEquals(0, failed)
+        library.add(listOf(uri("not-a-pdf.txt") { throw IOException("gone") }), screen, true, { failed++ }) { _, _, _ -> }
+        work()
+        assertEquals(1, failed)
+        assertEquals("gone", library.failures.single().why)
+    }
 }

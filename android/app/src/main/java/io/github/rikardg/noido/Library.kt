@@ -62,22 +62,36 @@ class Library(app: Application, private val shelf: () -> Shelf, private val back
     /**
      * Copies the files at [uris] into the app. If it is one, [ready] gets
      * it, already open: laying out a long text again would take seconds.
+     * [failed] is told if that one can't be opened.
      */
-    fun add(uris: List<Uri>, screen: ScreenSize, ready: (String, Document, Kept) -> Unit) {
+    fun add(
+        uris: List<Uri>,
+        screen: ScreenSize,
+        fromOtherApp: Boolean = false,
+        failed: () -> Unit = {},
+        ready: (String, Document, Kept) -> Unit,
+    ) {
         val single = uris.size == 1
         for (uri in uris) {
             val file = Adding()
             adding += file
             // Each on its own: a file from the network may never arrive.
-            background.execute { add(uri, file, screen, ready.takeIf { single }) }
+            background.execute { add(uri, file, screen, fromOtherApp, failed.takeIf { single }, ready.takeIf { single }) }
         }
     }
 
-    private fun add(uri: Uri, file: Adding, screen: ScreenSize, ready: ((String, Document, Kept) -> Unit)?) {
+    private fun add(
+        uri: Uri,
+        file: Adding,
+        screen: ScreenSize,
+        fromOtherApp: Boolean,
+        failed: (() -> Unit)?,
+        ready: ((String, Document, Kept) -> Unit)?,
+    ) {
         val name = name(uri)
         main.post { file.name = name }
         try {
-            val (id, document) = keep(uri, file, name, screen)
+            val (id, document) = keep(uri, file, name, screen, fromOtherApp)
             val kept = kept(shelf, id, document)
             main.post {
                 val wanted = !file.stopped
@@ -88,18 +102,27 @@ class Library(app: Application, private val shelf: () -> Shelf, private val back
             // The other app may throw anything.
             val failure = Failure(name, reason(why))
             main.post {
-                if (!file.stopped) failures += failure
+                if (!file.stopped) {
+                    failures += failure
+                    failed?.invoke()
+                }
                 adding -= file
             }
         }
         refresh()
     }
 
-    private fun keep(uri: Uri, file: Adding, name: String?, screen: ScreenSize): Pair<String, Document> {
+    private fun keep(
+        uri: Uri,
+        file: Adding,
+        name: String?,
+        screen: ScreenSize,
+        fromOtherApp: Boolean,
+    ): Pair<String, Document> {
         val copy = shelf().begin()
         try {
             val from = getApplication<Application>().contentResolver.openInputStream(uri)
-                ?: throw IOException("the other app gave no file")
+                ?: throw IOException(getApplication<Application>().getString(R.string.no_file))
             from.use { copy.file.outputStream().use { to -> copyWhile({ !file.stopped }, from, to) } }
             synchronized(opening) {
                 if (file.stopped) throw IOException("stopped")
@@ -108,7 +131,8 @@ class Library(app: Application, private val shelf: () -> Shelf, private val back
                     drawCover(document, copy.cover)
                     val title = document.title()
                     if (file.stopped) throw IOException("stopped")
-                    return copy.finish(title, Origin(name, uri.toString(), changed = changed(uri))) to document
+                    val origin = Origin(name, uri.toString(), fromOtherApp, changed(uri))
+                    return copy.finish(title, origin) to document
                 } catch (why: Exception) {
                     document.close()
                     throw why
@@ -186,6 +210,11 @@ class Library(app: Application, private val shelf: () -> Shelf, private val back
     fun stop(file: Adding) {
         file.stopped = true
         adding -= file
+    }
+
+    /** Another app sent something that is no file. */
+    fun addNothing() {
+        failures += Failure(null, getApplication<Application>().getString(R.string.no_file))
     }
 
     fun forgetFailures() {
