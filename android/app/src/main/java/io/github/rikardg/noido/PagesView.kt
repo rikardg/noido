@@ -105,6 +105,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     fun goTo(place: Place, room: Boolean = false, across: Float? = null): Boolean {
         val column = shown?.column ?: return false
         stop()
+        val was = column.place().page
         val page = column.visible.first
         val before = column.area(page)
         val least = ROOM_DP * resources.displayMetrics.density
@@ -112,6 +113,8 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
         column.goTo(if (room) place.copy(y = maxOf(0f, place.y - above)) else place)
         if (across != null && column.zoom > 1f) column.scrollTo(across * column.maxX, column.y)
         moved()
+        // A page that is turned to can be right where the other one was.
+        if (column is PageTurner && column.place().page != was) return true
         val after = column.area(page)
         return hypot(after.left - before.left, after.top - before.top) >= least
     }
@@ -400,7 +403,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     /** Whether the finger came down on pages that were moving on. */
     private var stopping = false
 
-    /** Whether it came down on a page that a tap was still moving. */
+    /** Whether it came down on a page that was still moving on. */
     private var movingOn = false
 
     /** Whether the last tap was on a link. */

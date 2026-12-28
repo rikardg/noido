@@ -41,6 +41,7 @@ import java.time.Duration
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -786,10 +787,34 @@ class ScreensTest {
         turnTo(3)
         back()
         compose.waitForIdle()
-        assertEquals(0, place.page)
+        assertEquals("where the link went", 1, place.page)
+        back()
+        compose.waitForIdle()
+        assertEquals("where it was followed", 0, place.page)
         compose.onNodeWithText("Back to page 4").performClick()
         compose.waitForIdle()
         assertEquals(3, place.page)
+    }
+
+    @Test
+    fun backDoesNotGoOnToWhereALinkWentFromWhereItWasFollowed() {
+        read(at = 1)
+        follow(3)
+        turnTo(1)
+        openMenu()
+        assertEquals(1, place.page)
+    }
+
+    @Test
+    fun whereALinkWentIsKeptWhenTheDeviceIsTurned() {
+        read(at = 0)
+        follow(1)
+        turnTo(3)
+        restored.emulateSavedInstanceStateRestore()
+        back()
+        assertEquals(1, place.page)
+        back()
+        assertEquals(0, place.page)
     }
 
     @Test
@@ -895,7 +920,9 @@ class ScreensTest {
 
     /** Opens the menu and then the outline. */
     private fun openOutline() {
-        openMenu()
+        // Back would return from a heading first.
+        tapPages()
+        assertTrue(isMenuShown())
         compose.waitUntil(30_000) { describes("Contents") }
         compose.onNodeWithContentDescription("Contents").performClick()
         compose.waitUntil(30_000) { describes("Close") }
@@ -919,6 +946,186 @@ class ScreensTest {
         compose.onNodeWithText("Back to page 5").assertIsDisplayed()
         openOutline()
         compose.onNodeWithText("Section 1.1").assertIsSelected()
+    }
+
+    private fun goToHeading(heading: String) {
+        openOutline()
+        scrollTo(heading)
+        compose.onNodeWithText(heading).performClick()
+        compose.waitForIdle()
+    }
+
+    @Test
+    fun backReturnsFromAHeading() {
+        read(at = 4, name = "outline.pdf")
+        goToHeading("Section 1.1")
+        assertEquals(1, place.page)
+        back()
+        compose.waitForIdle()
+        assertEquals(4, place.page)
+        assertFalse(isMenuShown())
+        // There is nothing more to return to.
+        openMenu()
+        assertEquals(0, leaves)
+    }
+
+    @Test
+    fun backAfterReadingOnGoesToTheHeadingFirst() {
+        read(at = 4, name = "outline.pdf")
+        goToHeading("Section 1.1")
+        val heading = place
+        turnTo(2)
+        back()
+        assertEquals(heading, place)
+        turnTo(3)
+        back()
+        assertEquals("once more", heading, place)
+        back()
+        assertEquals(4, place.page)
+        openMenu()
+        assertEquals(0, leaves)
+    }
+
+    private fun pressBackTo(page: Int) {
+        compose.onNodeWithText("Back to page $page").performClick()
+        compose.waitForIdle()
+    }
+
+    @Test
+    fun theWayBackToBeforeTheSliderUndoesTheHeadingToo() {
+        read(at = 4, name = "outline.pdf")
+        openMenu()
+        slideTo(3f)
+        tapPages()
+        goToHeading("Section 1.1")
+        pressBackTo(5)
+        assertEquals(4, place.page)
+        openMenu()
+        assertEquals(4, place.page)
+    }
+
+    @Test
+    fun theWayBackAfterReadingOnUndoesOnlyWhatCameLater() {
+        read(at = 4, name = "outline.pdf")
+        goToHeading("Section 1.1")
+        val heading = place
+        turnTo(3)
+        back()
+        assertEquals(heading, place)
+        goToHeading("Chapter 1")
+        pressBackTo(4)
+        assertEquals(3, place.page)
+        back()
+        assertEquals(heading, place)
+        back()
+        assertEquals(4, place.page)
+        openMenu()
+    }
+
+    @Test
+    fun theWayBackUndoesAHeadingChosenAfterBack() {
+        read(at = 4, name = "outline.pdf")
+        goToHeading("Section 1.1")
+        turnTo(3)
+        back()
+        back()
+        assertEquals(4, place.page)
+        goToHeading("Chapter 1")
+        pressBackTo(4)
+        assertEquals(3, place.page)
+        openMenu()
+        assertEquals(3, place.page)
+    }
+
+    @Test
+    fun aHeadingOnTheScreenLeavesNothingToReturnTo() {
+        read(at = 1, name = "outline.pdf")
+        goToHeading("Section 1.1")
+        turnTo(3)
+        openMenu()
+        assertEquals(3, place.page)
+    }
+
+    @Test
+    fun aPageIsNotOfferedFromItself() {
+        read(at = 4, name = "outline.pdf")
+        zoomIn()
+        val start = Place(4, 100f)
+        compose.runOnUiThread { pagesView()!!.goTo(start) }
+        follow(1)
+        follow(2)
+        turnTo(4)
+        back()
+        back()
+        back()
+        assertEquals(start.page, place.page)
+        assertEquals(start.y, place.y, 0.1f)
+        compose.waitForIdle()
+        compose.onNodeWithText("Back to page 5").assertDoesNotExist()
+    }
+
+    @Test
+    fun backGoesToAHeadingAsTheJumpDid() {
+        reader.turning = false
+        read(at = 4, name = "outline.pdf")
+        zoomIn()
+        goToHeading("Section 1.1")
+        val heading = place
+        compose.runOnUiThread { pagesView()!!.goTo(Place(3, 0f), across = 0.8f) }
+        compose.waitForIdle()
+        back()
+        assertEquals(heading, place)
+        assertEquals(0f, pagesView()!!.across, 0.01f)
+        back()
+        assertEquals(4, place.page)
+    }
+
+    /** The places were kept in another way before. */
+    @Test
+    fun linksOfAnotherVersionOfTheAppAreForgotten() {
+        val link = listOf<Any>(3, 20f, 0.5f, 1)
+        for (count in 1..10) assertEquals(emptyList<Followed>(), followedOf(List(count) { link }.flatten()))
+        assertEquals(
+            listOf(Followed(Place(3, 20f), 0.5f, Place(1, 4f))),
+            followedOf(listOf(3, 20f, 0.5f, 1, 4f)),
+        )
+    }
+
+    @Test
+    fun backGoesThroughAllTheHeadings() {
+        read(at = 4, name = "outline.pdf")
+        goToHeading("Section 1.1")
+        val first = place
+        goToHeading("Chapter 1")
+        assertNotEquals(first, place)
+        back()
+        assertEquals(first, place)
+        back()
+        assertEquals(4, place.page)
+    }
+
+    @Test
+    fun theWayBackToTheStartLeavesNoHeadingToReturnTo() {
+        read(at = 4, name = "outline.pdf")
+        goToHeading("Section 1.1")
+        goToHeading("Chapter 1")
+        compose.onNodeWithText("Back to page 5").performClick()
+        compose.waitForIdle()
+        assertEquals(4, place.page)
+        turnTo(3)
+        openMenu()
+        assertEquals(3, place.page)
+    }
+
+    @Test
+    fun backDoesNotReturnFromTheSlider() {
+        read()
+        openMenu()
+        slideTo(2f)
+        tapPages()
+        assertFalse(isMenuShown())
+        openMenu()
+        assertEquals(2, place.page)
     }
 
     @Test
