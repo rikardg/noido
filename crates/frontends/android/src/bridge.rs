@@ -448,3 +448,39 @@ pub fn place<'local>(
     })
     .resolve::<Throw>()
 }
+
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn is_turned<'local>(mut env: EnvUnowned<'local>, _: JClass<'local>, handle: i64) -> bool {
+    env.with_env(|_| -> Result<_, Failure> { Ok(handles::book(handle)?.is_turned()) })
+        .resolve::<Throw>()
+}
+
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn set_turning<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+    id: JString<'local>,
+    turning: bool,
+) {
+    env.with_env(|env| -> Result<_, Failure> {
+        let id = id.try_to_string(env)?;
+        Ok(handles::shelf(shelf)?.set_turning(&id, turning)?)
+    })
+    .resolve::<Throw>()
+}
+
+/// 1 for turning pages, 0 for scrolling, and -1 before the reader chose.
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn turning<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+    id: JString<'local>,
+) -> i32 {
+    env.with_env(|env| -> Result<_, Failure> {
+        let turning = handles::shelf(shelf)?.turning(&id.try_to_string(env)?);
+        Ok(turning.map_or(-1, i32::from))
+    })
+    .resolve::<Throw>()
+}

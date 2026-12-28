@@ -247,6 +247,21 @@ impl Shelf {
         about.get("place")?.as_str().map(str::to_owned)
     }
 
+    /// Saves whether the reader turns the pages or scrolls.
+    pub fn set_turning(&self, id: &str, turning: bool) -> Result<(), String> {
+        let _changing = self.lock();
+        let folder = self.folder(id)?;
+        let mut about = read(&folder)?;
+        about.insert("turning".into(), turning.into());
+        write(&folder, &about)
+    }
+
+    /// What the reader chose, if they did.
+    pub fn turning(&self, id: &str) -> Option<bool> {
+        let about = read(&self.folder(id).ok()?).ok()?;
+        about.get("turning")?.as_bool()
+    }
+
     /// Removes the document with all that is known about it.
     pub fn remove(&self, id: &str) -> Result<(), String> {
         let _changing = self.lock();
@@ -550,6 +565,24 @@ mod tests {
         let text = fs::read_to_string(&about).unwrap();
         fs::write(&about, text.replace("progress = 0.0", "progress = nan")).unwrap();
         assert_eq!(shelf.entries()[0].progress, None);
+    }
+
+    #[test]
+    fn turning_or_scrolling_is_remembered_for_each_document() {
+        let (_dir, shelf) = shelf();
+        let first = add(&shelf, "first", 1);
+        let second = add(&shelf, "second", 2);
+        assert_eq!(shelf.turning(&first), None);
+        shelf.set_turning(&first, true).unwrap();
+        shelf.set_turning(&second, true).unwrap();
+        shelf.set_turning(&second, false).unwrap();
+        shelf.set_place(&first, "4 0", 0.5).unwrap();
+        let again = Shelf::at(&shelf.dir).unwrap();
+        assert_eq!(again.turning(&first), Some(true));
+        assert_eq!(again.turning(&second), Some(false));
+        shelf.remove(&first).unwrap();
+        assert!(shelf.set_turning(&first, true).is_err());
+        assert_eq!(shelf.turning(&first), None);
     }
 
     #[test]
