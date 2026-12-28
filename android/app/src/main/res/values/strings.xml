@@ -26,6 +26,7 @@
     <string name="cannot_open">%1$s can’t be opened: %2$s</string>
     <string name="cannot_remove">%1$s can’t be removed: %2$s</string>
     <string name="no_picker">This device has no app for picking files</string>
+    <string name="no_app">No app on this device opens %1$s</string>
     <string name="nameless">The file</string>
     <string name="no_room">there is not enough room on this device</string>
 </resources>
