@@ -492,6 +492,20 @@ impl Images {
         }
     }
 
+    /// Lets go of all that is held for the next draw. Decodes under way go
+    /// on, for those who wait for them.
+    pub(crate) fn release(&self) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.held = HashMap::new();
+        cache.bytes = 0;
+    }
+
+    /// What the cache holds.
+    #[cfg(test)]
+    pub(crate) fn kept_bytes(&self) -> usize {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).bytes
+    }
+
     /// Whether the bytes images are read from still can be. Image files
     /// are read each on its own, and one that can't be is only not drawn.
     pub(crate) fn readable(&self) -> bool {
