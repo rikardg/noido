@@ -251,8 +251,8 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     }
 
     internal fun tapAt(x: Float, y: Float): Tap {
-        val least = (rootWindowInsets?.displayCutout?.safeInsetTop ?: 0) + STRIP_DP * resources.displayMetrics.density
-        val strip = maxOf(height / 10f, least)
+        val cutout = rootWindowInsets?.displayCutout?.safeInsetTop ?: 0
+        val strip = stripOf(height, cutout, resources.displayMetrics.density)
         return tapAt(x, y, width, height, strip, shown?.column is PageTurner)
     }
 
@@ -462,9 +462,6 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
 
         /** A pinch that ends below this goes back to the whole page. */
         private const val LEAST_ZOOM = 1.05f
-
-        /** The least height of the strip for the menu, below the cutout. */
-        private const val STRIP_DP = 48
 
         /** A swipe that is faster than this in a second turns the page. */
         private const val FAST_DP = 200

@@ -1,11 +1,13 @@
 package io.github.rikardg.noido
 
 import android.app.Application
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import java.io.IOException
@@ -61,6 +63,16 @@ class Opened(
     private var progress = 0f
     override var turning by mutableStateOf(false)
         private set
+
+    // Android reads it from now on, in the background.
+    private val seen = app.getSharedPreferences("seen", Context.MODE_PRIVATE)
+    private var unseen by mutableStateOf(true)
+    override val hint get() = turning && unseen
+
+    override fun hintSeen() {
+        unseen = false
+        seen.edit { putBoolean(TAP_AREAS, true) }
+    }
 
     /** The screen as it was last, also after Android closed the app. */
     var screen: ScreenSize?
@@ -146,6 +158,7 @@ class Opened(
     private fun start(id: String, title: String, document: Document, kept: Kept) {
         place = kept.place ?: Place(0, 0f)
         turning = kept.turning
+        unseen = !seen.getBoolean(TAP_AREAS, false)
         progress = 0f
         saved = textOf(document)
         val pages = Showing.Pages(id, document)
@@ -251,6 +264,7 @@ class Opened(
         const val ID = "shown"
         const val TITLE = "title"
         const val SCREEN = "screen"
+        const val TAP_AREAS = "tap areas"
 
         /** How long the reader has to rest before the place is saved. */
         const val REST_MS = 1000L

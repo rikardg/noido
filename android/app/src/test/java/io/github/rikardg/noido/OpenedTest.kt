@@ -459,4 +459,33 @@ class OpenedTest {
             assertEquals(Kept(null, true), kept({ throw IOException("full") }, entry.id, document))
         }
     }
+
+    @Test
+    fun theTapAreasAreShownForTheFirstDocumentThatIsTurned() {
+        open("text.pdf")
+        assertFalse(opened.hint)
+        opened.leave()
+        val comic = open("comic.cbz")
+        assertTrue(opened.hint)
+        // Not seen yet.
+        val second = app()
+        second.open(comic, screen)
+        work()
+        assertTrue(second.hint)
+        second.hintSeen()
+        assertFalse(second.hint)
+        val third = app()
+        third.open(comic, screen)
+        work()
+        assertFalse(third.hint)
+    }
+
+    @Test
+    fun theTapAreasAreShownWhenTheReaderChoosesToTurnPages() {
+        open("text.pdf")
+        opened.turnPages(true)
+        assertTrue(opened.hint)
+        opened.turnPages(false)
+        assertFalse(opened.hint)
+    }
 }

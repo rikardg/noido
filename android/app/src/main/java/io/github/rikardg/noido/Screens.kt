@@ -145,6 +145,7 @@ private fun Pages(document: Document, title: String, reader: Reader) {
             from = null
         }
     }
+    if (reader.hint && !menu) TapAreas(reader::hintSeen)
     Menu(menu, MenuState(title, page, document.pages.size, reader.turning), from?.page, actions)
 }
 
