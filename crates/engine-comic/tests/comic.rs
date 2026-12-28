@@ -370,3 +370,74 @@ fn duplicate_names_are_not_two_pages() {
         }
     );
 }
+
+/// A comic of one page: a strip of 100 x 4000 pixels, where each row has a
+/// colour of its own among its neighbours.
+fn open_strip() -> Box<dyn Document> {
+    let strip = image::RgbImage::from_fn(100, 4000, |x, y| {
+        image::Rgb([(y % 251) as u8, (x * 2) as u8, (y / 16) as u8])
+    });
+    let mut png = std::io::Cursor::new(Vec::new());
+    strip.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("1.png", stored).unwrap();
+    std::io::Write::write_all(&mut zip, &png.into_inner()).unwrap();
+    let bytes = zip.finish().unwrap().into_inner();
+    ComicEngine.open(bytes.into()).unwrap()
+}
+
+fn part(x: u32, y: u32, width: u32, height: u32) -> PixelRect {
+    PixelRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+#[test]
+fn a_tile_of_a_page_that_is_huge_at_its_zoom_is_drawn() {
+    // All of it would be 1000 x 40000 pixels, more than is ever made.
+    let doc = open_strip();
+    let tile = doc
+        .render_tile(0, 10.0, part(500, 30_000, 300, 200))
+        .unwrap();
+    assert_eq!((tile.width(), tile.height()), (300, 200));
+    // In the middle of the pixel at (50, 3000), and of the last one.
+    assert_eq!(tile.pixel(5, 5), [(3000 % 251) as u8, 100, 187, 255]);
+    assert_eq!(tile.pixel(295, 195), [(3019 % 251) as u8, 158, 188, 255]);
+}
+
+#[test]
+fn a_tile_is_what_the_whole_page_has_there() {
+    let doc = open_strip();
+    for scale in [0.37, 1.0, 2.6] {
+        let all = doc
+            .render_tile(0, scale, part(0, 0, u32::MAX, u32::MAX))
+            .unwrap();
+        let (x, y) = (7, all.height() - 60);
+        let tile = doc.render_tile(0, scale, part(x, y, 25, 60)).unwrap();
+        assert_eq!((tile.width(), tile.height()), (25, 60));
+        for row in 0..60 {
+            for column in 0..25 {
+                let (a, b) = (tile.pixel(column, row), all.pixel(x + column, y + row));
+                let near = a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1);
+                assert!(near, "{a:?} {b:?} at {column}, {row}, scale {scale}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tile_that_is_huge_itself_is_refused() {
+    let tile = open_strip().render_tile(0, 10.0, part(0, 0, u32::MAX, u32::MAX));
+    assert!(matches!(
+        tile,
+        Err(EngineError::TooLarge {
+            width: 1000,
+            height: 40_000
+        })
+    ));
+}
