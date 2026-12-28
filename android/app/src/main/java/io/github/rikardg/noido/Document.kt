@@ -44,6 +44,15 @@ class Document private constructor(private val handle: Long, val pages: List<Pag
     /** The title the document gives itself. Slow for a long PDF. */
     fun title(): String? = Native.title(handle)
 
+    /** A place as text to save. */
+    fun save(place: Place): String = Native.placeAt(handle, place.page, place.y)
+
+    /**
+     * A place from [save], also from before the text was laid out anew. Null
+     * if [saved] is no place.
+     */
+    fun find(saved: String): Place? = Native.findPlace(handle, saved)?.let { (page, y) -> Place(page.toInt(), y) }
+
     /** Lets go of what can be made again quickly. */
     fun releaseMemory() {
         synchronized(buffers) { buffers.clear() }

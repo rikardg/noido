@@ -88,4 +88,17 @@ class ShelfTest {
         Document.open(fixture("properties.pdf"), screen).use { assertTrue(it.title()!!.isNotEmpty()) }
         Document.open(fixture("two-pages.pdf"), screen).use { assertNull(it.title()) }
     }
+
+    @Test
+    fun thePlaceIsKeptWithTheProgress() {
+        val id = add("words", null)
+        assertNull(shelf.place(id))
+        assertNull(shelf.entries().single().progress)
+        shelf.setPlace(id, "3 12.5", 0.25f)
+        assertEquals("3 12.5", Shelf(dir).place(id))
+        assertEquals(0.25f, shelf.entries().single().progress)
+        shelf.remove(id)
+        assertNull(shelf.place(id))
+        assertThrows(IOException::class.java) { shelf.setPlace(id, "3 12.5", 0.25f) }
+    }
 }

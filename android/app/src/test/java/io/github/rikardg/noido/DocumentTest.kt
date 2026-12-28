@@ -150,4 +150,24 @@ class DocumentTest {
             assertEquals(0, Document.keptBytes())
         }
     }
+
+    @Test
+    fun aSavedPlaceIsFoundAgain() {
+        for (name in listOf("mixed-sizes.pdf", "layout.md")) {
+            val saved = open(name).use { it.save(Place(2, 40.5f)) }
+            open(name).use { assertEquals(name, Place(2, 40.5f), it.find(saved)) }
+        }
+    }
+
+    @Test
+    fun aSavedPlaceIsFoundInAnotherLayout() {
+        val saved = open("layout.md").use { it.save(Place(2, 40f)) }
+        Document.open(fixture("layout.md"), ScreenSize(100.0, 130.0)).use {
+            val found = it.find(saved)
+            assertTrue("$found", found != null && found.page in it.pages.indices)
+        }
+    }
+
+    @Test
+    fun whatIsNoPlaceIsNotFound() = open("text.pdf").use { assertEquals(null, it.find("here")) }
 }
