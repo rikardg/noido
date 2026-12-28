@@ -278,7 +278,7 @@ class LibraryTest {
     fun aRemovedDocumentIsGone() {
         add(uri("text.pdf"))
         work()
-        library.remove(library.entries!!.single())
+        library.remove(library.entries!!)
         work()
         assertEquals(emptyList<Entry>(), library.entries)
         assertEquals(0, folders())
@@ -292,10 +292,37 @@ class LibraryTest {
         shelf.remove(entry.id)
         // The document may well be open by then, and only the order suffers.
         library.read(entry.id)
-        library.remove(entry)
+        library.remove(listOf(entry))
         work()
         val failure = library.failures.single()
         assertEquals(entry.title to true, failure.name to failure.removing)
         assertEquals(emptyList<Entry>(), library.entries)
+    }
+
+    private fun list(contents: String, fromOtherApp: Boolean = true): String {
+        val copy = shelf.begin()
+        copy.file.writeText(contents)
+        return copy.finish(contents, Origin(null, fromOtherApp = fromOtherApp))
+    }
+
+    @Test
+    fun oneThatCannotBeRemovedDoesNotHoldUpTheOthers() {
+        for (contents in listOf("a", "b", "c")) list(contents)
+        library.update()
+        work()
+        val all = library.entries!!
+        shelf.remove(all[1].id)
+        library.remove(all)
+        work()
+        assertEquals(emptyList<Entry>(), library.entries)
+        assertEquals(listOf("b"), library.failures.map { it.name })
+    }
+
+    @Test
+    fun aDocumentIsMovedToTheOthers() {
+        val id = list("a")
+        library.keep(id)
+        work()
+        assertEquals(false, library.entries!!.single().fromOtherApp)
     }
 }

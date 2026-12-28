@@ -30,10 +30,12 @@ class MainActivity : ComponentActivity() {
             library.read(entry.id)
         }
 
-        override fun remove(entry: Entry) {
-            opened.forget(entry.id)
-            library.remove(entry)
+        override fun remove(entries: List<Entry>) {
+            for (entry in entries) opened.forget(entry.id)
+            library.remove(entries)
         }
+
+        override fun keep(entry: Entry) = library.keep(entry.id)
 
         override fun forgetFailures() {
             library.forgetFailures()

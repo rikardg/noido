@@ -8,6 +8,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.DeviceConfigurationOverride
 import androidx.compose.ui.test.WindowInsets
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher.Companion.keyIsDefined
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.isRoot
@@ -45,7 +48,9 @@ class ListScreenTest {
 
         override fun open(entry: Entry) { done += "open ${entry.id}" }
 
-        override fun remove(entry: Entry) { done += "remove ${entry.id}" }
+        override fun remove(entries: List<Entry>) { done += entries.map { "remove ${it.id}" } }
+
+        override fun keep(entry: Entry) { done += "keep ${entry.id}" }
 
         override fun forgetFailures() { done += "seen" }
 
@@ -194,5 +199,62 @@ class ListScreenTest {
         compose.onNodeWithText("· 0 %", substring = true).assertExists()
         // Two that weren't moved in yet.
         assertEquals(5, compose.onAllNodesWithText(" · ", substring = true).fetchSemanticsNodes().size)
+    }
+
+    private val sent = listOf(
+        Entry("20", "Invoice", 1, 9, fromOtherApp = true),
+        Entry("21", "Ticket", 1, 8, fromOtherApp = true),
+    )
+
+    private fun topOf(text: String) = compose.onNodeWithText(text).fetchSemanticsNode().boundsInRoot.top
+
+    @Test
+    fun documentsFromOtherAppsAreInAGroupBelowTheOthers() {
+        show(Listed(sent + two))
+        val order = listOf("A Novel", "Untitled", "Opened from other apps", "Invoice", "Ticket")
+        assertEquals(order, order.sortedBy(::topOf))
+        compose.onNodeWithText("Opened from other apps").assert(keyIsDefined(SemanticsProperties.Heading))
+        listed = Listed(two)
+        compose.onNodeWithText("Opened from other apps").assertDoesNotExist()
+        compose.onNodeWithText("Remove all").assertDoesNotExist()
+    }
+
+    @Test
+    fun theWholeGroupIsRemovedAfterAQuestion() {
+        show(Listed(sent + two))
+        compose.onNodeWithText("Remove all").performClick()
+        compose.onNodeWithText("Remove 2 documents?").assertIsDisplayed()
+        compose.onNodeWithText("Cancel").performClick()
+        assertEquals(emptyList<String>(), done)
+        compose.onNodeWithText("Remove all").performClick()
+        compose.onNodeWithText("Remove").performClick()
+        assertEquals(listOf("remove 20", "remove 21"), done)
+        compose.onNodeWithText("Remove 2 documents?").assertDoesNotExist()
+        listed = Listed(sent.take(1))
+        compose.onNodeWithText("Remove all").performClick()
+        compose.onNodeWithText("Remove 1 document?").assertIsDisplayed()
+    }
+
+    @Test
+    fun aDocumentFromAnotherAppCanBeMovedToTheOthers() {
+        show(Listed(sent + two))
+        compose.onNodeWithContentDescription("More for A Novel").performClick()
+        compose.onNodeWithText("Move to my documents").assertDoesNotExist()
+        compose.onNodeWithText("Remove").performClick()
+        compose.onNodeWithText("Cancel").performClick()
+        // Else it is below the end of the small screen.
+        listed = Listed(sent)
+        compose.onNodeWithContentDescription("More for Ticket").performClick()
+        compose.onNodeWithText("Move to my documents").performClick()
+        assertEquals(listOf("keep 21"), done)
+    }
+
+    @Test
+    fun aDocumentThatWasAddedIsInViewAboveTheGroup() {
+        // They come first by when they were read, but are shown last.
+        show(Listed(sent + many))
+        compose.onNodeWithText("Book 1").assertIsDisplayed()
+        listed = Listed(sent + List(5) { Entry("${100 + it}", "New $it", 1, 2) } + many)
+        compose.onNodeWithText("New 0").assertIsDisplayed()
     }
 }
