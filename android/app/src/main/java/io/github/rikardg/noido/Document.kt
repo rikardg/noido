@@ -8,6 +8,36 @@ import java.nio.ByteBuffer
 /** In points. */
 data class PageSize(val width: Float, val height: Float)
 
+/** Where a link or a heading goes. */
+sealed interface Goes {
+    data class To(val place: Place) : Goes
+
+    /** A web or mail address. */
+    data class Web(val address: String) : Goes
+
+    companion object {
+        /** From the Rust side: a page and a height, an address, or nothing. */
+        internal fun from(text: String): Goes? = when {
+            text.isEmpty() -> null
+            ':' in text -> Web(text)
+            else -> text.split(' ').let { (page, y) -> To(Place(page.toInt(), y.toFloat())) }
+        }
+    }
+}
+
+/** An entry of the outline, with [depth] 0 at the top. */
+data class Heading(
+    val depth: Int,
+    val title: String,
+    /** Whether the document has it unfolded. */
+    val open: Boolean,
+    /** Null if it goes nowhere. */
+    val goes: Goes?,
+)
+
+/** A link on a page, with an area in points for each line it is on. */
+data class Link(val areas: List<Area>, val goes: Goes)
+
 /**
  * An open document, for any thread. Two pages are drawn at once; more
  * callers wait. What goes wrong is an [java.io.IOException] with a message
@@ -43,6 +73,17 @@ class Document private constructor(private val handle: Long, val pages: List<Pag
 
     /** The title the document gives itself. Slow for a long PDF. */
     fun title(): String? = Native.title(handle)
+
+    /** Each heading comes before those in it. */
+    fun outline(): List<Heading> = Native.outline(handle).toList().chunked(4) { (depth, open, title, goes) ->
+        Heading(depth.toInt(), title, open.toBoolean(), Goes.from(goes))
+    }
+
+    /** The links on a page. Where two overlap, the later one is on top. */
+    fun links(page: Int): List<Link> = Native.links(handle, page).toList().chunked(2) { (areas, goes) ->
+        val sides = areas.split(' ').map { it.toFloat() }
+        Link(sides.chunked(4) { (x, y, width, height) -> Area(x, y, width, height) }, Goes.from(goes)!!)
+    }
 
     /** Whether the reader turns the pages, until they choose. */
     fun isTurned(): Boolean = Native.isTurned(handle)
