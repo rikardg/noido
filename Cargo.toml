@@ -70,6 +70,8 @@ bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 # The one eframe 0.37 uses: on macOS noido builds the event loop itself.
 winit = { version = "0.30", default-features = false }
 native-theme = { version = "0.7", default-features = false, features = ["native", "watch", "system-fonts"] }
+# Only the Android frontend calls Java.
+jni = { version = "0.22", default-features = false }
 clap = { version = "4", features = ["derive"] }
 thiserror = "2"
 blake3 = "1"

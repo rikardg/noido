@@ -2,7 +2,9 @@
 //! without gestures or screens.
 
 mod book;
+mod bridge;
 mod engine;
+mod handles;
 mod paper;
 mod place;
 mod targets;
