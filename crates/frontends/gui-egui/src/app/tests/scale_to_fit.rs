@@ -319,8 +319,8 @@ fn a_search_hit_is_drawn_at_the_scaled_place() {
     });
     h.frames(3, vec![]);
     let warning = h.theme().palette(egui::Theme::Dark).warning;
-    let mut rects = filled(&h, search::highlight_fill(warning));
-    rects.extend(filled(&h, search::current_fill(warning)));
+    let mut rects = filled_below_title_bar(&h, search::highlight_fill(warning));
+    rects.extend(filled_below_title_bar(&h, search::current_fill(warning)));
     // "cat" spans x 96 to 114, y about 90 to 102, on the page.
     let new = screen_pos(&h, 4, 52.0, 48.0);
     assert!(rects.iter().any(|r| r.contains(new)), "{new:?}: {rects:?}");

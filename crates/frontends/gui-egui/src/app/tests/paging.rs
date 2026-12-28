@@ -61,20 +61,10 @@ fn c_switches_to_paged_and_page_down_flips() {
 
 /// The screen edge lines drawn last frame: (left, right, y) each.
 fn edge_lines(h: &Harness) -> Vec<(f32, f32, f32)> {
-    fn find(shape: &egui::Shape, out: &mut Vec<(f32, f32, f32)>) {
-        match shape {
-            egui::Shape::LineSegment { points, stroke } if stroke.width == FLASH_OUTLINE_WIDTH => {
-                out.push((points[0].x, points[1].x, points[0].y));
-            }
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| find(s, out)),
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    for clipped in &h.shapes {
-        find(&clipped.shape, &mut out);
-    }
-    out
+    h.painted_lines()
+        .filter(|(_, stroke)| stroke.width == FLASH_OUTLINE_WIDTH)
+        .map(|([a, b], _)| (a.x, b.x, a.y))
+        .collect()
 }
 
 #[test]

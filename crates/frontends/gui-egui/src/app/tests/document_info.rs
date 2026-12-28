@@ -193,15 +193,7 @@ fn info_scroll_bar_runs_along_the_right_edge() {
             modal.center().y,
         ))],
     );
-    fn rects(shape: &egui::Shape, out: &mut Vec<Rect>) {
-        match shape {
-            egui::Shape::Rect(r) => out.push(r.rect),
-            egui::Shape::Vec(v) => v.iter().for_each(|s| rects(s, out)),
-            _ => {}
-        }
-    }
-    let mut out = vec![];
-    h.shapes.iter().for_each(|c| rects(&c.shape, &mut out));
+    let mut out: Vec<_> = h.painted_rects().map(|r| r.rect).collect();
     // The scroll bar: narrow and tall, inside the page.
     out.retain(|r| r.width() < 20.0 && r.height() > 30.0 && modal.x_range().contains(r.center().x));
     assert!(!out.is_empty(), "no scroll bar");
@@ -282,15 +274,7 @@ fn info_headings_are_spaced_alike() {
     h.press(egui::Key::I, Modifiers::COMMAND);
     h.until(|h| h.text_rect("Words").is_some());
     h.frames(3, vec![]);
-    fn rects(shape: &egui::Shape, out: &mut Vec<Rect>) {
-        match shape {
-            egui::Shape::Text(t) => out.push(Rect::from_min_size(t.pos, t.galley.size())),
-            egui::Shape::Vec(v) => v.iter().for_each(|s| rects(s, out)),
-            _ => {}
-        }
-    }
-    let mut texts = vec![];
-    h.shapes.iter().for_each(|c| rects(&c.shape, &mut texts));
+    let texts: Vec<_> = h.painted_texts().map(text_shape_rect).collect();
     // From the heading to the first row under it: the nearest text
     // below that starts at the heading's left edge. Rows are found by
     // place, not by name: a "Pages" tab elsewhere would match too.

@@ -333,21 +333,11 @@ fn open_recent_sits_under_open_and_lines_up_with_it() {
 /// The colours of every checkmark the last frame painted, the hidden
 /// ones left out.
 fn shown_checkmarks(h: &Harness) -> Vec<Color32> {
-    fn collect(shape: &egui::Shape, into: &mut Vec<Color32>) {
-        match shape {
-            egui::Shape::Text(t) if t.galley.text() == crate::titlebar::MARK => {
-                let colour = text_shape_color(t);
-                if colour.a() > 0 {
-                    into.push(colour);
-                }
-            }
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, into)),
-            _ => {}
-        }
-    }
-    let mut marks = Vec::new();
-    h.shapes.iter().for_each(|c| collect(&c.shape, &mut marks));
-    marks
+    marks(h)
+        .into_iter()
+        .map(|(_, colour)| colour)
+        .filter(|colour| colour.a() > 0)
+        .collect()
 }
 
 /// How light `colour` shows on a dark fill. On a light one it says

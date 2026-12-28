@@ -8,22 +8,13 @@ fn a_note_icon_is_large_and_outlined_in_black() {
     let index = add_spot(&mut h, 0, 7, "a note");
     let icon = icon_of(&h, index);
     assert_eq!(icon.size(), vec2(22.0, 22.0));
-    fn outline(shape: &egui::Shape, icon: Rect) -> bool {
-        match shape {
-            egui::Shape::Rect(r) => {
-                icon.contains_rect(r.rect)
-                    && r.rect.width() > icon.width() - 4.0
-                    && r.stroke.color == egui::Color32::BLACK
-                    && r.stroke.width >= 1.5
-            }
-            egui::Shape::Vec(shapes) => shapes.iter().any(|s| outline(s, icon)),
-            _ => false,
-        }
-    }
-    assert!(
-        h.shapes.iter().any(|c| outline(&c.shape, icon)),
-        "no black outline"
-    );
+    let is_outline = |r: &egui::epaint::RectShape| {
+        icon.contains_rect(r.rect)
+            && r.rect.width() > icon.width() - 4.0
+            && r.stroke.color == egui::Color32::BLACK
+            && r.stroke.width >= 1.5
+    };
+    assert!(h.painted_rects().any(is_outline), "no black outline");
 }
 
 #[test]

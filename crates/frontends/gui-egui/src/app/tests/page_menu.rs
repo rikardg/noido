@@ -464,22 +464,10 @@ fn the_view_mode_icons_sit_in_a_row() {
 /// The stroked page rectangles painted into `mode`'s View mode button.
 fn drawn_page_rects(h: &Harness, mode: ViewMode) -> Vec<Rect> {
     let button = h.widget_rect(crate::rotation_menu::view_mode_button_id(mode));
-    fn collect(shape: &egui::Shape, button: Rect, out: &mut Vec<Rect>) {
-        match shape {
-            egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => {
-                if button.contains(rect.rect.center()) {
-                    out.push(rect.rect);
-                }
-            }
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, button, out)),
-            _ => {}
-        }
-    }
-    let mut pages = Vec::new();
-    h.shapes
-        .iter()
-        .for_each(|c| collect(&c.shape, button, &mut pages));
-    pages
+    h.painted_rects()
+        .filter(|r| r.stroke.width > 0.0 && button.contains(r.rect.center()))
+        .map(|r| r.rect)
+        .collect()
 }
 
 #[test]
@@ -1219,15 +1207,6 @@ fn a_disabled_menu_row_does_not_light_up() {
 /// The icons take their colour from the look that fills them.
 #[test]
 fn a_highlighted_view_mode_icon_can_be_read() {
-    fn strokes(shape: &egui::Shape, inside: Rect, out: &mut Vec<Color32>) {
-        match shape {
-            egui::Shape::Rect(r) if inside.contains_rect(r.rect) && r.stroke.width > 0.0 => {
-                out.push(r.stroke.color);
-            }
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| strokes(s, inside, out)),
-            _ => {}
-        }
-    }
     on_every_desktop(|theme, mode, name| {
         let mut h = themed(theme, mode);
         open_page_menu(&mut h);
@@ -1236,10 +1215,11 @@ fn a_highlighted_view_mode_icon_can_be_read() {
             let rect = h.widget_rect(id);
             h.frames(1, vec![Event::PointerMoved(rect.center())]);
             h.frames(2, vec![]);
-            let mut inks = Vec::new();
-            for clipped in &h.shapes {
-                strokes(&clipped.shape, rect.shrink(1.0), &mut inks);
-            }
+            let inside = rect.shrink(1.0);
+            let inks: Vec<_> = (h.painted_rects())
+                .filter(|r| inside.contains_rect(r.rect) && r.stroke.width > 0.0)
+                .map(|r| r.stroke.color)
+                .collect();
             assert!(!inks.is_empty(), "{name}, {view_mode:?}: no icon");
             let fill = fill_at(&h, rect.left_top() + vec2(6.0, 6.0));
             for ink in inks {

@@ -805,8 +805,7 @@ fn a_card_scrolled_under_the_title_bar_is_cut_off_at_the_pages() {
     let (mut h, _) = selecting();
     let (index, view) = card_under_the_bar(&mut h);
     let card = controls_of(&h, index).card;
-    // The card's frame: from its corner, as large as the card and its
-    // shadow.
+    // The card's frame: from its corner, as large as the card.
     let frame = h
         .shapes
         .iter()
