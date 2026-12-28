@@ -89,6 +89,16 @@ impl TypesetEngine {
             parsed: Default::default(),
         }
     }
+
+    /// Lets go of the pictures that are kept for the next draw, up to 64 MB.
+    /// They are read and decoded again when they are drawn; the layout
+    /// stays. Waits while a document is laid out.
+    pub fn release_pictures(&self) {
+        let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = &*last {
+            last.book.images.release();
+        }
+    }
 }
 
 /// No folder, and Pocketbook's pages.
@@ -259,6 +269,30 @@ mod tests {
     }
 
     #[test]
+    fn released_pictures_are_read_again_for_the_next_page() {
+        use std::sync::atomic::Ordering;
+        let engine = TypesetEngine::default();
+        engine.release_pictures();
+        let book = handed(&engine, fixture("images.epub"));
+        let page = (0..TypesetDocument(book.clone()).page_count())
+            .find(|&page| {
+                draw_page(&book, page);
+                book.images.decodes.load(Ordering::SeqCst) > 0
+            })
+            .expect("no page has a picture");
+        let first = book.images.decodes.load(Ordering::SeqCst);
+        draw_page(&book, page);
+        assert_eq!(book.images.decodes.load(Ordering::SeqCst), first);
+        assert!(book.images.kept_bytes() > 0);
+
+        engine.release_pictures();
+        assert_eq!(book.images.kept_bytes(), 0);
+        draw_page(&book, page);
+        assert!(book.images.decodes.load(Ordering::SeqCst) > first);
+        assert!(Arc::ptr_eq(&book, &handed(&engine, fixture("images.epub"))));
+    }
+
+    #[test]
     fn opening_the_same_epub_twice_parses_it_once() {
         use std::sync::atomic::Ordering;
         let engine = TypesetEngine::default();
@@ -316,13 +350,17 @@ mod tests {
     }
 
     fn draw(book: &Book) {
+        draw_page(book, 0);
+    }
+
+    fn draw_page(book: &Book, page: usize) {
         let rect = PixelRect {
             x: 0,
             y: 0,
             width: 365,
             height: 561,
         };
-        book.render_tile(0, 1.0, rect).unwrap();
+        book.render_tile(page, 1.0, rect).unwrap();
     }
 
     const IMAGE: &str = "![alt](a.png)\n";
