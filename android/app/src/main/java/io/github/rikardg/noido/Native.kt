@@ -80,7 +80,10 @@ internal object Native {
     @JvmStatic
     external fun giveUpCopy(shelf: Long, begun: String)
 
-    /** The id, title, size and time of last reading of each document in turn. */
+    /**
+     * The id, title, size, time of last reading and progress of each document
+     * in turn. The progress is empty before a place was saved.
+     */
     @JvmStatic
     external fun entries(shelf: Long): Array<String>
 
@@ -92,4 +95,19 @@ internal object Native {
 
     @JvmStatic
     external fun remove(shelf: Long, id: String)
+
+    /** A place in the document [handle] as text to save. */
+    @JvmStatic
+    external fun placeAt(handle: Long, page: Int, y: Float): String
+
+    /** The page of a saved place and the height on it, or null if it is none. */
+    @JvmStatic
+    external fun findPlace(handle: Long, saved: String): FloatArray?
+
+    @JvmStatic
+    external fun setPlace(shelf: Long, id: String, place: String, progress: Float)
+
+    /** The place that was saved last, or null. */
+    @JvmStatic
+    external fun place(shelf: Long, id: String): String?
 }

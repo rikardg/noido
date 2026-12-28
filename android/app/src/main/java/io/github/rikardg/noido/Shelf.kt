@@ -2,8 +2,17 @@ package io.github.rikardg.noido
 
 import java.io.File
 
-/** A document in the list. [lastRead] is in milliseconds since 1970. */
-data class Entry(val id: String, val title: String, val bytes: Long, val lastRead: Long)
+/**
+ * A document in the list. [lastRead] is in milliseconds since 1970, and
+ * [progress] from 0 to 1, or null if the reader hasn't moved in it yet.
+ */
+data class Entry(
+    val id: String,
+    val title: String,
+    val bytes: Long,
+    val lastRead: Long,
+    val progress: Float? = null,
+)
 
 /**
  * Where a document came from. [changed] is when the file was, in milliseconds
@@ -48,8 +57,8 @@ class Shelf(dir: File, private val now: () -> Long = System::currentTimeMillis) 
     fun begin() = Copy(File(Native.beginCopy(handle, now())))
 
     /** The last read first. */
-    fun entries(): List<Entry> = Native.entries(handle).toList().chunked(4) { (id, title, bytes, read) ->
-        Entry(id, title, bytes.toLong(), read.toLong())
+    fun entries(): List<Entry> = Native.entries(handle).toList().chunked(5) { (id, title, bytes, read, progress) ->
+        Entry(id, title, bytes.toLong(), read.toLong(), progress.toFloatOrNull())
     }
 
     fun file(id: String) = File(Native.folder(handle, id), DOCUMENT)
@@ -57,6 +66,12 @@ class Shelf(dir: File, private val now: () -> Long = System::currentTimeMillis) 
     fun cover(id: String) = File(Native.folder(handle, id), COVER)
 
     fun readNow(id: String) = Native.readNow(handle, id, now())
+
+    /** [place] is from [Document.save]. */
+    fun setPlace(id: String, place: String, progress: Float) = Native.setPlace(handle, id, place, progress)
+
+    /** Null before the first is saved, or if the document is gone. */
+    fun place(id: String): String? = Native.place(handle, id)
 
     fun remove(id: String) = Native.remove(handle, id)
 

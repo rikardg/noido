@@ -301,7 +301,11 @@ pub fn give_up_copy<'local>(
     .resolve::<Throw>()
 }
 
-/// The id, title, size and time of last reading of each document in turn.
+/// How many strings [`entries`] gives for a document.
+const ENTRY: usize = 5;
+
+/// The id, title, size, time of last reading and progress of each document
+/// in turn. The progress is empty before a place was saved.
 #[jni_mangle("io.github.rikardg.noido.Native")]
 pub fn entries<'local>(
     mut env: EnvUnowned<'local>,
@@ -310,17 +314,18 @@ pub fn entries<'local>(
 ) -> JObjectArray<'local, JString<'local>> {
     env.with_env(|env| -> Result<_, Failure> {
         let entries = handles::shelf(shelf)?.entries();
-        let array = JObjectArray::<JString>::new(env, 4 * entries.len(), JString::null())?;
+        let array = JObjectArray::<JString>::new(env, ENTRY * entries.len(), JString::null())?;
         for (row, entry) in entries.into_iter().enumerate() {
-            let fields = [
+            let fields: [String; ENTRY] = [
                 entry.id,
                 entry.title,
                 entry.bytes.to_string(),
                 entry.last_read.to_string(),
+                entry.progress.map(|it| it.to_string()).unwrap_or_default(),
             ];
             for (column, field) in fields.into_iter().enumerate() {
                 let field = env.new_string(field)?;
-                array.set_element(env, 4 * row + column, &field)?;
+                array.set_element(env, ENTRY * row + column, &field)?;
             }
         }
         Ok(array)
@@ -370,6 +375,76 @@ pub fn remove<'local>(
     env.with_env(|env| -> Result<_, Failure> {
         let id = id.try_to_string(env)?;
         Ok(handles::shelf(shelf)?.remove(&id)?)
+    })
+    .resolve::<Throw>()
+}
+
+/// A place in the document as text to save.
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn place_at<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    handle: i64,
+    page: i32,
+    y: f32,
+) -> JString<'local> {
+    env.with_env(|env| -> Result<_, Failure> {
+        let place = handles::book(handle)?.place_at(count(page)?, y);
+        Ok(env.new_string(place)?)
+    })
+    .resolve::<Throw>()
+}
+
+/// The page of a saved place and the height on it, or null.
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn find_place<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    handle: i64,
+    saved: JString<'local>,
+) -> JFloatArray<'local> {
+    env.with_env(|env| -> Result<_, Failure> {
+        let saved = saved.try_to_string(env)?;
+        let Some((page, y)) = handles::book(handle)?.find_place(&saved) else {
+            return Ok(JFloatArray::default());
+        };
+        let array = JFloatArray::new(env, 2)?;
+        // A float holds every page number up to 16 million.
+        array.set_region(env, 0, &[page as f32, y])?;
+        Ok(array)
+    })
+    .resolve::<Throw>()
+}
+
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn set_place<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+    id: JString<'local>,
+    place: JString<'local>,
+    progress: f32,
+) {
+    env.with_env(|env| -> Result<_, Failure> {
+        let (id, place) = (id.try_to_string(env)?, place.try_to_string(env)?);
+        Ok(handles::shelf(shelf)?.set_place(&id, &place, progress)?)
+    })
+    .resolve::<Throw>()
+}
+
+/// The place that was saved last, or null.
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn place<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+    id: JString<'local>,
+) -> JString<'local> {
+    env.with_env(|env| -> Result<_, Failure> {
+        match handles::shelf(shelf)?.place(&id.try_to_string(env)?) {
+            Some(place) => Ok(env.new_string(place)?),
+            None => Ok(JString::default()),
+        }
     })
     .resolve::<Throw>()
 }

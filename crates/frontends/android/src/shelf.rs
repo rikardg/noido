@@ -40,6 +40,9 @@ pub struct Entry {
     pub bytes: u64,
     /// In milliseconds since 1970. When it was added, until it is read.
     pub last_read: u64,
+    /// How far the reader has come, from 0 to 1. `None` before the first
+    /// place is saved.
+    pub progress: Option<f32>,
 }
 
 pub struct Shelf {
@@ -189,6 +192,9 @@ impl Shelf {
                     title: text("title").or(text("name")).unwrap_or_default().into(),
                     bytes: whole("size"),
                     last_read: whole("last-read"),
+                    progress: (about.get("progress").and_then(Value::as_float))
+                        .filter(|progress| (0.0..=1.0).contains(progress))
+                        .map(|progress| progress as f32),
                     id,
                 }
             })
@@ -217,6 +223,28 @@ impl Shelf {
         let mut about = read(&folder)?;
         about.insert("last-read".into(), whole(now));
         write(&folder, &about)
+    }
+
+    /// Saves where the reader is, as text from
+    /// [`Book::place_at`](crate::Book::place_at), and how far that is, from
+    /// 0 to 1.
+    pub fn set_place(&self, id: &str, place: &str, progress: f32) -> Result<(), String> {
+        let _changing = self.lock();
+        let folder = self.folder(id)?;
+        let mut about = read(&folder)?;
+        let progress = match progress.is_nan() {
+            true => 0.0,
+            false => f64::from(progress).clamp(0.0, 1.0),
+        };
+        about.insert("place".into(), place.into());
+        about.insert("progress".into(), progress.into());
+        write(&folder, &about)
+    }
+
+    /// The place that was saved last.
+    pub fn place(&self, id: &str) -> Option<String> {
+        let about = read(&self.folder(id).ok()?).ok()?;
+        about.get("place")?.as_str().map(str::to_owned)
     }
 
     /// Removes the document with all that is known about it.
@@ -331,6 +359,7 @@ mod tests {
             title: "A Title".into(),
             bytes: 5,
             last_read: 5,
+            progress: None,
         };
         assert_eq!(again.entries(), [entry]);
         let folder = again.folder(&id).unwrap();
@@ -465,6 +494,62 @@ mod tests {
         let text = fs::read_to_string(&about).unwrap();
         assert!(text.contains("later = \"new\""), "{text}");
         assert_eq!(shelf.entries()[0].last_read, 2);
+    }
+
+    #[test]
+    fn the_place_stays_when_the_app_starts_again() {
+        let (_dir, shelf) = shelf();
+        let id = add(&shelf, "words", 1);
+        assert_eq!(shelf.place(&id), None);
+        assert_eq!(shelf.entries()[0].progress, None);
+        shelf.set_place(&id, "3 12.5", 0.25).unwrap();
+        shelf.set_place(&id, "4 0", 0.5).unwrap();
+        let again = Shelf::at(&shelf.dir).unwrap();
+        assert_eq!(again.place(&id).as_deref(), Some("4 0"));
+        assert_eq!(again.entries()[0].progress, Some(0.5));
+    }
+
+    #[test]
+    fn the_same_contents_added_again_keep_their_place() {
+        let (_dir, shelf) = shelf();
+        let id = add(&shelf, "words", 1);
+        shelf.set_place(&id, "4 0", 0.5).unwrap();
+        add(&shelf, "words", 2);
+        assert_eq!(shelf.place(&id).as_deref(), Some("4 0"));
+    }
+
+    #[test]
+    fn saving_the_place_moves_nothing_in_the_list() {
+        let (_dir, shelf) = shelf();
+        let first = add(&shelf, "first", 1);
+        add(&shelf, "second", 2);
+        shelf.set_place(&first, "4 0", 0.5).unwrap();
+        assert_eq!(titles(&shelf), ["second", "first"]);
+    }
+
+    #[test]
+    fn a_removed_document_has_no_place_and_gets_none() {
+        let (_dir, shelf) = shelf();
+        let id = add(&shelf, "words", 1);
+        shelf.remove(&id).unwrap();
+        assert!(shelf.set_place(&id, "4 0", 0.5).is_err());
+        assert_eq!(shelf.place(&id), None);
+        assert_eq!(folders(&shelf), 0);
+    }
+
+    #[test]
+    fn progress_is_always_between_none_and_all() {
+        let (_dir, shelf) = shelf();
+        let id = add(&shelf, "words", 1);
+        for (given, kept) in [(-1.0, 0.0), (7.0, 1.0), (f32::NAN, 0.0)] {
+            shelf.set_place(&id, "4 0", given).unwrap();
+            assert_eq!(shelf.entries()[0].progress, Some(kept), "{given}");
+        }
+        // The file may have been damaged since.
+        let about = shelf.folder(&id).unwrap().join(ABOUT);
+        let text = fs::read_to_string(&about).unwrap();
+        fs::write(&about, text.replace("progress = 0.0", "progress = nan")).unwrap();
+        assert_eq!(shelf.entries()[0].progress, None);
     }
 
     #[test]
