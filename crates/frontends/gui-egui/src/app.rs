@@ -1230,9 +1230,9 @@ impl NoidoApp {
         let pending = self.anchoring.sent.is_some();
         let relocate = relocate || (pending && self.anchoring.relocate);
         let items = self.to_anchor();
-        // In text that reflows a quote is only compared with the text at its
-        // place. Without one there is nothing to compare, and nothing to ask
-        // where none is to be taken either.
+        // In text that reflows one with a quote is only looked for after a
+        // change. Without one there is nothing to look for, and nothing to
+        // ask where none is to be taken either.
         let asks = |h: &Annotation| match h.quote {
             Some(_) => relocate,
             None => !h.old_place,

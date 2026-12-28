@@ -29,11 +29,14 @@ impl Run {
 /// (EPUB, markdown) has its lines, which move on every reflow.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LocationMap {
-    /// Every line in reading order, with its page and how many of the
+    /// Every line in the order of the text, with its page and how many of the
     /// page's characters come before it. Empty for the identity.
     lines: Vec<Line>,
     /// Each page's lines in `lines`. Empty for the identity.
     pages: Vec<Range<usize>>,
+    /// How many of `lines` are in the order of the text. After those come the
+    /// lines of the pages that are [out of order](Self::is_out_of_order).
+    ordered: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,29 +78,67 @@ impl LocationMap {
     /// newline between lines, an added hyphen). Offsets don't decrease
     /// and runs don't overlap; runs are in reading order.
     pub fn from_placed(pages: Vec<Vec<(usize, Run)>>) -> Self {
-        let mut lines = Vec::new();
+        let map = Self::placed(pages);
+        debug_assert!(
+            map.ordered == map.lines.len(),
+            "lines must come in reading order, without overlap: {:?}",
+            map.lines[map.ordered].run
+        );
+        map
+    }
+
+    /// [`from_placed`](Self::from_placed) of runs in any order, as a layout
+    /// with a fault in it would give them.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn from_disordered(pages: Vec<Vec<(usize, Run)>>) -> Self {
+        Self::placed(pages)
+    }
+
+    /// A page is in order if it comes after the last one that was. So if a
+    /// page is too far ahead in the text, it is those after it that count as
+    /// out of order, up to where the text has caught up with it: too many
+    /// rather than too few, and the text between two places is still right.
+    fn placed(pages: Vec<Vec<(usize, Run)>>) -> Self {
+        let mut lines: Vec<Line> = Vec::new();
+        let mut disordered = Vec::new();
         let mut ranges = Vec::with_capacity(pages.len());
         for (page, runs) in pages.into_iter().enumerate() {
-            let first = lines.len();
-            for (offset, run) in runs {
-                debug_assert!(
-                    lines.last().is_none_or(|l: &Line| l.run.end() <= run.start),
-                    "lines must come in reading order, without overlap: {run:?}"
-                );
-                debug_assert!(
-                    lines[first..]
-                        .last()
-                        .is_none_or(|l: &Line| l.offset + l.run.chars <= offset),
-                    "offsets must not decrease or overlap on a page: {offset}"
-                );
-                lines.push(Line { page, offset, run });
-            }
-            ranges.push(first..lines.len());
+            debug_assert!(
+                runs.is_sorted_by(|(a, run), (b, _)| a + run.chars <= *b),
+                "offsets must not decrease or overlap on page {page}"
+            );
+            let mut end = lines.last().map(|line| line.run.end());
+            let in_order = runs.iter().all(|(_, run)| {
+                let before = end.replace(run.end());
+                before.is_none_or(|before| before <= run.start)
+            });
+            let on = if in_order {
+                &mut lines
+            } else {
+                &mut disordered
+            };
+            let first = on.len();
+            on.extend((runs.into_iter()).map(|(offset, run)| Line { page, offset, run }));
+            ranges.push((in_order, first..on.len()));
         }
+        let ordered = lines.len();
+        lines.append(&mut disordered);
+        let place = |(in_order, on): (bool, Range<usize>)| {
+            let after = if in_order { 0 } else { ordered };
+            on.start + after..on.end + after
+        };
         Self {
             lines,
-            pages: ranges,
+            pages: ranges.into_iter().map(place).collect(),
+            ordered,
         }
+    }
+
+    /// Whether the text on `page` isn't in the order of the source, within
+    /// itself or after the pages before it. No layout has that; if one had,
+    /// what lies between two places there couldn't be told.
+    pub fn is_out_of_order(&self, page: usize) -> bool {
+        (self.pages.get(page)).is_some_and(|on| on.start >= self.ordered && !on.is_empty())
     }
 
     /// Whether pages come from layout rather than the file.
@@ -157,8 +198,9 @@ impl LocationMap {
     /// The page and the last line of `part`; None when no line is of it
     /// (and for the identity).
     pub fn last_line_of(&self, part: usize) -> Option<(usize, Run)> {
-        let after = self.lines.partition_point(|l| l.run.start.part <= part);
-        let line = &self.lines[after.checked_sub(1)?];
+        let lines = &self.lines[..self.ordered];
+        let after = lines.partition_point(|l| l.run.start.part <= part);
+        let line = &lines[after.checked_sub(1)?];
         (line.run.start.part == part).then_some((line.page, line.run))
     }
 
@@ -207,15 +249,21 @@ impl LocationMap {
 
     /// The line holding `at`, and how far into it `at` is. A location in
     /// a gap between lines (characters that aren't drawn) is the next
-    /// line's start; the end of a part's last line is that line's end.
+    /// line's start; the end of a part's last line, or of a line on a page out
+    /// of order that no other line starts at, is that line's end.
     fn find(&self, at: Location) -> Option<(&Line, usize)> {
+        let (lines, disordered) = self.lines.split_at(self.ordered);
+        let on = |l: &&Line| l.run.start <= at && at < l.run.end();
+        if let Some(line) = disordered.iter().find(on) {
+            return Some((line, at.char - line.run.start.char));
+        }
         // Lines of no characters (figures) stacked at `at` own that exact
         // place: the first of them, or when text starts there too (an
         // id on the paragraph after the figures), the last, just above
         // the text.
-        let from = self.lines.partition_point(|l| l.run.start < at);
-        let to = self.lines.partition_point(|l| l.run.start <= at);
-        let stack = &self.lines[from..to];
+        let from = lines.partition_point(|l| l.run.start < at);
+        let to = lines.partition_point(|l| l.run.start <= at);
+        let stack = &lines[from..to];
         let figures = stack.iter().take_while(|l| l.run.chars == 0).count();
         if figures > 0 {
             let own = if figures < stack.len() {
@@ -225,19 +273,23 @@ impl LocationMap {
             };
             return Some((&stack[own], 0));
         }
-        let after = self.lines.partition_point(|l| l.run.start <= at);
-        if let Some(line) = after.checked_sub(1).map(|i| &self.lines[i])
+        let after = lines.partition_point(|l| l.run.start <= at);
+        if let Some(line) = after.checked_sub(1).map(|i| &lines[i])
             && line.run.start.part == at.part
             && at < line.run.end()
         {
             return Some((line, at.char - line.run.start.char));
         }
-        if let Some(next) = self.lines.get(after)
+        // The next line in order may be on any page, also on one before it.
+        if let Some(line) = disordered.iter().find(|l| l.run.end() == at) {
+            return Some((line, line.run.chars));
+        }
+        if let Some(next) = lines.get(after)
             && next.run.start.part == at.part
         {
             return Some((next, 0));
         }
-        let last = &self.lines[after.checked_sub(1)?];
+        let last = &lines[after.checked_sub(1)?];
         (last.run.end() == at).then_some((last, last.run.chars))
     }
 }
@@ -370,6 +422,51 @@ mod tests {
     #[should_panic(expected = "in reading order")]
     fn overlapping_lines_are_refused() {
         LocationMap::from_lines(vec![vec![run(0, 0, 10, 36.0)], vec![run(0, 5, 10, 36.0)]]);
+    }
+
+    #[test]
+    fn pages_out_of_order_are_told_from_the_others() {
+        let pages = vec![
+            vec![(0, run(0, 0, 10, 36.0))],
+            vec![(0, run(0, 15, 5, 36.0)), (5, run(0, 10, 5, 46.0))],
+            vec![],
+            vec![(0, run(0, 20, 10, 36.0))],
+            vec![(0, run(0, 5, 3, 36.0))],
+            vec![(0, run(1, 0, 10, 36.0))],
+        ];
+        let map = LocationMap::from_disordered(pages);
+        let out: Vec<_> = (0..7).filter(|&page| map.is_out_of_order(page)).collect();
+        assert_eq!(out, [1, 4]);
+        for (at, on) in [
+            (at(0, 3), (0, 3)),
+            (at(0, 12), (1, 7)),
+            (at(0, 16), (1, 1)),
+            (at(0, 25), (3, 5)),
+            (at(1, 9), (5, 9)),
+        ] {
+            assert_eq!(map.page_char(at), Some(on));
+            assert_eq!(map.location(on.0, on.1), Some(at));
+        }
+        assert_eq!(map.last_line_of(0), Some((3, run(0, 20, 10, 36.0))));
+        assert_eq!(map.part_sizes(), [30, 10]);
+    }
+
+    /// As one past the last character of a highlight is.
+    #[test]
+    fn where_a_line_ends_on_a_page_out_of_order_is_on_that_page() {
+        let map = LocationMap::from_disordered(vec![
+            vec![(0, run(0, 0, 10, 36.0))],
+            vec![(0, run(0, 40, 10, 36.0))],
+            vec![(0, run(0, 26, 5, 36.0)), (5, run(0, 20, 5, 46.0))],
+            vec![(0, run(1, 5, 5, 36.0))],
+            vec![(0, run(1, 0, 5, 36.0))],
+        ]);
+        let out: Vec<_> = (0..5).filter(|&page| map.is_out_of_order(page)).collect();
+        assert_eq!(out, [2, 4]);
+        assert_eq!(map.page_char(at(0, 31)), Some((2, 5)));
+        assert_eq!(map.page_char(at(0, 25)), Some((2, 10)));
+        // Other text begins there.
+        assert_eq!(map.page_char(at(1, 5)), Some((3, 0)));
     }
 
     #[test]

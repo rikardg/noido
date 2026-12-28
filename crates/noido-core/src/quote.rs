@@ -20,8 +20,8 @@ use crate::pages::FOR_A_QUOTE;
 use crate::{Annotation, Location, Pages, Quote};
 
 /// The quote of the text at `annotation`'s place; `None` when its place isn't
-/// in the text, the text there isn't in the source's order, or some of it
-/// can't be read.
+/// in the text, or some of the text there is missing: it can't be read, or
+/// isn't in the source's order.
 /// `Err` is a page that is needed and hasn't been read.
 pub fn quote_in_flow(annotation: &Annotation, pages: &dyn Pages) -> Result<Option<Quote>, usize> {
     Ok(match read_in_flow(annotation, pages)? {
@@ -37,17 +37,16 @@ pub fn quote_in_flow(annotation: &Annotation, pages: &dyn Pages) -> Result<Optio
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlowCheck {
     /// Its text is there: with the quote it has now, unless some of its
-    /// neighbours couldn't be read.
+    /// neighbours are missing.
     Stands(Option<Quote>),
     /// Other text is, or none.
     Gone,
-    /// It can't be told: it has no quote, its page can't be read, or the
-    /// text isn't in the source's order.
+    /// It can't be told: it has no quote, or text is missing there.
     Unknown,
 }
 
 /// Whether `annotation` still has the text of its quote where it is, in text
-/// that reflows. It isn't looked for elsewhere.
+/// that reflows.
 pub fn check_in_flow(annotation: &Annotation, pages: &dyn Pages) -> Result<FlowCheck, usize> {
     let Some(old) = &annotation.quote else {
         return Ok(FlowCheck::Unknown);
@@ -109,12 +108,12 @@ fn side_agrees(old: &[char], now: &[char], cut: bool) -> bool {
 
 /// What is at a place in text that reflows.
 enum Read {
-    /// Its quote, and whether an unread page cuts off the neighbours before
-    /// it, and after it.
+    /// Its quote, and whether a page that is missing cuts off the neighbours
+    /// before it, and after it.
     Text { quote: Quote, cut: (bool, bool) },
     /// The place isn't in the text.
     Nothing,
-    /// Its own page is unread, or the text isn't in the source's order.
+    /// Its own page is missing.
     Unknown,
 }
 
@@ -132,9 +131,6 @@ fn read_in_flow(annotation: &Annotation, pages: &dyn Pages) -> Result<Read, usiz
         }
     }
     let flow = pages.flow(with_text)?;
-    if flow.disordered {
-        return Ok(Read::Unknown);
-    }
     let Some(range) = flow.range_of(annotation) else {
         return Ok(Read::Nothing);
     };
@@ -146,9 +142,6 @@ fn read_in_flow(annotation: &Annotation, pages: &dyn Pages) -> Result<Read, usiz
     );
     let around = pages.around(own, need)?;
     let flow = pages.flow(around.pages)?;
-    if flow.disordered {
-        return Ok(Read::Unknown);
-    }
     Ok(match flow.quote(annotation) {
         Some(quote) => Read::Text {
             quote,
@@ -166,12 +159,6 @@ pub(crate) struct Flow {
     chars: Vec<(char, Option<Location>)>,
     /// A hyphen of the layout's came last: what follows goes on the word.
     joined: bool,
-    /// Where the runs so far end in the source.
-    end: Option<Location>,
-    /// A run came before one that it goes after in the source. No layout has
-    /// that, right-to-left text included; if one had, what a place covers
-    /// couldn't be told.
-    disordered: bool,
 }
 
 impl Flow {
@@ -187,11 +174,6 @@ impl Flow {
     pub(crate) fn add_page(&mut self, text: &PageText, runs: impl Iterator<Item = (usize, Run)>) {
         let mut sources = vec![None; text.char_count()];
         for (offset, run) in runs {
-            self.disordered |= self.end.is_some_and(|end| run.start < end);
-            self.end = Some(Location {
-                char: run.start.char + run.chars,
-                ..run.start
-            });
             for i in 0..run.chars {
                 if let Some(source) = sources.get_mut(offset + i) {
                     *source = Some(Location {
@@ -260,12 +242,8 @@ impl Flow {
     }
 
     /// The quote at `annotation`'s place, its neighbours as far as there are
-    /// any here; `None` for a highlight with no characters here, and for text
-    /// that isn't in the source's order.
+    /// any here; `None` for a highlight with no characters here.
     fn quote(&self, annotation: &Annotation) -> Option<Quote> {
-        if self.disordered {
-            return None;
-        }
         let Range {
             start: from,
             end: to,
@@ -489,8 +467,7 @@ mod tests {
         assert_eq!(quote_of(&on(4, 6), pages), None);
     }
 
-    /// As if "אב 12" were read from the 12 on. No map is made of it: a debug
-    /// build stops at runs in another order than the source's.
+    /// As if "אב 12" were read from the 12 on.
     #[test]
     fn text_that_is_not_in_the_sources_order_has_no_quote() {
         let run = |start, chars| Run {
@@ -500,22 +477,40 @@ mod tests {
             bottom: 10.0,
         };
         let drawn = |lines: &[&str]| PageText::with_marked_hyphens(page(lines));
-        let mixed = [(0, run(23, 2)), (2, run(22, 1)), (3, run(20, 2))];
-        let mut flow = Flow::default();
-        flow.add_page(
-            &drawn(&["the text before it"]),
-            [(0, run(0, 18))].into_iter(),
-        );
-        assert!(flow.quote(&on(4, 8)).is_some());
-        flow.add_page(&drawn(&["12 \u{5d0}\u{5d1}"]), mixed.into_iter());
-        assert_eq!(flow.quote(&on(20, 25)), None);
-        assert_eq!(flow.quote(&on(4, 8)), None, "its neighbours are wrong");
-        // Nor where only the pages are.
-        let mut flow = Flow::default();
-        for start in [10, 0] {
-            flow.add_page(&drawn(&["three"]), [(0, run(start, 5))].into_iter());
-        }
-        assert_eq!(flow.quote(&on(0, 5)), None);
+        let after = "and all of the text that comes after it";
+        let texts = [
+            drawn(&["the text before it"]),
+            drawn(&["12 \u{5d0}\u{5d1}"]),
+            drawn(&[after]),
+        ];
+        let map = LocationMap::from_disordered(vec![
+            vec![(0, run(0, 18))],
+            vec![(0, run(23, 2)), (2, run(22, 1)), (3, run(20, 2))],
+            vec![(0, run(27, after.len()))],
+        ]);
+        let quote = |start, end| quote_in_flow(&on(start, end), &all(&texts, &map)).unwrap();
+        assert_eq!(quote(20, 25), None);
+        assert_eq!(quote(4, 8), None, "its neighbours are wrong");
+        assert_eq!(quote(60, 62).unwrap().exact, "te");
+        let quoted = |start, end| Annotation {
+            quote: Some(Quote {
+                exact: "text".into(),
+                prefix: String::new(),
+                suffix: String::new(),
+            }),
+            ..on(start, end)
+        };
+        let check = |h: &Annotation| check_in_flow(h, &all(&texts, &map)).unwrap();
+        assert_eq!(check(&quoted(20, 25)), FlowCheck::Unknown);
+        assert_eq!(check(&quoted(50, 54)), FlowCheck::Gone);
+        // One that ends its line, where the text goes on on a page before it.
+        let map = LocationMap::from_disordered(vec![
+            vec![(0, run(0, 18))],
+            vec![(0, run(27, 8))],
+            vec![(0, run(20, 2)), (3, run(22, 3))],
+        ]);
+        let check = |h: &Annotation| check_in_flow(h, &all(&texts, &map)).unwrap();
+        assert_eq!(check(&quoted(22, 25)), FlowCheck::Unknown);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use noido_text::{
 };
 
 use crate::pages::FOR_A_QUOTE;
-use crate::{Annotation, Location, Pages, Quote, quote_in_flow};
+use crate::{Annotation, FlowCheck, Location, Pages, Quote, check_in_flow, quote_in_flow};
 
 impl Annotation {
     fn text_span(&self) -> Span {
@@ -89,9 +89,10 @@ fn quote_in(h: &Annotation, window: &Joined) -> Option<Quote> {
 /// What a check made of a highlight.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Check {
-    /// It is where it was (with a quote filled in, if asked), or may be: some
-    /// of the text there can't be read.
+    /// It is where it was (with a quote filled in, if asked).
     Keep(Annotation),
+    /// It may be where it was: some of the text there is missing.
+    Unsure(Annotation),
     /// Its text has to be looked for.
     Search,
 }
@@ -102,6 +103,25 @@ pub enum Check {
 /// needed.
 pub fn check(h: &Annotation, pages: &dyn Pages, fill_missing: bool) -> Result<Check, usize> {
     let mut kept = h.clone();
+    if h.quote.is_some() && pages.locations().reflows() {
+        return Ok(match check_in_flow(h, pages)? {
+            FlowCheck::Stands(now) => {
+                kept.orphaned = false;
+                match now {
+                    Some(now) => {
+                        kept.quote = Some(now);
+                        stay_after_space(&mut kept, h, pages)?;
+                        Check::Keep(kept)
+                    }
+                    // The one it has says more; the next check is to give it
+                    // a new one.
+                    None => Check::Unsure(kept),
+                }
+            }
+            FlowCheck::Unknown if !h.orphaned => Check::Unsure(kept),
+            FlowCheck::Unknown | FlowCheck::Gone => Check::Search,
+        });
+    }
     let Some(q) = &h.quote else {
         if fill_missing && !h.old_place {
             kept.quote = read_quote(h, pages)?;
@@ -114,12 +134,12 @@ pub fn check(h: &Annotation, pages: &dyn Pages, fill_missing: bool) -> Result<Ch
     let (window, cut) = match beside(h, pages, (need(&prefix), need(&suffix)))? {
         // Its text may be there still: it isn't looked for elsewhere, where
         // the same words may be. An orphan was not there before.
-        Beside::Unread if !h.orphaned => return Ok(Check::Keep(kept)),
+        Beside::Unread if !h.orphaned => return Ok(Check::Unsure(kept)),
         Beside::Unread | Beside::Nowhere => return Ok(Check::Search),
         Beside::Text(window, cut) => (window, cut),
     };
     if cut != (false, false) && !h.orphaned && stands(h, &window, cut) {
-        return Ok(Check::Keep(kept));
+        return Ok(Check::Unsure(kept));
     }
     let span = h.text_span();
     let same = window
@@ -131,6 +151,32 @@ pub fn check(h: &Annotation, pages: &dyn Pages, fill_missing: bool) -> Result<Ch
     }
     kept.orphaned = false;
     Ok(Check::Keep(kept))
+}
+
+/// Puts a spot in text that reflows after the space next to it if it `was`
+/// after one: as many characters may have been added before a paragraph as
+/// there are in the break before that, and it would now end the paragraph
+/// before.
+fn stay_after_space(h: &mut Annotation, was: &Annotation, pages: &dyn Pages) -> Result<(), usize> {
+    let after_space = |h: &Annotation| {
+        let prefix = h.quote.as_ref().map_or("", |q| &q.prefix);
+        prefix.chars().last().map(char::is_whitespace)
+    };
+    if h.is_highlight() || after_space(h) != Some(false) || after_space(was) != Some(true) {
+        return Ok(());
+    }
+    let Some((at, _)) = h.carets(pages.locations()) else {
+        return Ok(());
+    };
+    let around = pages.around(at.page..=at.page, (1, 1))?;
+    let start = h.span().0;
+    let (part, char) = (pages.passage(&around.pages)?).past_space((start.part, start.char));
+    let after = Location { part, char };
+    if after != start {
+        h.set_span(after, after);
+        requote(h, pages)?;
+    }
+    Ok(())
 }
 
 /// Whether nothing says that `h` is not where it was, in a `window` that ends
@@ -508,11 +554,11 @@ impl Walk {
     /// and if no other highlight takes the span: it is sure, or `p` has a
     /// long quote that is found nowhere else, not even half of it, and enough
     /// neighbours there. Half of it elsewhere may be the highlighted copy
-    /// with an edit, or cut by a page number. With pages `unread` there may
-    /// be another match on those, a better one too: then only if the
+    /// with an edit, or cut by a page number. With text `missing` there may
+    /// be another match in that, a better one too: then only if the
     /// neighbours agree on both sides.
-    fn accepts(&self, p: &Pending, c: &Candidate, unread: bool) -> bool {
-        if unread {
+    fn accepts(&self, p: &Pending, c: &Candidate, missing: bool) -> bool {
+        if missing {
             return c.full;
         }
         // Only a highlight is long, so its candidate is the whole match.
@@ -521,9 +567,9 @@ impl Walk {
     }
 
     /// The pending highlights that no candidate would do for, once every page
-    /// is walked, and read: they are nowhere in the text, whichever others
-    /// are looked for. One whose place another highlight takes is not among
-    /// them.
+    /// is walked, and none is missing: they are nowhere in the text, whichever
+    /// others are looked for. One whose place another highlight takes is not
+    /// among them.
     pub fn nowhere(&self) -> impl Iterator<Item = &Annotation> {
         self.pending
             .iter()
@@ -533,14 +579,9 @@ impl Walk {
 
     /// Puts each pending highlight in `items`, by the index that the walk was
     /// given, at its best candidate, or hides it; and gives the indices of
-    /// those that were found. `unread` tells of `pages` that had no text for
-    /// the walk as it could not be read.
-    pub fn finish(
-        mut self,
-        items: &mut [Annotation],
-        pages: &dyn Pages,
-        unread: bool,
-    ) -> Vec<usize> {
+    /// those that were found.
+    pub fn finish(mut self, items: &mut [Annotation], pages: &dyn Pages) -> Vec<usize> {
+        let missing = pages.any_missing();
         let distances = if pages.locations().reflows() {
             Distances::new(&pages.locations().part_sizes())
         } else {
@@ -557,9 +598,9 @@ impl Walk {
                 put(&mut items[index], candidate);
             }
         };
-        let placed = self.place(&listed, &distances, &items[..self.listed], unread);
+        let placed = self.place(&listed, &distances, &items[..self.listed], missing);
         place(placed, items);
-        let placed = self.place_steps(&steps, &distances, &items[..self.listed], unread);
+        let placed = self.place_steps(&steps, &distances, &items[..self.listed], missing);
         place(placed, items);
         found
     }
@@ -578,7 +619,7 @@ impl Walk {
         pending: &[Pending],
         distances: &Distances,
         items: &[Annotation],
-        unread: bool,
+        missing: bool,
     ) -> Vec<(usize, Option<Candidate>)> {
         let indices: HashSet<usize> = pending.iter().map(|p| p.index).collect();
         let held: Vec<Span> = items
@@ -594,7 +635,7 @@ impl Walk {
         let chosen: Vec<Option<(Candidate, usize)>> = pending
             .iter()
             .map(|p| {
-                self.choose(p, distances, unread)
+                self.choose(p, distances, missing)
                     // A spot holds no characters: it takes no place from a
                     // highlight.
                     .filter(|(c, _)| !p.highlight.is_highlight() || !is_held(&held, c.span))
@@ -639,7 +680,7 @@ impl Walk {
         pending: &[Pending],
         distances: &Distances,
         items: &[Annotation],
-        unread: bool,
+        missing: bool,
     ) -> Vec<(usize, Option<Candidate>)> {
         let words = |h: &Annotation| h.quote.as_ref().map(|q| q.exact.trim().to_owned());
         let held: Vec<(Option<String>, Span)> = (items.iter())
@@ -647,7 +688,7 @@ impl Walk {
             .map(|h| (words(h), h.text_span()))
             .collect();
         let choose = |p: &Pending| {
-            let (c, _) = self.choose(p, distances, unread)?;
+            let (c, _) = self.choose(p, distances, missing)?;
             let on = words(&p.highlight);
             let is_taken =
                 |(words, span): &(Option<String>, Span)| *words == on && is_held(&[*span], c.span);
@@ -663,7 +704,7 @@ impl Walk {
         &self,
         p: &Pending,
         distances: &Distances,
-        unread: bool,
+        missing: bool,
     ) -> Option<(Candidate, usize)> {
         let start = p.highlight.span().0;
         let old = distances.global((start.part, start.char));
@@ -678,7 +719,7 @@ impl Walk {
                     c.span.start,
                 )
             })
-            .filter(|c| self.accepts(p, c, unread))
+            .filter(|c| self.accepts(p, c, missing))
             .map(|c| (*c, distance(c)))
     }
 }
@@ -740,11 +781,12 @@ pub struct Anchored {
     pub items: Vec<Annotation>,
     /// Whether any highlight's position or orphaned flag changed.
     pub relocated: bool,
-    /// The pages whose text was needed and could not be read, in order. With
-    /// any, the search isn't done: what it didn't find may be on them.
+    /// The fixed pages whose text was needed and could not be read, in order.
+    /// With any, the search isn't done: what it didn't find may be on them.
     pub unread: Vec<usize>,
-    /// Whether some with a quote are hidden, or couldn't be checked, that
-    /// were not looked for in all of the text: they are still to be.
+    /// In text that reflows, where pages have no numbers to go by: whether
+    /// some with a quote couldn't be checked, or weren't in place, while some
+    /// of the text was missing. They are still to be looked for.
     pub unsettled: bool,
     /// Those of the steps to undo and redo, as they were asked about and as
     /// they were found.
@@ -756,11 +798,15 @@ pub struct Anchored {
 /// Beside a page that can't be read it keeps the neighbours it had, to be
 /// found by. `Err` is a page that is needed.
 ///
-/// The match is of the trimmed text; a highlight made with a space at an
-/// edge takes it in again where the new place has one. Its quote shows
-/// that: copying puts the space into the selection, not the neighbour, so
-/// that side's neighbour doesn't end on whitespace.
+/// The match is of the trimmed text; on fixed pages a highlight made with a
+/// space at an edge takes it in again where the new place has one. Its quote
+/// shows that: copying puts the space into the selection, not the neighbour,
+/// so that side's neighbour doesn't end on whitespace.
 pub fn requote(h: &mut Annotation, pages: &dyn Pages) -> Result<(), usize> {
+    if pages.locations().reflows() {
+        h.quote = quote_in_flow(h, pages)?.or(h.quote.take());
+        return Ok(());
+    }
     let Beside::Text(window, (false, false)) = beside(h, pages, FOR_A_QUOTE)? else {
         return Ok(());
     };
@@ -791,6 +837,12 @@ thread_local! {
     static WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether `h` is to be checked: without `relocate`, not if it has a quote in
+/// text that reflows, as nothing would come of it.
+pub fn is_checked(h: &Annotation, pages: &dyn Pages, relocate: bool) -> bool {
+    relocate || h.quote.is_none() || !pages.locations().reflows()
+}
+
 /// Anchors `highlights` against `pages`, all in memory: checks each where
 /// it was, then, with `relocate`, walks the pages for those that need
 /// searching; without it they are left as they are.
@@ -803,19 +855,28 @@ pub fn anchor(
     const AT_HAND: &str = "every page is at hand";
     let mut items = highlights.to_vec();
     let mut pending = Vec::new();
+    let mut unsettled = false;
     for (i, h) in highlights.iter().enumerate() {
+        if !is_checked(h, pages, relocate) {
+            continue;
+        }
         match check(h, pages, fill_missing).expect(AT_HAND) {
             Check::Keep(kept) => items[i] = kept,
+            Check::Unsure(kept) => {
+                items[i] = kept;
+                unsettled = true;
+            }
             Check::Search if relocate => pending.push((i, h.clone())),
             Check::Search => {}
         }
     }
     if !pending.is_empty() {
+        unsettled |= pages.any_missing();
         let mut walk = Walk::new(pending, items.len());
         while !walk.is_done(pages) {
             walk.page(pages).expect(AT_HAND);
         }
-        for i in walk.finish(&mut items, pages, false) {
+        for i in walk.finish(&mut items, pages) {
             requote(&mut items[i], pages).expect(AT_HAND);
         }
     }
@@ -827,7 +888,7 @@ pub fn anchor(
         items,
         relocated,
         unread: Vec::new(),
-        unsettled: false,
+        unsettled: unsettled && pages.locations().reflows(),
         steps: Vec::new(),
     }
 }
@@ -846,6 +907,30 @@ mod tests {
         AllPages {
             locations: MAP.get_or_init(LocationMap::identity),
             texts,
+        }
+    }
+
+    /// Pages of which one can't be read.
+    struct Broken<'a, T> {
+        pages: AllPages<'a, T>,
+        unread: Option<usize>,
+    }
+
+    impl<T: std::borrow::Borrow<PageText>> Pages for Broken<'_, T> {
+        fn count(&self) -> usize {
+            self.pages.count()
+        }
+
+        fn locations(&self) -> &LocationMap {
+            self.pages.locations()
+        }
+
+        fn text(&self, page: usize) -> Option<&PageText> {
+            self.pages.text(page).filter(|_| !self.is_unread(page))
+        }
+
+        fn is_unread(&self, page: usize) -> bool {
+            self.unread == Some(page)
         }
     }
 
@@ -937,7 +1022,7 @@ mod tests {
             while !walk.is_done(pages) {
                 walk.page(pages).unwrap();
             }
-            walk.finish(items, pages, false)
+            walk.finish(items, pages)
         };
         let mut on_pages = highlights.to_vec();
         let found = search(&mut on_pages, &fixed(pages));
@@ -1803,19 +1888,25 @@ mod tests {
 
     #[test]
     fn a_quote_found_once_beside_unread_pages_needs_both_sides_in_full() {
-        let pages = [text(&[&format!("new Conclusion {PILOTS} qq new")])];
+        let pages = [
+            text(&[&format!("new Conclusion {PILOTS} qq new")]),
+            text(&["more"]),
+        ];
         let h = quoted((0, 90), (0, 138), PILOTS, "old Conclusion ", " zz old");
-        for unread in [false, true] {
+        for unread in [None, Some(1)] {
+            let pages = refs(&pages);
+            let pages = Broken {
+                pages: fixed(&pages),
+                unread,
+            };
             let mut walk = Walk::new(vec![(0, h.clone())], 1);
-            walk.page(&fixed(&refs(&pages))).unwrap();
+            while !walk.is_done(&pages) {
+                walk.page(&pages).unwrap();
+            }
             assert_eq!(walk.nowhere().count(), 0);
             let mut items = [h.clone()];
-            assert_eq!(
-                walk.finish(&mut items, &fixed(&refs(&pages)), unread)
-                    .is_empty(),
-                unread
-            );
-            assert_eq!(items[0].orphaned, unread);
+            assert_eq!(walk.finish(&mut items, &pages).is_empty(), unread.is_some());
+            assert_eq!(items[0].orphaned, unread.is_some());
         }
     }
 
@@ -2355,7 +2446,7 @@ mod tests {
             walk.page(&pages).unwrap();
         }
         let mut items = [h.clone()];
-        let found = walk.finish(&mut items, &pages, false);
+        let found = walk.finish(&mut items, &pages);
         (!found.is_empty()).then(|| items[0].span())
     }
 
@@ -2493,7 +2584,7 @@ mod tests {
                 while !walk.is_done(&pages) {
                     walk.page(&pages).unwrap();
                 }
-                walk.finish(&mut items, &pages, false);
+                walk.finish(&mut items, &pages);
                 let first = first.get_or_insert_with(|| items.clone());
                 assert_eq!(items, *first, "{new:?}");
             }
@@ -2509,5 +2600,68 @@ mod tests {
             }
         }
         assert!(found > 500 && gone > 100, "{found} found, {gone} not");
+    }
+
+    /// It goes only where its neighbours are all as they were, or stays.
+    #[test]
+    fn beside_text_that_is_missing_only_sure_ones_move() {
+        let numbers = &mut Numbers(20_261_229);
+        let (mut moved, mut kept, mut hidden) = (0, 0, 0);
+        for _ in 0..200 {
+            let mut text = paragraphs(8, numbers);
+            let old = text.join("\n\n");
+            let (texts, map) = laid_out_anyhow(&old, numbers);
+            let all = AllPages {
+                locations: &map,
+                texts: &texts,
+            };
+            let made: Vec<Annotation> = (0..10)
+                .map(|_| {
+                    let at = numbers.below(old.len());
+                    let to = (at + 1 + numbers.below(40)).min(old.len());
+                    plain((0, at), (0, to))
+                })
+                .collect();
+            let made = super::anchor(&made, &all, true, false).items;
+            let made: Vec<_> = made.into_iter().filter(|h| h.quote.is_some()).collect();
+            text.insert(numbers.below(text.len()), paragraphs(1, numbers).remove(0));
+            let new = text.join("\n\n");
+            let (texts, map) = laid_out_anyhow(&new, numbers);
+            let all = AllPages {
+                locations: &map,
+                texts: &texts,
+            };
+            let pages = Broken {
+                unread: Some(texts.len() / 2),
+                pages: all,
+            };
+            let missing = (&pages as &dyn Pages).any_missing();
+            let answer = super::anchor(&made, &pages, true, true);
+            for (h, now) in made.iter().zip(&answer.items) {
+                if now.orphaned {
+                    assert!(answer.unsettled || !missing);
+                    assert_eq!((now.span(), &now.quote), (h.span(), &h.quote));
+                    hidden += 1;
+                } else if now.span() == h.span() {
+                    kept += 1;
+                } else {
+                    assert!(answer.unsettled || !missing);
+                    let (was, is) = (h.quote.as_ref().unwrap(), now.quote.as_ref().unwrap());
+                    let (start, end) = now.span();
+                    let on = new[start.char..end.char].replace("\n\n", " ");
+                    assert_eq!(on.trim(), was.exact);
+                    if missing {
+                        // One may have a space more, and so a letter less.
+                        let (a, b) = (was.prefix.trim(), is.prefix.trim());
+                        assert!(a.ends_with(b) || b.ends_with(a), "{new:?}");
+                        let (a, b) = (was.suffix.trim(), is.suffix.trim());
+                        assert!(a.starts_with(b) || b.starts_with(a), "{new:?}");
+                    }
+                    moved += 1;
+                }
+            }
+        }
+        let all = format!("{moved} moved, {kept} kept, {hidden} hidden");
+        assert!(moved > 100 && kept > 100 && hidden > 100, "{all}");
     }
 }

@@ -16,6 +16,7 @@ url.workspace = true
 
 [dev-dependencies]
 noido-blocks.workspace = true
+noido-engine = { workspace = true, features = ["test-util"] }
 noido-text = { workspace = true, features = ["testing"] }
 
 [lints]

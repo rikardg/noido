@@ -55,7 +55,7 @@ pub(crate) struct Around {
     /// In order, without those between them that have no text.
     pub pages: Vec<usize>,
     /// Whether the text before them, and after them, ends too early at a page
-    /// that can't be read.
+    /// that is missing.
     pub cut: (bool, bool),
     /// The first page that was looked at, with text or without.
     pub from: usize,
@@ -71,19 +71,36 @@ struct Side {
 }
 
 impl dyn Pages + '_ {
+    /// Whether `page` is known to have no text of the source.
+    fn is_blank(&self, page: usize) -> bool {
+        let map = self.locations();
+        map.reflows() && !map.runs_on(page).any(|(_, run)| run.chars > 0)
+    }
+
+    /// Whether the text of `page` is missing: it can't be read, or isn't in
+    /// the order of the source.
+    fn is_missing(&self, page: usize) -> bool {
+        let missing = self.is_unread(page) || self.locations().is_out_of_order(page);
+        missing && !self.is_blank(page)
+    }
+
+    /// Whether some of the text is missing, once each page was asked for.
+    pub fn any_missing(&self) -> bool {
+        (0..self.count()).any(|page| self.is_missing(page))
+    }
+
     pub(crate) fn read(&self, page: usize) -> Result<&PageText, usize> {
         self.text(page).ok_or(page)
     }
 
     /// How many characters `page` adds to a text at least, 0 for one without
-    /// text; `None` if it can't be read.
+    /// text; `None` if it is missing.
     pub(crate) fn size(&self, page: usize) -> Result<Option<usize>, usize> {
         let map = self.locations();
-        let blank = map.reflows() && !map.runs_on(page).any(|(_, run)| run.chars > 0);
-        if blank || page >= self.count() {
+        if self.is_blank(page) || page >= self.count() {
             return Ok(Some(0));
         }
-        if self.is_unread(page) {
+        if self.is_missing(page) {
             return Ok(None);
         }
         if map.reflows() {
@@ -100,7 +117,7 @@ impl dyn Pages + '_ {
 
     /// The pages `own`, with as many before and after them as it takes for
     /// `need` characters on each side. Pages without text are passed over,
-    /// and one that can't be read ends the text.
+    /// and one that is missing ends the text.
     pub(crate) fn around(
         &self,
         own: RangeInclusive<usize>,
@@ -154,6 +171,10 @@ impl dyn Pages + '_ {
     pub(crate) fn flow(&self, pages: impl IntoIterator<Item = usize>) -> Result<Flow, usize> {
         let mut flow = Flow::default();
         for page in pages {
+            // It isn't read, and so never fails to be.
+            if self.is_blank(page) {
+                continue;
+            }
             flow.add_page(self.read(page)?, self.locations().runs_on(page));
         }
         Ok(flow)

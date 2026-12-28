@@ -29,6 +29,8 @@ struct TextEngine {
     gate: Option<Arc<(Mutex<bool>, Condvar)>>,
     /// The pages are one text that reflows.
     flows: bool,
+    /// A page of that whose text isn't in the order of the source.
+    disordered: Option<usize>,
 }
 
 impl TextEngine {
@@ -40,6 +42,7 @@ impl TextEngine {
             calls: Arc::new(AtomicUsize::new(0)),
             gate: None,
             flows: false,
+            disordered: None,
         }
     }
 
@@ -76,18 +79,28 @@ impl Document for TextEngine {
             return LocationMap::identity();
         }
         let mut char = 0;
-        let run = |page: &String| {
-            let start = Location { part: 0, char };
+        let runs = |(n, page): (usize, &String)| {
+            let first = char;
             let chars = page.chars().count();
             char += chars;
-            vec![Run {
-                start,
+            let run = |start, chars| Run {
+                start: Location {
+                    part: 0,
+                    char: start,
+                },
                 chars,
                 top: 92.0,
                 bottom: 102.0,
-            }]
+            };
+            if self.disordered == Some(n) {
+                // As if its second half was read first.
+                let half = chars / 2;
+                let second = run(first + chars - half, half);
+                return vec![(0, second), (half, run(first, chars - half))];
+            }
+            vec![(0, run(first, chars))]
         };
-        LocationMap::from_lines(self.pages.iter().map(run).collect())
+        LocationMap::from_disordered(self.pages.iter().enumerate().map(runs).collect())
     }
 
     fn page_size(&self, page: usize) -> Result<Size, EngineError> {
@@ -960,23 +973,110 @@ fn hidden(h: &Annotation) -> Annotation {
 }
 
 #[test]
-fn a_highlight_whose_words_are_elsewhere_in_text_that_reflows_is_hidden() {
-    let searcher = start(&flowing());
-    let (here, gone) = (on_flowing(10, "words"), on_flowing(5, "other"));
+fn a_highlight_in_text_that_reflows_goes_where_its_words_are() {
+    let engine = flowing();
+    let searcher = start(&engine);
+    let here = on_flowing(10, "words");
+    // Made when there was more before it, and on words that are gone.
+    let mut moved = here.clone();
+    moved.set_span(
+        Location { part: 2, char: 7 },
+        Location { part: 2, char: 12 },
+    );
+    let gone = on_flowing(5, "other");
     let bare = Annotation {
         old_place: true,
         ..in_flow(40, 45, None)
     };
-    let asked = vec![here.clone(), gone.clone(), bare.clone(), hidden(&here)];
+    let asked = vec![
+        here.clone(),
+        gone.clone(),
+        bare.clone(),
+        hidden(&here),
+        hidden(&moved),
+    ];
     searcher.anchor(asked, true, true);
     let (_, answer) = until_anchored(&searcher);
-    let expected = [here.clone(), hidden(&gone), bare.clone(), here.clone()];
+    let other = Annotation {
+        orphaned: true,
+        ..moved
+    };
+    // The place is taken.
+    let expected = [
+        here.clone(),
+        hidden(&gone),
+        bare.clone(),
+        here.clone(),
+        other.clone(),
+    ];
     assert_eq!(answer.items, expected);
-    assert!(answer.relocated && answer.unsettled);
-    // Those without a quote aren't waited for.
-    searcher.anchor(vec![here, bare], true, true);
+    assert!(answer.relocated && !answer.unsettled);
+    // What is nowhere in the text is searched for once.
+    let read = engine.calls();
+    searcher.anchor(vec![hidden(&gone)], true, true);
     let (_, answer) = until_anchored(&searcher);
-    assert!(!answer.relocated && !answer.unsettled);
+    assert!(answer.items[0].orphaned && !answer.unsettled);
+    assert_eq!(engine.calls(), read);
+    // Nor for Undo, while the pages are read once for another.
+    searcher.find_again(vec![other], vec![gone], Vec::new());
+    let (_, answer) = until_anchored(&searcher);
+    assert_eq!(answer.items, [here]);
+    assert!(answer.steps[0].1.orphaned);
+    let read = engine.calls() - read;
+    // And the five around it for its new quote.
+    assert!(read <= 20 + 5, "{read} page reads");
+}
+
+/// [`flowing`] with a page that can't be read, and one whose text isn't in
+/// the order of the source.
+fn flowing_without(unread: Option<usize>, disordered: Option<usize>) -> TextEngine {
+    TextEngine {
+        failing: unread,
+        disordered,
+        ..flowing()
+    }
+}
+
+#[test]
+fn while_text_is_missing_what_is_not_in_place_is_still_to_be_found() {
+    for (unread, disordered) in [(Some(3), None), (None, Some(3)), (Some(3), Some(16))] {
+        let case = format!("unread {unread:?}, disordered {disordered:?}");
+        let engine = flowing_without(unread, disordered);
+        let place = on_flowing(10, "words");
+        let gone = on_flowing(12, "other");
+        // On the page itself, and in place.
+        let on_it = on_flowing(3, "words");
+        let ask = |asked: &[Annotation]| {
+            let searcher = start(&engine);
+            searcher.anchor(asked.to_vec(), true, true);
+            until_anchored(&searcher).1
+        };
+        let answer = ask(std::slice::from_ref(&place));
+        assert_eq!(answer.items, std::slice::from_ref(&place), "{case}");
+        assert!(!answer.unsettled, "{case}: all is in place");
+        let answer = ask(&[place.clone(), gone.clone()]);
+        assert_eq!(answer.items, [place.clone(), hidden(&gone)], "{case}");
+        assert!(answer.unsettled, "{case}: it may be on that page");
+        assert_eq!(answer.unread, [], "{case}: at another size it is another");
+        let answer = ask(std::slice::from_ref(&on_it));
+        assert_eq!(answer.items, [on_it], "{case}");
+        assert!(answer.unsettled, "{case}: it wasn't checked");
+        // Only where the neighbours agree on both sides.
+        let mut moved = on_flowing(10, "words");
+        moved.set_span(Location { part: 0, char: 1 }, Location { part: 0, char: 6 });
+        let mut near = moved.clone();
+        near.quote.as_mut().unwrap().suffix = " of another".into();
+        assert_eq!(ask(std::slice::from_ref(&moved)).items, [place], "{case}");
+        let answer = ask(std::slice::from_ref(&near));
+        assert_eq!(answer.items, [hidden(&near)], "{case}");
+        assert!(answer.unsettled, "{case}");
+        // Without what is missing it is found.
+        let searcher = start(&flowing());
+        searcher.anchor(answer.items, true, true);
+        let answer = until_anchored(&searcher).1;
+        assert_eq!(answer.items[0].span(), on_flowing(10, "words").span());
+        assert!(!answer.items[0].orphaned && !answer.unsettled);
+    }
 }
 
 #[test]
@@ -1001,7 +1101,8 @@ fn a_page_that_cannot_be_read_hides_no_highlight_in_text_that_reflows() {
         ..flowing()
     };
     let searcher = start(&engine);
-    // On the page, beside it, and away from it. What was hidden stays so.
+    // On the page, beside it, and away from it. What was hidden stays so, as
+    // its words are nowhere else.
     let asked = vec![
         on_flowing(9, "words"),
         on_flowing(9, "other"),
@@ -1019,12 +1120,13 @@ fn a_page_that_cannot_be_read_hides_no_highlight_in_text_that_reflows() {
     assert!(answer.unsettled, "its quote is not all checked");
     searcher.anchor(vec![on_flowing(15, "words")], true, true);
     assert!(!until_anchored(&searcher).1.unsettled);
-    // Undo doesn't bring back what is gone, but may what wasn't read.
-    for (step, unsettled) in [(on_flowing(15, "other"), false), (asked[0].clone(), true)] {
+    // Undo doesn't bring back what is gone, but may what wasn't read. The
+    // highlights that are listed are all in place in any case.
+    for (step, gone) in [(on_flowing(15, "other"), true), (asked[0].clone(), false)] {
         searcher.find_again(vec![on_flowing(15, "words")], vec![step], Vec::new());
         let (_, answer) = until_anchored(&searcher);
-        assert_eq!(answer.unsettled, unsettled);
-        assert_eq!(answer.steps[0].1.orphaned, !unsettled);
+        assert!(!answer.unsettled);
+        assert_eq!(answer.steps[0].1.orphaned, gone);
     }
 }
 
@@ -1560,6 +1662,45 @@ fn a_search_past_pages_without_text_reads_each_page_once() {
 /// The same numbers every time.
 struct Numbers(u64);
 
+/// A document's text, all of it at hand but for what can't be read.
+struct InMemory {
+    texts: Vec<PageText>,
+    locations: LocationMap,
+    unread: Option<usize>,
+}
+
+impl noido_core::Pages for InMemory {
+    fn count(&self) -> usize {
+        self.texts.len()
+    }
+
+    fn locations(&self) -> &LocationMap {
+        &self.locations
+    }
+
+    fn text(&self, page: usize) -> Option<&PageText> {
+        self.texts.get(page).filter(|_| self.unread != Some(page))
+    }
+
+    fn is_unread(&self, page: usize) -> bool {
+        self.unread == Some(page)
+    }
+}
+
+/// As the thread is to do it: with quotes filled, and all looked for.
+fn in_memory(asked: &[Annotation], engine: &TextEngine) -> Anchored {
+    let whole = TextEngine {
+        failing: None,
+        ..engine.clone()
+    };
+    let pages = InMemory {
+        texts: read_all(&whole),
+        locations: engine.locations(),
+        unread: engine.failing,
+    };
+    noido_core::anchor(asked, &pages, true, true)
+}
+
 impl Numbers {
     fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
@@ -1624,4 +1765,53 @@ fn the_thread_agrees_with_anchoring_in_memory_at_random() {
         assert_eq!(until_anchored(&searcher).1, expected);
     }
     assert!(moved > 50, "only {moved} moved");
+}
+
+#[test]
+fn the_thread_agrees_with_anchoring_in_memory_in_text_that_reflows() {
+    let numbers = &mut Numbers(20_261_230);
+    let (mut moved, mut unsettled, mut settled) = (0, 0, 0);
+    for _ in 0..120 {
+        let all = ["one", "two", "three", "harbour", "wall,", "ha"];
+        let some = |numbers: &mut Numbers, n: usize| -> Vec<&str> {
+            (0..n).map(|_| all[numbers.below(all.len())]).collect()
+        };
+        let mut words = some(numbers, 40);
+        let flowing = |words: &[&str], numbers: &mut Numbers| TextEngine {
+            flows: true,
+            ..on_pages(words, numbers)
+        };
+        let old = flowing(&words, numbers);
+        let length: usize = old.pages.iter().map(|page| page.chars().count()).sum();
+        let asked: Vec<Annotation> = (0..8)
+            .map(|_| {
+                let from = numbers.below(length);
+                in_flow(from, from + 1 + numbers.below(20).min(length - from), None)
+            })
+            .collect();
+        let mut asked = in_memory(&asked, &old).items;
+        asked.retain(|h| h.quote.is_some());
+        let at = numbers.below(words.len());
+        let added = some(numbers, 3);
+        words.splice(at..at + numbers.below(2), added);
+        let mut new = flowing(&words, numbers);
+        let pages = new.page_count();
+        new.failing = (numbers.below(2) == 0).then(|| numbers.below(pages));
+        new.disordered = (numbers.below(3) == 0).then(|| numbers.below(pages));
+        let searcher = start(&new);
+        searcher.anchor(asked.clone(), true, true);
+        let expected = in_memory(&asked, &new);
+        let found = expected.items.iter().zip(&asked);
+        moved += found
+            .filter(|(a, b)| !a.orphaned && a.span() != b.span())
+            .count();
+        *(if expected.unsettled {
+            &mut unsettled
+        } else {
+            &mut settled
+        }) += 1;
+        assert_eq!(until_anchored(&searcher).1, expected);
+    }
+    let all = format!("{moved} moved, {unsettled} unsettled, {settled} settled");
+    assert!(moved > 100 && unsettled > 20 && settled > 20, "{all}");
 }

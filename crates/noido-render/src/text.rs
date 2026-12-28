@@ -8,8 +8,8 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
 use noido_core::{
-    AnchorCheck, Anchored, Annotation, AnnotationTarget, FlowCheck, LocationMap, PageTransform,
-    Pages, Quote, Walk, check, check_in_flow, quote_in_flow, requote,
+    AnchorCheck, Anchored, Annotation, AnnotationTarget, LocationMap, PageTransform, Pages, Quote,
+    Walk, check, is_checked, requote,
 };
 use noido_engine::{Document, PdfBytes, PdfEngine};
 
@@ -180,8 +180,7 @@ impl TextSearcher {
     /// [`SearchUpdate::Anchored`]. With `fill_missing`, highlights without
     /// a quote take one from the text where they are, unless that is an old
     /// place. Only with `relocate` are those that moved searched for in the
-    /// whole document; in text that reflows they are hidden where their text
-    /// isn't.
+    /// whole document.
     pub fn anchor(&self, highlights: Vec<Annotation>, fill_missing: bool, relocate: bool) {
         let _ = self.commands.send(Command::Anchor {
             highlights,
@@ -313,24 +312,14 @@ struct AnchorJob {
     items: Vec<Annotation>,
     fill_missing: bool,
     relocate: bool,
-    /// How far it is in text that reflows: there
-    /// [`flow_step`](Worker::flow_step) does all of it.
-    flow: Option<Flow>,
     /// The pages that could not be read in the last walk.
     retry: Vec<usize>,
+    /// Whether any but those of the steps weren't in place.
+    searched: bool,
     /// See [`Anchored::unsettled`].
     unsettled: bool,
     held: Held,
     phase: Phase,
-}
-
-/// An anchoring in text that reflows: one pass over the highlights.
-struct Flow {
-    /// The highlights in the order of their places, and the next of them.
-    order: Vec<usize>,
-    next: usize,
-    /// See [`Anchored::unsettled`].
-    unsettled: bool,
 }
 
 /// The highlights in the order of their places: so each page is read once
@@ -496,19 +485,15 @@ impl<'a> Worker<'a> {
                 steps.retain(|h| h.quote.is_some() && seen.insert(place(h)));
                 highlights.append(&mut steps);
                 let order = by_place(&highlights);
-                let flow = self.reflows.then(|| Flow {
-                    order: order.clone(),
-                    next: 0,
-                    unsettled: false,
-                });
                 self.anchoring = Some(AnchorJob {
                     items: highlights.clone(),
                     asked: highlights,
                     listed,
                     fill_missing,
                     relocate,
-                    flow,
-                    retry: unread,
+                    // Where pages have no numbers to go by there are none.
+                    retry: if self.reflows { Vec::new() } else { unread },
+                    searched: false,
                     unsettled: false,
                     held: Held {
                         locations: self.document.locations(),
@@ -636,9 +621,6 @@ impl<'a> Worker<'a> {
         let Some(mut job) = self.anchoring.take() else {
             return true;
         };
-        if let Some(flow) = job.flow.take() {
-            return self.flow_step(job, flow);
-        }
         loop {
             job.held.used.set(None);
             match self.advance(&mut job) {
@@ -668,6 +650,7 @@ impl<'a> Worker<'a> {
                         return Ok(Advanced::Done);
                     }
                     let pending = std::mem::take(pending);
+                    job.searched = pending.iter().any(|(i, _)| *i < job.listed);
                     // Those of the steps have not been searched for.
                     let is_new = |(i, _): &(usize, _)| *i >= job.listed;
                     job.phase = if job.retry.is_empty() || pending.iter().any(is_new) {
@@ -680,9 +663,14 @@ impl<'a> Worker<'a> {
                 let h = &job.asked[i];
                 if job.relocate && self.is_nowhere(h) {
                     job.items[i].orphaned = true;
-                } else {
+                } else if is_checked(h, &job.held, job.relocate) {
                     match check(h, &job.held, job.fill_missing)? {
                         AnchorCheck::Keep(kept) => job.items[i] = kept,
+                        AnchorCheck::Unsure(kept) => {
+                            job.items[i] = kept;
+                            // The steps are gone at the next opening.
+                            job.unsettled |= i < job.listed;
+                        }
                         AnchorCheck::Search => pending.push((i, h.clone())),
                     }
                 }
@@ -706,8 +694,11 @@ impl<'a> Worker<'a> {
                 if !walk.is_done(&job.held) {
                     return walk.page(&job.held).map(|first| Advanced::On(Some(first)));
                 }
-                let missed = !job.held.unread.is_empty();
-                if !missed {
+                let pages: &dyn Pages = &job.held;
+                if pages.any_missing() {
+                    // Undo and Redo pass over one that is gone.
+                    job.unsettled |= job.searched;
+                } else {
                     let key = |h: &Annotation| (h.target, h.quote.clone());
                     self.nowhere.extend(walk.nowhere().map(key));
                 }
@@ -718,7 +709,7 @@ impl<'a> Worker<'a> {
                 let Phase::Walk(walk) = std::mem::replace(&mut job.phase, done) else {
                     unreachable!("the phase was just matched");
                 };
-                let mut todo = walk.finish(&mut job.items, &job.held, missed);
+                let mut todo = walk.finish(&mut job.items, &job.held);
                 todo.sort_by_key(|&i| job.items[i].span());
                 job.phase = Phase::Requote { todo, next: 0 };
                 return Ok(Advanced::On(Some(usize::MAX)));
@@ -733,54 +724,6 @@ impl<'a> Worker<'a> {
         }
         // The next ones start no earlier.
         Ok(Advanced::On(job.held.used.get()))
-    }
-
-    /// One step of an anchoring in text that reflows, reading at most one
-    /// page. Those without a quote take one. With `relocate` those with one
-    /// are checked, and hidden where their text isn't: it is not looked for
-    /// elsewhere yet.
-    fn flow_step(&mut self, mut job: AnchorJob, mut flow: Flow) -> bool {
-        while let Some(&i) = flow.order.get(flow.next) {
-            job.held.used.set(None);
-            let h = &job.asked[i];
-            let done = if h.quote.is_some() && job.relocate {
-                check_in_flow(h, &job.held).map(|found| {
-                    let item = &mut job.items[i];
-                    match found {
-                        FlowCheck::Stands(quote) => {
-                            item.orphaned = false;
-                            // With a page beside it unread, the old one says
-                            // more; the next check is to give it a new one.
-                            flow.unsettled |= quote.is_none();
-                            item.quote = quote.or(item.quote.take());
-                        }
-                        FlowCheck::Gone => {
-                            item.orphaned = true;
-                            // Undo and Redo pass over one that is gone.
-                            flow.unsettled |= i < job.listed;
-                        }
-                        FlowCheck::Unknown => flow.unsettled = true,
-                    }
-                })
-            } else if h.quote.is_none() && job.fill_missing && !h.old_place {
-                quote_in_flow(h, &job.held).map(|quote| job.items[i].quote = quote)
-            } else {
-                Ok(())
-            };
-            if let Err(page) = done {
-                self.read_into(&mut job.held, page);
-                job.flow = Some(flow);
-                self.anchoring = Some(job);
-                return true;
-            }
-            flow.next += 1;
-            // The next ones start no earlier, so they need none before it.
-            if let Some(first) = job.held.used.get() {
-                self.release_before(&mut job.held, first);
-            }
-        }
-        job.unsettled = flow.unsettled;
-        self.answer(job)
     }
 
     /// Whether an earlier walk found that `h` is not in the text.
@@ -800,13 +743,19 @@ impl<'a> Worker<'a> {
             .iter()
             .zip(&job.asked)
             .any(|(a, b)| a.span() != b.span() || a.orphaned != b.orphaned);
+        // At another text size they are other pages.
+        let unread = if self.reflows {
+            Vec::new()
+        } else {
+            job.held.unread.into_iter().collect()
+        };
         self.send(SearchUpdate::Anchored {
             asked: job.asked,
             answer: Anchored {
                 items: job.items,
                 relocated,
-                unread: job.held.unread.into_iter().collect(),
-                unsettled: job.unsettled,
+                unread,
+                unsettled: job.unsettled && self.reflows,
                 steps,
             },
         })

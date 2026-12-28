@@ -399,8 +399,8 @@ fn a_highlight_that_an_older_noido_left_takes_no_quote() {
     }
 }
 
-// Text that reflows and was edited: highlights whose words are no longer
-// at their place are hidden.
+// Text that reflows and was edited: highlights are where their words are
+// now, and hidden while those are nowhere.
 
 /// How many areas of highlights the last frame drew.
 fn highlights_drawn(h: &Harness) -> usize {
@@ -408,34 +408,47 @@ fn highlights_drawn(h: &Harness) -> usize {
     filled_with(h, select::highlight_fill(HighlightColour::Yellow, dark)).len()
 }
 
+/// The words that each highlight that is shown is on in `source`, in ASCII.
+fn shown_on<'a>(h: &Harness, source: &'a str) -> Vec<&'a str> {
+    let items = h.app.annotations.items().iter();
+    let shown = items.filter(|a| !a.orphaned).map(|a| a.span());
+    shown
+        .map(|(from, to)| &source[from.char..to.char])
+        .collect()
+}
+
 #[test]
-fn a_highlight_is_hidden_while_its_words_are_not_at_its_place() {
+fn a_highlight_is_on_its_words_and_hidden_while_they_are_gone() {
     let bytes = markdown_bytes(PARAGRAPHS);
     let dir = tempfile::TempDir::new().unwrap();
     let mut h = quoted_in(&bytes, &["lazy dog"], dir.path());
-    h.frames(2, vec![]);
+    h.until(|h| highlights_drawn(h) == 1);
     let made = h.app.annotations.items().to_vec();
-    assert_eq!(highlights_drawn(&h), 1);
     for edited in [
         format!("Added. {PARAGRAPHS}"),
+        format!("# Added\n\nAnd more.\n\n{PARAGRAPHS}"),
+        PARAGRAPHS.replace("A fox", "A brown fox"),
+    ] {
+        edit(&mut h, &edited);
+        h.until(|h| highlights_drawn(h) == 1);
+        assert_eq!(shown_on(&h, &edited), ["lazy dog"]);
+        assert!(!edited_on_disk(&mut h, &dir), "to be looked for again");
+    }
+    let last = h.app.annotations.items().to_vec();
+    for edited in [
         PARAGRAPHS.replace("lazy", "idle"),
         "The first line.\n".to_owned(),
     ] {
         edit(&mut h, &edited);
-        h.frames(2, vec![]);
-        assert_eq!(
-            (hidden(&h), highlights_drawn(&h)),
-            (vec![true], 0),
-            "{edited}"
-        );
+        h.until(|h| highlights_drawn(h) == 0);
+        assert_eq!(hidden(&h), [true], "{edited}");
         let kept = &h.app.annotations.items()[0];
-        assert_eq!((kept.target, &kept.quote), (made[0].target, &made[0].quote));
-        assert!(edited_on_disk(&mut h, &dir), "taken for found");
+        assert_eq!((kept.target, &kept.quote), (last[0].target, &last[0].quote));
+        assert!(!edited_on_disk(&mut h, &dir), "to be looked for again");
     }
     edit(&mut h, PARAGRAPHS);
     h.until(|h| highlights_drawn(h) == 1);
     assert_eq!(h.app.annotations.items(), made);
-    assert!(!edited_on_disk(&mut h, &dir), "to be checked again");
 }
 
 #[test]
@@ -516,17 +529,22 @@ fn text_after_a_highlight_to_a_paragraphs_end_leaves_it_there() {
 }
 
 #[test]
-fn only_the_highlight_that_moved_is_hidden() {
+fn each_highlight_goes_with_its_own_words() {
     let bytes = markdown_bytes(PARAGRAPHS);
     let dir = tempfile::TempDir::new().unwrap();
     let words = ["last words", "first line", "lazy dog"];
     let mut h = quoted_in(&bytes, &words, dir.path());
-    edit(&mut h, &PARAGRAPHS.replace("today", "this very day"));
-    assert_eq!(hidden(&h), [true, false, false]);
+    let edited = PARAGRAPHS.replace("today", "this very day");
+    edit(&mut h, &edited);
+    assert_eq!(shown_on(&h, &edited), words);
+    let edited = edited.replace("first line", "first row") + "The end.\n";
+    edit(&mut h, &edited);
+    assert_eq!(shown_on(&h, &edited), ["last words", "lazy dog"]);
+    assert_eq!(hidden(&h), [false, true, false]);
 }
 
 #[test]
-fn a_note_is_hidden_with_its_words_and_comes_back() {
+fn a_note_goes_with_its_words_and_is_hidden_while_they_are_gone() {
     let bytes = markdown_bytes(PARAGRAPHS);
     let dir = tempfile::TempDir::new().unwrap();
     let mut h = quoted_in(&bytes, &["lazy dog"], dir.path());
@@ -534,24 +552,37 @@ fn a_note_is_hidden_with_its_words_and_comes_back() {
         h.app.annotations.ids()[0],
         Some(noido_core::Note::new("on the dog")),
     );
-    let char = PARAGRAPHS.find("words are").unwrap();
-    let at = noido_engine::Location { part: 0, char };
-    let spot = Annotation::spot(at, noido_core::Note::new("at a spot"));
-    h.app.annotations.add(spot);
+    // One in a paragraph, and one right before one.
+    for words in ["words are", "The last"] {
+        let char = PARAGRAPHS.find(words).unwrap();
+        let at = noido_engine::Location { part: 0, char };
+        let spot = Annotation::spot(at, noido_core::Note::new("at a spot"));
+        h.app.annotations.add(spot);
+    }
     h.app.anchor(false);
     h.until(|h| h.app.annotations.items().iter().all(|a| a.quote.is_some()));
-    h.until(|h| h.app.note_icons.len() == 2);
-    edit(&mut h, &format!("Added. {PARAGRAPHS}"));
-    h.frames(2, vec![]);
-    assert_eq!(hidden(&h), [true, true]);
-    assert!(h.app.note_icons.is_empty());
+    h.until(|h| h.app.note_icons.len() == 3);
+    let edited = format!("Added.\n\n{PARAGRAPHS}");
+    edit(&mut h, &edited);
+    h.until(|h| h.app.note_icons.len() == 3);
+    let starts = |h: &Harness, source: &str| -> Vec<String> {
+        let items = h.app.annotations.items().iter();
+        items
+            .map(|a| source[a.span().0.char..].chars().take(8).collect())
+            .collect()
+    };
+    assert_eq!(starts(&h, &edited), ["lazy dog", "words ar", "The last"]);
+    edit(&mut h, "Nothing of it is there.\n");
+    h.until(|h| h.app.note_icons.is_empty());
+    assert_eq!(hidden(&h), [true, true, true]);
     edit(&mut h, PARAGRAPHS);
-    h.until(|h| h.app.note_icons.len() == 2);
+    h.until(|h| h.app.note_icons.len() == 3);
+    assert_eq!(starts(&h, PARAGRAPHS), ["lazy dog", "words ar", "The last"]);
     let texts = h.app.annotations.items().iter();
     let texts: Vec<_> = texts
         .map(|a| a.note.as_ref().unwrap().text.as_str())
         .collect();
-    assert_eq!(texts, ["on the dog", "at a spot"]);
+    assert_eq!(texts, ["on the dog", "at a spot", "at a spot"]);
 }
 
 /// Opens what is saved in `dir` for the file, which has the text
@@ -564,28 +595,208 @@ fn open_edited(source: &str, dir: &std::path::Path) -> Harness {
 }
 
 #[test]
-fn a_highlight_is_hidden_when_the_file_was_edited_between_two_runs() {
+fn a_file_edited_between_two_runs_is_searched_once() {
     let bytes = markdown_bytes(PARAGRAPHS);
     let dir = tempfile::TempDir::new().unwrap();
     close(quoted_in(&bytes, &["lazy dog", "first line"], dir.path()));
-    let other = PARAGRAPHS.replace("A fox", "A brown fox");
-    for opening in 1..=3 {
-        let h = open_edited(&other, dir.path());
-        assert_eq!(hidden(&h), [true, false], "{opening}");
-        let persistence = h.app.persistence.as_ref().unwrap();
-        assert!(persistence.slot.edited(), "taken for found");
-        if opening > 1 {
-            assert_eq!(persistence.saved, h.app.doc_state(), "saved again");
+    let moved = PARAGRAPHS.replace("A fox", "A brown fox");
+    let gone = moved.replace("lazy", "idle");
+    for (source, shown) in [
+        (&*moved, &["lazy dog", "first line"][..]),
+        (&gone, &["first line"]),
+        (&moved, &["lazy dog", "first line"]),
+    ] {
+        for opening in 1..=3 {
+            let bytes = markdown_bytes(source);
+            let slot = Store::at(dir.path()).load(markdown_key(&bytes)).0;
+            assert_eq!(slot.edited(), opening == 1, "{opening}");
+            let mut h = markdown_harness_for(&bytes, dir.path(), markdown_key(&bytes));
+            answered(&mut h);
+            assert_eq!(shown_on(&h, source), shown, "{opening}");
+            if opening > 1 {
+                let persistence = h.app.persistence.as_ref().unwrap();
+                assert_eq!(persistence.saved, h.app.doc_state(), "saved again");
+            }
+            close(h);
+        }
+    }
+}
+
+/// A document of 40 pages that reflows, `words` on page 30 of it.
+fn flowing_with(words: &str) -> TextEngine {
+    let mut pages: Vec<&[&str]> = vec![&["a dog sat", "by the door"]; 40];
+    let page = [words, "and that was all"];
+    pages[30] = &page;
+    TextEngine::new(&pages).flowing(&[])
+}
+
+/// Its place as an older noido left it, which hid what had moved.
+fn hidden_cat() -> Annotation {
+    let quote = Some(noido_core::Quote {
+        exact: "the cat".into(),
+        prefix: "there was nothing to see, and so ".into(),
+        suffix: " sat down for good".into(),
+    });
+    Annotation {
+        quote,
+        orphaned: true,
+        ..the_cat()
+    }
+}
+
+#[test]
+fn what_an_older_noido_has_hidden_is_found_at_the_first_opening() {
+    let engine = flowing_with("so the cat sat down for good");
+    let (mut h, dir) = opened_after_a_lost_save(&engine, hidden_cat());
+    answered(&mut h);
+    let item = &h.app.annotations.items()[0];
+    assert!(!item.orphaned);
+    assert_eq!(h.app.locations.page_char(item.span().0), Some((30, 3)));
+    assert!(!edited_on_disk(&mut h, &dir));
+    close(h);
+    assert!(!searches_at_the_next_opening(&engine, &dir));
+}
+
+/// Whether what is saved in `dir` is looked for in the text of `engine`.
+fn searches_at_the_next_opening(engine: &TextEngine, dir: &tempfile::TempDir) -> bool {
+    // Nothing is answered meanwhile.
+    let engine = engine.clone().gated();
+    let h = text_opened_from(&engine, &Store::at(dir.path()));
+    let asked = h.app.anchoring.sent.is_some();
+    engine.open_gate();
+    asked
+}
+
+#[test]
+fn text_that_is_missing_elsewhere_settles_what_is_in_place_only() {
+    let find = "so the cat sat down for good";
+    for (unreadable, disordered) in [(&[5][..], &[][..]), (&[], &[5]), (&[5], &[8, 9])] {
+        let mut in_place = hidden_cat();
+        in_place.orphaned = false;
+        let whole = flowing_with(find);
+        let start = whole.locations().location(30, 3).unwrap();
+        let end = noido_engine::Location {
+            char: start.char + 7,
+            ..start
+        };
+        in_place.set_span(start, end);
+        let broken = whole.clone().flowing(disordered).unreadable(unreadable);
+        let (mut h, dir) = opened_after_a_lost_save(&broken, in_place.clone());
+        answered(&mut h);
+        assert_eq!(hidden(&h), [false]);
+        assert!(!edited_on_disk(&mut h, &dir), "in place, so settled");
+        close(h);
+        assert!(!searches_at_the_next_opening(&broken, &dir));
+
+        // Its words are on another page, and not all of its neighbours.
+        let (mut h, dir) = opened_after_a_lost_save(&broken, hidden_cat());
+        for opening in 1..=2 {
+            answered(&mut h);
+            assert_eq!(hidden(&h), [true], "{opening}");
+            assert!(edited_on_disk(&mut h, &dir), "{opening}: taken for settled");
+            close(h);
+            assert!(searches_at_the_next_opening(&broken, &dir));
+            h = text_opened_from(&broken, &Store::at(dir.path()));
         }
         close(h);
+        // The text can be read again.
+        let mut h = text_opened_from(&whole, &Store::at(dir.path()));
+        answered(&mut h);
+        assert_eq!(hidden(&h), [false]);
+        assert!(!edited_on_disk(&mut h, &dir));
     }
-    let h = open_edited(PARAGRAPHS, dir.path());
-    assert_eq!(hidden(&h), [false, false]);
-    close(h);
-    // Now there is nothing left to check.
-    let bytes = markdown_bytes(PARAGRAPHS);
-    let h = markdown_harness_for(&bytes, dir.path(), markdown_key(&bytes));
-    assert!(!edited(&h));
+}
+
+/// Random changes, Undo and Redo, while the paragraphs change places and
+/// others come between them. All words stay, so each step is one that can be
+/// seen, and has its highlights on their own words.
+#[test]
+fn undo_and_redo_follow_the_words_wherever_they_go() {
+    const WORDS: [&str; 5] = ["harbour", "keeper", "lantern", "anchor", "breeze"];
+    let paragraph = |word: &str| {
+        format!(
+            "Long ago someone wrote about the {word} on the {word} page \
+             of an old book on the {word} and other things.\n\n"
+        )
+    };
+    let phrase = |word: &str| format!("the {word} page");
+    for seed in 0..6 {
+        let mut dice = Dice(seed);
+        let mut order: Vec<usize> = (0..WORDS.len()).collect();
+        let write = |order: &[usize], dice: &mut Dice| {
+            let mut text = String::new();
+            for &n in order {
+                if dice.one_in(3) {
+                    text += &format!(
+                        "- Something new, {}.\n\n",
+                        "and more ".repeat(dice.below(30))
+                    );
+                }
+                text += &paragraph(WORDS[n]);
+            }
+            text
+        };
+        let mut source = write(&order, &mut dice);
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut h = markdown_harness(&markdown_bytes(&source), dir.path());
+        // The list after each change, and where in that Undo has gone.
+        let mut states: Vec<Vec<(String, HighlightColour)>> = vec![vec![]];
+        let mut now = 0;
+        for n in 0..40 {
+            let ids = h.app.annotations.ids().to_vec();
+            let colour = HighlightColour::ALL[dice.below(5)];
+            let before = states[now].clone();
+            let mut after = before.clone();
+            match dice.below(8) {
+                0 | 1 => {
+                    let on = phrase(WORDS[dice.below(WORDS.len())]);
+                    let mut made = highlight_on(&markdown_bytes(&source), &on);
+                    made.colour = Some(colour);
+                    if h.app.annotations.add(made).is_some() {
+                        after.push((on, colour));
+                    }
+                }
+                2 if !ids.is_empty() => {
+                    let index = dice.below(ids.len());
+                    h.app.annotations.set_colour(ids[index], colour);
+                    after[index].1 = colour;
+                }
+                3 if !ids.is_empty() => {
+                    let index = dice.below(ids.len());
+                    h.app.annotations.remove(ids[index]);
+                    after.remove(index);
+                }
+                4 => {
+                    h.press(UNDO.0, UNDO.1);
+                    now = now.saturating_sub(1);
+                    after = states[now].clone();
+                }
+                5 => {
+                    h.press(REDO.0, REDO.1);
+                    now = (now + 1).min(states.len() - 1);
+                    after = states[now].clone();
+                }
+                _ => {
+                    let from = order.remove(dice.below(order.len()));
+                    order.insert(dice.below(order.len() + 1), from);
+                    source = write(&order, &mut dice);
+                    edit(&mut h, &source);
+                }
+            }
+            if after != states[now] {
+                states.truncate(now + 1);
+                states.push(after);
+                now += 1;
+            }
+            h.app.anchor(false);
+            h.until(|h| h.app.anchoring.sent.is_none() && quotes(h).iter().all(Option::is_some));
+            let on = shown_on(&h, &source);
+            let colours = h.app.annotations.items().iter().map(|a| a.colour.unwrap());
+            let shown: Vec<_> = on.into_iter().map(str::to_owned).zip(colours).collect();
+            assert_eq!(shown, states[now], "seed {seed}, {n}");
+        }
+        assert!(states.len() > 5, "seed {seed}: {} states", states.len());
+    }
 }
 
 #[test]
@@ -604,7 +815,7 @@ fn undo_and_redo_pass_over_what_is_hidden() {
         h.app.annotations.ids()[0],
         Some(noido_core::Note::new("mine still")),
     );
-    edit(&mut h, &PARAGRAPHS.replace("A fox", "A brown fox"));
+    edit(&mut h, &PARAGRAPHS.replace("lazy", "idle"));
     assert_eq!(hidden(&h), [true, false]);
     let kept = h.app.annotations.items()[0].clone();
     let press = |h: &mut Harness, key: (egui::Key, Modifiers)| {
@@ -649,7 +860,7 @@ fn a_removal_whose_text_is_gone_is_not_undone_unseen() {
         .annotations
         .set_colour(h.app.annotations.ids()[1], HighlightColour::Pink);
     h.app.annotations.remove(h.app.annotations.ids()[0]);
-    edit(&mut h, &PARAGRAPHS.replace("A fox", "A brown fox"));
+    edit(&mut h, &PARAGRAPHS.replace("lazy", "idle"));
     let press = |h: &mut Harness, key: (egui::Key, Modifiers)| {
         h.press(key.0, key.1);
         h.until(|h| h.app.anchoring.sent.is_none());
@@ -755,7 +966,7 @@ fn a_removal_undone_twice_before_the_answer_does_not_come_back_unseen() {
         .annotations
         .set_colour(h.app.annotations.ids()[1], HighlightColour::Green);
     h.app.annotations.remove(h.app.annotations.ids()[0]);
-    edit(&mut h, &PARAGRAPHS.replace("A fox", "A brown fox"));
+    edit(&mut h, &PARAGRAPHS.replace("lazy", "idle"));
     h.app.anchor(true);
     at_once(&mut h, &[Action::Undo, Action::Undo]);
     answered(&mut h);
@@ -1001,7 +1212,7 @@ fn undo_is_not_held_for_good_where_the_text_can_not_be_read() {
 fn a_hidden_highlight_stays_hidden_in_another_preset() {
     let bytes = numbered_markdown(500);
     let source = std::str::from_utf8(bytes.as_ref()).unwrap().to_owned();
-    let edited = markdown_bytes(&source.replace("number300", "number three hundred"));
+    let edited = markdown_bytes(&source.replace("number400", "number four hundred"));
     for answered in [true, false] {
         let dir = tempfile::TempDir::new().unwrap();
         let (mut h, _) = typeset_harness(&bytes, &feed(), PresetId::pocketbook(), dir.path());
