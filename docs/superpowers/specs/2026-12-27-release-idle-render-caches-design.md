@@ -41,6 +41,21 @@ three threads have drawn, without the finished pictures:
 "Given back" is after asking the allocator to return what is free. Linux is
 Debian 12 with glibc 2.36 on arm64, in a container.
 
+On Linux that doesn't last. glibc gives each thread a heap of its own, and
+what one thread leaves free the others can't use. After 40 rounds of
+drawing, releasing and giving back, with some data that stays added in every
+round:
+
+| PDF | In use | As it is | One heap for all threads |
+|---|---|---|---|
+| Art-heavy rulebook | 47 MB | 144 MB | 53 MB |
+| Software manual | 32 MB | 124 MB | 36 MB |
+| Programming book | 25 MB | 88 MB | 29 MB |
+
+One heap isn't enough alone: without releasing and giving back, the same
+rounds end at 180, 85 and 68 MB. With both, the memory after a single round
+goes back to 36, 23 and 15 MB.
+
 ## Change
 
 A thread that has had nothing to do for 10 seconds releases its render
@@ -56,11 +71,15 @@ next page starts a new cache.
 - `give_back_memory` is new in noido-engine, which already makes system
   calls of its own. It calls `malloc_zone_pressure_relief` on
   macOS and `malloc_trim` on Linux with glibc. Elsewhere it does nothing.
+- `share_one_heap`, also in noido-engine, has glibc use one heap for all
+  threads (`M_ARENA_MAX` set to 1). `main` calls it first, before there are
+  other threads. Elsewhere it does nothing.
 
 ## What stays the same
 
 - Pages look the same.
-- Drawing many pages in a row is as fast as now.
+- Drawing many pages in a row is as fast as now on macOS. On Linux it is a
+  little slower; see the risks.
 - Drawn pages and thumbnails are kept as now; only what hayro keeps to
   draw the next one goes.
 
@@ -75,6 +94,10 @@ next page starts a new cache.
   without being used, and a reader who looks something up comes back soon.
 - **An arena for the cache.** hayro allocates for itself and can't be given
   one, and the arena wouldn't hold what drawing leaves behind.
+- **Two heaps on Linux.** Memory and page times varied from run to run.
+- **Separate mappings for large blocks on Linux** (`M_MMAP_THRESHOLD`).
+  This saves as much memory as one heap, but a page of the software manual
+  took twice as long, and a page of the programming book half as long again.
 
 ## Risks
 
@@ -89,6 +112,13 @@ next page starts a new cache.
   memory around it from going back. Over 40 rounds of drawing and releasing
   on macOS, with such data added in every round, the process stayed within
   about 8 MB of what was in use; without giving back it was 25 to 45 MB over.
+- With one heap on Linux, threads that allocate at the same time wait for
+  each other. The median page took at most 0.6 ms longer (1.0 → 1.4 ms for
+  the software manual, 3.3 → 3.9 ms for the programming book, no difference
+  for the art-heavy rulebook), and the slowest tenth of the rulebook 25 ms
+  instead of 21 ms. While memory was given back 50 times a second, a small
+  allocation waited up to 5 ms. All of this was measured on arm64 in a
+  container, not on x86-64.
 
 ## Tests
 
@@ -99,6 +129,7 @@ next page starts a new cache.
   same.
 - `Transformed` passes the call on.
 - Memory in use is the same after `give_back_memory`.
+- After `share_one_heap`, threads that allocate add no heaps (Linux only).
 
 The time limit is passed to the threads, so that the tests don't wait. How
 much goes back is up to the system, and is measured by hand.
