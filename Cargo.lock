@@ -2890,6 +2890,7 @@ version = "0.1.0"
 dependencies = [
  "engine-comic",
  "engine-hayro",
+ "jni",
  "memmap2",
  "noido-core",
  "noido-engine",
