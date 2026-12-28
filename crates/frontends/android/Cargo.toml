@@ -20,7 +20,9 @@ memmap2.workspace = true
 noido-core.workspace = true
 noido-engine.workspace = true
 noido-epub.workspace = true
+noido-state.workspace = true
 noido-typeset.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

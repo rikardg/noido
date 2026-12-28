@@ -243,7 +243,7 @@ impl Drop for Book {
 }
 
 /// The file at `path`, mapped, so that a large one takes no memory.
-fn map(path: &Path) -> Result<PdfBytes, String> {
+pub(crate) fn map(path: &Path) -> Result<PdfBytes, String> {
     let file = File::open(path).map_err(|why| why.to_string())?;
     if file.metadata().map_err(|why| why.to_string())?.len() == 0 {
         return Err("the file is empty".into());

@@ -2895,8 +2895,10 @@ dependencies = [
  "noido-core",
  "noido-engine",
  "noido-epub",
+ "noido-state",
  "noido-typeset",
  "tempfile",
+ "toml",
 ]
 
 [[package]]
