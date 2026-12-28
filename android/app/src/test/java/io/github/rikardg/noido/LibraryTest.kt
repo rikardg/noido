@@ -472,6 +472,28 @@ class LibraryTest {
     }
 
     @Test
+    fun aChangeDuringTheCopyIsStillNews() {
+        files.changed = 5
+        add(uri("two-pages.pdf") {
+            files.changed = 9
+            fixture("two-pages.pdf").inputStream()
+        })
+        work()
+        assertTrue(about(), "file-changed = 5" in about())
+    }
+
+    @Test
+    fun veryManyFilesAreNotCopiedAllAtOnce() {
+        library
+        work()
+        add(*Array(50) { uri("$it.pdf") { fixture("text.pdf").inputStream() } })
+        assertEquals(50, library.adding.size)
+        assertTrue("${waiting.size}", waiting.size <= 8)
+        work()
+        assertEquals(emptyList<Adding>(), library.adding)
+    }
+
+    @Test
     fun aNewVersionThatIsNoDocumentLeavesTheOldOne() {
         changedFile(to = "zero-pages.pdf")
         var failed = 0

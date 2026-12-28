@@ -88,25 +88,40 @@ class Library(app: Application, private val shelf: () -> Shelf, private val back
         ready: (String, Document, Kept) -> Unit,
     ) {
         val single = uris.size == 1
-        for (uri in uris) {
-            val file = Adding()
-            adding += file
-            // Each on its own: a file from the network may never arrive.
+        val files = uris.map { it to Adding() }
+        adding += files.map { it.second }
+        // Several at once, as a file from the network may never arrive.
+        for (lane in files.indices.groupBy { it % LANES }.values) {
             background.execute {
-                val name = name(uri)
-                main.post { file.name = name }
-                bring(uri, file, name, screen, { if (single) failed() }, finish = { copy, document ->
-                    val origin = Origin(name, uri.toString(), fromOtherApp, changed(uri))
-                    val id = synchronized(accesses) {
-                        if (!fromOtherApp) keepAccess(uri)
-                        copy.finish(document.title(), origin)
+                for (at in lane) {
+                    val (uri, file) = files[at]
+                    add(uri, file, screen, fromOtherApp, if (single) failed else ({})) { id, document, kept ->
+                        if (single) ready(id, document, kept) else document.close()
                     }
-                    id to kept(shelf, id, document)
-                }) { (id, kept), document ->
-                    if (single) ready(id, document, kept) else document.close()
                 }
             }
         }
+    }
+
+    private fun add(
+        uri: Uri,
+        file: Adding,
+        screen: ScreenSize,
+        fromOtherApp: Boolean,
+        failed: () -> Unit,
+        ready: (String, Document, Kept) -> Unit,
+    ) {
+        val name = name(uri)
+        main.post { file.name = name }
+        // A change from here on may be missing in the copy.
+        val changed = changed(uri)
+        bring(uri, file, name, screen, failed, finish = { copy, document ->
+            val id = synchronized(accesses) {
+                if (!fromOtherApp) keepAccess(uri)
+                copy.finish(document.title(), Origin(name, uri.toString(), fromOtherApp, changed))
+            }
+            id to kept(shelf, id, document)
+        }) { (id, kept), document -> ready(id, document, kept) }
     }
 
     /**
@@ -369,6 +384,9 @@ class Library(app: Application, private val shelf: () -> Shelf, private val back
     override fun onCleared() = adding.forEach(::stop)
 
     private companion object {
+        /** How many files are copied at once. */
+        const val LANES = 8
+
         val WEBP = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Bitmap.CompressFormat.WEBP_LOSSY
         } else {

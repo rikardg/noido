@@ -98,6 +98,9 @@ class Opened(
     private val main = Handler(Looper.getMainLooper())
     private val saveSoon = Runnable { save() }
 
+    /** Whether a file from another app was on its way when Android closed the app. */
+    val wasExpecting get() = state[EXPECTING] ?: false && showing == Showing.List
+
     /** Opens what was shown when Android closed the app, if it was a document. */
     fun restore(screen: ScreenSize) {
         val id: String = state[ID] ?: return
@@ -224,6 +227,7 @@ class Opened(
         showing = what
         state[ID] = idOf(what)
         state[TITLE] = title
+        state[EXPECTING] = what is Showing.Opening && what.id == null
     }
 
     private fun idOf(what: Showing) = when (what) {
@@ -322,6 +326,7 @@ class Opened(
     private companion object {
         const val ID = "shown"
         const val TITLE = "title"
+        const val EXPECTING = "expecting"
         const val SCREEN = "screen"
         const val TAP_AREAS = "tap areas"
 
