@@ -162,6 +162,18 @@ impl LocationMap {
         (line.run.start.part == part).then_some((line.page, line.run))
     }
 
+    /// How many characters of the source each part has, as far as its last
+    /// line. Empty for the identity.
+    pub fn part_sizes(&self) -> Vec<usize> {
+        let mut sizes = Vec::new();
+        for Line { run, .. } in &self.lines {
+            let end = run.end();
+            sizes.resize(sizes.len().max(end.part + 1), 0);
+            sizes[end.part] = end.char.max(sizes[end.part]);
+        }
+        sizes
+    }
+
     /// The first line on `page` whose bottom is below `y`: its start and
     /// its top. None for the identity.
     pub fn first_from(&self, page: usize, y: f32) -> Option<(Location, f32)> {
@@ -278,6 +290,7 @@ mod tests {
         assert_eq!(map.last_line_of(1), None);
         assert_eq!(map.last_line_of(3), None);
         assert_eq!(LocationMap::identity().last_line_of(0), None);
+        assert_eq!(map.part_sizes(), [150, 0, 10]);
     }
 
     #[test]

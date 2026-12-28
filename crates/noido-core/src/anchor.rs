@@ -5,9 +5,10 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use noido_text::{
-    Joined, Query, Span, context_full, folded_prefix, folded_suffix, is_hyphen, same_text,
+    Joined, Passage, Place, Query, Span, folded_prefix, folded_suffix, is_hyphen, same_text,
     text_size,
 };
 
@@ -124,8 +125,8 @@ pub fn check(h: &Annotation, pages: &dyn Pages, fill_missing: bool) -> Result<Ch
     let same = window
         .text_at(span)
         .is_some_and(|t| same_text(&t, &q.exact));
-    let full = context_full(&q.prefix, &q.suffix);
-    if !(same && window.context(span, &q.prefix, &q.suffix) == full) {
+    let full = (prefix.len(), suffix.len());
+    if !(same && window.agreement(span, &prefix, &suffix) == full) {
         return Ok(Check::Search);
     }
     kept.orphaned = false;
@@ -148,7 +149,7 @@ fn stands(h: &Annotation, window: &Joined, unread: (bool, bool)) -> bool {
         return false;
     }
     let (prefix, suffix) = (folded_prefix(&q.prefix), folded_suffix(&q.suffix));
-    let (back, forward) = window.agreement_folded(span, &prefix, &suffix);
+    let (back, forward) = window.agreement(span, &prefix, &suffix);
     let (_, before, after) = window.quote(span);
     let before = folded_prefix(before.trim_start()).len();
     let after = folded_suffix(after.trim_end());
@@ -287,7 +288,7 @@ struct Sought {
     query: Query,
     matches: usize,
     /// Where the last match ends that overlaps none before it.
-    end: (usize, usize),
+    end: Place,
     /// The two halves of a long quote, without accents, which another copy
     /// may lack; empty for another text.
     halves: Vec<Query>,
@@ -297,17 +298,18 @@ struct Sought {
 }
 
 impl Sought {
-    /// Records what starts on `page`, and gives the matches that don't
-    /// overlap one before them, on this page or an earlier one.
-    fn page(&mut self, page: usize, window: &Joined) -> Vec<Span> {
+    /// Records what starts `within` the places of a page, and gives the
+    /// matches that don't overlap one before them, on that page or an earlier
+    /// one.
+    fn page(&mut self, within: Range<Place>, window: &Passage) -> Vec<Span> {
         for half in &self.halves {
-            for span in window.find_on(page, half) {
+            for span in window.find_within(within.clone(), half) {
                 let over = self.halves_over.get_or_insert(span);
                 over.start = over.start.min(span.start);
                 over.end = over.end.max(span.end);
             }
         }
-        let mut found = window.find_on(page, &self.query);
+        let mut found = window.find_within(within, &self.query);
         self.matches += found.len();
         found.retain(|span| {
             let apart = span.start >= self.end;
@@ -340,8 +342,10 @@ pub struct Walk {
     /// The characters it takes before a page and after it, for a match that
     /// starts there and its neighbours.
     need: (usize, usize),
-    /// How many characters the pages walked have.
+    /// How many characters the pages walked have, where each is a part.
     counts: Vec<usize>,
+    /// The page to walk next.
+    next: usize,
     /// The first page that the next ones need.
     from: usize,
 }
@@ -426,44 +430,45 @@ impl Walk {
             listed,
             sought,
             counts: Vec::new(),
+            next: 0,
             from: 0,
         }
     }
 
     /// Whether all of `pages` are walked.
     pub fn is_done(&self, pages: &dyn Pages) -> bool {
-        self.counts.len() >= pages.count()
+        self.next >= pages.count()
     }
 
     /// Walks the next page: records the matches that start on it, with their
     /// context. The answer is the first page that is still needed after that;
     /// `Err` is one that is needed first.
     pub fn page(&mut self, pages: &dyn Pages) -> Result<usize, usize> {
-        let page = self.counts.len();
-        let size = pages.size(page)?;
-        if matches!(size, None | Some(0)) {
-            // Nothing starts on it.
-            self.counts
-                .push(pages.text(page).map_or(0, |text| text.char_count()));
-            return Ok(self.from);
+        let page = self.next;
+        // Nothing starts on a page without text.
+        if pages.size(page)?.is_some_and(|size| size > 0) {
+            let around = pages.around(page..=page, self.need)?;
+            let window = pages.passage(&around.pages)?;
+            #[cfg(test)]
+            for &page in &around.pages {
+                WALKED.with(|c| c.set(c.get() + pages.read(page).unwrap().char_count()));
+            }
+            self.from = around.from;
+            self.record(pages.places_on(page), &window);
         }
-        let around = pages.around(page..=page, self.need)?;
-        let window = pages.join(&around.pages)?;
-        #[cfg(test)]
-        for &page in &around.pages {
-            WALKED.with(|c| c.set(c.get() + pages.read(page).unwrap().char_count()));
+        if !pages.locations().reflows() {
+            let chars = pages.text(page).map_or(0, |text| text.char_count());
+            self.counts.push(chars);
         }
-        self.from = around.from;
-        self.counts.push(pages.read(page)?.char_count());
-        self.record(page, &window);
+        self.next += 1;
         Ok(self.from)
     }
 
-    fn record(&mut self, page: usize, window: &Joined) {
+    fn record(&mut self, within: Range<Place>, window: &Passage) {
         let found: Vec<Vec<Span>> = self
             .sought
             .iter_mut()
-            .map(|sought| sought.page(page, window))
+            .map(|sought| sought.page(within.clone(), window))
             .collect();
         for p in &mut self.pending {
             let Some(query) = p.query else {
@@ -474,7 +479,7 @@ impl Walk {
                 if p.spaced {
                     span = past_space(window, span, p.edge);
                 }
-                let (back, forward) = window.agreement_folded(span, &p.prefix, &p.suffix);
+                let (back, forward) = window.agreement(span, &p.prefix, &p.suffix);
                 let context = back + forward;
                 let sure = (p.prefix.is_empty() && p.suffix.is_empty())
                     || all_agree(&p.prefix, back)
@@ -528,10 +533,19 @@ impl Walk {
 
     /// Puts each pending highlight in `items`, by the index that the walk was
     /// given, at its best candidate, or hides it; and gives the indices of
-    /// those that were found. `unread` tells of pages that had no text for
+    /// those that were found. `unread` tells of `pages` that had no text for
     /// the walk as it could not be read.
-    pub fn finish(mut self, items: &mut [Annotation], unread: bool) -> Vec<usize> {
-        let distances = Distances::new(&self.counts);
+    pub fn finish(
+        mut self,
+        items: &mut [Annotation],
+        pages: &dyn Pages,
+        unread: bool,
+    ) -> Vec<usize> {
+        let distances = if pages.locations().reflows() {
+            Distances::new(&pages.locations().part_sizes())
+        } else {
+            Distances::new(&self.counts)
+        };
         let (listed, steps) = (std::mem::take(&mut self.pending).into_iter())
             .partition::<Vec<_>, _>(|p| p.index < self.listed);
         let mut found = Vec::new();
@@ -685,7 +699,7 @@ fn put(h: &mut Annotation, found: Option<Candidate>) {
     h.orphaned = found.is_none();
 }
 
-/// Where the pages start, counted in characters from the first.
+/// Where the parts start, counted in characters from the first.
 struct Distances {
     before: Vec<usize>,
     total: usize,
@@ -703,26 +717,21 @@ impl Distances {
     }
 
     /// A position past the document's end counts as its end.
-    fn global(&self, (page, char): (usize, usize)) -> usize {
-        self.before.get(page).map_or(self.total, |b| b + char)
+    fn global(&self, (part, char): Place) -> usize {
+        self.before.get(part).map_or(self.total, |b| b + char)
     }
 }
 
 /// A spot at `span` moved past the space next to it on the side its
 /// search text was: forward after a prefix, back before a suffix; as it
 /// was where there is no space.
-fn past_space(window: &Joined, span: Span, edge: Edge) -> Span {
-    match edge {
-        Edge::Whole => span,
-        Edge::End => {
-            let end = window.widen(span, false, true).end;
-            Span { start: end, end }
-        }
-        Edge::Start => {
-            let start = window.widen(span, true, false).start;
-            Span { start, end: start }
-        }
-    }
+fn past_space(window: &Passage, span: Span, edge: Edge) -> Span {
+    let at = match edge {
+        Edge::Whole => return span,
+        Edge::End => window.past_space(span.end),
+        Edge::Start => window.before_space(span.start),
+    };
+    Span { start: at, end: at }
 }
 
 /// The highlights after anchoring.
@@ -806,7 +815,7 @@ pub fn anchor(
         while !walk.is_done(pages) {
             walk.page(pages).expect(AT_HAND);
         }
-        for i in walk.finish(&mut items, false) {
+        for i in walk.finish(&mut items, pages, false) {
             requote(&mut items[i], pages).expect(AT_HAND);
         }
     }
@@ -846,7 +855,102 @@ mod tests {
         fill_missing: bool,
         relocate: bool,
     ) -> Anchored {
-        super::anchor(highlights, &fixed(pages), fill_missing, relocate)
+        let anchored = super::anchor(highlights, &fixed(pages), fill_missing, relocate);
+        if relocate {
+            let walked = WALKED.with(|c| c.get());
+            finds_as_much_in_a_flow(highlights, pages, fill_missing);
+            WALKED.with(|c| c.set(walked));
+        }
+        anchored
+    }
+
+    /// `pages` as text that reflows: each line is a paragraph, with markup
+    /// between them, and there are two pages to a part.
+    fn reflowed(pages: &[&PageText]) -> LocationMap {
+        let mut start = loc(0, 0);
+        let on = |(n, page): (usize, &&PageText)| {
+            if n % 2 == 0 {
+                start = loc(n / 2, 0);
+            }
+            let mut offset = 0;
+            let runs = page.text().split('\n').map(|line| {
+                let chars = line.chars().count();
+                let run = noido_engine::Run {
+                    start,
+                    chars,
+                    top: 0.0,
+                    bottom: 10.0,
+                };
+                let placed = (offset, run);
+                offset += chars + 1;
+                start.char += chars + 2;
+                placed
+            });
+            runs.filter(|(_, run)| run.chars > 0).collect()
+        };
+        LocationMap::from_placed(pages.iter().enumerate().map(on).collect())
+    }
+
+    /// `h` at the same characters of [`reflowed`] pages.
+    fn in_flow(h: &Annotation, pages: &[&PageText], map: &LocationMap) -> Annotation {
+        let place = |at: Location| {
+            let page = pages.get(at.part);
+            if page.is_some_and(|page| at.char < page.char_count()) {
+                return map.location(at.part, at.char).unwrap();
+            }
+            // Past the text: as far from the start of the page.
+            let start = page.and_then(|_| map.page_start(at.part));
+            let start = start.unwrap_or(loc(1000 + at.part, 0));
+            loc(start.part, start.char + at.char)
+        };
+        let (start, end) = h.span();
+        let start = place(start);
+        let end = if h.is_highlight() {
+            let last = place(loc(end.part, end.char.saturating_sub(1)));
+            loc(last.part, last.char + 1)
+        } else {
+            start
+        };
+        let mut h = h.clone();
+        h.set_span(start, end);
+        h
+    }
+
+    /// A search puts the highlights that aren't in their place on the same
+    /// words whether `pages` are fixed or reflow.
+    fn finds_as_much_in_a_flow(highlights: &[Annotation], pages: &[&PageText], fill: bool) {
+        // There a hyphen that a layout adds isn't in the text, unlike these.
+        let mut lines = pages.iter().flat_map(|page| page.text().lines());
+        if lines.any(|line| line.ends_with(is_hyphen)) {
+            return;
+        }
+        let map = reflowed(pages);
+        if !map.reflows() {
+            return;
+        }
+        let gone = |h: &Annotation| check(h, &fixed(pages), fill) == Ok(Check::Search);
+        let search = |items: &mut [Annotation], pages: &dyn Pages| {
+            let list = highlights.iter().enumerate();
+            let pending = list.filter(|(_, h)| gone(h));
+            let pending = pending.map(|(i, _)| (i, items[i].clone())).collect();
+            let mut walk = Walk::new(pending, items.len());
+            while !walk.is_done(pages) {
+                walk.page(pages).unwrap();
+            }
+            walk.finish(items, pages, false)
+        };
+        let mut on_pages = highlights.to_vec();
+        let found = search(&mut on_pages, &fixed(pages));
+        let mut items: Vec<_> = highlights.iter().map(|h| in_flow(h, pages, &map)).collect();
+        let flow = AllPages {
+            locations: &map,
+            texts: pages,
+        };
+        assert_eq!(search(&mut items, &flow), found);
+        for i in found {
+            let expected = in_flow(&on_pages[i], pages, &map);
+            assert_eq!(items[i].span(), expected.span(), "{:?}", items[i].quote);
+        }
     }
 
     /// All of `pages` as one.
@@ -1706,7 +1810,11 @@ mod tests {
             walk.page(&fixed(&refs(&pages))).unwrap();
             assert_eq!(walk.nowhere().count(), 0);
             let mut items = [h.clone()];
-            assert_eq!(walk.finish(&mut items, unread).is_empty(), unread);
+            assert_eq!(
+                walk.finish(&mut items, &fixed(&refs(&pages)), unread)
+                    .is_empty(),
+                unread
+            );
             assert_eq!(items[0].orphaned, unread);
         }
     }
@@ -2023,18 +2131,6 @@ mod tests {
         assert_eq!(WALKED.with(|c| c.get()), 0, "it searched");
     }
 
-    /// The same numbers every time.
-    struct Numbers(u64);
-
-    impl Numbers {
-        fn below(&mut self, n: usize) -> usize {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            (self.0 >> 11) as usize % n
-        }
-    }
-
     /// Pages of short lines, of which many end in a broken word.
     fn broken_lines(numbers: &mut Numbers) -> Vec<PageText> {
         let word = |numbers: &mut Numbers| -> String {
@@ -2084,7 +2180,7 @@ mod tests {
             let q = h.quote.as_ref().unwrap();
             let (prefix, suffix) = (folded_prefix(&q.prefix), folded_suffix(&q.suffix));
             // Not where the highlight or a neighbour ends within a word.
-            if all.agreement_folded(h.text_span(), &prefix, &suffix) == (prefix.len(), suffix.len())
+            if all.agreement(h.text_span(), &prefix, &suffix) == (prefix.len(), suffix.len())
                 && same_text(&all.text_at(h.text_span()).unwrap(), &q.exact)
             {
                 let checked = check(&h, &fixed(&refs(&texts)), false);
@@ -2138,5 +2234,280 @@ mod tests {
         assert!(out.items[0].orphaned);
         let walked = WALKED.with(|c| c.get());
         assert!(walked < 4 * pages.len(), "joined {walked} characters");
+    }
+
+    /// Some of a text that reflows, with the source it starts at; without, it
+    /// is the layout's own.
+    type Piece<'a> = (&'a str, Option<usize>);
+
+    /// Puts text that reflows on pages, all of one part.
+    #[derive(Default)]
+    struct Layout {
+        texts: Vec<PageText>,
+        map: Vec<Vec<(usize, noido_engine::Run)>>,
+        lines: Vec<String>,
+        runs: Vec<(usize, noido_engine::Run)>,
+        line: String,
+        offset: usize,
+    }
+
+    impl Layout {
+        fn piece(&mut self, (text, start): Piece) {
+            let chars = text.chars().count();
+            if let Some(char) = start {
+                let run = noido_engine::Run {
+                    start: loc(0, char),
+                    chars,
+                    top: 0.0,
+                    bottom: 10.0,
+                };
+                self.runs.push((self.offset, run));
+            }
+            self.offset += chars;
+            self.line += text;
+        }
+
+        fn end_line(&mut self) {
+            self.offset += 1;
+            self.lines.push(std::mem::take(&mut self.line));
+        }
+
+        fn end_page(&mut self) {
+            let lines: Vec<&str> = self.lines.iter().map(String::as_str).collect();
+            let text = PageText::with_marked_hyphens(page(&lines));
+            self.texts.push(text);
+            self.map.push(std::mem::take(&mut self.runs));
+            (self.lines, self.offset) = (Vec::new(), 0);
+        }
+    }
+
+    /// Pages of lines of pieces.
+    fn laid_out(pages: &[&[&[Piece]]]) -> (Vec<PageText>, LocationMap) {
+        let mut layout = Layout::default();
+        for lines in pages {
+            for pieces in *lines {
+                pieces.iter().for_each(|piece| layout.piece(*piece));
+                layout.end_line();
+            }
+            layout.end_page();
+        }
+        (layout.texts, LocationMap::from_placed(layout.map))
+    }
+
+    /// The same numbers every time.
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as usize % n
+        }
+    }
+
+    /// `source`, in ASCII and of paragraphs with a blank line between them, on
+    /// lines and pages that break anywhere, some of them without text.
+    fn laid_out_anyhow(source: &str, numbers: &mut Numbers) -> (Vec<PageText>, LocationMap) {
+        let mut layout = Layout::default();
+        let mut start = 0;
+        let end_line = |layout: &mut Layout, numbers: &mut Numbers| {
+            layout.end_line();
+            while numbers.below(3) == 0 {
+                layout.end_page();
+            }
+        };
+        for paragraph in source.split("\n\n") {
+            if numbers.below(4) == 0 {
+                layout.piece(("\u{2022} ", None));
+            }
+            let mut at = 0;
+            for (space, _) in paragraph.match_indices(' ').chain([(paragraph.len(), "")]) {
+                let to = (space + 1).min(paragraph.len());
+                if space > at + 3 && numbers.below(4) == 0 {
+                    layout.piece((&paragraph[at..at + 2], Some(start + at)));
+                    layout.piece(("\u{ad}", None));
+                    end_line(&mut layout, numbers);
+                    at += 2;
+                }
+                layout.piece((&paragraph[at..to], Some(start + at)));
+                if to < paragraph.len() && numbers.below(3) == 0 {
+                    end_line(&mut layout, numbers);
+                }
+                at = to;
+            }
+            end_line(&mut layout, numbers);
+            start += paragraph.len() + 2;
+        }
+        layout.end_page();
+        (layout.texts, LocationMap::from_placed(layout.map))
+    }
+
+    /// Where a search puts `h` in a text that reflows, if anywhere.
+    fn found_in(h: &Annotation, pages: &[&[&[Piece]]]) -> Option<(Location, Location)> {
+        let (texts, map) = laid_out(pages);
+        let pages = AllPages {
+            locations: &map,
+            texts: &texts,
+        };
+        let mut walk = Walk::new(vec![(0, h.clone())], 1);
+        while !walk.is_done(&pages) {
+            walk.page(&pages).unwrap();
+        }
+        let mut items = [h.clone()];
+        let found = walk.finish(&mut items, &pages, false);
+        (!found.is_empty()).then(|| items[0].span())
+    }
+
+    /// A list's marker, a hyphen at a line's end and a table's header that is
+    /// there again are the layout's.
+    #[test]
+    fn what_a_layout_adds_is_not_searched() {
+        let h = |exact, prefix, suffix| quoted((0, 90), (0, 99), exact, prefix, suffix);
+        let item = h("item two", "item one ", " Head");
+        let cell = h("one Head two", "", " end");
+        let pages: &[&[&[Piece]]] = &[
+            &[&[("\u{2022} ", None), ("item one", Some(2))]],
+            &[
+                &[("\u{2022} ", None), ("it", Some(13)), ("\u{ad}", None)],
+                &[("em two", Some(15))],
+                &[("Head", Some(23))],
+                &[("one", Some(30))],
+            ],
+            &[&[("Head", None)], &[("two end", Some(35))]],
+        ];
+        let at = |start, end| Some((loc(0, start), loc(0, end)));
+        assert_eq!(found_in(&item, pages), at(13, 21));
+        assert_eq!(found_in(&cell, pages), None);
+        assert_eq!(found_in(&h("one two", "Head ", ""), pages), at(30, 38));
+    }
+
+    /// The break before it has no character of its own.
+    #[test]
+    fn a_spot_at_a_paragraphs_start_stays_there() {
+        let spot = |prefix: &str, suffix: &str| Annotation {
+            quote: Some(Quote {
+                exact: String::new(),
+                prefix: prefix.into(),
+                suffix: suffix.into(),
+            }),
+            ..spot_at(0, 90)
+        };
+        let whole: &[&[&[Piece]]] = &[&[
+            &[("new", Some(0))],
+            &[("one two", Some(5))],
+            &[("three four", Some(14))],
+        ]];
+        let broken: &[&[&[Piece]]] = &[
+            &[&[("new", Some(0))], &[("one ", Some(5))]],
+            &[&[("two", Some(9))]],
+            &[&[("three four", Some(14))]],
+        ];
+        for pages in [whole, broken] {
+            for (prefix, suffix, at) in [
+                ("one two ", "three four", 14),
+                ("one two", " three four", 12),
+                ("one ", "two three four", 9),
+                ("one", " two three four", 8),
+                ("", "one two three four", 5),
+                ("one two three four", "", 24),
+                // Nothing comes after it any more.
+                ("one two three four ", "five", 24),
+            ] {
+                let found = found_in(&spot(prefix, suffix), pages);
+                assert_eq!(found, Some((loc(0, at), loc(0, at))), "{prefix:?}");
+            }
+        }
+    }
+
+    /// Of two that agree as well the nearer one is taken, by the characters
+    /// of the source: much of it may be on few pages, or on none.
+    #[test]
+    fn how_far_it_is_is_counted_in_the_source() {
+        let h = quoted((0, 100), (0, 103), "cat", "the ", " yy");
+        let pages: &[&[&[Piece]]] = &[
+            &[&[("the cat ran", Some(0))]],
+            &[&[("and so", Some(60))]],
+            &[&[("on it", Some(80))]],
+            &[&[("went", Some(110))]],
+            &[&[("the cat sat", Some(130))]],
+        ];
+        assert_eq!(found_in(&h, pages), Some((loc(0, 134), loc(0, 137))));
+        let far: &[&[&[Piece]]] = &[pages[0], pages[1], &[&[("the cat sat", Some(230))]]];
+        assert_eq!(found_in(&h, far), Some((loc(0, 4), loc(0, 7))));
+    }
+
+    /// `n` paragraphs of a few words, which come again and again.
+    fn paragraphs(n: usize, numbers: &mut Numbers) -> Vec<String> {
+        let words = ["one", "two", "three", "harbour", "wall,", "ha", "keeper"];
+        let paragraph = |_| {
+            let words = (0..1 + numbers.below(12)).map(|_| words[numbers.below(words.len())]);
+            words.collect::<Vec<_>>().join(" ")
+        };
+        (0..n).map(paragraph).collect()
+    }
+
+    #[test]
+    fn the_places_are_the_same_however_the_text_is_laid_out() {
+        let numbers = &mut Numbers(20_261_228);
+        let (mut found, mut gone) = (0, 0);
+        for _ in 0..150 {
+            let mut text = paragraphs(8, numbers);
+            let old = text.join("\n\n");
+            let (texts, map) = laid_out_anyhow(&old, numbers);
+            let quoted = |mut h: Annotation| {
+                let pages = AllPages {
+                    locations: &map,
+                    texts: &texts,
+                };
+                h.quote = quote_in_flow(&h, &pages).unwrap();
+                h.quote.is_some().then_some(h)
+            };
+            let asked: Vec<Annotation> = (0..10)
+                .filter_map(|n| {
+                    let at = numbers.below(old.len());
+                    let to = (at + 1 + numbers.below(40)).min(old.len());
+                    quoted(if n % 3 == 0 {
+                        spot_at(0, at)
+                    } else {
+                        plain((0, at), (0, to))
+                    })
+                })
+                .collect();
+            // A paragraph is moved, one is gone and another is new.
+            let moved = text.remove(numbers.below(text.len()));
+            text.insert(numbers.below(text.len()), moved);
+            text.remove(numbers.below(text.len()));
+            text.insert(numbers.below(text.len()), paragraphs(1, numbers).remove(0));
+            let new = text.join("\n\n");
+            let mut first: Option<Vec<Annotation>> = None;
+            for _ in 0..4 {
+                let (texts, map) = laid_out_anyhow(&new, numbers);
+                let pages = AllPages {
+                    locations: &map,
+                    texts: &texts,
+                };
+                let mut items = asked.clone();
+                let pending = items.iter().cloned().enumerate().collect();
+                let mut walk = Walk::new(pending, items.len());
+                while !walk.is_done(&pages) {
+                    walk.page(&pages).unwrap();
+                }
+                walk.finish(&mut items, &pages, false);
+                let first = first.get_or_insert_with(|| items.clone());
+                assert_eq!(items, *first, "{new:?}");
+            }
+            for h in first.unwrap() {
+                if h.orphaned {
+                    gone += 1;
+                    continue;
+                }
+                found += 1;
+                let (start, end) = h.span();
+                let on = new[start.char..end.char].replace("\n\n", " ");
+                assert_eq!(on, h.quote.unwrap().exact, "{new:?}");
+            }
+        }
+        assert!(found > 500 && gone > 100, "{found} found, {gone} not");
     }
 }

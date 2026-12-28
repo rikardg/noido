@@ -11,7 +11,9 @@
 use std::ops::Range;
 
 use noido_engine::Run;
-use noido_text::{PageText, QUOTE_CONTEXT, folded_prefix, folded_suffix, same_text, text_size};
+use noido_text::{
+    PageText, Passage, QUOTE_CONTEXT, folded_prefix, folded_suffix, same_text, text_size,
+};
 
 use crate::anchor::{LONG_QUOTE, NEAR_NEIGHBOURS, letters};
 use crate::pages::FOR_A_QUOTE;
@@ -175,6 +177,11 @@ pub(crate) struct Flow {
 impl Flow {
     pub(crate) fn text(&self) -> impl Iterator<Item = char> + '_ {
         self.chars.iter().map(|(c, _)| *c)
+    }
+
+    pub(crate) fn into_passage(self) -> Passage {
+        let place = |at: Location| (at.part, at.char);
+        Passage::new((self.chars.into_iter()).map(|(c, at)| (c, at.map(place))))
     }
 
     pub(crate) fn add_page(&mut self, text: &PageText, runs: impl Iterator<Item = (usize, Run)>) {
