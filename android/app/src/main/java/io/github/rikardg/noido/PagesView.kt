@@ -55,6 +55,10 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     private val paper = Paint().apply { color = Color.WHITE }
     private val area = RectF()
 
+    /** Pages that wait to be drawn aren't any more, as nobody can see them. */
+    @Volatile
+    private var hidden = false
+
     fun show(document: Document, place: Place) {
         stop()
         val gap = GAP_DP * resources.displayMetrics.density
@@ -90,7 +94,8 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     override fun onWindowVisibilityChanged(visibility: Int) {
         super.onWindowVisibilityChanged(visibility)
         val shown = shown ?: return
-        if (visibility == VISIBLE) return moved()
+        hidden = visibility != VISIBLE
+        if (!hidden) return moved()
         stop()
         main.removeCallbacks(sharpen)
         move++
@@ -118,7 +123,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
             val area = column.area(draw.page)
             val (width, height) =
                 imageSize(area.width / column.zoom, area.height / column.zoom, draw.small)
-            inBackground({ document.drawPage(draw.page, width, height) }) {
+            inBackground({ if (hidden) null else document.drawPage(draw.page, width, height) }) {
                 images.done(draw, it)
                 drawPages()
                 invalidate()

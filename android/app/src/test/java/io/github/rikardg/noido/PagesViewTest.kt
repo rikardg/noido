@@ -298,4 +298,17 @@ class PagesViewTest {
         }
         assertEquals(Color.WHITE, screen().getPixel(200, 300))
     }
+
+    @Test
+    fun nothingIsDrawnForAWindowThatWentAway() {
+        show("mixed-sizes.pdf")
+        hold = true
+        view.show(document, Place(2, 0f))
+        assertTrue(drawn.isNotEmpty())
+        view.dispatchWindowVisibilityChanged(View.GONE)
+        assertEquals(0, Document.keptBytes())
+        while (drawn.isNotEmpty()) drawn.removeAt(0).run()
+        // A page that was drawn would leave its buffer.
+        assertEquals(0, Document.keptBytes())
+    }
 }
