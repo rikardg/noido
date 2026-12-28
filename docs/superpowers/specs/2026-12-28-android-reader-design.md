@@ -83,14 +83,18 @@ and the choice between turning pages and scrolling.
 - The strip is a tenth of the height, but at least 48 dp below the camera
   cutout, so that it can be hit.
 - With the menu open, a tap on the page closes it and does nothing else.
-- A tap on a link follows it, wherever it is. Back returns to the place the
-  link was followed from.
+- A tap on a link follows it, wherever it is. Back returns to where the
+  reader was before they followed a link or chose a heading in the
+  outline, one jump at a time. If they have read on to another page since,
+  Back first goes to where the jump led. The slider is for looking around,
+  so Back doesn't return to where it was used.
 - Without such a place, Back shows the menu, and Back with the menu open
   goes to the list. With gesture navigation, Back is a swipe in from the
   side, close to the one that turns a page, so a single one must not close
   the document. There is no question, as nothing is lost.
 - After a link, the outline or the slider, a button with "Back to page 87"
-  is shown for a few seconds.
+  is shown for a few seconds, and also when Back has left the page the
+  reader had read on to.
 - The first time a document is opened, the tap areas are shown over the
   page until the reader taps.
 - When the page is taller than the screen, as on a phone on its side or
