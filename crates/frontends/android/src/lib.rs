@@ -7,8 +7,10 @@ mod engine;
 mod handles;
 mod paper;
 mod place;
+mod shelf;
 mod targets;
 
 pub use book::Book;
 pub use paper::{Screen, typography_for};
+pub use shelf::{Entry, Origin, Shelf};
 pub use targets::{Goes, Heading, PageLink};
