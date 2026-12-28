@@ -595,39 +595,21 @@ fn a_page_both_visible_and_previewed_settles_on_one_scale() {
 
 /// The alpha of the image mesh drawn over `rect` in the last frame.
 fn image_alpha(h: &Harness, rect: Rect) -> Option<u8> {
-    fn find(shape: &egui::Shape, rect: Rect) -> Option<u8> {
-        match shape {
-            egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
-                let points: Vec<egui::Pos2> =
-                    mesh.vertices.iter().map(|vertex| vertex.pos).collect();
-                let drawn = egui::Rect::from_points(&points);
-                let same =
-                    (drawn.min - rect.min).length() < 1.5 && (drawn.max - rect.max).length() < 1.5;
-                same.then(|| mesh.vertices[0].color.a())
-            }
-            egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, rect)),
-            _ => None,
-        }
-    }
-    h.shapes.iter().find_map(|c| find(&c.shape, rect))
+    h.painted_images().find_map(|(mesh, drawn)| {
+        let same = (drawn.min - rect.min).length() < 1.5 && (drawn.max - rect.max).length() < 1.5;
+        same.then(|| mesh.vertices[0].color.a())
+    })
 }
 
 /// The alpha of the pagelet's surface (its frame fill) last frame.
 fn surface_alpha(h: &Harness, rect: Rect) -> Option<u8> {
-    fn find(shape: &egui::Shape, rect: Rect) -> Option<u8> {
-        match shape {
-            egui::Shape::Rect(r)
-                if (r.rect.min - rect.min).length() < 1.5
-                    && (r.rect.max - rect.max).length() < 1.5
-                    && r.fill.a() > 0 =>
-            {
-                Some(r.fill.a())
-            }
-            egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, rect)),
-            _ => None,
-        }
-    }
-    h.shapes.iter().find_map(|c| find(&c.shape, rect))
+    h.painted_rects()
+        .find(|r| {
+            (r.rect.min - rect.min).length() < 1.5
+                && (r.rect.max - rect.max).length() < 1.5
+                && r.fill.a() > 0
+        })
+        .map(|r| r.fill.a())
 }
 
 #[test]

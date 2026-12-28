@@ -719,16 +719,8 @@ fn click_button(h: &mut Harness, name: &str) {
 
 /// Clicks the text `text` that was painted last: over the page.
 fn click_last(h: &mut Harness, text: &str) {
-    fn find(shape: &egui::Shape, text: &str) -> Option<Rect> {
-        match shape {
-            egui::Shape::Text(t) if t.galley.text() == text => {
-                Some(Rect::from_min_size(t.pos, t.galley.size()))
-            }
-            egui::Shape::Vec(shapes) => shapes.iter().rev().find_map(|s| find(s, text)),
-            _ => None,
-        }
-    }
-    let at = h.shapes.iter().rev().find_map(|c| find(&c.shape, text));
+    let last = |t: &&egui::epaint::TextShape| t.galley.text() == text;
+    let at = h.painted_texts().rev().find(last).map(text_shape_rect);
     let at = at.unwrap_or_else(|| panic!("no {text}: {:?}", h.texts()));
     h.click(at.center());
 }
@@ -1304,17 +1296,13 @@ fn the_document_is_not_dimmed_behind_the_page() {
     h.until(|h| !h.app.textures.is_empty());
     h.frames(60, vec![]);
     let meshes = |h: &Harness| -> Vec<Color32> {
-        fn walk(s: &egui::Shape, out: &mut Vec<Color32>) {
-            match s {
-                egui::Shape::Mesh(m) => out.extend(m.vertices.first().map(|v| v.color)),
-                egui::Shape::Rect(r) if r.brush.is_some() => out.push(r.fill),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
-                _ => {}
-            }
-        }
-        let mut out = vec![];
-        h.shapes.iter().for_each(|c| walk(&c.shape, &mut out));
-        out
+        h.painted_shapes()
+            .filter_map(|shape| match shape {
+                egui::Shape::Mesh(m) => m.vertices.first().map(|v| v.color),
+                egui::Shape::Rect(r) if r.brush.is_some() => Some(r.fill),
+                _ => None,
+            })
+            .collect()
     };
     let before = meshes(&h);
     h.app.queued.push(Action::EditPresets);

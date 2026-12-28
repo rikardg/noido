@@ -525,8 +525,8 @@ fn sidebar_uses_the_sidebar_fill_and_selection() {
     h.app.sidebar.open = true;
     h.frames(2, vec![]);
     let palette = h.theme().palette(egui::Theme::Dark);
-    assert!(!filled_deep(&h, palette.sidebar).is_empty());
-    assert!(!filled_deep(&h, palette.sidebar_selection).is_empty());
+    assert!(!filled_with(&h, palette.sidebar).is_empty());
+    assert!(!filled_with(&h, palette.sidebar_selection).is_empty());
 }
 
 #[test]

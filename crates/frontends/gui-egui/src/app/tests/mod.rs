@@ -14,6 +14,7 @@ mod outline;
 mod page_menu;
 mod pagelet;
 mod paging;
+mod painted;
 mod reload;
 mod saving;
 mod scale_to_fit;
@@ -48,6 +49,7 @@ use crate::search;
 use crate::settings::SettingsFeed;
 use crate::titlebar::TITLE_BAR_HEIGHT;
 use noido_core::MAX_RENDER_SIDE;
+use painted::*;
 
 /// Ten Letter pages that render as a single white pixel.
 struct BlankEngine;
@@ -372,19 +374,6 @@ pub(crate) fn recent_of(app: &NoidoApp) -> &[PathBuf] {
     &app.recent
 }
 
-/// The colour a text shape is painted in: its first section's, else
-/// the override, else the fallback.
-fn text_shape_color(t: &egui::epaint::TextShape) -> Color32 {
-    t.galley
-        .job
-        .sections
-        .first()
-        .map(|section| section.format.color)
-        .filter(|colour| *colour != Color32::PLACEHOLDER)
-        .or(t.override_text_color)
-        .unwrap_or(t.fallback_color)
-}
-
 /// Runs the app headlessly in egui, one frame per call.
 struct Harness {
     ctx: egui::Context,
@@ -673,7 +662,7 @@ impl Harness {
                 app.logic_pass(ui.ctx());
                 app.show(ui, None)
             });
-            self.shapes = output.shapes.clone();
+            self.shapes = unpacked(&output.shapes);
             if let Some(viewport) = output.viewport_output.get(&egui::ViewportId::ROOT) {
                 self.commands.extend(viewport.commands.iter().cloned());
                 self.repaint_delay = viewport.repaint_delay;
@@ -924,77 +913,11 @@ impl Harness {
         self.commands.contains(&egui::ViewportCommand::StartDrag)
     }
 
-    /// Every text drawn last frame, with where it was drawn.
-    fn latest_texts(&self) -> Vec<(String, Rect)> {
-        fn collect(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
-            match shape {
-                egui::Shape::Text(t) => out.push((
-                    t.galley.text().to_string(),
-                    Rect::from_min_size(t.pos, t.galley.size()),
-                )),
-                egui::Shape::Vec(shapes) => {
-                    for shape in shapes {
-                        collect(shape, out);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut texts = Vec::new();
-        for shape in &self.shapes {
-            collect(&shape.shape, &mut texts);
-        }
-        texts
-    }
-
-    /// Where text exactly equal to `text` was drawn last frame.
-    fn text_rect(&self, text: &str) -> Option<Rect> {
-        fn find(shape: &egui::Shape, text: &str) -> Option<Rect> {
-            match shape {
-                egui::Shape::Text(t) if t.galley.text() == text => {
-                    Some(Rect::from_min_size(t.pos, t.galley.size()))
-                }
-                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, text)),
-                _ => None,
-            }
-        }
-        self.shapes.iter().find_map(|c| find(&c.shape, text))
-    }
-
     /// The theme installed in the harness.
     fn theme(&self) -> Arc<crate::theme::Theme> {
         crate::theme::Theme::current(&self.ctx)
     }
 
-    /// The colour of the last frame's text exactly equal to `text`.
-    fn text_color(&self, text: &str) -> Option<Color32> {
-        fn find(shape: &egui::Shape, text: &str) -> Option<Color32> {
-            match shape {
-                egui::Shape::Text(t) if t.galley.text() == text => Some(text_shape_color(t)),
-                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, text)),
-                _ => None,
-            }
-        }
-        self.shapes.iter().find_map(|c| find(&c.shape, text))
-    }
-
-    /// Every piece of text the last frame painted.
-    fn texts(&self) -> Vec<String> {
-        fn collect(shape: &egui::Shape, into: &mut Vec<String>) {
-            match shape {
-                egui::Shape::Text(t) => into.push(t.galley.text().to_owned()),
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, into)),
-                _ => {}
-            }
-        }
-        let mut texts = Vec::new();
-        self.shapes
-            .iter()
-            .for_each(|c| collect(&c.shape, &mut texts));
-        texts
-    }
-
-    /// Clicks the middle of `text`.
     /// Where the widget with `id` was drawn last frame.
     fn widget_rect(&self, id: egui::Id) -> Rect {
         self.ctx
@@ -1018,6 +941,7 @@ impl Harness {
         self.click(rect.center());
     }
 
+    /// Clicks the middle of `text`.
     fn click_text(&mut self, text: &str) {
         let rect = self
             .text_rect(text)
@@ -1192,28 +1116,6 @@ fn asked(h: &mut Harness, leaving: crate::leave::Leaving) -> Arc<AtomicUsize> {
 
 fn times(count: &AtomicUsize) -> usize {
     count.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// Whether the last frame painted a shape covering `rect` (within 1 point).
-fn painted(h: &Harness, rect: Rect) -> bool {
-    h.shapes.iter().any(|clipped| {
-        let shape = clipped.shape.visual_bounding_rect();
-        (shape.min - rect.min).length() < 1.0 && (shape.max - rect.max).length() < 1.0
-    })
-}
-
-/// Filled rects the last frame painted with this x range (within half a
-/// point), as (top, bottom).
-fn strips(h: &Harness, left: f32, right: f32) -> Vec<(f32, f32)> {
-    h.shapes
-        .iter()
-        .filter_map(|clipped| match &clipped.shape {
-            egui::Shape::Rect(rect) if rect.fill != Color32::TRANSPARENT => Some(rect.rect),
-            _ => None,
-        })
-        .filter(|rect| (rect.min.x - left).abs() < 0.5 && (rect.max.x - right).abs() < 0.5)
-        .map(|rect| (rect.min.y, rect.max.y))
-        .collect()
 }
 
 /// A shell's end of a harness: what the windows asked, and how often
@@ -1572,24 +1474,6 @@ fn blank_texture(ctx: &egui::Context, name: &str) -> PageImage {
     PageImage::load(ctx, name.into(), noido_render::color_image(image))
 }
 
-/// The textures the last frame drew, in order, within `area` if given.
-fn drawn_textures(h: &Harness, area: Option<Rect>) -> Vec<egui::TextureId> {
-    h.shapes
-        .iter()
-        .filter_map(|clipped| match &clipped.shape {
-            egui::Shape::Mesh(mesh)
-                if mesh.texture_id != egui::TextureId::default()
-                    && area.is_none_or(|area| {
-                        area.contains(clipped.shape.visual_bounding_rect().center())
-                    }) =>
-            {
-                Some(mesh.texture_id)
-            }
-            _ => None,
-        })
-        .collect()
-}
-
 /// Long enough for any fade to finish.
 const FADE_FRAMES: usize = (crate::image::FADE_SECONDS * 60.0) as usize + 2;
 
@@ -1640,19 +1524,6 @@ fn recompiled_key() -> DocKey {
     )
 }
 
-/// Where the last frame drew page images (not white placeholders).
-fn images(h: &Harness) -> Vec<Rect> {
-    h.shapes
-        .iter()
-        .filter_map(|clipped| match &clipped.shape {
-            egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
-                Some(clipped.shape.visual_bounding_rect())
-            }
-            _ => None,
-        })
-        .collect()
-}
-
 /// Presses Page Down until the centre is on `page` or later.
 fn go_to(h: &mut Harness, page: usize) {
     for _ in 0..100 {
@@ -1662,18 +1533,6 @@ fn go_to(h: &mut Harness, page: usize) {
         h.press(egui::Key::PageDown, Modifiers::NONE);
     }
     panic!("never reached page {page}");
-}
-
-/// Where the last frame painted `text`, if it did.
-fn text_rect(h: &Harness, text: &str) -> Option<Rect> {
-    fn find(shape: &egui::Shape, text: &str) -> Option<Rect> {
-        match shape {
-            egui::Shape::Text(t) if t.galley.text() == text => Some(shape.visual_bounding_rect()),
-            egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, text)),
-            _ => None,
-        }
-    }
-    h.shapes.iter().find_map(|c| find(&c.shape, text))
 }
 
 /// Ten Letter pages; records the page and scale of every render.
@@ -1770,56 +1629,6 @@ fn on_sepia() -> Settings {
         paper: noido_core::Paper::Sepia,
         ..Settings::default()
     }
-}
-
-/// The rectangles filled with `colour` last frame.
-fn filled_with(h: &Harness, colour: Color32) -> Vec<Rect> {
-    h.shapes
-        .iter()
-        .filter_map(|clipped| match &clipped.shape {
-            egui::Shape::Rect(r) if r.fill == colour => Some(r.rect),
-            _ => None,
-        })
-        .collect()
-}
-
-/// The centre and radius of each circle stroked in `colour` last frame.
-fn stroked_circles(h: &Harness, colour: Color32) -> Vec<(egui::Pos2, f32)> {
-    h.shapes
-        .iter()
-        .filter_map(|clipped| match &clipped.shape {
-            egui::Shape::Circle(c) if c.stroke.width > 0.0 && c.stroke.color == colour => {
-                Some((c.center, c.radius))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-/// The rectangles filled with `colour`, including nested shapes and
-/// their corner radii.
-fn filled_rects_deep(h: &Harness, colour: Color32) -> Vec<egui::epaint::RectShape> {
-    fn find(shape: &egui::Shape, colour: Color32, out: &mut Vec<egui::epaint::RectShape>) {
-        match shape {
-            egui::Shape::Rect(r) if r.fill == colour => out.push(r.clone()),
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| find(s, colour, out)),
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    for clipped in &h.shapes {
-        find(&clipped.shape, colour, &mut out);
-    }
-    out
-}
-
-/// The rectangles filled with `colour`, including shapes nested in a
-/// `Shape::Vec` such as a popup's frame.
-fn filled_deep(h: &Harness, colour: Color32) -> Vec<Rect> {
-    filled_rects_deep(h, colour)
-        .into_iter()
-        .map(|r| r.rect)
-        .collect()
 }
 
 /// Runs frames only while egui asks for one at once, as a window
@@ -2398,25 +2207,8 @@ fn current_hit_page(h: &Harness) -> Option<usize> {
     hits.current().and_then(|i| hits.get(i)).map(|hit| hit.page)
 }
 
-/// The rectangles filled with `colour` below the title bar.
-fn filled(h: &Harness, colour: Color32) -> Vec<Rect> {
-    h.shapes
-        .iter()
-        .filter_map(|clipped| match &clipped.shape {
-            egui::Shape::Rect(r) if r.fill == colour && r.rect.min.y >= TITLE_BAR_HEIGHT => {
-                Some(r.rect)
-            }
-            _ => None,
-        })
-        .collect()
-}
-
 fn no_pages_with_text() -> TextEngine {
     TextEngine::new(&[&[], &[" "], &[]])
-}
-
-fn drawn(h: &Harness, text: &str) -> usize {
-    h.texts().iter().filter(|t| *t == text).count()
 }
 
 fn next(h: &mut Harness) -> Option<usize> {
@@ -2511,43 +2303,6 @@ fn hover_link(h: &mut Harness, at: egui::Pos2) {
     h.frames(1, vec![Event::PointerMoved(at)]);
     h.until(|h| h.cursor == egui::CursorIcon::PointingHand);
     assert_eq!(h.cursor, egui::CursorIcon::PointingHand);
-}
-
-/// The rectangles stroked in the hyperlink colour last frame.
-fn link_outlines(h: &Harness) -> Vec<Rect> {
-    let colour = h.ctx.global_style().visuals.hyperlink_color;
-    fn find(shape: &egui::Shape, colour: Color32, out: &mut Vec<Rect>) {
-        match shape {
-            egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.stroke.color == colour => {
-                out.push(r.rect);
-            }
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| find(s, colour, out)),
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    for clipped in &h.shapes {
-        find(&clipped.shape, colour, &mut out);
-    }
-    out
-}
-
-/// The flash's outlines drawn last frame (wider than the hover outline).
-fn flash_outlines(h: &Harness) -> Vec<Rect> {
-    fn find(shape: &egui::Shape, out: &mut Vec<Rect>) {
-        match shape {
-            egui::Shape::Rect(r) if r.stroke.width == FLASH_OUTLINE_WIDTH => {
-                out.push(r.rect);
-            }
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| find(s, out)),
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    for clipped in &h.shapes {
-        find(&clipped.shape, &mut out);
-    }
-    out
 }
 
 /// Hovers the link at page point (`x`, `y`) on `page`, then clicks it.
@@ -3354,23 +3109,6 @@ fn open_rotation(h: &mut Harness) {
     h.frames(2, vec![]);
 }
 
-/// Every check mark drawn, with the rect it was drawn in and its colour.
-fn marks(h: &Harness) -> Vec<(Rect, Color32)> {
-    fn collect(shape: &egui::Shape, out: &mut Vec<(Rect, Color32)>) {
-        match shape {
-            egui::Shape::Text(t) if t.galley.text() == crate::titlebar::MARK => {
-                let rect = Rect::from_min_size(t.pos, t.galley.size());
-                out.push((rect, text_shape_color(t)));
-            }
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
-            _ => {}
-        }
-    }
-    let mut all = Vec::new();
-    h.shapes.iter().for_each(|c| collect(&c.shape, &mut all));
-    all
-}
-
 /// The check mark immediately left of `label` on its row, if one was
 /// drawn.
 fn mark_beside(h: &Harness, label: Rect) -> Option<(Rect, Color32)> {
@@ -3413,24 +3151,6 @@ impl Row {
             .map(|ink| self.contrast(ink))
             .fold(f32::INFINITY, f32::min)
     }
-}
-
-/// What the last frame's rectangles come to at `at`, without shadows.
-fn fill_at(h: &Harness, at: egui::Pos2) -> Color32 {
-    fn lay(shape: &egui::Shape, at: egui::Pos2, under: &mut Color32) {
-        match shape {
-            egui::Shape::Rect(r) if r.rect.contains(at) && r.blur_width == 0.0 => {
-                *under = under.blend(r.fill);
-            }
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| lay(s, at, under)),
-            _ => {}
-        }
-    }
-    let mut fill = Color32::BLACK;
-    for clipped in h.shapes.iter().filter(|c| c.clip_rect.contains(at)) {
-        lay(&clipped.shape, at, &mut fill);
-    }
-    fill
 }
 
 /// The row with `label`, which has `shortcut` unless that is empty.
@@ -3692,18 +3412,6 @@ fn header_of(h: &Harness, index: impl Which) -> egui::Pos2 {
         (c.swatches[4].max.x + buttons) / 2.0,
         c.swatches[4].center().y,
     )
-}
-
-/// Whether a line was drawn with an end at `at`.
-fn line_from(h: &Harness, at: egui::Pos2) -> bool {
-    fn find(shape: &egui::Shape, at: egui::Pos2) -> bool {
-        match shape {
-            egui::Shape::LineSegment { points, .. } => points.iter().any(|p| p.distance(at) < 1.0),
-            egui::Shape::Vec(shapes) => shapes.iter().any(|s| find(s, at)),
-            _ => false,
-        }
-    }
-    h.shapes.iter().any(|c| find(&c.shape, at))
 }
 
 /// Where `index`'s card is from its icon.

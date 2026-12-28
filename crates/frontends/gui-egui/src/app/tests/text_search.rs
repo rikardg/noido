@@ -987,7 +987,7 @@ fn highlights_drawn_for_visible_hits() {
     search_for(&mut h, "cat");
     h.frames(2, vec![]);
     let warning = h.theme().palette(egui::Theme::Dark).warning;
-    let current = filled(&h, search::current_fill(warning));
+    let current = filled_below_title_bar(&h, search::current_fill(warning));
     assert_eq!(current.len(), 1, "{current:?}");
     // "a cat": "cat" is chars 2..5 of the first line, at 72 + 2 × 6 pt.
     let scale = h.app.view.scale();
@@ -999,7 +999,7 @@ fn highlights_drawn_for_visible_hits() {
         (current[0].height() - 12.0 * scale).abs() < 1.0,
         "{current:?}"
     );
-    let others = filled(&h, search::highlight_fill(warning));
+    let others = filled_below_title_bar(&h, search::highlight_fill(warning));
     assert!(!others.is_empty());
     assert!(others.iter().all(|r| r.min.y > current[0].min.y));
 }
@@ -1205,8 +1205,8 @@ fn cleared_search_shows_thumbnails_again() {
     assert!(h.app.sidebar_view.result_rows().is_empty());
     assert!(!h.app.sidebar_view.drawn().is_empty());
     let warning = h.theme().palette(egui::Theme::Dark).warning;
-    assert!(filled(&h, search::highlight_fill(warning)).is_empty());
-    assert!(filled(&h, search::current_fill(warning)).is_empty());
+    assert!(filled_below_title_bar(&h, search::highlight_fill(warning)).is_empty());
+    assert!(filled_below_title_bar(&h, search::current_fill(warning)).is_empty());
 }
 
 #[test]

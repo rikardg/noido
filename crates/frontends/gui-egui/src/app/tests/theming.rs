@@ -1,5 +1,13 @@
 use super::*;
 
+/// The rectangles filled with `colour`, with their corner radii.
+fn filled_shapes(h: &Harness, colour: Color32) -> Vec<egui::epaint::RectShape> {
+    h.painted_rects()
+        .filter(|r| r.fill == colour)
+        .cloned()
+        .collect()
+}
+
 fn sepia() -> Color32 {
     let [r, g, b] = noido_core::Paper::Sepia.rgb();
     Color32::from_rgb(r, g, b)
@@ -160,12 +168,12 @@ fn menu_uses_the_menu_fill_and_hover() {
     let palette = h.theme().palette(egui::Theme::Dark);
     h.click(h.app.bar.menu.center());
     h.frames(30, vec![]);
-    assert!(!filled_deep(&h, palette.menu_fill).is_empty());
+    assert!(!filled_with(&h, palette.menu_fill).is_empty());
     // An entry near the top: a long menu is taller than the window and
     // the rest is a wheel away.
     let entry = h.text_rect("Fit width").expect("the menu's first entries");
     h.frames(30, vec![Event::PointerMoved(entry.center())]);
-    assert!(!filled_deep(&h, palette.menu_hover).is_empty());
+    assert!(!filled_with(&h, palette.menu_hover).is_empty());
 }
 
 #[test]
@@ -177,7 +185,7 @@ fn settings_uses_the_dialog_fill() {
     h.frames(30, vec![]);
     let dialog = egui::CornerRadius::same(18);
     assert!(
-        filled_rects_deep(&h, palette.dialog_fill)
+        filled_shapes(&h, palette.dialog_fill)
             .iter()
             .any(|r| r.corner_radius == dialog),
         "settings frame not at the dialog radius"
@@ -192,7 +200,7 @@ fn info_uses_the_dialog_fill() {
     let palette = h.theme().palette(egui::Theme::Dark);
     let dialog = egui::CornerRadius::same(18);
     assert!(
-        filled_rects_deep(&h, palette.dialog_fill)
+        filled_shapes(&h, palette.dialog_fill)
             .iter()
             .any(|r| r.corner_radius == dialog),
         "info frame not at the dialog radius"
@@ -259,7 +267,7 @@ fn a_theme_change_reaches_an_open_dialog() {
     let light = h.theme().palette(egui::Theme::Light).dialog_fill;
     let dialog = egui::CornerRadius::same(18);
     assert!(
-        filled_rects_deep(&h, light)
+        filled_shapes(&h, light)
             .iter()
             .any(|r| r.corner_radius == dialog),
         "open settings did not repaint with the light dialog"

@@ -285,8 +285,8 @@ fn an_unreadable_file_labels_new_pages_and_keeps_shown_ones() {
     h.press(egui::Key::End, Modifiers::NONE);
     h.until(|h| h.app.tracker.failed(9));
     h.frames(2, vec![]);
-    assert!(text_rect(&h, crate::image::UNREADABLE_PAGE).is_some());
-    assert!(text_rect(&h, crate::image::FAILED_PAGE).is_none());
+    assert!(h.text_rect(crate::image::UNREADABLE_PAGE).is_some());
+    assert!(h.text_rect(crate::image::FAILED_PAGE).is_none());
     assert!(
         h.app.textures.contains_key(&0),
         "shown page lost its texture"
@@ -318,7 +318,7 @@ fn a_shown_page_keeps_its_image_when_a_re_render_finds_the_file_broken() {
     h.frames(2, vec![]);
     assert!(h.app.textures.contains_key(&0), "shown page lost its image");
     assert!(!h.app.tracker.failed(0), "shown page marked failed");
-    assert!(text_rect(&h, crate::image::UNREADABLE_PAGE).is_none());
+    assert!(h.text_rect(crate::image::UNREADABLE_PAGE).is_none());
 }
 
 #[test]
@@ -326,7 +326,8 @@ fn a_failed_page_says_so_in_its_middle() {
     let mut h = Harness::build_with(Arc::new(FailingEngine(10)), |app| app);
     h.until(|h| h.app.tracker.failed(0));
     h.frames(2, vec![]);
-    let label = text_rect(&h, crate::image::FAILED_PAGE)
+    let label = h
+        .text_rect(crate::image::FAILED_PAGE)
         .expect("no failure label on a page whose render failed");
     let page = first_page_rect(&h);
     assert!(
@@ -351,7 +352,9 @@ fn a_failed_page_keeps_its_thumbnail_with_the_label_at_its_foot() {
     let page = first_page_rect(&h);
     let thumbnail = h.app.thumbnail(0).unwrap().texture.id();
     assert!(drawn_textures(&h, Some(page)).contains(&thumbnail));
-    let label = text_rect(&h, crate::image::FAILED_PAGE).expect("no failure label");
+    let label = h
+        .text_rect(crate::image::FAILED_PAGE)
+        .expect("no failure label");
     assert!(
         page.contains_rect(label),
         "label {label:?} outside {page:?}"
@@ -380,7 +383,7 @@ fn a_narrow_failed_page_is_greyed_without_a_label() {
                 && (r.rect.max - page.max).length() < 1.0)
     });
     assert!(greyed, "page {page:?} not greyed");
-    assert!(text_rect(&h, crate::image::FAILED_PAGE).is_none());
+    assert!(h.text_rect(crate::image::FAILED_PAGE).is_none());
 }
 
 #[test]
@@ -391,7 +394,7 @@ fn a_loading_page_has_no_failure_label() {
     h.frames(3, vec![]);
     assert!(!h.app.textures.contains_key(&0), "page 1 rendered already");
     assert!(painted(&h, first_page_rect(&h)), "page 1 not drawn");
-    assert!(text_rect(&h, crate::image::FAILED_PAGE).is_none());
+    assert!(h.text_rect(crate::image::FAILED_PAGE).is_none());
     drop(gate);
 }
 
@@ -415,7 +418,7 @@ fn a_rendered_page_has_no_failure_label() {
     let mut h = Harness::new();
     h.until(|h| h.app.textures.contains_key(&0));
     h.frames(2, vec![]);
-    assert!(text_rect(&h, crate::image::FAILED_PAGE).is_none());
+    assert!(h.text_rect(crate::image::FAILED_PAGE).is_none());
 }
 
 #[test]
