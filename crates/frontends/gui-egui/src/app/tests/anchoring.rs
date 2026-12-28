@@ -1070,13 +1070,10 @@ fn opening_fills_a_missing_quote() {
 
 #[test]
 fn opening_an_edited_file_takes_no_new_quote() {
-    let engine =
-        TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"], &["one more"]]).gated();
-    let (mut h, _dir) = opened_with(engine.clone(), the_cat(), true);
-    assert!(h.app.anchoring.sent.is_some(), "anchoring was asked for");
-    engine.open_gate();
-    h.until(|h| h.app.anchoring.sent.is_none());
-    assert!(h.app.anchoring.sent.is_none(), "never answered");
+    let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"], &["one more"]]);
+    let (mut h, _dir) = opened_with(engine, the_cat(), true);
+    // Asked for, and answered.
+    h.until(|h| !edited(h));
     assert_eq!(quotes(&h), vec![None]);
 }
 
@@ -1625,7 +1622,8 @@ fn undo_keeps_a_highlight_that_never_moved() {
         (&["a plain line of words"], 2..7),
     ];
     for (lines, on) in cases {
-        let far: &[&str] = &["a page in between"];
+        // More than a quote has of what is after it.
+        let far: &[&str] = &["a page in between, with all of the neighbours"];
         let before = TextEngine::new(&[lines, far, &["a dog ran"]]);
         let (mut h, _dir) = opened_with(before, quoted_dog(2), false);
         answered(&mut h);

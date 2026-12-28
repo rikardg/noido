@@ -4,8 +4,8 @@
 use std::io::{Cursor, Write};
 
 use noido_core::{
-    Annotation, Annotations, Caret, FlowCheck, HighlightColour, LocationMap, PageTextState,
-    Typography, check_in_flow, quote_in_flow,
+    AllPages, Annotation, Annotations, Caret, FlowCheck, HighlightColour, LocationMap,
+    PageTextState, Typography, check_in_flow, quote_in_flow,
 };
 use noido_engine::{PdfBytes, PdfEngine};
 use noido_text::{PageText, on_page};
@@ -31,6 +31,13 @@ impl LaidOut {
         }
     }
 
+    fn pages(&self) -> AllPages<'_, PageText> {
+        AllPages {
+            locations: &self.map,
+            texts: &self.texts,
+        }
+    }
+
     /// A highlight from the start of `words`, which are on one line, to
     /// `more` characters after them; past the page's, to the next page.
     fn highlight(&self, words: &str, more: usize) -> Annotation {
@@ -53,16 +60,13 @@ impl LaidOut {
         let colour = HighlightColour::Yellow;
         let made = Annotation::from_carets(at(start), end, colour, &self.map, known);
         let mut made = made.unwrap();
-        let text = |page: usize| self.texts.get(page);
-        made.quote = quote_in_flow(&made, &self.map, self.texts.len(), text).unwrap();
+        made.quote = quote_in_flow(&made, &self.pages()).unwrap();
         assert_eq!(made.quote.as_ref().unwrap().exact, words);
         made
     }
 
     fn has(&self, highlight: &Annotation) -> bool {
-        let text = |page: usize| self.texts.get(page);
-        let pages = self.texts.len();
-        let check = check_in_flow(highlight, &self.map, pages, text, |_| false).unwrap();
+        let check = check_in_flow(highlight, &self.pages()).unwrap();
         assert_ne!(check, FlowCheck::Unknown);
         matches!(check, FlowCheck::Stands(_))
     }

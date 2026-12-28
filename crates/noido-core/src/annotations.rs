@@ -1200,7 +1200,11 @@ mod tests {
         assert!(highlights.undo());
         assert!(highlights.redo());
         assert!(highlights.set_colour(highlights.ids()[0], HighlightColour::Pink));
-        let result = crate::anchor(highlights.items(), &[&new], false, true);
+        let pages = crate::AllPages {
+            locations: &LocationMap::identity(),
+            texts: &[new],
+        };
+        let result = crate::anchor(highlights.items(), &pages, false, true);
         assert!(result.relocated);
         highlights.anchored(result.items, &[]);
         assert!(highlights.undo());

@@ -4,7 +4,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use noido_core::PageTextState;
+use noido_core::{LocationMap, PageTextState, Pages};
 use noido_text::PageText;
 
 /// How many bytes of page text are kept. A page of prose is about 20 kB, so
@@ -145,6 +145,35 @@ impl Texts {
     }
 }
 
+/// The document's text as far as the window has it, to read a quote from.
+pub struct AtHand<'a> {
+    pub texts: &'a Texts,
+    pub locations: &'a LocationMap,
+}
+
+impl Pages for AtHand<'_> {
+    fn count(&self) -> usize {
+        self.texts.pages.len()
+    }
+
+    fn locations(&self) -> &LocationMap {
+        self.locations
+    }
+
+    /// Without text it may be a page that couldn't be read: the text thread
+    /// can tell.
+    fn text(&self, page: usize) -> Option<&PageText> {
+        match self.texts.get(page) {
+            PageTextState::Known(text) if text.char_count() > 0 => Some(text),
+            _ => None,
+        }
+    }
+
+    fn is_unread(&self, _: usize) -> bool {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +181,27 @@ mod tests {
 
     fn text(lines: &[&str]) -> Arc<PageText> {
         Arc::new(PageText::new(page(lines)))
+    }
+
+    #[test]
+    fn a_page_without_text_is_left_to_the_text_thread() {
+        let mut texts = Texts::new(4);
+        for (page, lines) in [(0, &["the end"][..]), (1, &[]), (2, &["the cat"])] {
+            texts.want(page, |_| {});
+            texts.insert(page, text(lines));
+        }
+        let pages = AtHand {
+            texts: &texts,
+            locations: &LocationMap::identity(),
+        };
+        let quote = |page, char| {
+            let at = noido_core::Location { part: page, char };
+            let spot = noido_core::Annotation::spot(at, noido_core::Note::new("n"));
+            noido_core::read_quote(&spot, &pages)
+        };
+        // The page after it, then the page before it.
+        assert_eq!(quote(0, 7), Err(1));
+        assert_eq!(quote(2, 7), Err(1));
     }
 
     /// A text of `Texts` that was asked for and arrived.

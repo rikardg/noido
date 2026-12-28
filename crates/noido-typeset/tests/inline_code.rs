@@ -1,7 +1,7 @@
 //! Inline code broken between its parts: no text is lost or added, and
 //! highlights, links and places are as over any line's end.
 
-use noido_core::{Annotation, HighlightColour, Typography, quote_in_flow};
+use noido_core::{AllPages, Annotation, HighlightColour, Typography, quote_in_flow};
 use noido_engine::{Document, Location, LocationMap, PdfBytes, PdfEngine};
 use noido_text::{PageText, Query, copy_text, on_page};
 use noido_typeset::TypesetEngine;
@@ -27,6 +27,13 @@ impl LaidOut {
             document,
             texts,
             map,
+        }
+    }
+
+    fn pages(&self) -> AllPages<'_, PageText> {
+        AllPages {
+            locations: &self.map,
+            texts: &self.texts,
         }
     }
 
@@ -102,8 +109,7 @@ fn a_highlight_over_a_break_in_code_has_the_same_quote_in_every_layout() {
         let mut first = None;
         for typography in &presets() {
             let laid_out = LaidOut::new(&source, typography);
-            let text = |page: usize| laid_out.texts.get(page);
-            let quote = quote_in_flow(&highlight, &laid_out.map, laid_out.texts.len(), text);
+            let quote = quote_in_flow(&highlight, &laid_out.pages());
             let quote = quote.expect("every page is there").expect("a quote");
             assert_eq!(&quote.exact, code, "at {}", typography.width);
             assert_eq!(first.get_or_insert_with(|| quote.clone()), &quote);
@@ -344,8 +350,7 @@ fn a_break_before_a_no_break_space_is_found_and_quoted_as_the_space() {
                 let query = Query::new(&words).unwrap();
                 let found = laid_out.texts.iter().map(|t| t.find(&query).len());
                 assert_eq!(found.sum::<usize>(), 1, "{source} at {width}");
-                let text = |page: usize| laid_out.texts.get(page);
-                let quote = quote_in_flow(&highlight, &laid_out.map, laid_out.texts.len(), text);
+                let quote = quote_in_flow(&highlight, &laid_out.pages());
                 let quote = quote.expect("every page is there").expect("a quote");
                 assert_eq!(first.get_or_insert_with(|| quote.clone()), &quote);
                 assert!(!quote.exact.contains('\u{ad}'), "at {width}: {quote:?}");
