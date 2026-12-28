@@ -28,4 +28,12 @@ class TapsTest {
     fun everyTapIsTheMenuWhenScrolling() {
         for (x in listOf(0f, 200f, 399f)) assertEquals(Tap.Menu, at(x, 300f, turning = false))
     }
+
+    @Test
+    fun theStripIsATenthOrLargeEnoughToHit() {
+        assertEquals(200f, stripOf(height = 2000, cutout = 0, density = 2f))
+        assertEquals(96f, stripOf(height = 800, cutout = 0, density = 2f))
+        // Below the camera.
+        assertEquals(246f, stripOf(height = 2000, cutout = 150, density = 2f))
+    }
 }

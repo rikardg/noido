@@ -15,6 +15,7 @@ import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
@@ -60,6 +61,11 @@ class ScreensTest {
     private val reader = object : Reader {
         override var place = Place(0, 0f)
         override var turning by mutableStateOf(true)
+        override var hint by mutableStateOf(false)
+
+        override fun hintSeen() {
+            hint = false
+        }
 
         override fun moved(place: Place, progress: Float) {
             this.place = place
@@ -364,5 +370,45 @@ class ScreensTest {
         compose.waitForIdle()
         compose.onNodeWithText("Untitled").assertIsDisplayed()
         compose.onNode(hasSetProgress()).assertDoesNotExist()
+    }
+
+    @Test
+    fun theTapAreasAreShownUntilATap() {
+        reader.hint = true
+        read()
+        compose.onNodeWithText("Previous page").assertIsDisplayed()
+        compose.onNodeWithText("Menu").assertIsDisplayed()
+        compose.onNodeWithText("Next page").assertIsDisplayed().performTouchInput { click() }
+        compose.waitForIdle()
+        assertFalse(reader.hint)
+        compose.onNodeWithText("Next page").assertDoesNotExist()
+        // That tap was only for the hint.
+        assertEquals(0, place.page)
+    }
+
+    @Test
+    fun theTapAreasWaitUntilTheMenuIsClosed() {
+        reader.hint = true
+        read()
+        openMenu()
+        compose.onNodeWithText("Next page").assertDoesNotExist()
+        tapPages()
+        compose.onNodeWithText("Next page").assertIsDisplayed()
+    }
+
+    @Test
+    fun theShownTapAreasAreWhereTheTapsAre() {
+        reader.hint = true
+        read()
+        val view = pagesView()!!
+        val density = compose.density.density
+        for ((text, tap) in listOf("Previous page" to Tap.Previous, "Next page" to Tap.Next)) {
+            val area = compose.onNodeWithTag(text, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+            assertEquals(tap, view.tapAt(area.left + density, area.top + density))
+            assertEquals(tap, view.tapAt(area.right - density, area.bottom - density))
+            assertEquals(Tap.Menu, view.tapAt(area.center.x, area.top - density))
+            val inwards = if (tap == Tap.Previous) area.right + density else area.left - density
+            assertEquals(Tap.Menu, view.tapAt(inwards, area.center.y))
+        }
     }
 }

@@ -20,6 +20,9 @@
     <string name="back_to_page">Back to page %1$d</string>
     <string name="turn_pages">Turn pages</string>
     <string name="scroll">Scroll</string>
+    <string name="menu">Menu</string>
+    <string name="previous_page">Previous page</string>
+    <string name="next_page">Next page</string>
     <string name="cannot_open">%1$s can’t be opened: %2$s</string>
     <string name="cannot_remove">%1$s can’t be removed: %2$s</string>
     <string name="no_picker">This device has no app for picking files</string>
