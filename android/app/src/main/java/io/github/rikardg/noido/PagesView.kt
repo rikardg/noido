@@ -14,8 +14,10 @@ import android.os.Looper
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.animation.DecelerateInterpolator
 import android.widget.OverScroller
 import java.io.IOException
 import java.util.concurrent.Executor
@@ -26,7 +28,7 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
- * The pages of a document, to scroll and zoom.
+ * The pages of a document, to turn or scroll, and to zoom.
  *
  * [drawing] runs what takes long. It should have two threads, as many as
  * a [Document] draws pages at once.
@@ -39,7 +41,13 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
      */
     var onMoved: (Place, Float) -> Unit = { _, _ -> }
 
-    private data class Shown(val document: Document, val column: PageColumn, val images: PageImages<Bitmap>)
+    /** Is told when a tap asks for the menu, or to close it. */
+    var onMenu: () -> Unit = {}
+
+    /** Whether the menu is over the pages. Every tap closes it then. */
+    var menuShown = false
+
+    private data class Shown(val document: Document, val column: PageLayout, val images: PageImages<Bitmap>)
 
     /** A part of a page, drawn for the zoom at that time. */
     private class Sharp(val page: Int, val scale: Float, val x: Int, val y: Int, val image: Bitmap)
@@ -54,6 +62,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     private val sharpen = Runnable { sharpen() }
     private val scroller = OverScroller(context)
     private var zooming: ValueAnimator? = null
+    private var turning: ValueAnimator? = null
     private val smooth = Paint(Paint.FILTER_BITMAP_FLAG)
     private val paper = Paint().apply { color = Color.WHITE }
     private val area = RectF()
@@ -62,10 +71,10 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     @Volatile
     private var hidden = false
 
-    fun show(document: Document, place: Place) {
+    fun show(document: Document, place: Place, turning: Boolean = false) {
         stop()
         val gap = GAP_DP * resources.displayMetrics.density
-        val column = PageColumn(document.pages, gap)
+        val column = if (turning) PageTurner(document.pages) else PageColumn(document.pages, gap)
         column.goTo(place)
         if (width > 0) column.resize(width, height)
         shown = Shown(document, column, PageImages(document.pages.size, memoryLimit()) {
@@ -86,7 +95,8 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
         val shown = shown ?: return
         stop()
         shown.column.resize(width, height)
-        if (width != oldWidth) {
+        // A page that is turned is fitted to the height as well.
+        if (width != oldWidth || shown.column is PageTurner) {
             shown.images.forget()
             sharp = emptyList()
         }
@@ -100,6 +110,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
         hidden = visibility != VISIBLE
         if (!hidden) return moved()
         stop()
+        (shown.column as? PageTurner)?.settle()
         main.removeCallbacks(sharpen)
         move++
         shown.images.forget()
@@ -212,6 +223,68 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
         scroller.forceFinished(true)
         zooming?.cancel()
         zooming = null
+        turning?.cancel()
+        turning = null
+    }
+
+    private fun tapAt(event: MotionEvent): Tap {
+        val least = (rootWindowInsets?.displayCutout?.safeInsetTop ?: 0) + STRIP_DP * resources.displayMetrics.density
+        val strip = maxOf(height / 10f, least)
+        return tapAt(event.x, event.y, width, height, strip, shown?.column is PageTurner)
+    }
+
+    /** Does what a tap at the side or with the menu open does, if it is one. */
+    private fun tapAtOnce(event: MotionEvent): Boolean {
+        val tap = tapAt(event)
+        when {
+            menuShown -> onMenu()
+            tap == Tap.Menu -> return false
+            else -> turn(if (tap == Tap.Next) 1 else -1)
+        }
+        return true
+    }
+
+    private fun turn(by: Int) {
+        val turner = shown?.column as? PageTurner ?: return
+        turner.turn(by)
+        slideIn()
+    }
+
+    /** Moves the page from where it is to its place. */
+    private fun slideIn() {
+        val turner = shown?.column as? PageTurner ?: return
+        moved()
+        if (turner.shift == 0f) return
+        turning = ValueAnimator.ofFloat(turner.shift, 0f).apply {
+            duration = TURN_MS
+            interpolator = DecelerateInterpolator()
+            addUpdateListener {
+                turner.shiftBy(it.animatedValue as Float - turner.shift)
+                moved()
+            }
+            start()
+        }
+    }
+
+    /** The finger was lifted, or Android [took] the swipe, as for Back. */
+    private fun lifted(took: Boolean) {
+        val turner = shown?.column as? PageTurner ?: return
+        // A tap has started it already.
+        if (turning != null) return
+        if (pulling == true && !took) {
+            speeds.computeCurrentVelocity(1000)
+            val fast = FAST_DP * resources.displayMetrics.density
+            turner.letGo(-speeds.xVelocity, fast)
+        }
+        if (turner.shift != 0f) slideIn()
+    }
+
+    /** Scrolls the pages, or pulls the page aside. */
+    private fun drag(byX: Float, byY: Float) {
+        val column = shown?.column ?: return
+        if (pulling == null) pulling = column is PageTurner && column.zoom == 1f && abs(byX) > abs(byY)
+        if (pulling == true) (column as PageTurner).shiftBy(byX) else column.scrollBy(byX, byY)
+        moved()
     }
 
     override fun computeScroll() {
@@ -225,24 +298,47 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     // The second touch of a double tap, which may turn out to be a swipe.
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     private var swiping = false
+
+    /** Whether the drag turns the page; null until it has a direction. */
+    private var pulling: Boolean? = null
+    private val speeds = VelocityTracker.obtain()
+
+    /** Whether the last tap has done something already. */
+    private var tapped = false
+
+    /** Whether the finger came down on pages that were moving on. */
+    private var stopping = false
     private var lastX = 0f
     private var lastY = 0f
 
     private val drags = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(event: MotionEvent): Boolean {
+            stopping = !scroller.isFinished
             stop()
+            (shown?.column as? PageTurner)?.grab()
+            return true
+        }
+
+        override fun onSingleTapUp(event: MotionEvent): Boolean {
+            // Such a tap only stops the pages, unless it closes the menu.
+            tapped = (stopping && !menuShown) || tapAtOnce(event)
+            return true
+        }
+
+        /** It was no double tap. */
+        override fun onSingleTapConfirmed(event: MotionEvent): Boolean {
+            if (!tapped) onMenu()
             return true
         }
 
         override fun onScroll(start: MotionEvent?, now: MotionEvent, byX: Float, byY: Float): Boolean {
-            val column = shown?.column ?: return false
-            column.scrollBy(byX, byY)
-            moved()
+            drag(byX, byY)
             return true
         }
 
         override fun onFling(start: MotionEvent?, end: MotionEvent, speedX: Float, speedY: Float): Boolean {
             val column = shown?.column ?: return false
+            if (pulling == true) return true
             scroller.fling(
                 column.x.toInt(), column.y.toInt(), -speedX.toInt(), -speedY.toInt(),
                 0, column.maxX.toInt(), 0, column.maxY.toInt(),
@@ -264,13 +360,15 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
                 MotionEvent.ACTION_MOVE -> {
                     if (hypot(lastX - event.x, lastY - event.y) > slop) swiping = true
                     if (!swiping || pinches.isInProgress) return true
-                    column.scrollBy(lastX - event.x, lastY - event.y)
+                    drag(lastX - event.x, lastY - event.y)
                     lastX = event.x
                     lastY = event.y
-                    moved()
                 }
-                MotionEvent.ACTION_UP -> if (!swiping) {
-                    zoomTo(if (column.zoom > 1.01f) 1f else DOUBLE_TAP_ZOOM, event.x, event.y)
+                MotionEvent.ACTION_UP -> when {
+                    swiping || tapAtOnce(event) -> {}
+                    // The first one was a tap of its own, and so is this.
+                    tapped -> onMenu()
+                    else -> zoomTo(if (column.zoom > 1.01f) 1f else DOUBLE_TAP_ZOOM, event.x, event.y)
                 }
             }
             return true
@@ -283,34 +381,71 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     private val pinches =
         ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
+                // No page is pulled aside until the next touch.
+                pulling = false
                 shown?.column?.zoomBy(detector.scaleFactor, detector.focusX, detector.focusY)
                 moved()
                 return true
+            }
+
+            override fun onScaleEnd(detector: ScaleGestureDetector) {
+                val column = shown?.column ?: return
+                // It looks whole, but could only be moved and not be turned.
+                if (column.zoom < LEAST_ZOOM) zoomTo(1f, detector.focusX, detector.focusY)
             }
         }).apply { isQuickScaleEnabled = false }
 
     private fun zoomTo(zoom: Float, x: Float, y: Float) {
         val column = shown?.column ?: return
+        // Else it could be the page on its way out that is kept in place.
+        (column as? PageTurner)?.settle()
+        // A step that ends at an edge would lose what is at the focus.
+        val page = column.visible.lastOrNull { column.area(it).top <= y } ?: column.visible.first
+        val (left, top) = column.area(page)
+        val across = (x - left) / column.scale(page)
+        val down = (y - top) / column.scale(page)
         zooming = ValueAnimator.ofFloat(column.zoom, zoom).apply {
             addUpdateListener {
                 column.zoomBy(it.animatedValue as Float / column.zoom, x, y)
+                val (atX, atY) = column.area(page)
+                val scale = column.scale(page)
+                column.scrollBy(atX + across * scale - x, atY + down * scale - y)
                 moved()
             }
             start()
         }
     }
 
-    // Taps do nothing yet that a click would have to do as well.
+    // TalkBack turns pages in another way, which is still to come.
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            pulling = null
+            speeds.clear()
+        }
+        speeds.addMovement(event)
         pinches.onTouchEvent(event)
         drags.onTouchEvent(event)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_UP -> lifted(took = false)
+            MotionEvent.ACTION_CANCEL -> lifted(took = true)
+        }
         return true
     }
 
     companion object {
         const val DOUBLE_TAP_ZOOM = 2.5f
         private const val GAP_DP = 8
+
+        /** A pinch that ends below this goes back to the whole page. */
+        private const val LEAST_ZOOM = 1.05f
+
+        /** The least height of the strip for the menu, below the cutout. */
+        private const val STRIP_DP = 48
+
+        /** A swipe that is faster than this in a second turns the page. */
+        private const val FAST_DP = 200
+        private const val TURN_MS = 200L
 
         /** How long the pages have to rest before the sharp parts are drawn. */
         private const val REST_MS = 80L
