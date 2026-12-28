@@ -19,6 +19,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowSystemClock
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -28,12 +29,14 @@ class PagesViewTest {
     private lateinit var document: Document
     private lateinit var view: PagesView
     private var place = Place(0, 0f)
+    private var menus = 0
 
     @Before
     fun setUp() {
         val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
         view = PagesView(activity) { if (hold) drawn += it else it.run() }
         activity.setContentView(view)
+        view.onMenu = { menus++ }
         view.onMoved = { moved, _ -> place = moved }
         settle()
         view.layout(0, 0, 400, 600)
@@ -42,9 +45,9 @@ class PagesViewTest {
     @After
     fun tearDown() = document.close()
 
-    private fun show(name: String, at: Place = Place(0, 0f)) {
+    private fun show(name: String, at: Place = Place(0, 0f), turning: Boolean = false) {
         document = Document.open(fixture(name), ScreenSize(80.0, 160.0))
-        view.show(document, at)
+        view.show(document, at, turning)
         settle()
     }
 
@@ -247,13 +250,14 @@ class PagesViewTest {
         assertEquals("not zoomed", 290f, place.y * 400 / whole, 20f)
     }
 
-    private fun pinch(from: Float, to: Float) {
+    /** One finger may go on for [after] pixels when the other is lifted. */
+    private fun pinch(from: Float, to: Float, after: Float = 0f) {
         val down = SystemClock.uptimeMillis()
         val fingers = Array(2) { MotionEvent.PointerProperties().apply { id = it } }
-        fun send(action: Int, count: Int, apart: Float) {
+        fun send(action: Int, count: Int, apart: Float, by: Float = 0f) {
             val at = Array(2) {
                 MotionEvent.PointerCoords().apply {
-                    x = 200f + (if (it == 0) -apart else apart) / 2
+                    x = 200f + by + (if (it == 0) -apart else apart) / 2
                     y = 300f
                     pressure = 1f
                     size = 1f
@@ -273,7 +277,11 @@ class PagesViewTest {
             send(MotionEvent.ACTION_MOVE, 2, from + (to - from) * step / 20)
         }
         send(MotionEvent.ACTION_POINTER_UP or second, 2, to)
-        send(MotionEvent.ACTION_UP, 1, to)
+        for (step in 1..5) {
+            settle(16)
+            send(MotionEvent.ACTION_MOVE, 1, to, after * step / 5)
+        }
+        send(MotionEvent.ACTION_UP, 1, to, after)
         settle()
     }
 
@@ -310,5 +318,335 @@ class PagesViewTest {
         while (drawn.isNotEmpty()) drawn.removeAt(0).run()
         // A page that was drawn would leave its buffer.
         assertEquals(0, Document.keptBytes())
+    }
+
+    private fun tap(x: Float, y: Float) {
+        val down = SystemClock.uptimeMillis()
+        touch(MotionEvent.ACTION_DOWN, x, y, down)
+        settle(30)
+        touch(MotionEvent.ACTION_UP, x, y, down)
+    }
+
+    /** Quickly, without a rest at the end. */
+    private fun swipe(fromX: Float, toX: Float, y: Float = 300f) {
+        val down = SystemClock.uptimeMillis()
+        touch(MotionEvent.ACTION_DOWN, fromX, y, down)
+        for (step in 1..5) {
+            settle(10)
+            touch(MotionEvent.ACTION_MOVE, fromX + (toX - fromX) * step / 5, y, down)
+        }
+        touch(MotionEvent.ACTION_UP, toX, y, down)
+        settle()
+    }
+
+    /** Four pages that look different, each as large as the screen. */
+    private fun turned(at: Int = 0, name: String = "comic.cbz") = show(name, Place(at, 0f), turning = true)
+
+    /** What the screen shows of a page that nobody touched. */
+    private fun untouched(page: Int): Bitmap {
+        view.show(document, Place(page, 0f), true)
+        settle()
+        return screen()
+    }
+
+    @Test
+    fun aTapAtTheSideTurnsThePageAtOnce() {
+        turned()
+        tap(390f, 300f)
+        assertEquals(1, place.page)
+        settle()
+        tap(10f, 300f)
+        assertEquals(0, place.page)
+        settle()
+        assertEquals("only turned", 0, menus)
+    }
+
+    @Test
+    fun quickTapsTurnAsManyPages() {
+        turned()
+        repeat(3) {
+            tap(390f, 300f)
+            settle(50)
+        }
+        assertEquals(3, place.page)
+        settle()
+        assertEquals(0, menus)
+    }
+
+    @Test
+    fun theTurnedPageEndsInItsPlace() {
+        turned(1)
+        tap(390f, 300f)
+        val coming = screen()
+        settle()
+        val there = screen()
+        assertEquals(0.0, difference(there, untouched(2)), 0.0)
+        assertTrue("it came in from the side", difference(coming, there) > 0)
+    }
+
+    @Test
+    fun aTapInTheMiddleIsTheMenuOnceItIsNoDoubleTap() {
+        turned()
+        tap(200f, 300f)
+        assertEquals(0, menus)
+        settle()
+        assertEquals(1, menus)
+        doubleTap(200f, 300f)
+        assertEquals(1, menus)
+        assertEquals(0, place.page)
+    }
+
+    @Test
+    fun everyTapIsTheMenuWhenScrolling() {
+        show("mixed-sizes.pdf")
+        tap(390f, 300f)
+        settle()
+        assertEquals(1, menus)
+        assertEquals(Place(0, 0f), place)
+    }
+
+    @Test
+    fun aTapWithTheMenuOpenOnlyClosesIt() {
+        turned()
+        view.menuShown = true
+        view.onMenu = {
+            menus++
+            view.menuShown = false
+        }
+        tap(390f, 300f)
+        assertEquals("at once", 1, menus)
+        settle()
+        assertEquals("and once", 1, menus)
+        assertEquals(0, place.page)
+    }
+
+    @Test
+    fun aSwipeTurnsThePage() {
+        turned()
+        swipe(300f, 200f)
+        assertEquals(1, place.page)
+        swipe(200f, 300f)
+        assertEquals(0, place.page)
+        swipe(200f, 300f)
+        assertEquals(0, place.page)
+    }
+
+    @Test
+    fun aSwipeSoonAfterATapTurnsThePage() {
+        turned()
+        tap(300f, 300f)
+        settle(50)
+        swipe(300f, 200f)
+        assertEquals(2, place.page)
+    }
+
+    @Test
+    fun aSwipeWhileThePageComesInTurnsTheNext() {
+        turned()
+        tap(390f, 300f)
+        swipe(300f, 200f)
+        assertEquals(2, place.page)
+    }
+
+    @Test
+    fun aSlowShortPullLetsThePageGoBack() {
+        turned()
+        val whole = screen()
+        drag(300f, 300f, 200f, 300f)
+        settle()
+        assertEquals(0, place.page)
+        assertEquals(0.0, difference(whole, screen()), 0.0)
+        drag(380f, 300f, 100f, 300f)
+        settle()
+        assertEquals(1, place.page)
+    }
+
+    @Test
+    fun aTurnThatIsTouchedStillEnds() {
+        turned()
+        tap(390f, 300f)
+        settle(50)
+        tap(200f, 300f)
+        settle()
+        val stopped = screen()
+        assertEquals(1, place.page)
+        assertEquals(0.0, difference(stopped, untouched(1)), 0.0)
+    }
+
+    @Test
+    fun aDragMovesAZoomedPageAndATapTurnsIt() {
+        turned(name = "layout.md")
+        doubleTap(200f, 300f)
+        val zoomed = screen()
+        drag(300f, 300f, 50f, 300f)
+        settle()
+        assertEquals(0, place.page)
+        assertTrue("it moved", difference(zoomed, screen()) > 0)
+        tap(390f, 300f)
+        assertEquals(1, place.page)
+    }
+
+    @Test
+    fun aDoubleTapZoomsInWhereItIs() {
+        show("outline.pdf", turning = true)
+        // There is room above and below the page, which goes away.
+        doubleTap(200f, 200f)
+        val scale = 400 / document.pages[0].width
+        val above = (600 - document.pages[0].height * scale) / 2
+        val tapped = (200 - above) / scale
+        assertEquals(tapped, place.y + 200 / (scale * PagesView.DOUBLE_TAP_ZOOM), 1f)
+    }
+
+    @Test
+    fun aDoubleTapWhileAPageComesInZoomsInWhereItIs() {
+        show("page-buttons.pdf", turning = true)
+        doubleTap(130f, 100f)
+        val atRest = screen()
+        val blank = Bitmap.createBitmap(400, 600, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+        assertTrue("there is something to compare", difference(atRest, blank) > 1)
+        view.show(document, Place(1, 0f), turning = true)
+        settle()
+        // The clock goes on without the animation: the page is still on its way.
+        for (x in listOf(10f, 130f, 130f)) {
+            ShadowSystemClock.advanceBy(Duration.ofMillis(60))
+            val down = SystemClock.uptimeMillis()
+            touch(MotionEvent.ACTION_DOWN, x, 100f, down)
+            touch(MotionEvent.ACTION_UP, x, 100f, down)
+        }
+        settle()
+        assertEquals(0, place.page)
+        assertTrue("${difference(atRest, screen())}", difference(atRest, screen()) < 1)
+    }
+
+    @Test
+    fun aPageOnItsSideIsScrolledDownAndTurnedSideways() {
+        turned(name = "mixed-sizes.pdf")
+        view.layout(0, 0, 600, 400)
+        settle()
+        drag(300f, 350f, 310f, 200f)
+        settle()
+        assertEquals(0, place.page)
+        assertTrue("$place", place.y > 50)
+        swipe(400f, 250f, y = 200f)
+        assertEquals(Place(1, 0f), place)
+    }
+
+    @Test
+    fun aTapInTheMiddleSoonAfterOneAtTheSideIsTheMenu() {
+        turned()
+        tap(305f, 300f)
+        settle(50)
+        tap(290f, 300f)
+        settle()
+        assertEquals(1, place.page)
+        assertEquals(1, menus)
+        assertEquals("not zoomed", 0.0, difference(screen(), untouched(1)), 0.0)
+    }
+
+    @Test
+    fun aPinchPullsNoPageAside() {
+        turned()
+        pinch(100f, 350f)
+        pinch(390f, 60f, after = -150f)
+        assertEquals(0, place.page)
+        assertEquals(0.0, difference(screen(), untouched(0)), 0.0)
+    }
+
+    @Test
+    fun aHigherScreenDrawsTurnedPagesAnew() {
+        turned(name = "sample.md")
+        view.layout(0, 0, 400, 300)
+        settle()
+        view.layout(0, 0, 400, 900)
+        settle()
+        assertEquals(0.0, difference(screen(), untouched(0)), 0.0)
+    }
+
+    /** A swipe that Android takes over, as for Back or the home screen. */
+    private fun swipeThatIsTaken(fromX: Float, toX: Float) {
+        val down = SystemClock.uptimeMillis()
+        touch(MotionEvent.ACTION_DOWN, fromX, 300f, down)
+        for (step in 1..5) {
+            settle(10)
+            touch(MotionEvent.ACTION_MOVE, fromX + (toX - fromX) * step / 5, 300f, down)
+        }
+        touch(MotionEvent.ACTION_CANCEL, toX, 300f, down)
+    }
+
+    @Test
+    fun aSwipeThatAndroidTakesTurnsNoPage() {
+        turned(at = 1)
+        swipeThatIsTaken(5f, 300f)
+        settle()
+        assertEquals(1, place.page)
+        assertEquals(0.0, difference(screen(), untouched(1)), 0.0)
+    }
+
+    @Test
+    fun aTurnEndsWhileNobodySeesIt() {
+        turned()
+        tap(390f, 300f)
+        view.dispatchWindowVisibilityChanged(View.GONE)
+        view.dispatchWindowVisibilityChanged(View.VISIBLE)
+        settle()
+        assertEquals(1, place.page)
+        assertEquals(0.0, difference(screen(), untouched(1)), 0.0)
+    }
+
+    /** Leaves the pages moving. Waiting, however short, runs it to its end. */
+    private fun fling() {
+        val down = SystemClock.uptimeMillis()
+        touch(MotionEvent.ACTION_DOWN, 350f, 350f, down)
+        for (step in 1..5) {
+            settle(10)
+            touch(MotionEvent.ACTION_MOVE, 350f, 350f - 20 * step, down)
+        }
+        touch(MotionEvent.ACTION_UP, 350f, 250f, down)
+    }
+
+    @Test
+    fun aTapThatStopsAFlingDoesNothingElse() {
+        show("mixed-sizes.pdf")
+        fling()
+        tap(200f, 300f)
+        settle()
+        assertEquals(0, menus)
+        tap(200f, 300f)
+        settle()
+        assertEquals(1, menus)
+    }
+
+    @Test
+    fun aTapThatStopsAFlingTurnsNoPage() {
+        turned(name = "layout.md")
+        view.layout(0, 0, 400, 390)
+        settle()
+        fling()
+        tap(390f, 200f)
+        settle()
+        assertEquals(0, place.page)
+        tap(390f, 200f)
+        assertEquals(1, place.page)
+    }
+
+    @Test
+    fun aPinchThatEndsNearlyAtTheWholePageGoesAllTheWay() {
+        turned(name = "layout.md")
+        val whole = screen()
+        pinch(200f, 260f)
+        assertTrue("in", difference(whole, screen()) > 0)
+        pinch(260f, 209f)
+        assertEquals(0.0, difference(whole, screen()), 0.0)
+        swipe(300f, 200f)
+        assertEquals(1, place.page)
+    }
+
+    @Test
+    fun aTapWithTheMenuOpenClosesItWhileThePagesMove() {
+        show("mixed-sizes.pdf")
+        view.menuShown = true
+        fling()
+        tap(200f, 300f)
+        assertEquals(1, menus)
     }
 }
