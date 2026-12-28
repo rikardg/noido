@@ -362,8 +362,9 @@ pub fn links<'local>(
     .resolve::<Throw>()
 }
 
-/// The id, title, size, time of last reading and progress of each document
-/// in turn. The progress is empty before a place was saved.
+/// The id, title, size, time of last reading, progress and whether another
+/// app sent it, of each document in turn. The progress is empty before a
+/// place was saved.
 #[jni_mangle("io.github.rikardg.noido.Native")]
 pub fn entries<'local>(
     mut env: EnvUnowned<'local>,
@@ -379,6 +380,7 @@ pub fn entries<'local>(
                 entry.bytes.to_string(),
                 entry.last_read.to_string(),
                 entry.progress.map(|it| it.to_string()).unwrap_or_default(),
+                entry.from_other_app.to_string(),
             ]
         });
         table(env, rows.collect())
@@ -534,6 +536,70 @@ pub fn turning<'local>(
     env.with_env(|env| -> Result<_, Failure> {
         let turning = handles::shelf(shelf)?.turning(&id.try_to_string(env)?);
         Ok(turning.map_or(-1, i32::from))
+    })
+    .resolve::<Throw>()
+}
+
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn keep<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+    id: JString<'local>,
+) {
+    env.with_env(|env| -> Result<_, Failure> {
+        let id = id.try_to_string(env)?;
+        Ok(handles::shelf(shelf)?.keep(&id)?)
+    })
+    .resolve::<Throw>()
+}
+
+/// The link to the file and the date of its last known version, or null.
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn original<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+    id: JString<'local>,
+) -> JObjectArray<'local, JString<'local>> {
+    env.with_env(|env| -> Result<_, Failure> {
+        let id = id.try_to_string(env)?;
+        match handles::shelf(shelf)?.original(&id) {
+            Some((link, changed)) => table(env, vec![[link, changed.to_string()]]),
+            None => Ok(JObjectArray::default()),
+        }
+    })
+    .resolve::<Throw>()
+}
+
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn pass_over<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+    id: JString<'local>,
+    changed: i64,
+) {
+    env.with_env(|env| -> Result<_, Failure> {
+        let id = id.try_to_string(env)?;
+        Ok(handles::shelf(shelf)?.pass_over(&id, time(changed))?)
+    })
+    .resolve::<Throw>()
+}
+
+/// Whether the contents of the copy are others than those of the document.
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn replace<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+    id: JString<'local>,
+    begun: JString<'local>,
+    changed: i64,
+) -> bool {
+    env.with_env(|env| -> Result<_, Failure> {
+        let (id, begun) = (id.try_to_string(env)?, begun.try_to_string(env)?);
+        Ok(handles::shelf(shelf)?.replace(&id, Path::new(&begun), time(changed))?)
     })
     .resolve::<Throw>()
 }
