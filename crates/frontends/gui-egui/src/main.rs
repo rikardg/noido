@@ -167,6 +167,8 @@ fn no_window(error: impl std::fmt::Display) -> LaunchError {
 }
 
 fn main() -> ExitCode {
+    // First, while there are no other threads.
+    noido_engine::share_one_heap();
     let args = without_psn(std::env::args_os());
     #[cfg(target_os = "macos")]
     if let Ok(exe) = std::env::current_exe()
