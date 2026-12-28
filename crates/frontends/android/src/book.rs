@@ -12,11 +12,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 
 use memmap2::Mmap;
 use noido_core::Typography;
-use noido_engine::{
-    Document, EngineError, LocationMap, PdfBytes, PdfEngine, PixelRect, Rgba8Image, Size,
-};
+use noido_engine::{Document, EngineError, LocationMap, PdfBytes, PixelRect, Rgba8Image, Size};
 
-use crate::engine::AnyEngine;
+use crate::engine::{AnyEngine, Engine};
 
 /// How many pages are drawn at once.
 const WORKERS: usize = 2;
@@ -39,7 +37,7 @@ struct Queue {
 
 /// What the threads of a book share.
 struct Desk {
-    engine: Box<dyn PdfEngine>,
+    engine: Box<dyn Engine>,
     bytes: PdfBytes,
     queue: Mutex<Queue>,
     changed: Condvar,
@@ -79,6 +77,9 @@ impl Desk {
             drop(queue);
             let Some(job) = job else {
                 document = None;
+                // Each thread does this once it has drawn its last page, so
+                // nothing of that page is left either.
+                self.engine.release_memory();
                 continue;
             };
             let done = catch_unwind(AssertUnwindSafe(|| {
@@ -123,7 +124,7 @@ impl Book {
         Self::start(Box::new(AnyEngine::new(typography)), map(path)?)
     }
 
-    fn start(engine: Box<dyn PdfEngine>, bytes: PdfBytes) -> Result<Self, String> {
+    fn start(engine: Box<dyn Engine>, bytes: PdfBytes) -> Result<Self, String> {
         let desk = Arc::new(Desk {
             engine,
             bytes,
@@ -229,8 +230,7 @@ impl Book {
     }
 
     /// Lets go of what can be made again quickly, for an app in the
-    /// background. The layout of a long text stays, as it takes seconds,
-    /// and so do the pictures of an EPUB that were shown: up to 64 MB.
+    /// background. The layout of a long text stays, as it takes seconds.
     pub fn release_memory(&self) {
         self.desk.change(|queue| queue.releases += 1);
     }
@@ -263,7 +263,7 @@ mod tests {
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
-    use noido_engine::{Document, EngineError};
+    use noido_engine::{Document, EngineError, PdfEngine};
 
     use super::*;
 
@@ -390,6 +390,7 @@ mod tests {
     struct Seen {
         opened: AtomicUsize,
         dropped: AtomicUsize,
+        released: AtomicUsize,
         drawing: Mutex<usize>,
         more: Condvar,
         held: Mutex<bool>,
@@ -456,6 +457,12 @@ mod tests {
         fn open(&self, _: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
             self.0.opened.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(FakeDocument(self.0.clone())))
+        }
+    }
+
+    impl Engine for FakeEngine {
+        fn release_memory(&self) {
+            self.0.released.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -549,6 +556,27 @@ mod tests {
         book.release_memory();
         seen.wait_for(0);
         assert!(book.draw_page(DRAWS, 10, 10).is_ok());
+    }
+
+    #[test]
+    fn what_the_engine_keeps_is_released_after_the_last_page() {
+        within_reason(|| {
+            let (book, seen) = fake();
+            std::thread::scope(|scope| {
+                scope.spawn(|| book.draw_page(HELD, 10, 10));
+                seen.wait_for_drawing(1);
+                book.release_memory();
+                // The other thread is free, but this page is still drawn.
+                let released = || seen.released.load(Ordering::SeqCst);
+                while released() == 0 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                seen.let_go();
+                while released() < WORKERS {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+        });
     }
 
     #[test]

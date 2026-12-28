@@ -6,6 +6,12 @@ use noido_core::Typography;
 use noido_engine::{Document, EngineError, PdfBytes, PdfEngine};
 use noido_typeset::TypesetEngine;
 
+/// An engine that can let go of what it keeps between documents.
+pub(crate) trait Engine: PdfEngine {
+    /// Lets go of what can be made again quickly.
+    fn release_memory(&self);
+}
+
 /// The engine for any file, chosen by its first bytes. The desktop has the
 /// same choice in `document.rs`; `noido-session` is to make it for both.
 pub(crate) struct AnyEngine {
@@ -19,6 +25,12 @@ impl AnyEngine {
         Self {
             typeset: TypesetEngine::new(None, typography),
         }
+    }
+}
+
+impl Engine for AnyEngine {
+    fn release_memory(&self) {
+        self.typeset.release_pictures();
     }
 }
 
