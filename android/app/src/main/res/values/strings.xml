@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name" translatable="false">noido</string>
+    <string name="open">Open a document</string>
+    <string name="opening">Opening…</string>
+    <string name="cannot_open">%1$s can’t be opened: %2$s</string>
+    <string name="no_picker">This device has no app for picking files</string>
+    <string name="nameless">The file</string>
+</resources>
