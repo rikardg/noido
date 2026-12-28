@@ -122,6 +122,9 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
     // The last one is last.
     var links by rememberSaveable(stateSaver = followedSaver) { mutableStateOf(emptyList<Followed>()) }
     var pages by remember { mutableStateOf<PagesView?>(null) }
+    // How far the page was moved sideways when the reader took the slider,
+    // and null when they let it go. Their place stays the same until then.
+    var looking by remember { mutableStateOf<Float?>(null) }
     val context = LocalContext.current
     var outlineShown by rememberSaveable { mutableStateOf(false) }
     // Null until it is there, which takes a moment for a long document.
@@ -138,6 +141,7 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
 
     /** Goes to a place the reader chose in the menu. */
     fun jump(place: Place, room: Boolean = false) {
+        looking = null
         // The first place counts while the reader looks around.
         val first = from ?: reader.place
         pages?.goTo(place, room, across = if (room) 0f else null)
@@ -185,8 +189,10 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
         factory = { context ->
             PagesView(context).also {
                 it.onMoved = { place, progress ->
-                    reader.moved(place, progress)
-                    page = place.page
+                    if (looking == null) {
+                        reader.moved(place, progress)
+                        page = place.page
+                    }
                 }
                 it.onMenu = { menu = !menu }
                 it.onFollow = ::follow
@@ -208,13 +214,28 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
             outlineShown = true
         }
 
+        override fun look(page: Int) {
+            if (page == pages?.place?.page) return
+            val start = reader.place
+            val across = looking ?: pages?.across.also { looking = it }
+            if (page == start.page) pages?.goTo(start, across = across) else pages?.goTo(Place(page, 0f))
+        }
+
         override fun goTo(page: Int) {
-            if (page != reader.place.page) jump(Place(page, 0f))
+            val across = looking
+            looking = null
+            if (page != reader.place.page) {
+                jump(Place(page, 0f))
+            } else if (across != null) {
+                // Another finger may have moved the pages.
+                pages?.goTo(reader.place, across = across)
+            }
         }
 
         override fun turnPages(turning: Boolean) = reader.turnPages(turning)
 
         override fun goBack() {
+            looking = null
             val link = links.lastOrNull()?.takeIf { it.from == from }
             from?.let { pages?.goTo(it, across = link?.across) }
             if (link != null) links = links.dropLast(1)

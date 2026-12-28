@@ -93,6 +93,9 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     /** How far a page that is zoomed in is moved sideways, from 0 to 1. */
     val across get() = shown?.column?.run { if (maxX > 0) x / maxX else 0f } ?: 0f
 
+    /** What is at the top of the screen. */
+    val place get() = shown?.column?.place()
+
     /**
      * Goes to [place] at once, with [room] a little below the top of the
      * screen. A page that is zoomed in is moved [across], if that is given.

@@ -34,6 +34,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,6 +68,9 @@ interface MenuActions {
     fun leave()
 
     fun showOutline()
+
+    /** Shows a page while the reader is choosing one. [goTo] follows. */
+    fun look(page: Int)
 
     fun goTo(page: Int)
 
@@ -108,7 +112,7 @@ fun Menu(
         }
     }
     AnimatedVisibility(shown, enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
-        ReadingBar(state, actions)
+        ReadingBar(shown, state, actions)
     }
 }
 
@@ -150,7 +154,7 @@ private fun TitleBar(state: MenuState, actions: MenuActions) = TopAppBar(
 )
 
 @Composable
-private fun ReadingBar(state: MenuState, actions: MenuActions) = Surface(
+private fun ReadingBar(shown: Boolean, state: MenuState, actions: MenuActions) = Surface(
     Modifier.fillMaxWidth(),
     color = MaterialTheme.colorScheme.surfaceContainer,
 ) {
@@ -161,7 +165,7 @@ private fun ReadingBar(state: MenuState, actions: MenuActions) = Surface(
         Arrangement.spacedBy(4.dp),
         Alignment.CenterHorizontally,
     ) {
-        PageSlider(state, actions::goTo)
+        PageSlider(shown, state, actions::look, actions::goTo)
         SingleChoiceSegmentedButtonRow(Modifier.widthIn(max = 400.dp).fillMaxWidth()) {
             for ((index, turning) in listOf(true, false).withIndex()) {
                 SegmentedButton(
@@ -174,9 +178,9 @@ private fun ReadingBar(state: MenuState, actions: MenuActions) = Surface(
     }
 }
 
-/** Says which page it would go to, and goes there when it is let go. */
+/** Shows the pages it passes, and goes to the one where it is let go. */
 @Composable
-private fun PageSlider(state: MenuState, onGo: (Int) -> Unit) {
+private fun PageSlider(shown: Boolean, state: MenuState, onLook: (Int) -> Unit, onGo: (Int) -> Unit) {
     var chosen by remember { mutableStateOf<Float?>(null) }
     val page = chosen?.roundToInt() ?: state.page
     val where = stringResource(R.string.page_of, page + 1, state.pages)
@@ -185,16 +189,25 @@ private fun PageSlider(state: MenuState, onGo: (Int) -> Unit) {
     val name = stringResource(R.string.page)
     val slider = remember { SliderState(state.page.toFloat(), trackRange = 0f..(state.pages - 1).toFloat()) }
     SideEffect { slider.value = chosen ?: state.page.toFloat() }
+
+    fun letGo() {
+        chosen?.let { onGo(it.roundToInt()) }
+        chosen = null
+    }
+    // The menu may go while a finger is on it.
+    LaunchedEffect(shown) { if (!shown) letGo() }
     Slider(
         slider,
-        onValueChange = { chosen = it },
+        onValueChange = {
+            if (shown) {
+                chosen = it
+                onLook(it.roundToInt())
+            }
+        },
         modifier = Modifier.semantics {
             contentDescription = name
             stateDescription = where
         },
-        onValueChangeFinished = {
-            chosen?.let { onGo(it.roundToInt()) }
-            chosen = null
-        },
+        onValueChangeFinished = ::letGo,
     )
 }
