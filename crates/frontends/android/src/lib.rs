@@ -4,6 +4,7 @@
 mod book;
 mod engine;
 mod paper;
+mod place;
 mod targets;
 
 pub use book::Book;
