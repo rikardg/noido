@@ -4,6 +4,8 @@
 mod book;
 mod engine;
 mod paper;
+mod targets;
 
 pub use book::Book;
 pub use paper::{Screen, typography_for};
+pub use targets::{Goes, Heading, PageLink};
