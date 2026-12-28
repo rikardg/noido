@@ -1,6 +1,7 @@
 package io.github.rikardg.noido
 
 import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.util.DisplayMetrics
@@ -17,7 +18,7 @@ class MainActivity : ComponentActivity() {
     private val library: Library by viewModels()
 
     private val picker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        library.add(uris, screen(), opened::show)
+        library.add(uris, screen(), ready = opened::show)
     }
 
     private val actions = object : ListActions {
@@ -51,6 +52,8 @@ class MainActivity : ComponentActivity() {
         opened.onLeft = library::update
         // The window doesn't know the camera cutout yet before Android 11.
         opened.restore(opened.screen ?: screen())
+        // Else the files were opened before the screen was made anew.
+        if (savedInstanceState == null) receive(intent)
         setContent {
             App(
                 showing = opened.showing,
@@ -59,6 +62,24 @@ class MainActivity : ComponentActivity() {
                 reader = opened,
             )
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        receive(intent)
+    }
+
+    /** Opens what another app sent, if it did. */
+    private fun receive(intent: Intent) {
+        val files = filesIn(intent) ?: return
+        if (files.size == 1) {
+            val arriving = opened.expect()
+            library.add(files, screen(), fromOtherApp = true, arriving::fail, arriving::show)
+            return
+        }
+        opened.leave()
+        if (files.isEmpty()) library.addNothing()
+        library.add(files, screen(), fromOtherApp = true) { _, _, _ -> }
     }
 
     /** Android may close the app from here on, without a word. */

@@ -40,5 +40,6 @@
     <string name="no_picker">This device has no app for picking files</string>
     <string name="no_app">No app on this device opens %1$s</string>
     <string name="nameless">The file</string>
+    <string name="no_file">the other app gave no file</string>
     <string name="no_room">there is not enough room on this device</string>
 </resources>

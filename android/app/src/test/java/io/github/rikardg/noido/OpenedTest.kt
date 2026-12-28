@@ -488,4 +488,52 @@ class OpenedTest {
         opened.turnPages(false)
         assertFalse(opened.hint)
     }
+
+    @Test
+    fun aFileFromAnotherAppTakesThePlaceOfTheOpenDocument() {
+        open("mixed-sizes.pdf")
+        val before = document()
+        opened.moved(Place(2, 40f), 0.5f)
+        val arriving = opened.expect()
+        assertEquals(Showing.Opening(null), opened.showing)
+        val document = Document.open(fixture("text.pdf"), screen)
+        arriving.show("99", document, Kept(Place(1, 0f), true))
+        work()
+        assertSame(document, document())
+        assertEquals(Place(1, 0f), opened.place)
+        assertClosed(before)
+        assertEquals("the place in the other is saved", 0.5f, shelf.entries().single().progress)
+    }
+
+    @Test
+    fun aFileThatIsOpenAlreadyIsShownWhereTheReaderIs() {
+        val entry = open("mixed-sizes.pdf")
+        val before = document()
+        opened.moved(Place(2, 40f), 0.5f)
+        val again = Document.open(fixture("mixed-sizes.pdf"), screen)
+        opened.expect().show(entry.id, again, Kept(null, false))
+        assertSame(before, document())
+        assertEquals(Place(2, 40f), opened.place)
+        assertClosed(again)
+    }
+
+    @Test
+    fun aFileIsNotShownOnceTheReaderWentOn() {
+        val arriving = opened.expect()
+        opened.leave()
+        val document = Document.open(fixture("text.pdf"), screen)
+        arriving.show("99", document, Kept(null, false))
+        assertEquals(Showing.List, opened.showing)
+        assertClosed(document)
+        val late = opened.expect()
+        open("mixed-sizes.pdf")
+        late.fail()
+        assertTrue(opened.showing is Showing.Pages)
+    }
+
+    @Test
+    fun aFileThatFailsLeadsToTheList() {
+        opened.expect().fail()
+        assertEquals(Showing.List, opened.showing)
+    }
 }

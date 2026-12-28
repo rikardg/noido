@@ -1,5 +1,6 @@
 package io.github.rikardg.noido
 
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
@@ -47,7 +48,7 @@ class MainActivityTest {
         val uri = Uri.parse("content://test/text.pdf")
         shadowOf(RuntimeEnvironment.getApplication().contentResolver)
             .registerInputStreamSupplier(uri) { fixture("mixed-sizes.pdf").inputStream() }
-        library(activity).add(listOf(uri), ScreenSize(80.0, 160.0), showing(activity)::show)
+        library(activity).add(listOf(uri), ScreenSize(80.0, 160.0), ready = showing(activity)::show)
         waitUntil { showing(activity).showing is Showing.Pages }
     }
 
@@ -117,5 +118,62 @@ class MainActivityTest {
                 (before as Showing.Pages).document.drawPage(0, 10, 10)
             }
         }
+    }
+
+    private fun file(name: String): Uri {
+        val uri = Uri.parse("content://mail/$name")
+        shadowOf(RuntimeEnvironment.getApplication().contentResolver)
+            .registerInputStreamSupplier(uri) { fixture(name).inputStream() }
+        return uri
+    }
+
+    private fun view(name: String) = Intent(Intent.ACTION_VIEW, file(name))
+
+    @Test
+    fun aFileFromAnotherAppIsOpenedOnce() {
+        val state = Bundle()
+        val first = Robolectric.buildActivity(MainActivity::class.java, view("text.pdf")).setup()
+        waitUntil { showing(first.get()).showing is Showing.Pages }
+        waitUntil { library(first.get()).entries?.singleOrNull()?.fromOtherApp == true }
+        showing(first.get()).leave()
+        first.pause().stop().saveInstanceState(state).destroy()
+        // Android gives the same intent again.
+        val again = Robolectric.buildActivity(MainActivity::class.java, view("text.pdf")).setup(state)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(Showing.List, showing(again.get()).showing)
+        assertEquals(0, library(again.get()).adding.size)
+    }
+
+    @Test
+    fun aFileComesWhileAnotherDocumentIsOpen() {
+        val activity = Robolectric.buildActivity(MainActivity::class.java).setup()
+        add(activity.get())
+        val before = showing(activity.get()).showing
+        activity.newIntent(view("text.pdf"))
+        waitUntil { showing(activity.get()).showing.let { it is Showing.Pages && it != before } }
+        // Starting noido again brings nothing new.
+        val now = showing(activity.get()).showing
+        activity.newIntent(Intent(Intent.ACTION_MAIN))
+        assertSame(now, showing(activity.get()).showing)
+    }
+
+    @Test
+    fun severalFilesGoToTheList() {
+        val files = arrayListOf(file("text.pdf"), file("two-pages.pdf"))
+        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, files)
+        val activity = Robolectric.buildActivity(MainActivity::class.java).setup()
+        add(activity.get())
+        activity.newIntent(intent)
+        assertEquals(Showing.List, showing(activity.get()).showing)
+        waitUntil { library(activity.get()).entries?.count { it.fromOtherApp } == 2 }
+        assertEquals(Showing.List, showing(activity.get()).showing)
+    }
+
+    @Test
+    fun somethingThatIsNoFileIsSaidInTheList() {
+        val intent = Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_TEXT, "words")
+        val activity = Robolectric.buildActivity(MainActivity::class.java, intent).setup()
+        assertEquals(Showing.List, showing(activity.get()).showing)
+        assertEquals(1, library(activity.get()).failures.size)
     }
 }
