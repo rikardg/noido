@@ -5,12 +5,12 @@ use std::any::Any;
 use std::path::Path;
 
 use jni::errors::ErrorPolicy;
-use jni::objects::{JByteBuffer, JClass, JFloatArray, JString};
+use jni::objects::{JByteBuffer, JClass, JFloatArray, JObjectArray, JString};
 use jni::strings::JNIString;
 use jni::{Env, EnvUnowned, jni_mangle, jni_str};
 use noido_engine::{PixelRect, Rgba8Image};
 
-use crate::{Book, Screen, handles, typography_for};
+use crate::{Book, Origin, Screen, Shelf, handles, typography_for};
 
 /// Throws an `IOException` with the message.
 struct Throw;
@@ -62,6 +62,19 @@ impl From<jni::errors::Error> for Failure {
 /// A number that Kotlin gives as an `Int` or that must not be negative.
 fn count<T: TryFrom<i32>>(number: i32) -> Result<T, Failure> {
     T::try_from(number).map_err(|_| Failure("a number is negative".into()))
+}
+
+/// A string that may be null.
+fn optional(env: &Env<'_>, string: &JString<'_>) -> Result<Option<String>, Failure> {
+    if string.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(string.try_to_string(env)?))
+}
+
+/// Kotlin's clock, which could be set to before 1970.
+fn time(now: i64) -> u64 {
+    now.try_into().unwrap_or(0)
 }
 
 /// Draws an image of up to `width` × `height` pixels into `to`.
@@ -194,6 +207,169 @@ pub fn release_memory<'local>(mut env: EnvUnowned<'local>, _: JClass<'local>, ha
             book.release_memory();
         }
         Ok(())
+    })
+    .resolve::<Throw>()
+}
+
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn title<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    handle: i64,
+) -> JString<'local> {
+    env.with_env(|env| -> Result<_, Failure> {
+        match handles::book(handle)?.title() {
+            Some(title) => Ok(env.new_string(title)?),
+            None => Ok(JString::default()),
+        }
+    })
+    .resolve::<Throw>()
+}
+
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn open_shelf<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    path: JString<'local>,
+) -> i64 {
+    env.with_env(|env| -> Result<_, Failure> {
+        let path = path.try_to_string(env)?;
+        Ok(handles::add_shelf(Shelf::at(Path::new(&path))?))
+    })
+    .resolve::<Throw>()
+}
+
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn begin_copy<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+    now: i64,
+) -> JString<'local> {
+    env.with_env(|env| -> Result<_, Failure> {
+        let begun = handles::shelf(shelf)?.begin(time(now))?;
+        let path = begun
+            .to_str()
+            .ok_or_else(|| Failure("a path isn't text".into()))?;
+        Ok(env.new_string(path)?)
+    })
+    .resolve::<Throw>()
+}
+
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn finish_copy<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+    begun: JString<'local>,
+    title: JString<'local>,
+    name: JString<'local>,
+    link: JString<'local>,
+    from_other_app: bool,
+    changed: i64,
+    now: i64,
+) -> JString<'local> {
+    env.with_env(|env| -> Result<_, Failure> {
+        let begun = begun.try_to_string(env)?;
+        let title = optional(env, &title)?;
+        let origin = Origin {
+            name: optional(env, &name)?,
+            link: optional(env, &link)?,
+            from_other_app,
+            // 0 if it isn't known.
+            changed: changed.try_into().ok().filter(|&changed| changed > 0),
+        };
+        let shelf = handles::shelf(shelf)?;
+        let id = shelf.finish(Path::new(&begun), title, origin, time(now))?;
+        Ok(env.new_string(id)?)
+    })
+    .resolve::<Throw>()
+}
+
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn give_up_copy<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+    begun: JString<'local>,
+) {
+    env.with_env(|env| -> Result<_, Failure> {
+        let begun = begun.try_to_string(env)?;
+        handles::shelf(shelf)?.give_up(Path::new(&begun));
+        Ok(())
+    })
+    .resolve::<Throw>()
+}
+
+/// The id, title, size and time of last reading of each document in turn.
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn entries<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+) -> JObjectArray<'local, JString<'local>> {
+    env.with_env(|env| -> Result<_, Failure> {
+        let entries = handles::shelf(shelf)?.entries();
+        let array = JObjectArray::<JString>::new(env, 4 * entries.len(), JString::null())?;
+        for (row, entry) in entries.into_iter().enumerate() {
+            let fields = [
+                entry.id,
+                entry.title,
+                entry.bytes.to_string(),
+                entry.last_read.to_string(),
+            ];
+            for (column, field) in fields.into_iter().enumerate() {
+                let field = env.new_string(field)?;
+                array.set_element(env, 4 * row + column, &field)?;
+            }
+        }
+        Ok(array)
+    })
+    .resolve::<Throw>()
+}
+
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn folder<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+    id: JString<'local>,
+) -> JString<'local> {
+    env.with_env(|env| -> Result<_, Failure> {
+        let folder = handles::shelf(shelf)?.folder(&id.try_to_string(env)?)?;
+        let path = folder
+            .to_str()
+            .ok_or_else(|| Failure("a path isn't text".into()))?;
+        Ok(env.new_string(path)?)
+    })
+    .resolve::<Throw>()
+}
+
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn read_now<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+    id: JString<'local>,
+    now: i64,
+) {
+    env.with_env(|env| -> Result<_, Failure> {
+        let id = id.try_to_string(env)?;
+        Ok(handles::shelf(shelf)?.read_now(&id, time(now))?)
+    })
+    .resolve::<Throw>()
+}
+
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn remove<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+    id: JString<'local>,
+) {
+    env.with_env(|env| -> Result<_, Failure> {
+        let id = id.try_to_string(env)?;
+        Ok(handles::shelf(shelf)?.remove(&id)?)
     })
     .resolve::<Throw>()
 }
