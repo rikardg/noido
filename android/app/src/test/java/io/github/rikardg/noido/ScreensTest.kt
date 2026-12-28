@@ -280,6 +280,116 @@ class ScreensTest {
         compose.onNodeWithText("Page 4 of 4").assertIsDisplayed()
     }
 
+    private fun dragTo(vararg parts: Float) {
+        slider.performTouchInput {
+            down(Offset(12f, centerY))
+            for (part in parts) moveTo(Offset(part * (width - 1), centerY))
+        }
+        compose.waitForIdle()
+    }
+
+    @Test
+    fun thePagesFollowTheSlider() {
+        read()
+        openMenu()
+        dragTo(0.5f, 1f)
+        assertEquals(3, pagesView()!!.place!!.page)
+        assertEquals("the reader has not gone there yet", 0, place.page)
+        slider.performTouchInput { moveTo(Offset(width * 0.66f, centerY)) }
+        compose.waitForIdle()
+        assertEquals(2, pagesView()!!.place!!.page)
+        slider.performTouchInput { up() }
+        compose.waitForIdle()
+        assertEquals(2, place.page)
+        compose.onNodeWithText("Back to page 1").performClick()
+        compose.waitForIdle()
+        assertEquals(0, place.page)
+        // Moves count again. The first tap closes the menu.
+        tapPages()
+        tapPages(across = 0.9f)
+        assertEquals(1, place.page)
+    }
+
+    @Test
+    fun theSliderBackWhereItStartedLeavesTheReaderAtTheSamePlace() {
+        reader.turning = false
+        read(name = "mixed-sizes.pdf")
+        compose.runOnUiThread { pagesView()!!.goTo(Place(0, 30f)) }
+        val before = place
+        assertTrue("$before", before.y > 0)
+        openMenu()
+        dragTo(0.5f, 1f, 0f)
+        assertEquals(before, pagesView()!!.place)
+        slider.performTouchInput { up() }
+        compose.waitForIdle()
+        assertEquals(before, place)
+        compose.onNodeWithText("Back to page 1").assertDoesNotExist()
+        compose.runOnUiThread { pagesView()!!.goTo(Place(1, 0f)) }
+        assertEquals(1, place.page)
+    }
+
+    @Test
+    fun theReaderStaysOnThePageIfTheMenuGoesDuringTheDrag() {
+        read()
+        openMenu()
+        dragTo(0.5f, 1f)
+        compose.runOnUiThread { pagesView()!!.onMenu() }
+        compose.waitForIdle()
+        assertFalse(isMenuShown())
+        assertEquals(3, place.page)
+        compose.onNodeWithText("Back to page 1").assertIsDisplayed()
+        tapPages(across = 0.1f)
+        assertEquals(2, place.page)
+    }
+
+    @Test
+    fun turningTheDeviceDuringADragLeavesTheReaderWhereTheyWere() {
+        read(at = 1)
+        openMenu()
+        dragTo(0.5f, 1f)
+        restored.emulateSavedInstanceStateRestore()
+        assertEquals(1, place.page)
+        assertEquals(1, pagesView()!!.place!!.page)
+    }
+
+    @Test
+    fun leavingDuringADragKeepsThePlaceWhereItStarted() {
+        read(at = 1)
+        openMenu()
+        dragTo(0.5f, 1f)
+        showing = Showing.List
+        compose.waitForIdle()
+        assertEquals(1, place.page)
+    }
+
+    @Test
+    fun theSliderBackWhereItStartedUndoesWhatAnotherFingerDid() {
+        read()
+        openMenu()
+        dragTo(0.5f, 1f)
+        compose.runOnUiThread { pagesView()!!.goTo(Place(0, 0f)) }
+        slider.performTouchInput { moveTo(Offset(0f, centerY)) }
+        compose.runOnUiThread { pagesView()!!.goTo(Place(2, 0f)) }
+        slider.performTouchInput { up() }
+        compose.waitForIdle()
+        assertEquals(0, place.page)
+        assertEquals(0, pagesView()!!.place!!.page)
+    }
+
+    @Test
+    fun aZoomedPageIsMovedAsFarSidewaysAfterTheSlider() {
+        read()
+        zoomIn()
+        compose.runOnUiThread { pagesView()!!.goTo(Place(0, 0f), across = 0.4f) }
+        openMenu()
+        dragTo(0.5f, 1f, 0f)
+        assertEquals(0, pagesView()!!.place!!.page)
+        assertEquals(0.4f, pagesView()!!.across, 0.01f)
+        slider.performTouchInput { up() }
+        compose.waitForIdle()
+        assertEquals(0.4f, pagesView()!!.across, 0.01f)
+    }
+
     @Test
     fun theReaderCanGoBackForAWhileAfterTheSlider() {
         read(at = 1)
