@@ -9,9 +9,12 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import java.time.Duration
+import kotlin.math.ceil
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -351,6 +354,84 @@ class PagesViewTest {
         return screen()
     }
 
+    /** A screen on its side, where a page doesn't fit. */
+    private fun turnedOnItsSide(at: Int = 0) {
+        turned(at)
+        view.layout(0, 0, 600, 400)
+        settle()
+    }
+
+    /** How far down the page can be moved, in points. */
+    private fun end(page: Int = 0) = document.pages[page].run { height - 400 / (600 / width) }
+
+    /** What a tap moves the first page by: a tenth of the screen stays, or more. */
+    private val step get() = end().let { it / ceil(it / (360 / (600 / document.pages[0].width))) }
+
+    @Test
+    fun tapsReadAPageToItsEndBeforeTheyTurnIt() {
+        turnedOnItsSide()
+        assertTrue("more than one step", end() > step)
+        tap(590f, 300f)
+        settle()
+        assertEquals(0, place.page)
+        assertEquals(step, place.y, 0.5f)
+        while (place.y < end() - 0.5f) {
+            tap(590f, 300f)
+            settle()
+            assertEquals(0, place.page)
+        }
+        tap(590f, 300f)
+        settle()
+        assertEquals(Place(1, 0f), place)
+        tap(10f, 300f)
+        settle()
+        assertEquals(0, place.page)
+        assertEquals("at its end", end(), place.y, 0.5f)
+    }
+
+    @Test
+    fun aPageMovesInAStepInsteadOfJumping() {
+        turnedOnItsSide()
+        tap(590f, 300f)
+        assertEquals(Place(0, 0f), place)
+        settle()
+        assertTrue(place.y > 0)
+    }
+
+    @Test
+    fun quickTapsAllCountInAPage() {
+        turnedOnItsSide()
+        // The clock goes on without the animation: the page is still on its way.
+        repeat(2) {
+            ShadowSystemClock.advanceBy(Duration.ofMillis(60))
+            val down = SystemClock.uptimeMillis()
+            touch(MotionEvent.ACTION_DOWN, 590f, 300f, down)
+            touch(MotionEvent.ACTION_UP, 590f, 300f, down)
+        }
+        settle()
+        assertEquals(0, place.page)
+        assertEquals(minOf(2 * step, end()), place.y, 0.5f)
+        // Nothing of the steps is left that would move the page again.
+        drag(300f, 200f, 300f, 300f)
+        val dragged = place
+        tap(300f, 200f)
+        settle()
+        assertEquals(dragged, place)
+    }
+
+    @Test
+    fun aSwipeGoesToTheTopOfThePageInBothDirections() {
+        turnedOnItsSide(at = 1)
+        tap(590f, 300f)
+        settle()
+        drag(500f, 200f, 50f, 200f)
+        settle()
+        assertEquals(Place(2, 0f), place)
+        drag(50f, 200f, 500f, 200f)
+        settle()
+        assertEquals(Place(1, 0f), place)
+    }
+
     @Test
     fun aTapAtTheSideTurnsThePageAtOnce() {
         turned()
@@ -476,7 +557,7 @@ class PagesViewTest {
     }
 
     @Test
-    fun aDragMovesAZoomedPageAndATapTurnsIt() {
+    fun aDragMovesAZoomedPageAndTapsTurnIt() {
         turned(name = "layout.md")
         doubleTap(200f, 300f)
         val zoomed = screen()
@@ -484,8 +565,16 @@ class PagesViewTest {
         settle()
         assertEquals(0, place.page)
         assertTrue("it moved", difference(zoomed, screen()) > 0)
+        val across = view.across
         tap(390f, 300f)
-        assertEquals(1, place.page)
+        settle()
+        assertEquals("more of it first", 0, place.page)
+        repeat(3) {
+            tap(390f, 300f)
+            settle()
+            if (place.page == 1) return assertEquals(across, view.across, 0.01f)
+        }
+        fail("not turned")
     }
 
     @Test
@@ -660,6 +749,17 @@ class PagesViewTest {
         assertEquals(0.0, difference(screen(), untouched(1)), 0.0)
     }
 
+    @Test
+    fun aStepEndsWhileNobodySeesIt() {
+        turnedOnItsSide()
+        tap(590f, 300f)
+        view.dispatchWindowVisibilityChanged(View.GONE)
+        assertEquals(step, place.y, 0.5f)
+        view.dispatchWindowVisibilityChanged(View.VISIBLE)
+        settle()
+        assertEquals(step, place.y, 0.5f)
+    }
+
     /** Leaves the pages moving. Waiting, however short, runs it to its end. */
     private fun fling() {
         val down = SystemClock.uptimeMillis()
@@ -690,10 +790,12 @@ class PagesViewTest {
         settle()
         fling()
         tap(390f, 200f)
+        val stopped = place
         settle()
-        assertEquals(0, place.page)
+        assertEquals(stopped, place)
         tap(390f, 200f)
-        assertEquals(1, place.page)
+        settle()
+        assertNotEquals(stopped, place)
     }
 
     @Test
@@ -829,6 +931,25 @@ class PagesViewTest {
         touch(MotionEvent.ACTION_UP, x, y, down)
         assertEquals(emptyList<Goes>(), followed)
         assertEquals("it is a tap at the side", 0, place.page)
+    }
+
+    @Test
+    fun aTapDuringAStepFollowsNoLink() {
+        show("links.pdf", Place(0, 100f), turning = true)
+        view.layout(0, 0, 600, 400)
+        settle()
+        val scale = 600 / document.pages[0].width
+        val down = SystemClock.uptimeMillis()
+        // To the top, which puts the link under the finger.
+        for ((x, y) in listOf(10f to 390f, 122 * scale to 92 * scale)) {
+            touch(MotionEvent.ACTION_DOWN, x, y, down)
+            touch(MotionEvent.ACTION_UP, x, y, down)
+        }
+        assertEquals(Place(0, 0f), place)
+        assertEquals(emptyList<Goes>(), followed)
+        settle()
+        tap(122 * scale, 92 * scale)
+        assertEquals(listOf<Goes>(firstLink), followed)
     }
 
     @Test

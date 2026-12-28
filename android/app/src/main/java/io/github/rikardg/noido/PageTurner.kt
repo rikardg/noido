@@ -1,6 +1,7 @@
 package io.github.rikardg.noido
 
 import kotlin.math.abs
+import kotlin.math.ceil
 
 /**
  * One page at a time, and its neighbour while the page is turned.
@@ -124,19 +125,33 @@ class PageTurner(private val pages: List<PageSize>) : PageLayout {
     }
 
     /**
-     * Goes [by] pages on. What was on the screen stays where it is; taking
-     * [shift] to 0 brings in the new page.
+     * How far down the page is after a step on, or back if [by] is below 0.
+     * Null if there is no more of it. The steps to its end are all as long,
+     * so that the last one isn't just a few pixels.
      */
-    fun turn(by: Int) {
+    fun step(by: Int): Float? {
+        val rest = (if (by > 0) maxY else 0f) - top
+        if (abs(rest) <= 1f) return null
+        // A rounding error must not add a step.
+        return top + rest / ceil((abs(rest) - 1f) / (height * (1 - KEPT)))
+    }
+
+    /**
+     * Goes [by] pages on, to the top of the page or [atEnd]. What was on the
+     * screen stays where it is; taking [shift] to 0 brings in the new page.
+     */
+    fun turn(by: Int, atEnd: Boolean = false) {
         val to = (page + by).coerceIn(pages.indices)
         val turned = to - page
         if (turned == 0) return
         val back = leaving?.takeIf { it.page == to }
         leaving = Leaving(page, left, top)
+        val across = if (maxX > 0) left / maxX else 0f
         page = to
         asked = null
-        left = back?.left ?: 0f
-        top = back?.top ?: 0f
+        // The reader may have moved the margin off the screen.
+        left = back?.left ?: (across * maxX)
+        top = back?.top ?: if (atEnd) maxY else 0f
         shift = when {
             zoom > 1f -> 0f
             else -> (shift - turned * width).coerceIn(-width.toFloat(), width.toFloat())
@@ -166,5 +181,10 @@ class PageTurner(private val pages: List<PageSize>) : PageLayout {
         asked = place.copy(page = page)
         shift = 0f
         if (width > 0) move(0f, place.y * scale(page))
+    }
+
+    private companion object {
+        /** The least part of the screen that is still there after a step: a line or two. */
+        const val KEPT = 0.1f
     }
 }

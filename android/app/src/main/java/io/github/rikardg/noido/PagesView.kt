@@ -69,6 +69,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     private val scroller = OverScroller(context)
     private var zooming: ValueAnimator? = null
     private var turning: ValueAnimator? = null
+    private var stepping: ValueAnimator? = null
     private val smooth = Paint(Paint.FILTER_BITMAP_FLAG)
     private val paper = Paint().apply { color = Color.WHITE }
     private val area = RectF()
@@ -281,6 +282,9 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
         zooming = null
         turning?.cancel()
         turning = null
+        // The next tap goes on from where this one was going.
+        stepping?.takeIf { it.isRunning }?.end()
+        stepping = null
     }
 
     private fun cutout() = rootWindowInsets?.displayCutout?.safeInsetTop ?: 0
@@ -304,8 +308,8 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     /** Does what a tap on a link, at the side or with the menu open does, if it is one. */
     private fun tapAtOnce(event: MotionEvent): Boolean {
         val tap = tapAt(event.x, event.y)
-        // Nobody can aim at a link while its page comes in.
-        val link = if (turningOn) null else linkAt(event.x, event.y)
+        // Nobody can aim at a link while its page comes in or moves on.
+        val link = if (movingOn) null else linkAt(event.x, event.y)
         when {
             menuShown -> onMenu()
             link != null -> {
@@ -313,15 +317,28 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
                 onFollow(link.goes)
             }
             tap == Tap.Menu -> return false
-            else -> turn(if (tap == Tap.Next) 1 else -1)
+            else -> readOn(if (tap == Tap.Next) 1 else -1)
         }
         return true
     }
 
-    private fun turn(by: Int) {
+    /** Shows more of the page, or turns it if there is no more. */
+    private fun readOn(by: Int) {
         val turner = shown?.column as? PageTurner ?: return
-        turner.turn(by)
-        slideIn()
+        val to = turner.step(by)
+        if (to == null) {
+            turner.turn(by, atEnd = by < 0)
+            return slideIn()
+        }
+        stepping = ValueAnimator.ofFloat(turner.y, to).apply {
+            duration = TURN_MS
+            interpolator = DecelerateInterpolator()
+            addUpdateListener {
+                turner.scrollTo(turner.x, it.animatedValue as Float)
+                moved()
+            }
+            start()
+        }
     }
 
     /** Moves the page from where it is to its place. */
@@ -383,8 +400,8 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     /** Whether the finger came down on pages that were moving on. */
     private var stopping = false
 
-    /** Whether it came down on a page that was coming in. */
-    private var turningOn = false
+    /** Whether it came down on a page that a tap was still moving. */
+    private var movingOn = false
 
     /** Whether the last tap was on a link. */
     private var followed = false
@@ -394,7 +411,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     private val drags = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(event: MotionEvent): Boolean {
             stopping = !scroller.isFinished
-            turningOn = turning?.isRunning == true
+            movingOn = turning?.isRunning == true || stepping?.isRunning == true
             stop()
             (shown?.column as? PageTurner)?.grab()
             return true

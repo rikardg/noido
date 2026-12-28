@@ -153,8 +153,8 @@ class PageTurnerTest {
         turner.turn(1)
         assertEquals(1..1, turner.visible)
         assertEquals(2f, turner.zoom, close)
-        // From its top left.
-        assertArea(0f, 0f, 300f, 600f, turner.area(1))
+        // From its top, and as far sideways: it may be the margins that are cut away.
+        assertArea(-50f, 0f, 300f, 600f, turner.area(1))
     }
 
     @Test
@@ -238,5 +238,58 @@ class PageTurnerTest {
             turner.letGo(speed, fast = 500f)
             assertEquals("$left $far $speed", page.toInt(), turner.place().page)
         }
+    }
+
+    @Test
+    fun aPageThatIsHigherThanTheScreenIsReadInSteps() {
+        val turner = turner()
+        turner.resize(400, 300)
+        val tops = generateSequence { turner.step(1)?.also { turner.scrollTo(0f, it) } }.toList()
+        // Steps of 270 would keep a tenth in view, and leave a shorter one.
+        assertEquals(listOf(250f, 500f), tops)
+        val back = generateSequence { turner.step(-1)?.also { turner.scrollTo(0f, it) } }.toList()
+        assertEquals(listOf(250f, 0f), back)
+    }
+
+    @Test
+    fun theStepsAreEvenFromWhereTheReaderHasScrolledTo() {
+        val turner = turner()
+        turner.resize(400, 300)
+        turner.scrollTo(0f, 100f)
+        assertEquals(300f, turner.step(1)!!, close)
+        // It fits exactly, but for the rounding.
+        turner.scrollTo(0f, 229.999f)
+        assertEquals(500f, turner.step(1)!!, close)
+        assertEquals(0f, turner.step(-1)!!, close)
+    }
+
+    @Test
+    fun aWholePageHasNoSteps() {
+        val turner = turner()
+        assertEquals(null, turner.step(1))
+        assertEquals(null, turner.step(-1))
+    }
+
+    @Test
+    fun aPageCanBeEnteredAtItsEnd() {
+        val turner = turner()
+        turner.resize(400, 300)
+        turner.goTo(Place(2, 0f))
+        turner.turn(-1, atEnd = true)
+        assertArea(-400f, -500f, 400f, 800f, turner.area(1))
+        turner.settle()
+        turner.turn(-1)
+        turner.settle()
+        assertEquals(Place(0, 0f), turner.place())
+    }
+
+    @Test
+    fun aNarrowerPageIsAsFarSidewaysAsItCanBe() {
+        val turner = turner(PageSize(100f, 200f), PageSize(80f, 200f))
+        turner.zoomBy(2f, 0f, 0f)
+        turner.scrollTo(50f, 0f)
+        turner.turn(1)
+        // Both are in the middle of what doesn't fit: 100 pixels, and 40.
+        assertEquals(20f, turner.x, close)
     }
 }
