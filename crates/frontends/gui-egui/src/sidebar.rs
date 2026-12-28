@@ -213,6 +213,8 @@ pub struct SidebarView {
     /// `None` draws low-res thumbnails only.
     renderer: Option<Renderer>,
     tracker: RenderTracker,
+    #[cfg(test)]
+    renders_asked: usize,
     sharp: HashMap<usize, PageImage>,
     /// Sharp renders fading in over the low-res thumbnails.
     fades: Fades,
@@ -304,6 +306,8 @@ impl SidebarView {
         Self {
             renderer: None,
             tracker: RenderTracker::new(page_count),
+            #[cfg(test)]
+            renders_asked: 0,
             sharp: HashMap::new(),
             fades: Fades::default(),
             visible: 0..0,
@@ -1610,6 +1614,10 @@ impl SidebarView {
             });
             for (page, scale) in wanted {
                 renderer.request(RenderRequest { page, scale });
+                #[cfg(test)]
+                {
+                    self.renders_asked += 1;
+                }
             }
         }
         self.tracker.forget_outside(keep.clone());
@@ -1699,6 +1707,12 @@ impl SidebarView {
         self.renderer
             .as_ref()
             .map_or(0..0, |renderer| renderer.keep().window)
+    }
+
+    /// How many sharp renders were asked for so far.
+    #[cfg(test)]
+    pub fn renders_asked(&self) -> usize {
+        self.renders_asked
     }
 
     #[cfg(test)]

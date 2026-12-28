@@ -34,8 +34,8 @@ fn page_image_prefers_full_render() {
 /// reader is waiting for.
 #[test]
 fn thumbnails_wait_for_the_pages_waited_for() {
-    let (gate, gate_rx) = std::sync::mpsc::channel::<()>();
-    let engine = Arc::new(GatedEngine(Arc::new(std::sync::Mutex::new(gate_rx))));
+    let (gate, engine) = GatedEngine::new();
+    let engine = Arc::new(engine);
     let made = RecordingEngine::default();
     let mut h = Harness::build_with(engine, |app| {
         let thumbnailer = Thumbnailer::start(
@@ -66,8 +66,8 @@ fn thumbnails_wait_for_the_pages_waited_for() {
 
 #[test]
 fn jump_shows_thumbnail_before_full_render() {
-    let (gate, gate_rx) = std::sync::mpsc::channel::<()>();
-    let engine = Arc::new(GatedEngine(Arc::new(std::sync::Mutex::new(gate_rx))));
+    let (gate, engine) = GatedEngine::new();
+    let engine = Arc::new(engine);
     let mut h = Harness::build_with(engine, |app| {
         let thumbnailer = Thumbnailer::start(
             Arc::new(BlankEngine),
@@ -106,8 +106,8 @@ fn jump_shows_thumbnail_before_full_render() {
 
 #[test]
 fn full_render_fades_in_over_its_thumbnail() {
-    let (gate, gate_rx) = std::sync::mpsc::channel::<()>();
-    let engine = Arc::new(GatedEngine(Arc::new(std::sync::Mutex::new(gate_rx))));
+    let (gate, engine) = GatedEngine::new();
+    let engine = Arc::new(engine);
     let mut h = Harness::build_with(engine, |app| {
         let thumbnailer = Thumbnailer::start(
             Arc::new(BlankEngine),
@@ -146,8 +146,8 @@ fn full_render_fades_in_over_its_thumbnail() {
 
 #[test]
 fn render_before_its_thumbnail_does_not_fade() {
-    let (gate, gate_rx) = std::sync::mpsc::channel::<()>();
-    let gated = Arc::new(GatedEngine(Arc::new(std::sync::Mutex::new(gate_rx))));
+    let (gate, gated) = GatedEngine::new();
+    let gated = Arc::new(gated);
     let mut h = Harness::build(|app| {
         let thumbnailer = Thumbnailer::start(
             gated,
@@ -388,8 +388,8 @@ fn a_narrow_failed_page_is_greyed_without_a_label() {
 
 #[test]
 fn a_loading_page_has_no_failure_label() {
-    let (gate, gate_rx) = std::sync::mpsc::channel::<()>();
-    let engine = Arc::new(GatedEngine(Arc::new(std::sync::Mutex::new(gate_rx))));
+    let (gate, engine) = GatedEngine::new();
+    let engine = Arc::new(engine);
     let mut h = Harness::build_with(engine, |app| app);
     h.frames(3, vec![]);
     assert!(!h.app.textures.contains_key(&0), "page 1 rendered already");

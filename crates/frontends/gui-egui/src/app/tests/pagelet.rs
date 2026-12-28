@@ -464,8 +464,8 @@ fn the_pins_tab_keeps_the_pages_renders() {
 
 #[test]
 fn the_pins_tab_fades_a_sharp_render_in() {
-    let (gate, waiting) = std::sync::mpsc::channel::<()>();
-    let engine = Arc::new(GatedEngine(Arc::new(std::sync::Mutex::new(waiting))));
+    let (gate, engine) = GatedEngine::new();
+    let engine = Arc::new(engine);
     let mut h = Harness::build(|app| {
         let thumbnailer = Thumbnailer::start(
             Arc::new(UnopenableEngine),
@@ -704,8 +704,8 @@ fn an_arrow_on_another_page_swaps_the_page_and_keeps_the_place() {
 fn the_pagelets_page_fades_in_without_a_pointer_move() {
     // A render that arrives after the window's own opening animation:
     // only the page's fade can ask for the frames that finish it.
-    let (gate, waiting) = std::sync::mpsc::channel::<()>();
-    let engine = Arc::new(GatedEngine(Arc::new(std::sync::Mutex::new(waiting))));
+    let (gate, engine) = GatedEngine::new();
+    let engine = Arc::new(engine);
     let mut h = Harness::build_with(engine, |app| {
         app.with_thumbnails(Thumbnailer::start(
             Arc::new(UnopenableEngine),

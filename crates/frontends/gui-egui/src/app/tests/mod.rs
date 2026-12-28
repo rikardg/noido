@@ -29,7 +29,10 @@ mod window;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::AtomicUsize},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use egui::{Event, Modifiers, RawInput, pos2};
@@ -257,18 +260,32 @@ impl Document for BlankDocument30 {
     }
 }
 
-/// Like [`BlankEngine`], but every render waits until the gate's sender
-/// is dropped.
-struct GatedEngine(Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>);
-struct GatedDocument(Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>);
+/// [`BlankEngine`], whose renders wait at a gate: each message sent through
+/// it lets one go on, and dropping it all of them.
+#[derive(Clone)]
+struct GatedEngine {
+    gate: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+    /// How many renders were begun.
+    begun: Arc<AtomicUsize>,
+}
 
-impl PdfEngine for GatedEngine {
-    fn open(&self, _bytes: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
-        Ok(Box::new(GatedDocument(self.0.clone())))
+impl GatedEngine {
+    /// The gate, and the engine behind it.
+    fn new() -> (std::sync::mpsc::Sender<()>, GatedEngine) {
+        let (sender, gate) = std::sync::mpsc::channel();
+        let gate = Arc::new(Mutex::new(gate));
+        let begun = Arc::default();
+        (sender, GatedEngine { gate, begun })
     }
 }
 
-impl Document for GatedDocument {
+impl PdfEngine for GatedEngine {
+    fn open(&self, _bytes: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl Document for GatedEngine {
     fn page_count(&self) -> usize {
         BlankDocument.page_count()
     }
@@ -281,7 +298,8 @@ impl Document for GatedDocument {
         scale: f32,
         tile: PixelRect,
     ) -> Result<Rgba8Image, EngineError> {
-        let _ = self.0.lock().unwrap().recv();
+        self.begun.fetch_add(1, Ordering::SeqCst);
+        let _ = self.gate.lock().unwrap().recv();
         BlankDocument.render_tile(page, scale, tile)
     }
 }

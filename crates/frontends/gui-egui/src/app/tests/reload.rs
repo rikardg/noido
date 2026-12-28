@@ -273,8 +273,7 @@ fn reload_keeps_old_images_until_new_ones_arrive() {
     let before = images(&h);
     assert!(!before.is_empty(), "no page rendered");
     // Renders of the new version wait until the gate goes.
-    let (gate, gated) = std::sync::mpsc::channel::<()>();
-    let engine = GatedEngine(Arc::new(std::sync::Mutex::new(gated)));
+    let (gate, engine) = GatedEngine::new();
     h.reload(Arc::new(engine), recompiled_key());
     assert_eq!(images(&h), before);
     drop(gate);

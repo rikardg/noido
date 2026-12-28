@@ -148,6 +148,12 @@ impl Search {
         }
     }
 
+    /// Whether the counts were asked for.
+    #[cfg(test)]
+    pub fn is_counting(&self) -> bool {
+        self.counting
+    }
+
     /// What the text thread has counted so far; `None` before it is asked.
     pub fn counts(&self) -> Option<Counted> {
         self.counts
