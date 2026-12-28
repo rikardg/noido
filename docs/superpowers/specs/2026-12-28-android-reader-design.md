@@ -93,11 +93,17 @@ and the choice between turning pages and scrolling.
   is shown for a few seconds.
 - The first time a document is opened, the tap areas are shown over the
   page until the reader taps.
-- A swipe to the side turns the page, which follows the finger. With
-  gesture navigation, a swipe in from the side of the screen is always
-  Back from Android 12 on. An app can keep part of the sides for its own
-  swipes, but then the same swipe would sometimes turn the page and
-  sometimes be Back.
+- When the page is taller than the screen, as on a phone on its side or
+  when it is zoomed in, a tap at the side first moves it by almost a
+  screen, and turns the page at its end. The steps to the end are even, so
+  that a page doesn't end with one of just a few pixels. A tap on the left
+  does the same upwards, and goes to the end of the previous page. Taps
+  keep the zoom and how far the page is moved sideways.
+- A swipe to the side turns the page, which follows the finger. It goes to
+  the top of the page. With gesture navigation, a swipe in from the side of
+  the screen is always Back from Android 12 on. An app can keep part of the
+  sides for its own swipes, but then the same swipe would sometimes turn
+  the page and sometimes be Back.
 - A swipe that brings the system bars back brings the menu too. If the
   same swipe is also Back, it does what it does without the menu.
 - Pinching zooms, and a double tap zooms in and out. The page is drawn
