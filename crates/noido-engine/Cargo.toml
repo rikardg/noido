@@ -27,9 +27,9 @@ test-util = []
 tempfile.workspace = true
 
 [lints.rust]
-# The workspace forbids `unsafe`; mapping a file and giving memory back
-# need it, so this crate denies it instead and allows it, with its reason,
-# where it does either.
+# The workspace forbids `unsafe`; mapping a file and the calls to the
+# allocator need it, so this crate denies it instead and allows it, with its
+# reason, where it does either.
 unsafe_code = "deny"
 
 [lints.clippy]

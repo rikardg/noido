@@ -10,6 +10,6 @@ mod types;
 pub use bytes::*;
 pub use engine::*;
 pub use locations::*;
-pub use memory::give_back_memory;
+pub use memory::{give_back_memory, share_one_heap};
 pub use rotation::*;
 pub use types::*;

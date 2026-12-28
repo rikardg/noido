@@ -1,4 +1,23 @@
-//! What the process has freed, given back to the system.
+//! How the process allocates, and what it has freed given back to the
+//! system.
+
+/// Has all threads allocate from one heap. glibc otherwise gives each thread
+/// its own, and what one thread leaves free the others can't use, so memory
+/// grows as a document is read. Threads that allocate at the same time then
+/// wait for each other, which makes drawing slightly slower.
+///
+/// Call it before there are other threads: a heap that exists stays. Only on
+/// Linux with glibc; elsewhere it does nothing.
+pub fn share_one_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: only sets a number that glibc reads when a thread needs a
+    // heap; no memory in use is touched. glibc doesn't promise that it is
+    // thread-safe, one more reason to call it before there are threads.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1)
+    };
+}
 
 /// Gives the memory the process has freed back to the system. An allocator
 /// keeps much of it for later. Takes a few milliseconds after much drawing,
