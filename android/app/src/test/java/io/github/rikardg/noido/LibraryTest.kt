@@ -1,0 +1,285 @@
+package io.github.rikardg.noido
+
+import android.app.Application
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Looper
+import android.system.ErrnoException
+import android.system.OsConstants
+import androidx.lifecycle.ViewModelStore
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.GraphicsMode
+
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class LibraryTest {
+    @get:Rule
+    val folder = TemporaryFolder()
+
+    private val app: Application = RuntimeEnvironment.getApplication()
+    private val waiting = ArrayDeque<Runnable>()
+    private val dir by lazy { File(folder.root, "documents") }
+    private val shelf by lazy { Shelf(dir) }
+    private val library by lazy { Library(app, { shelf }) { waiting += it } }
+    private val screen = ScreenSize(80.0, 160.0)
+    private val ready = mutableListOf<Pair<String, Document>>()
+
+    @Before
+    fun bitmaps() = setUpBitmaps()
+
+    private fun uri(name: String, stream: () -> InputStream = { fixture(name).inputStream() }): Uri {
+        val uri = Uri.fromFile(File("/$name")).buildUpon().scheme("content").authority("test").build()
+        shadowOf(app.contentResolver).registerInputStreamSupplier(uri, stream)
+        return uri
+    }
+
+    private fun add(vararg uris: Uri) = library.add(uris.toList(), screen) { id, document -> ready += id to document }
+
+    private fun main() = shadowOf(Looper.getMainLooper()).idle()
+
+    private fun work() {
+        while (waiting.isNotEmpty()) waiting.removeFirst().run()
+        main()
+    }
+
+    /** The folders of documents and of copies. */
+    private fun folders() = dir.list().orEmpty().size
+
+    @Test
+    fun theListIsReadAtTheStart() {
+        val copy = shelf.begin()
+        copy.file.writeText("words")
+        val id = copy.finish("Words", Origin(null))
+        assertNull(library.entries)
+        work()
+        assertEquals(listOf(id), library.entries!!.map { it.id })
+    }
+
+    @Test
+    fun aFileIsAddedWithItsTitleAndCover() {
+        add(uri("properties.pdf"))
+        assertEquals(1, library.adding.size)
+        work()
+        assertEquals(emptyList<Adding>(), library.adding)
+        val entry = library.entries!!.single()
+        assertEquals(ready.single().second.title(), entry.title)
+        assertEquals(fixture("properties.pdf").length(), entry.bytes)
+        val cover = BitmapFactory.decodeFile(shelf.cover(entry.id).path)
+        assertEquals(COVER_WIDTH, cover.width)
+        assertTrue("${cover.height}", cover.height in COVER_WIDTH..2 * COVER_WIDTH)
+    }
+
+    /** Knows a name and a date, like the app for files; [strict] ones refuse to be asked for more. */
+    class Files : ContentProvider() {
+        var strict = false
+
+        override fun onCreate() = true
+
+        override fun query(uri: Uri, asked: Array<String>?, w: String?, a: Array<String>?, o: String?): Cursor {
+            val known = mapOf<String, Any>("_display_name" to "Tax.pdf", "last_modified" to 77_000L)
+            require(!strict || asked!!.toList() == listOf("_display_name")) { "unknown column" }
+            val columns = asked!!.filter { it in known }
+            return MatrixCursor(columns.toTypedArray()).apply { addRow(columns.map { known[it] }) }
+        }
+
+        override fun getType(uri: Uri) = null
+
+        override fun insert(uri: Uri, values: ContentValues?) = null
+
+        override fun delete(uri: Uri, w: String?, a: Array<String>?) = 0
+
+        override fun update(uri: Uri, values: ContentValues?, w: String?, a: Array<String>?) = 0
+    }
+
+    private fun about() = shelf.file(library.entries!!.single().id).resolveSibling("about.toml").readText()
+
+    @Test
+    fun theNameAndTheDateOfTheFileAreKept() {
+        Robolectric.setupContentProvider(Files::class.java, "test")
+        add(uri("two-pages.pdf"))
+        work()
+        assertEquals("Tax.pdf", library.entries!!.single().title)
+        assertTrue(about(), "file-changed = 77000" in about())
+    }
+
+    @Test
+    fun anAppThatGivesNoDateStillGivesTheName() {
+        Robolectric.setupContentProvider(Files::class.java, "test").strict = true
+        add(uri("two-pages.pdf"))
+        work()
+        assertEquals("Tax.pdf", library.entries!!.single().title)
+        assertTrue(about(), "file-changed" !in about())
+    }
+
+    @Test
+    fun aSingleFileIsReadyToReadAtOnce() {
+        add(uri("text.pdf"))
+        work()
+        val (id, document) = ready.single()
+        assertEquals(library.entries!!.single().id, id)
+        document.drawPage(0, 10, 10)
+    }
+
+    @Test
+    fun severalFilesOnlyGoInTheList() {
+        add(uri("text.pdf"), uri("two-pages.pdf"), uri("sample.md"))
+        assertEquals(3, library.adding.size)
+        work()
+        assertEquals(3, library.entries!!.size)
+        assertEquals(0, ready.size)
+    }
+
+    @Test
+    fun theSameFileAgainIsTheSameDocument() {
+        add(uri("text.pdf"))
+        work()
+        add(uri("text.pdf"))
+        work()
+        assertEquals(1, library.entries!!.size)
+        assertEquals(ready[0].first, ready[1].first)
+        assertEquals(1, folders())
+    }
+
+    @Test
+    fun aFileThatCannotBeOpenedLeavesNothingAndTheOthersGoOn() {
+        add(uri("zero-pages.pdf"), uri("text.pdf"))
+        work()
+        assertEquals(listOf("no pages"), library.failures.map { it.why })
+        assertEquals(1, library.entries!!.size)
+        assertEquals(emptyList<Adding>(), library.adding)
+        assertEquals(1, folders())
+        library.forgetFailures()
+        assertEquals(emptyList<Failure>(), library.failures)
+    }
+
+    @Test
+    fun anotherAppMayRefuseTheFile() {
+        // It may take back its permission, or crash.
+        add(uri("secret") { throw SecurityException("no") })
+        work()
+        assertEquals("no", library.failures.single().why)
+        assertEquals(0, folders())
+    }
+
+    @Test
+    fun aFullDeviceIsNamedAsSuch() {
+        add(uri("large") { throw IOException("write failed", ErrnoException("write", OsConstants.ENOSPC)) })
+        work()
+        assertEquals(app.getString(R.string.no_room), library.failures.single().why)
+    }
+
+    @Test
+    fun aFileThatNeverArrivesDoesNotHoldUpTheNext() {
+        add(uri("text.pdf"))
+        work()
+        add(uri("slow"))
+        val slow = waiting.removeFirst()
+        add(uri("two-pages.pdf"))
+        work()
+        assertEquals(2, library.entries!!.size)
+        assertEquals(1, library.adding.size)
+        slow.run()
+    }
+
+    @Test
+    fun stoppingAFileStopsItsCopy() {
+        var reads = 0
+        val endless = uri("endless") {
+            object : InputStream() {
+                override fun read() = 0
+
+                override fun read(to: ByteArray, from: Int, length: Int): Int {
+                    if (++reads == 3) library.stop(library.adding.single())
+                    check(reads < 10)
+                    return length
+                }
+            }
+        }
+        add(endless)
+        work()
+        assertEquals(3, reads)
+        assertEquals(emptyList<Adding>(), library.adding)
+        assertEquals(emptyList<Failure>(), library.failures)
+        assertEquals(0, folders())
+    }
+
+    @Test
+    fun aFileThatIsStoppedBeforeItIsReadyIsNotOpened() {
+        add(uri("text.pdf"))
+        val file = library.adding.single()
+        while (waiting.isNotEmpty()) waiting.removeFirst().run()
+        library.stop(file)
+        main()
+        assertEquals(0, ready.size)
+    }
+
+    @Test
+    fun theCopyStopsWithTheApp() {
+        val store = ViewModelStore()
+        store.put("library", library)
+        work()
+        add(uri("text.pdf"))
+        store.clear()
+        work()
+        assertEquals(0, ready.size)
+        assertEquals(0, folders())
+    }
+
+    @Test
+    fun theLastReadIsFirst() {
+        add(uri("text.pdf"))
+        work()
+        Thread.sleep(2)
+        add(uri("two-pages.pdf"))
+        work()
+        val first = ready[0].first
+        assertEquals(first, library.entries!!.last().id)
+        Thread.sleep(2)
+        library.read(first)
+        work()
+        assertEquals(first, library.entries!!.first().id)
+    }
+
+    @Test
+    fun aRemovedDocumentIsGone() {
+        add(uri("text.pdf"))
+        work()
+        library.remove(library.entries!!.single())
+        work()
+        assertEquals(emptyList<Entry>(), library.entries)
+        assertEquals(0, folders())
+    }
+
+    @Test
+    fun onlyARemovalThatFailsIsReported() {
+        add(uri("text.pdf"))
+        work()
+        val entry = library.entries!!.single()
+        shelf.remove(entry.id)
+        // The document may well be open by then, and only the order suffers.
+        library.read(entry.id)
+        library.remove(entry)
+        work()
+        val failure = library.failures.single()
+        assertEquals(entry.title to true, failure.name to failure.removing)
+        assertEquals(emptyList<Entry>(), library.entries)
+    }
+}

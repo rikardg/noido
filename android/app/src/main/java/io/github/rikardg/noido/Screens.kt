@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -21,12 +20,12 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
@@ -35,14 +34,22 @@ import androidx.core.view.WindowInsetsControllerCompat
 
 /** All of the app, for what it is [showing]. */
 @Composable
-fun App(showing: Showing, place: Place, onMoved: (Place) -> Unit, onOpen: () -> Unit, onLeave: () -> Unit) {
+fun App(
+    showing: Showing,
+    listed: Listed,
+    actions: ListActions,
+    place: () -> Place,
+    onMoved: (Place) -> Unit,
+    onLeave: () -> Unit,
+) {
+    // Outlives the document that is shown, so the list is where it was.
+    val screens = rememberSaveableStateHolder()
     MaterialTheme(colors()) {
         Surface(Modifier.fillMaxSize()) {
             when (showing) {
-                Showing.Nothing -> Start(null, onOpen)
-                is Showing.Failed -> Start(showing, onOpen)
-                Showing.Opening -> Opening(onLeave)
-                is Showing.Pages -> key(showing.document) { Pages(showing.document, place, onMoved, onLeave) }
+                Showing.List -> screens.SaveableStateProvider("list") { ListScreen(listed, actions) }
+                is Showing.Opening -> Opening(onLeave)
+                is Showing.Pages -> key(showing.document) { Pages(showing.document, place(), onMoved, onLeave) }
             }
         }
     }
@@ -65,15 +72,6 @@ private fun Middle(content: @Composable () -> Unit) = Column(
     Arrangement.spacedBy(24.dp, Alignment.CenterVertically),
     Alignment.CenterHorizontally,
 ) { content() }
-
-@Composable
-private fun Start(failed: Showing.Failed?, onOpen: () -> Unit) = Middle {
-    if (failed != null) {
-        val name = failed.name ?: stringResource(R.string.nameless)
-        Text(stringResource(R.string.cannot_open, name, failed.why), textAlign = TextAlign.Center)
-    }
-    Button(onOpen) { Text(stringResource(R.string.open)) }
-}
 
 @Composable
 private fun Opening(onLeave: () -> Unit) {

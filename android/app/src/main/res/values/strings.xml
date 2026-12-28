@@ -1,8 +1,21 @@
 <resources>
     <string name="app_name" translatable="false">noido</string>
-    <string name="open">Open a document</string>
+    <string name="add">Add</string>
+    <string name="adding">Adding…</string>
+    <string name="stop">Stop</string>
+    <string name="stop_file">Stop %1$s</string>
+    <string name="empty">noido opens PDF, EPUB, markdown, text and CBZ files. The ones you add are copied into the app.</string>
+    <string name="untitled">Untitled</string>
+    <string name="more">More for %1$s</string>
+    <string name="remove">Remove</string>
+    <string name="remove_title">Remove %1$s?</string>
+    <string name="remove_text">Only the copy in noido goes. The file you added it from stays.</string>
+    <string name="cancel">Cancel</string>
+    <string name="ok">OK</string>
     <string name="opening">Opening…</string>
     <string name="cannot_open">%1$s can’t be opened: %2$s</string>
+    <string name="cannot_remove">%1$s can’t be removed: %2$s</string>
     <string name="no_picker">This device has no app for picking files</string>
     <string name="nameless">The file</string>
+    <string name="no_room">there is not enough room on this device</string>
 </resources>
