@@ -21,8 +21,8 @@ class PageColumn(private val pages: List<PageSize>, private val gap: Float) : Pa
     /** The height of the longest page without zoom. */
     private var longest = 0.0
 
-    /** The zoom that was asked for. It is 0 for the least there is. */
-    private var kept = 1f
+    override var kept = 1f
+        private set
     private var height = 0
 
     // In pixels, from the start of the column. Doubles, as a float is off
@@ -80,11 +80,13 @@ class PageColumn(private val pages: List<PageSize>, private val gap: Float) : Pa
         return low
     }
 
-    override fun resize(width: Int, height: Int, side: Int) {
+    override fun resize(width: Int, height: Int, side: Int, zoom: Float) {
         val between = width - 2 * side
         if (between <= 0 || height <= 0) return
         val place = place()
-        if (this.width > 0) left *= between.toDouble() / this.width
+        // The middle if it wasn't zoomed in, as the reader may want no margins.
+        val across = if (mostLeft() > 0) left / mostLeft() else 0.5
+        kept = PageLayout.kept(zoom)
         this.width = between
         this.side = side
         onItsSide = width > height
@@ -93,6 +95,7 @@ class PageColumn(private val pages: List<PageSize>, private val gap: Float) : Pa
         for ((page, size) in pages.withIndex()) {
             tops[page + 1] = tops[page] + size.height * (between.toDouble() / size.width) + gap
         }
+        left = across * mostLeft()
         goTo(place)
     }
 

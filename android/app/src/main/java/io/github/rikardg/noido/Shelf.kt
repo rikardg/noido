@@ -101,6 +101,11 @@ class Shelf(dir: File, private val now: () -> Long = System::currentTimeMillis) 
     /** Null before the reader chose, or if the document is gone. */
     fun turning(id: String): Boolean? = Native.turning(handle, id).takeIf { it >= 0 }?.let { it == 1 }
 
+    fun setZooms(id: String, zooms: Zooms) = Native.setZooms(handle, id, zooms.upright, zooms.onItsSide)
+
+    /** Null before the reader zoomed, or if the document is gone. */
+    fun zooms(id: String): Zooms? = Native.zooms(handle, id)?.let { (upright, onItsSide) -> Zooms(upright, onItsSide) }
+
     fun remove(id: String) = Native.remove(handle, id)
 
     private companion object {

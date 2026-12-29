@@ -42,6 +42,13 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
      */
     var onMoved: (Place, Float) -> Unit = { _, _ -> }
 
+    /** Is told when the reader zooms. */
+    var onZoomed: (Zooms) -> Unit = {}
+    private var zooms = Zooms()
+
+    /** Whether the screen was on its side when the pages were fitted to it. */
+    private var onItsSide = false
+
     /** Is told when a tap asks for the menu, or to close it. */
     var onMenu: () -> Unit = {}
 
@@ -87,12 +94,14 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     @Volatile
     private var hidden = false
 
-    fun show(document: Document, place: Place, turning: Boolean = false) {
+    fun show(document: Document, place: Place, turning: Boolean = false, zooms: Zooms = Zooms()) {
         stop()
+        this.zooms = zooms
         val gap = GAP_DP * resources.displayMetrics.density
         val column = if (turning) PageTurner(document.pages) else PageColumn(document.pages, gap)
         column.goTo(place)
-        if (width > 0) column.resize(width, height, side)
+        onItsSide = width > height
+        if (width > 0) column.resize(width, height, side, zooms.on(onItsSide))
         shown = Shown(document, column, PageImages(document.pages.size, memoryLimit()) {
             it.allocationByteCount.toLong()
         })
@@ -136,7 +145,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
         if (turning == column is PageTurner) return
         val place = column.place()
         val page = if (turning) mostShown(column) else place.page
-        show(document, if (page == place.page) place else Place(page, 0f), turning)
+        show(document, if (page == place.page) place else Place(page, 0f), turning, zooms)
     }
 
     /** The page that has the largest part of the screen: the one that is read. */
@@ -159,7 +168,8 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     private fun fit(wider: Boolean) {
         val shown = shown ?: return
         stop()
-        shown.column.resize(width, height, side)
+        onItsSide = width > height
+        shown.column.resize(width, height, side, zooms.on(onItsSide))
         // A page that is turned is fitted to the height as well.
         if (wider || shown.column is PageTurner) {
             shown.images.forget()
@@ -191,6 +201,13 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
         main.postDelayed(sharpen, REST_MS)
         drawPages()
         invalidate()
+    }
+
+    /** The reader has zoomed. The screen may have another shape already. */
+    private fun zoomed(column: PageLayout) {
+        zooms = zooms.with(column.kept, onItsSide)
+        onZoomed(zooms)
+        moved()
     }
 
     private fun drawPages() {
@@ -302,11 +319,12 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
 
     private fun stop() {
         scroller.forceFinished(true)
-        zooming?.cancel()
-        zooming = null
         turning?.cancel()
         turning = null
-        // The next tap goes on from where this one was going.
+        // Halfway, the page would look whole and not be, or not be as it was
+        // asked for. The next tap goes on from where the last one was going.
+        zooming?.takeIf { it.isRunning }?.end()
+        zooming = null
         stepping?.takeIf { it.isRunning }?.end()
         stepping = null
     }
@@ -519,7 +537,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
                 val by = pinch.by(column.zoom, detector.scaleFactor)
                 column.zoomBy(by.factor, detector.focusX, detector.focusY)
                 if (by.caught) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                moved()
+                zoomed(column)
                 return true
             }
 
@@ -547,7 +565,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
                 val (atX, atY) = column.area(page)
                 val scale = column.scale(page)
                 column.scrollBy(atX + across * scale - x, atY + down * scale - y)
-                moved()
+                zoomed(column)
             }
             start()
         }

@@ -924,6 +924,66 @@ class PagesViewTest {
     }
 
     @Test
+    fun theZoomIsToldAndUsedForEachWayTheScreenIsHeld() {
+        var told = Zooms()
+        view.onZoomed = { told = it }
+        turnedOnItsSide()
+        assertEquals(Zooms(), told)
+        pinchOut()
+        assertEquals(Zooms(upright = 1f, onItsSide = 0f), told)
+        val whole = screen()
+        view.layout(0, 0, 400, 600)
+        settle()
+        assertEquals(1f, view.zoom, 0f)
+        doubleTap(200f, 300f)
+        assertEquals(Zooms(PagesView.DOUBLE_TAP_ZOOM, 0f), told)
+        // Another view of it, as when the device was turned.
+        view.show(document, Place(0, 0f), true, told)
+        settle()
+        assertEquals(PagesView.DOUBLE_TAP_ZOOM, view.zoom, 0f)
+        view.layout(0, 0, 600, 400)
+        settle()
+        assertEquals(0.0, difference(whole, screen()), 0.0)
+        // It is as small in the other view.
+        view.turnPages(false)
+        settle()
+        assertTrue("${view.zoom}", view.zoom < 0.9f)
+        assertEquals(Zooms(PagesView.DOUBLE_TAP_ZOOM, 0f), told)
+    }
+
+    @Test
+    fun aScreenThatChangesDuringAStepKeepsBothZooms() {
+        turnedOnItsSide()
+        val told = mutableListOf<Zooms>()
+        view.show(document, Place(0, 0f), true, Zooms(upright = 2f))
+        settle()
+        view.onZoomed = { told += it }
+        tap(590f, 300f)
+        view.layout(0, 0, 400, 600)
+        settle()
+        assertEquals(emptyList<Zooms>(), told)
+        assertEquals(2f, view.zoom, 0f)
+    }
+
+    @Test
+    fun aZoomThatIsCutShortGoesAllTheWay() {
+        turned()
+        var told = Zooms()
+        view.onZoomed = { told = it }
+        repeat(2) {
+            val down = SystemClock.uptimeMillis()
+            touch(MotionEvent.ACTION_DOWN, 200f, 300f, down)
+            if (it == 0) settle(30)
+            touch(MotionEvent.ACTION_UP, 200f, 300f, down)
+            if (it == 0) settle(70)
+        }
+        // The screen changes at once, as does the zoom that is for it.
+        view.layout(0, 0, 600, 400)
+        assertEquals(Zooms(upright = PagesView.DOUBLE_TAP_ZOOM), told)
+        assertEquals(1f, view.zoom, 0f)
+    }
+
+    @Test
     fun aPinchFeelsWhereTheFullSizeIs() {
         turned()
         val whole = screen()

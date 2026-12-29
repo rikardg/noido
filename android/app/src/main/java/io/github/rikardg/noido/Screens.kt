@@ -304,7 +304,8 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
                     }
                     it.onMenu = { menu = !menu }
                     it.onFollow = ::follow
-                    it.show(document, reader.place, reader.turning)
+                    it.onZoomed = reader::zoomed
+                    it.show(document, reader.place, reader.turning, reader.zooms)
                     pages = it
                 }
             },

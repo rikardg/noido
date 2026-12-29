@@ -106,6 +106,14 @@ class ShelfTest {
     }
 
     @Test
+    fun theZoomIsKept() {
+        val id = add("words", null)
+        assertNull(shelf.zooms(id))
+        shelf.setZooms(id, Zooms(upright = 1.5f, onItsSide = 0f))
+        assertEquals(Zooms(upright = 1.5f, onItsSide = 0f), Shelf(dir).zooms(id))
+    }
+
+    @Test
     fun theChoiceToTurnPagesIsKept() {
         val id = add("words", null)
         assertNull(shelf.turning(id))

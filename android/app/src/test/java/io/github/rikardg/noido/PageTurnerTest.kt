@@ -252,6 +252,24 @@ class PageTurnerTest {
     }
 
     @Test
+    fun aKeptZoomIsThereFromTheStart() {
+        val turner = PageTurner(List(4) { PageSize(100f, 200f) })
+        turner.goTo(Place(2, 50f))
+        turner.resize(200, 300, zoom = 2f)
+        // In the middle, as the reader may have zoomed in past the margins.
+        assertArea(-50f, -150f, 300f, 600f, turner.area(2))
+        assertEquals(2f, turner.kept, 0f)
+        // The least, whatever that is there.
+        turner.resize(400, 300, zoom = 0f)
+        assertArea(125f, 0f, 150f, 300f, turner.area(2))
+        assertEquals(Place(2, 50f), turner.place())
+        turner.resize(200, 300, zoom = Float.NaN)
+        assertEquals(1f, turner.zoom, 0f)
+        turner.resize(200, 300, zoom = 99f)
+        assertEquals(PageLayout.MOST_ZOOM, turner.zoom, 0f)
+    }
+
+    @Test
     fun aZoomDuringATurnPutsThePageInItsPlace() {
         val turner = turner()
         turner.turn(1)

@@ -525,6 +525,42 @@ pub fn set_turning<'local>(
     .resolve::<Throw>()
 }
 
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn set_zooms<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+    id: JString<'local>,
+    upright: f32,
+    on_its_side: f32,
+) {
+    env.with_env(|env| -> Result<_, Failure> {
+        let id = id.try_to_string(env)?;
+        Ok(handles::shelf(shelf)?.set_zooms(&id, upright, on_its_side)?)
+    })
+    .resolve::<Throw>()
+}
+
+/// The zooms that were saved last, upright and on its side, or null.
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn zooms<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+    id: JString<'local>,
+) -> JFloatArray<'local> {
+    env.with_env(|env| -> Result<_, Failure> {
+        let id = id.try_to_string(env)?;
+        let Some((upright, on_its_side)) = handles::shelf(shelf)?.zooms(&id) else {
+            return Ok(JFloatArray::default());
+        };
+        let array = JFloatArray::new(env, 2)?;
+        array.set_region(env, 0, &[upright, on_its_side])?;
+        Ok(array)
+    })
+    .resolve::<Throw>()
+}
+
 /// 1 for turning pages, 0 for scrolling, and -1 before the reader chose.
 #[jni_mangle("io.github.rikardg.noido.Native")]
 pub fn turning<'local>(

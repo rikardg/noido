@@ -135,6 +135,18 @@ class PageColumnTest {
     }
 
     @Test
+    fun aKeptZoomIsThereFromTheStart() {
+        val column = PageColumn(List(4) { PageSize(100f, 200f) }, gap = 10f)
+        column.goTo(Place(2, 50f))
+        column.resize(200, 300, zoom = 2f)
+        assertArea(-100f, -200f, 400f, 800f, column.area(2))
+        assertEquals(2f, column.kept, 0f)
+        column.resize(400, 300, zoom = 0f)
+        assertArea(125f, -75f, 150f, 300f, column.area(2))
+        assertEquals(Place(2, 50f), column.place())
+    }
+
+    @Test
     fun aVeryLongPageDoesNotMakeTheOthersTiny() {
         val column = column(PageSize(100f, 200f), PageSize(100f, 20000f))
         column.resize(400, 300)
