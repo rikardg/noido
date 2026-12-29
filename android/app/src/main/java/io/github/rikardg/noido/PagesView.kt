@@ -20,11 +20,13 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.animation.DecelerateInterpolator
 import android.widget.OverScroller
+import androidx.core.graphics.withClip
 import java.io.IOException
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -91,10 +93,11 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     }
 
     /** A part of a page, drawn for the zoom at that time. */
-    private class Sharp(val page: Int, val scale: Float, val x: Int, val y: Int, val image: Bitmap)
+    internal class Sharp(val page: Int, val scale: Float, val x: Int, val y: Int, val image: Bitmap)
 
     private var shown: Shown? = null
-    private var sharp = emptyList<Sharp>()
+    internal var sharp = emptyList<Sharp>()
+        private set
 
     /** Goes up with each move, so that parts for an earlier one are let go. */
     @Volatile
@@ -289,7 +292,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
         askForLinks(shown ?: return)
         sharp = sharp.filter { it.page in visible }
         for (page in visible) {
-            val area = column.area(page)
+            val area = (column as? PageTurner)?.drawn(page) ?: column.area(page)
             val scale = column.scale(page)
             val (full, _) = sizeOf(page, small = false)
             // An image that is made much smaller isn't sharp either.
@@ -337,39 +340,85 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
 
     override fun onDraw(canvas: Canvas) {
         val shown = shown ?: return
+        val column = shown.column
+        val turner = column as? PageTurner
+        val fade = turner?.fade
+        if (fade != null) return canvas.drawFade(shown, turner, fade)
+        if (turner?.frame == null) return canvas.drawPages(shown, column.visible, column::area)
+        val frame = around(column.visible, turner)
+        canvas.withClip(frame.left, 0f, frame.right, height.toFloat()) {
+            drawPages(shown, column.visible, column::area)
+        }
+    }
+
+    /** Only the pages change, and what is beside them stays as it is. */
+    private fun Canvas.drawFade(shown: Shown, turner: PageTurner, fade: Fade) {
+        val (below, above) = around(fade.below, turner) to around(fade.above, turner)
+        if (!above.contains(below)) {
+            // What won't be covered has to go.
+            withLayer(below, 1 - fade.progress) { drawPages(shown, fade.below, turner::placed) }
+        }
+        withClip(above) {
+            drawPages(shown, fade.below, turner::placed)
+            withLayer(above, fade.progress) {
+                translate((1 - fade.progress) * SLIDE * above.width(), 0f)
+                drawPages(shown, fade.above, turner::placed)
+            }
+        }
+    }
+
+    /** The pixels that these pages are on when they aren't being turned. */
+    private fun around(pages: IntRange, turner: PageTurner): RectF {
+        val all = RectF()
         var end = Float.NaN
-        for (page in shown.column.visible) {
-            val at = shown.column.area(page)
+        for (page in pages) {
+            fit(turner.placed(page), sizeOf(page, small = false), end)
+            end = area.right
+            all.union(area)
+        }
+        return all.apply { set(floor(left), floor(top), ceil(right), ceil(bottom)) }
+    }
+
+    private inline fun Canvas.withLayer(area: RectF, there: Float, draw: () -> Unit) {
+        val saved = saveLayerAlpha(area, (there * 255).roundToInt().coerceIn(0, 255))
+        draw()
+        restoreToCount(saved)
+    }
+
+    private fun Canvas.drawPages(shown: Shown, pages: IntRange, place: (Int) -> Area) {
+        var end = Float.NaN
+        for (page in pages) {
+            val at = place(page)
             val image = shown.images.full(page) ?: shown.images.small(page)
-            area.set(at.left, at.top, at.left + at.width, at.top + at.height)
-            // Whole pixels could leave a line between the pages of a pair.
-            if (abs(area.left - end) < 2) area.left = end
-            if (image == null) canvas.drawRect(area, paper)
-            end = if (image == null) area.right else canvas.drawImage(image)
+            // Also a small image, so that the edges stay when the other one comes.
+            fit(at, sizeOf(page, small = false), end)
+            end = area.right
+            if (image == null) drawRect(area, paper) else drawBitmap(image, null, area, smooth)
             for (part in sharp) {
                 if (part.page != page) continue
                 val scale = shown.column.scale(page) / part.scale
                 val left = at.left + part.x * scale
                 val top = at.top + part.y * scale
-                area.set(left, top, left + part.image.width * scale, top + part.image.height * scale)
-                canvas.drawImage(part.image)
+                fit(Area(left, top, part.image.width * scale, part.image.height * scale), part.image.run { width to height })
+                drawBitmap(part.image, null, area, smooth)
             }
         }
     }
 
     /**
-     * Draws [image] over [area]. One that has the size of the area goes on
-     * whole pixels: between them, text would be blurred. Gives where it ends
-     * on the right.
+     * Makes [area] the part of the screen for an image that belongs [at] a
+     * place, where the page before it ends at [end]. If the image is shown in
+     * its own [size], it goes on whole pixels: between them, text would be
+     * blurred.
      */
-    private fun Canvas.drawImage(image: Bitmap): Float {
-        if (abs(area.width() - image.width) < 1 && abs(area.height() - image.height) < 1) {
-            val left = area.left.roundToInt().toFloat()
-            drawBitmap(image, left, area.top.roundToInt().toFloat(), null)
-            return left + image.width
-        }
-        drawBitmap(image, null, area, smooth)
-        return area.right
+    private fun fit(at: Area, size: Pair<Int, Int>, end: Float = Float.NaN) {
+        area.set(at.left, at.top, at.left + at.width, at.top + at.height)
+        // Whole pixels could leave a line between the pages of a pair.
+        if (abs(area.left - end) < 2) area.left = end
+        val (wide, high) = size
+        if (abs(area.width() - wide) >= 1 || abs(area.height() - high) >= 1) return
+        val (left, top) = area.left.roundToInt().toFloat() to area.top.roundToInt().toFloat()
+        area.set(left, top, left + wide, top + high)
     }
 
     private fun stop() {
@@ -659,6 +708,9 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
         /** A swipe that is faster than this in a second turns the page. */
         private const val FAST_DP = 200
         private const val TURN_MS = 200L
+
+        /** How far a page slides while it fades in, as a part of its width. */
+        private const val SLIDE = 0.1f
 
         /** How long the pages have to rest before the sharp parts are drawn. */
         private const val REST_MS = 80L

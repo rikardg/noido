@@ -1,6 +1,7 @@
 package io.github.rikardg.noido
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -90,7 +91,8 @@ class PageTurnerTest {
         turner.shiftBy(50f)
         assertEquals(0..1, turner.visible)
         assertEquals(-25f, turner.area(0).left, close)
-        assertEquals(175f, turner.area(1).left, close)
+        // Right behind it.
+        assertEquals(125f, turner.area(1).left, close)
         assertEquals(0, turner.place().page)
     }
 
@@ -569,5 +571,236 @@ class PageTurnerTest {
             val turner = PageTurner(listOf(PageSize(595f, 842f))).apply { resize(width, 3000) }
             assertEquals("$width", 0f, turner.maxX, 0f)
         }
+    }
+
+    private fun assertFade(below: IntRange, above: IntRange, progress: Float, fade: Fade?) {
+        assertEquals(below to above, fade?.run { this.below to this.above })
+        assertEquals(progress, fade!!.progress, close)
+    }
+
+    @Test
+    fun withRoomBesideThePagesTheNextOneFadesInOverTheOther() {
+        val turner = pairs()
+        assertNull(turner.fade)
+        turner.turn(1)
+        assertFade(0..1, 2..3, 0f, turner.fade)
+        turner.shiftBy(100f)
+        assertFade(0..1, 2..3, 0.25f, turner.fade)
+        assertNull(turner.frame)
+        // The pages themselves stay where they are.
+        assertArea(50f, 0f, 150f, 300f, turner.placed(0))
+        assertArea(200f, 0f, 150f, 300f, turner.placed(3))
+        turner.settle()
+        assertNull(turner.fade)
+    }
+
+    @Test
+    fun goingBackThePageOnTopFadesOut() {
+        val turner = pairs()
+        turner.goTo(Place(2, 0f))
+        turner.turn(-1)
+        turner.shiftBy(-100f)
+        assertFade(0..1, 2..3, 0.75f, turner.fade)
+    }
+
+    @Test
+    fun aSwipeMovesThePagesInsideTheirOwnFrame() {
+        val turner = pairs()
+        assertNull(turner.frame)
+        turner.shiftBy(100f)
+        assertNull(turner.fade)
+        assertEquals(50f..350f, turner.frame)
+        // They follow the finger, and the next pair is right behind.
+        assertArea(-50f, 0f, 150f, 300f, turner.area(0))
+        assertArea(250f, 0f, 150f, 300f, turner.area(2))
+        turner.shiftBy(1000f)
+        assertArea(50f, 0f, 150f, 300f, turner.area(2))
+        turner.shiftBy(-140f)
+        // More than half the frame, but less than half the screen.
+        turner.letGo(0f, 10f)
+        assertEquals(1, turner.group)
+        assertEquals(50f..350f, turner.frame)
+        assertArea(190f, 0f, 150f, 300f, turner.area(2))
+        assertArea(-110f, 0f, 150f, 300f, turner.area(0))
+        turner.settle()
+        assertNull(turner.frame)
+    }
+
+    @Test
+    fun theFrameHasRoomForBothGroups() {
+        val turner = pairs(*Array(3) { PageSize(200f, 300f) }, firstAlone = true)
+        turner.shiftBy(50f)
+        // The cover is on the right, and the pair takes all of the width.
+        assertEquals(0f..400f, turner.frame)
+        assertArea(150f, 0f, 200f, 300f, turner.area(0))
+        assertArea(350f, 0f, 200f, 300f, turner.area(1))
+    }
+
+    @Test
+    fun aTurnGoesOnTheWayItBegan() {
+        val turner = pairs()
+        turner.turn(1)
+        turner.shiftBy(100f)
+        turner.grab()
+        turner.shiftBy(100f)
+        assertFade(0..1, 2..3, 0.5f, turner.fade)
+        // Past its place it is a new turn, made by the finger.
+        turner.shiftBy(300f)
+        assertNull(turner.fade)
+        assertEquals(50f..350f, turner.frame)
+        turner.turn(1)
+        assertNull(turner.fade)
+        turner.settle()
+        turner.turn(-1)
+        assertNull(turner.frame)
+        assertTrue(turner.fade != null)
+    }
+
+    @Test
+    fun aFlingFromThePlaceOfThePageIsASwipeToo() {
+        val turner = pairs()
+        turner.goTo(Place(2, 0f))
+        turner.shiftBy(-50f)
+        turner.grab()
+        turner.shiftBy(50f)
+        turner.letGo(100f, 10f)
+        assertEquals(2, turner.group)
+        assertNull(turner.fade)
+        assertEquals(50f..350f, turner.frame)
+    }
+
+    @Test
+    fun aTapFadesHoweverWideThePagesAre() {
+        val (full, nearly, narrow) = listOf(200f, 195f, 100f).map { PageSize(it, 300f) }
+        for (pages in listOf(listOf(full, full), listOf(full, narrow), listOf(narrow, full), listOf(nearly, nearly))) {
+            val turner = turner(*pages.toTypedArray())
+            turner.turn(1)
+            assertFade(0..0, 1..1, 0f, turner.fade)
+            assertNull("$pages", turner.frame)
+        }
+    }
+
+    @Test
+    fun aSwipeTakesAlongNoMoreThanThePagesCover() {
+        val (full, nearly, narrow) = listOf(200f, 195f, 100f).map { PageSize(it, 300f) }
+        for (pages in listOf(listOf(full, full), listOf(full, narrow), listOf(narrow, full))) {
+            val turner = turner(*pages.toTypedArray())
+            turner.shiftBy(50f)
+            assertEquals("$pages", 0f..200f, turner.frame)
+        }
+        val turner = turner(nearly, nearly)
+        turner.shiftBy(50f)
+        assertEquals(2.5f..197.5f, turner.frame)
+        assertArea(147.5f, 0f, 195f, 300f, turner.area(1))
+    }
+
+    @Test
+    fun inLandscapeATapFadesPagesThatFillTheWidthToo() {
+        val turner = pairs(*Array(4) { PageSize(200f, 300f) })
+        turner.turn(1)
+        assertFade(0..1, 2..3, 0f, turner.fade)
+        turner.settle()
+        // A swipe takes the whole screen along, as there is nothing beside them.
+        turner.shiftBy(-100f)
+        assertNull(turner.fade)
+        assertEquals(0f..400f, turner.frame)
+        assertArea(100f, 0f, 200f, 300f, turner.area(2))
+        assertArea(-300f, 0f, 200f, 300f, turner.area(0))
+    }
+
+    @Test
+    fun aThinStripBesideThePagesStaysStillInASwipe() {
+        val turner = pairs(*Array(4) { PageSize(197f, 300f) })
+        turner.shiftBy(100f)
+        assertEquals(3f, turner.frame!!.start, close)
+        assertEquals(397f, turner.frame!!.endInclusive, close)
+        assertArea(297f, 0f, 197f, 300f, turner.area(2))
+    }
+
+    @Test
+    fun aTallPageInLandscapeFadesWhereItWasScrolled() {
+        val turner = PageTurner(List(2) { PageSize(100f, 200f) }).apply { resize(400, 300) }
+        turner.scrollTo(0f, 500f)
+        turner.turn(1)
+        assertFade(0..0, 1..1, 0f, turner.fade)
+        assertArea(0f, -500f, 400f, 800f, turner.placed(0))
+        assertArea(0f, 0f, 400f, 800f, turner.placed(1))
+    }
+
+    @Test
+    fun aFlingDuringTheFadeOfATapIsASwipe() {
+        val turner = pairs()
+        turner.turn(1)
+        turner.shiftBy(300f)
+        turner.grab()
+        turner.shiftBy(60f)
+        turner.letGo(100f, 10f)
+        assertEquals(2, turner.group)
+        assertNull(turner.fade)
+        assertEquals(50f..350f, turner.frame)
+        assertArea(350f, 0f, 150f, 300f, turner.area(4))
+    }
+
+    @Test
+    fun aFlingPastTheEndLeavesTheFadeAsItIs() {
+        val turner = PageTurner(List(4) { PageSize(100f, 200f) }, Groups.pairs(List(4) { PageSize(100f, 200f) }, false))
+        turner.resize(400, 300)
+        turner.turn(1)
+        turner.shiftBy(300f)
+        turner.grab()
+        turner.shiftBy(60f)
+        turner.letGo(100f, 10f)
+        assertEquals(1, turner.group)
+        assertFade(0..1, 2..3, 0.9f, turner.fade)
+    }
+
+    @Test
+    fun aTapRightAfterASwipeFades() {
+        val turner = pairs()
+        turner.shiftBy(200f)
+        turner.letGo(0f, 10f)
+        assertEquals(50f..350f, turner.frame)
+        turner.turn(1)
+        assertFade(2..3, 4..5, 0f, turner.fade)
+    }
+
+    @Test
+    fun aFlingBackDuringTheFadeOfATapUndoesIt() {
+        val turner = pairs()
+        turner.turn(1)
+        turner.shiftBy(200f)
+        turner.grab()
+        turner.shiftBy(-60f)
+        turner.letGo(-100f, 10f)
+        assertEquals(0, turner.group)
+        assertFade(0..1, 2..3, 0.35f, turner.fade)
+    }
+
+    @Test
+    fun pagesBesideTheCameraMoveInTheirOwnFrame() {
+        // They fill what the camera leaves, and that isn't all of the width.
+        val turner = pairs(side = 50)
+        turner.shiftBy(100f)
+        assertEquals(50f..350f, turner.frame)
+    }
+
+    @Test
+    fun pagesThatAreZoomedOutMoveInTheirOwnFrame() {
+        val turner = PageTurner(listOf(PageSize(100f, 200f), PageSize(100f, 100f)))
+        turner.resize(400, 300, zoom = 0f)
+        turner.shiftBy(100f)
+        // One is 150 wide and the other 300, as each is as tall as the screen.
+        assertEquals(50f..350f, turner.frame)
+        assertArea(25f, 0f, 150f, 300f, turner.area(0))
+        assertArea(250f, 0f, 300f, 300f, turner.area(1))
+    }
+
+    @Test
+    fun theEmptyHalfBesideACoverIsRoomToo() {
+        val wide = Array(3) { PageSize(200f, 300f) }
+        val turner = pairs(*wide, firstAlone = true)
+        turner.turn(1)
+        turner.shiftBy(50f)
+        assertFade(0..0, 1..2, 0.125f, turner.fade)
     }
 }

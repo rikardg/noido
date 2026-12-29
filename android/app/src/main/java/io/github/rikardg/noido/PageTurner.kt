@@ -4,6 +4,12 @@ import kotlin.math.abs
 import kotlin.math.ceil
 
 /**
+ * A turn where the pages [above] fade in over those [below], or out again.
+ * It is over when [progress] is 1, and undone when it is 0.
+ */
+class Fade(val below: IntRange, val above: IntRange, val progress: Float)
+
+/**
  * One page at a time, or a pair, and its neighbour while the page is turned.
  *
  * On a screen that is held upright the whole page is there. On its side
@@ -46,6 +52,12 @@ class PageTurner(
             if (to == 0f) leaving = null
         }
 
+    /**
+     * Whether a finger began the turn that is under way. One that goes on
+     * past the place of the page is a new turn.
+     */
+    private var swiped = false
+
     /** What [shift] was when the finger came down. */
     private var grabbed = 0f
 
@@ -64,6 +76,37 @@ class PageTurner(
             shift < 0 -> groups[group - 1].first..groups[group].last
             else -> groups[group]
         }
+
+    /**
+     * The turn that is under way after a tap. Null after a swipe, when the
+     * pages slide, as [area] says.
+     */
+    val fade: Fade?
+        get() {
+            if (shift == 0f || swiped) return null
+            val progress = shift / width + if (shift > 0) 0 else 1
+            return Fade(groups[below], groups[below + 1], progress)
+        }
+
+    /**
+     * The part of the width that the pages slide in. What is beside it stays
+     * still. Null if they don't slide.
+     */
+    val frame: ClosedFloatingPointRange<Float>?
+        get() = if (shift == 0f || !swiped) null else frame(below)
+
+    /** The first of the two groups that are on the screen during a turn. */
+    private val below get() = if (shift < 0) group - 1 else group
+
+    /** From the left edge to the right edge of what a group and the next one cover. */
+    private fun frame(below: Int): ClosedFloatingPointRange<Float> {
+        val places = (groups[below].first..groups[below + 1].last).map(::placed)
+        return places.minOf { it.left }..places.maxOf { it.left + it.width }
+    }
+
+    /** How far [shift] goes from a group to the next one. */
+    private fun apart(below: Int) =
+        if (swiped) frame(below).run { endInclusive - start } else width.toFloat()
 
     override fun scale(page: Int): Float = groups.of(page).let { fit(page, it) * maxOf(kept, least(it)) }
 
@@ -97,18 +140,28 @@ class PageTurner(
     }
 
     override fun area(page: Int): Area {
-        val all = areaOf(groups.of(page))
+        val away = groups.of(page) - group
+        val apart = if (shift == 0f || away == 0) width.toFloat() else apart(below)
+        return placed(page).let { it.copy(left = it.left + away * apart - shift) }
+    }
+
+    /** Where a page is drawn, which is in its place while it fades. */
+    fun drawn(page: Int) = if (fade == null) area(page) else placed(page)
+
+    /** Where a page is on the screen when it isn't being turned. */
+    fun placed(page: Int): Area {
+        val all = placeOf(groups.of(page))
         return all.copy(left = all.left + startOf(page), width = shape(page) * all.height)
     }
 
-    /** Where a group is on the screen. */
-    private fun areaOf(group: Int): Area {
+    /** Where a group is on the screen when it isn't being turned. */
+    private fun placeOf(group: Int): Area {
         val (wide, high) = wide(group) to high(group)
         val gone = leaving?.takeIf { it.group == group }
         val fromLeft = if (group == this.group) left else gone?.left ?: 0f
         val fromTop = if (group == this.group) top else gone?.top ?: 0f
         return Area(
-            left = side + maxOf(0f, (between - wide) / 2) - fromLeft + (group - this.group) * width - shift,
+            left = side + maxOf(0f, (between - wide) / 2) - fromLeft,
             top = maxOf(0f, (height - high) / 2) - fromTop,
             width = wide,
             height = high,
@@ -156,7 +209,7 @@ class PageTurner(
     override fun zoomBy(factor: Float, focusX: Float, focusY: Float) {
         if (width == 0 || !factor.isFinite()) return
         settle()
-        val before = areaOf(group)
+        val before = placeOf(group)
         val old = zoom
         kept = PageLayout.zoomed(kept, least, factor)
         val by = zoom / old
@@ -166,8 +219,10 @@ class PageTurner(
     /** Pulls the page aside, as far as there is another. Not one that is zoomed in. */
     fun shiftBy(by: Float) {
         if (width == 0 || zoom > 1f) return
-        val least = if (group > 0) -width.toFloat() else 0f
-        val most = if (group < groups.size - 1) width.toFloat() else 0f
+        // Past its place it is a new turn, and only a finger goes there.
+        if (shift * (shift + by) <= 0) swiped = true
+        val least = if (group > 0) -apart(group - 1) else 0f
+        val most = if (group < groups.size - 1) apart(group) else 0f
         shift = (shift + by).coerceIn(least, most)
     }
 
@@ -198,9 +253,16 @@ class PageTurner(
      * screen stays where it is; taking [shift] to 0 brings in the new page.
      */
     fun turn(by: Int, atEnd: Boolean = false) {
+        change(by, atEnd, byFinger = false)
+    }
+
+    private fun change(by: Int, atEnd: Boolean = false, byFinger: Boolean = true) {
         val to = (group + by).coerceIn(0, groups.size - 1)
         val turned = to - group
         if (turned == 0) return
+        // Else it is the end of the turn that is under way.
+        if (shift * turned <= 0) swiped = byFinger
+        val apart = apart(minOf(group, to))
         val back = leaving?.takeIf { it.group == to }
         leaving = Leaving(group, left, top)
         val across = if (maxX > 0) left / maxX else 0f
@@ -211,7 +273,7 @@ class PageTurner(
         top = back?.top ?: if (atEnd) maxY else 0f
         shift = when {
             zoom > 1f -> 0f
-            else -> (shift - turned * width).coerceIn(-width.toFloat(), width.toFloat())
+            else -> (shift - turned * apart).coerceIn(-apart, apart)
         }
     }
 
@@ -232,8 +294,8 @@ class PageTurner(
     fun letGo(speed: Float, fast: Float) {
         val pulled = shift - grabbed
         when {
-            abs(speed) > fast -> if (speed * pulled > 0) turn(if (speed > 0) 1 else -1)
-            abs(shift) > width / 2f -> turn(if (shift > 0) 1 else -1)
+            abs(speed) > fast -> if (speed * pulled > 0) change(if (speed > 0) 1 else -1)
+            shift != 0f && abs(shift) > apart(below) / 2 -> change(if (shift > 0) 1 else -1)
         }
     }
 
