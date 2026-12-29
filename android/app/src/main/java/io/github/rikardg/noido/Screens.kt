@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.areNavigationBarsVisible
 import androidx.compose.foundation.layout.areStatusBarsVisible
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.padding
@@ -51,8 +52,10 @@ import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.net.toUri
@@ -281,6 +284,10 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
             from = null
         }
     }
+    val side = WindowInsets.displayCutout.run {
+        val density = LocalDensity.current
+        maxOf(getLeft(density, LayoutDirection.Ltr), getRight(density, LayoutDirection.Ltr))
+    }
     Box(Modifier.fillMaxSize().onTouch {
         touching = it
         sameSwipe = false
@@ -288,6 +295,7 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
         AndroidView(
             factory = { context ->
                 PagesView(context).also {
+                    it.side = side
                     it.onMoved = { place, progress ->
                         if (looking == null) {
                             reader.moved(place, progress)
@@ -304,6 +312,7 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
             update = {
                 it.setBackgroundColor(behind)
                 it.menuShown = menu
+                it.side = side
                 it.turnPages(reader.turning)
             },
         )

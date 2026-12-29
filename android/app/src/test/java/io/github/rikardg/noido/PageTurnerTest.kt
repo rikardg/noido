@@ -136,6 +136,31 @@ class PageTurnerTest {
     }
 
     @Test
+    fun aPageOnAScreenOnItsSideIsClearOfTheCamera() {
+        val turner = turner()
+        turner.resize(400, 300, side = 50)
+        assertArea(50f, 0f, 300f, 600f, turner.area(0))
+        assertEquals(0f, turner.maxX, close)
+        turner.turn(1)
+        // The other one is off the screen, and not just beside the camera.
+        assertEquals(450f, turner.area(1).left, close)
+        turner.settle()
+        assertArea(50f, 0f, 300f, 600f, turner.area(1))
+    }
+
+    @Test
+    fun bothSidesOfAZoomedPageCanBeMovedClearOfTheCamera() {
+        val turner = turner()
+        turner.resize(400, 300, side = 50)
+        turner.zoomBy(2f, 200f, 90f)
+        assertArea(-100f, -90f, 600f, 1200f, turner.area(0))
+        turner.scrollBy(-900f, 0f)
+        assertEquals(50f, turner.area(0).left, close)
+        turner.scrollBy(900f, 0f)
+        assertEquals(350f, turner.area(0).run { left + width }, close)
+    }
+
+    @Test
     fun aZoomDuringATurnPutsThePageInItsPlace() {
         val turner = turner()
         turner.turn(1)

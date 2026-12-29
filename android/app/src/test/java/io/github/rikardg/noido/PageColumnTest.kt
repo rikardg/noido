@@ -87,6 +87,29 @@ class PageColumnTest {
     }
 
     @Test
+    fun pagesAreClearOfTheCamera() {
+        val column = column()
+        column.resize(400, 300, side = 50)
+        assertArea(50f, 0f, 300f, 600f, column.area(0))
+        assertArea(50f, 610f, 300f, 600f, column.area(1))
+        assertEquals(0f, column.maxX, close)
+        column.zoomBy(2f, 200f, 90f)
+        assertArea(-100f, -90f, 600f, 1200f, column.area(0))
+        column.scrollBy(-900f, 0f)
+        assertEquals(50f, column.area(0).left, close)
+        column.scrollBy(900f, 0f)
+        assertEquals(350f, column.area(0).run { left + width }, close)
+    }
+
+    @Test
+    fun aZoomedPageStaysWhereItIsSidewaysWhenTheCameraMoves() {
+        val column = column()
+        column.zoomBy(2f, 100f, 0f)
+        column.resize(400, 300, side = 50)
+        assertEquals(-100f, column.area(0).left, close)
+    }
+
+    @Test
     fun zoomHasLimits() {
         val column = column()
         column.zoomBy(0.1f, 0f, 0f)

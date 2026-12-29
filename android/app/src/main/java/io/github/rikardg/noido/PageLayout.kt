@@ -25,8 +25,11 @@ interface PageLayout {
     /** Where a page is on the screen. */
     fun area(page: Int): Area
 
-    /** Keeps the place at the top of the screen. */
-    fun resize(width: Int, height: Int)
+    /**
+     * Keeps the place at the top of the screen. The pages are fitted between
+     * the two sides, which are [side] wide: the camera may be there.
+     */
+    fun resize(width: Int, height: Int, side: Int = 0)
 
     /** Scrolls to a point in pixels, or as near as there is one. */
     fun scrollTo(toX: Float, toY: Float)
