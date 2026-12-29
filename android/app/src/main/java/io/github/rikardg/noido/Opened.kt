@@ -15,15 +15,22 @@ import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
 /** What the shelf knows of a document that is opened. */
-data class Kept(val place: Place?, val turning: Boolean, val zooms: Zooms = Zooms())
+data class Kept(val place: Place?, val ways: Ways, val zooms: Zooms = Zooms())
 
 /** What [shelf] knows of [document]. If it can't be read, it is as new. */
 fun kept(shelf: () -> Shelf, id: String, document: Document): Kept = try {
     val place = shelf().place(id)?.let(document::find)
-    Kept(place, shelf().turning(id) ?: document.isTurned(), shelf().zooms(id) ?: Zooms())
+    val ways = Ways(
+        upright = wayOf(shelf().turning(id) ?: document.isTurned()),
+        onItsSide = shelf().onItsSide(id),
+        firstAlone = shelf().firstAlone(id) ?: true,
+    )
+    Kept(place, ways, shelf().zooms(id) ?: Zooms())
 } catch (_: IOException) {
-    Kept(null, document.isTurned())
+    Kept(null, Ways(wayOf(document.isTurned())))
 }
+
+private fun wayOf(turning: Boolean) = if (turning) Way.Turn else Way.Scroll
 
 /** What the app shows. */
 sealed interface Showing {
@@ -63,7 +70,9 @@ class Opened(
     override var place = Place(0, 0f)
         private set
     private var progress = 0f
-    override var turning by mutableStateOf(false)
+    override var read = 0
+        private set
+    override var ways by mutableStateOf(Ways())
         private set
 
     override var zooms = Zooms()
@@ -72,7 +81,7 @@ class Opened(
     // Android reads it from now on, in the background.
     private val seen = app.getSharedPreferences("seen", Context.MODE_PRIVATE)
     private var unseen by mutableStateOf(true)
-    override val hint get() = turning && unseen
+    override val hint get() = unseen
 
     override fun hintSeen() {
         unseen = false
@@ -206,7 +215,7 @@ class Opened(
     /** A new version of the open document that is on its way. */
     inner class Renewing internal constructor(private val call: Int, private val old: Showing.Pages) {
         private val place = textOf(old.document)
-        private val turned = turning
+        private val chosen = ways
         private val zoomed = zooms
 
         /** Shows it where the reader is in the old one, also if they left and came back. */
@@ -215,7 +224,7 @@ class Opened(
             val open = last?.takeIf { it.id == id }
             val at = if (open != null) textOf(open.document) else place
             val found = at?.let(document::find)
-            val kept = if (open != null) Kept(found, turning, zooms) else Kept(found, turned, zoomed)
+            val kept = if (open != null) Kept(found, ways, zooms) else Kept(found, chosen, zoomed)
             // It isn't the document any more.
             if (open != null) close()
             if (idOf(showing) == id) {
@@ -241,7 +250,8 @@ class Opened(
 
     private fun start(id: String, title: String, document: Document, kept: Kept) {
         place = kept.place ?: Place(0, 0f)
-        turning = kept.turning
+        read = place.page
+        ways = kept.ways
         zooms = kept.zooms
         savedZooms = zooms
         unseen = !seen.getBoolean(TAP_AREAS, false)
@@ -270,8 +280,9 @@ class Opened(
         show(Showing.List, "")
     }
 
-    override fun moved(place: Place, progress: Float) {
+    override fun moved(place: Place, progress: Float, read: Int) {
         this.place = place
+        this.read = read
         this.progress = progress
         saveOnceStill()
     }
@@ -286,12 +297,15 @@ class Opened(
         main.postDelayed(saveSoon, REST_MS)
     }
 
-    override fun turnPages(turning: Boolean) {
+    override fun choose(ways: Ways) {
         val id = last?.id ?: return
-        this.turning = turning
+        val before = this.ways
+        this.ways = ways
         saving.execute {
             try {
-                shelf().setTurning(id, turning)
+                if (ways.upright != before.upright) shelf().setTurning(id, ways.upright == Way.Turn)
+                if (ways.onItsSide != before.onItsSide) ways.onItsSide?.let { shelf().setOnItsSide(id, it) }
+                if (ways.firstAlone != before.firstAlone) shelf().setFirstAlone(id, ways.firstAlone)
             } catch (_: IOException) {
                 // It holds until the document is closed.
             }

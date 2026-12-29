@@ -29,8 +29,11 @@
     <string name="unfold">Unfold %1$s</string>
     <string name="page">Page</string>
     <string name="page_of">Page %1$d of %2$d</string>
+    <string name="pages_of">Pages %1$d–%2$d of %3$d</string>
     <string name="back_to_page">Back to page %1$d</string>
     <string name="turn_pages">Turn pages</string>
+    <string name="two_pages">Two pages</string>
+    <string name="first_page_alone">First page alone</string>
     <string name="scroll">Scroll</string>
     <string name="menu">Menu</string>
     <string name="previous_page">Previous page</string>

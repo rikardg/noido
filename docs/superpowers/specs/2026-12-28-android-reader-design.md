@@ -28,7 +28,8 @@ text size and margins of the EPUBs.
 - **Android 9 (API 28)** or later. It may be raised if something needs it.
 - **Documents are copied** into the app.
 - **Page turning or scrolling** is remembered for each document. EPUBs and
-  comics start with page turning, PDFs and markdown with scrolling.
+  comics start with page turning, PDFs and markdown with scrolling. A tablet
+  on its side starts with two pages side by side.
 - **Taps:** see "Reading".
 - **The application id** is `io.github.rikardg.noido` for now. It is settled
   for good before others get the app, and before anyone has notes in it:
@@ -71,7 +72,8 @@ come, and its size.
 The document fills the screen, without the system bars. The menu puts the
 bars back and lies over the page, so showing it doesn't move the text. It
 has the title, a way back to the list, the outline, a slider for the page,
-and the choice between turning pages and scrolling.
+and the choice between turning pages and scrolling. On a screen on its side
+there are also pairs of pages: see `2026-12-29-android-two-pages-design.md`.
 
 | Tap | Turning pages | Scrolling |
 |---|---|---|
@@ -253,10 +255,9 @@ Linux only.
 - A folder as a library, and sync (#446).
 - Removing old documents from other apps automatically, if the group turns
   out to grow into a nuisance.
-- Two pages side by side, right-to-left comics and cropped margins. They
-  matter for PDFs and comics on the tablet form factor, and come once that
-  can be tried on a real tablet. `noido-core` already knows which pages
-  belong side by side.
+- Right-to-left comics and cropped margins. They matter for PDFs and comics
+  on the tablet form factor. Two pages side by side have come since, in
+  `2026-12-29-android-two-pages-design.md`.
 - More formats than on the desktop. A format added to the shared crates
   comes to both.
 - Volume keys and e-ink.

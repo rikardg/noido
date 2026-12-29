@@ -150,7 +150,7 @@ class OpenedTest {
     @Test
     fun aDocumentThatWasJustAddedIsShown() {
         val document = Document.open(fixture("text.pdf"), screen)
-        opened.show("1", document, Kept(null, false))
+        opened.show("1", document, Kept(null, Ways(Way.Scroll)))
         assertSame(document, document())
         assertEquals(Place(0, 0f), opened.place)
     }
@@ -160,7 +160,7 @@ class OpenedTest {
         open("text.pdf")
         val reading = opened.showing
         val added = Document.open(fixture("two-pages.pdf"), screen)
-        opened.show("99", added, Kept(null, false))
+        opened.show("99", added, Kept(null, Ways(Way.Scroll)))
         assertSame(reading, opened.showing)
         assertClosed(added)
     }
@@ -172,7 +172,7 @@ class OpenedTest {
         opened.moved(Place(1, 50f), 0.5f)
         opened.leave()
         val again = Document.open(fixture("text.pdf"), screen)
-        opened.show(entry.id, again, Kept(null, false))
+        opened.show(entry.id, again, Kept(null, Ways(Way.Scroll)))
         assertSame(first, document())
         assertEquals(Place(1, 50f), opened.place)
         assertClosed(again)
@@ -311,9 +311,9 @@ class OpenedTest {
 
     @Test
     fun aDocumentThatWasAddedAgainIsShownAtItsPlace() {
-        opened.show("1", Document.open(fixture("mixed-sizes.pdf"), screen), Kept(Place(2, 20f), true))
+        opened.show("1", Document.open(fixture("mixed-sizes.pdf"), screen), Kept(Place(2, 20f), Ways(Way.Turn)))
         assertEquals(Place(2, 20f), opened.place)
-        assertTrue(opened.turning)
+        assertEquals(Way.Turn, opened.ways.upright)
     }
 
     @Test
@@ -408,7 +408,7 @@ class OpenedTest {
 
     @Test
     fun aDocumentWithoutAKnownNameFailsWithoutOne() {
-        opened.show("1", Document.open(fixture("text.pdf"), screen), Kept(null, false))
+        opened.show("1", Document.open(fixture("text.pdf"), screen), Kept(null, Ways(Way.Scroll)))
         val again = app()
         again.restore(screen)
         work()
@@ -418,24 +418,24 @@ class OpenedTest {
     @Test
     fun aDocumentIsTurnedOrScrolledByItsKind() {
         open("comic.cbz")
-        assertTrue(opened.turning)
+        assertEquals(Way.Turn, opened.ways.upright)
         opened.leave()
         open("text.pdf")
-        assertFalse(opened.turning)
+        assertEquals(Way.Scroll, opened.ways.upright)
     }
 
     @Test
     fun theChoiceBetweenTurningAndScrollingIsKept() {
         val entry = open("text.pdf")
-        opened.turnPages(true)
-        assertTrue(opened.turning)
+        opened.choose(Ways(Way.Turn))
+        assertEquals(Way.Turn, opened.ways.upright)
         opened.leave()
         open("two-pages.pdf")
-        assertFalse(opened.turning)
+        assertEquals(Way.Scroll, opened.ways.upright)
         opened.leave()
         opened.open(entry, screen)
         work()
-        assertTrue(opened.turning)
+        assertEquals(Way.Turn, opened.ways.upright)
         assertEquals(true, shelf.turning(entry.id))
     }
 
@@ -476,29 +476,26 @@ class OpenedTest {
     fun aDocumentIsTurnedAlsoWhenThatCannotBeSaved() {
         open("text.pdf")
         broken = true
-        opened.turnPages(true)
+        opened.choose(Ways(Way.Turn))
         work()
-        assertTrue(opened.turning)
+        assertEquals(Way.Turn, opened.ways.upright)
     }
 
     @Test
     fun whatIsKeptOfADocumentIsFoundOnTheShelf() {
         val entry = entry("comic.cbz")
         Document.open(shelf.file(entry.id), screen).use { document ->
-            assertEquals(Kept(null, true), kept({ shelf }, entry.id, document))
+            assertEquals(Kept(null, Ways(Way.Turn)), kept({ shelf }, entry.id, document))
             shelf.setPlace(entry.id, document.save(Place(2, 0f)), 0.5f)
             shelf.setTurning(entry.id, false)
             shelf.setZooms(entry.id, Zooms(1.5f, 0f))
-            assertEquals(Kept(Place(2, 0f), false, Zooms(1.5f, 0f)), kept({ shelf }, entry.id, document))
-            assertEquals(Kept(null, true), kept({ throw IOException("full") }, entry.id, document))
+            assertEquals(Kept(Place(2, 0f), Ways(Way.Scroll), Zooms(1.5f, 0f)), kept({ shelf }, entry.id, document))
+            assertEquals(Kept(null, Ways(Way.Turn)), kept({ throw IOException("full") }, entry.id, document))
         }
     }
 
     @Test
-    fun theTapAreasAreShownForTheFirstDocumentThatIsTurned() {
-        open("text.pdf")
-        assertFalse(opened.hint)
-        opened.leave()
+    fun theTapAreasAreShownUntilTheReaderHasSeenThem() {
         val comic = open("comic.cbz")
         assertTrue(opened.hint)
         // Not seen yet.
@@ -515,12 +512,27 @@ class OpenedTest {
     }
 
     @Test
-    fun theTapAreasAreShownWhenTheReaderChoosesToTurnPages() {
-        open("text.pdf")
-        opened.turnPages(true)
-        assertTrue(opened.hint)
-        opened.turnPages(false)
-        assertFalse(opened.hint)
+    fun theChoicesForTwoPagesAreKept() {
+        val entry = open("text.pdf")
+        opened.choose(Ways(Way.Scroll, Way.TwoPages))
+        assertNull("not chosen", shelf.turning(entry.id))
+        assertNull("not chosen", shelf.firstAlone(entry.id))
+        opened.choose(Ways(Way.Scroll, Way.TwoPages, firstAlone = false))
+        opened.leave()
+        open("two-pages.pdf")
+        assertEquals(Ways(Way.Scroll), opened.ways)
+        opened.leave()
+        opened.open(entry, screen)
+        work()
+        assertEquals(Ways(Way.Scroll, Way.TwoPages, firstAlone = false), opened.ways)
+    }
+
+    @Test
+    fun thePageThatIsReadIsKeptWhileTheDeviceIsTurned() {
+        open("mixed-sizes.pdf")
+        assertEquals(0, opened.read)
+        opened.moved(Place(1, 700f), 0.5f, read = 2)
+        assertEquals(2, opened.read)
     }
 
     @Test
@@ -531,7 +543,7 @@ class OpenedTest {
         val arriving = opened.expect()
         assertEquals(Showing.Opening(null), opened.showing)
         val document = Document.open(fixture("text.pdf"), screen)
-        arriving.show("99", document, Kept(Place(1, 0f), true))
+        arriving.show("99", document, Kept(Place(1, 0f), Ways(Way.Turn)))
         work()
         assertSame(document, document())
         assertEquals(Place(1, 0f), opened.place)
@@ -545,7 +557,7 @@ class OpenedTest {
         val before = document()
         opened.moved(Place(2, 40f), 0.5f)
         val again = Document.open(fixture("mixed-sizes.pdf"), screen)
-        opened.expect().show(entry.id, again, Kept(null, false))
+        opened.expect().show(entry.id, again, Kept(null, Ways(Way.Scroll)))
         assertSame(before, document())
         assertEquals(Place(2, 40f), opened.place)
         assertClosed(again)
@@ -556,7 +568,7 @@ class OpenedTest {
         val arriving = opened.expect()
         opened.leave()
         val document = Document.open(fixture("text.pdf"), screen)
-        arriving.show("99", document, Kept(null, false))
+        arriving.show("99", document, Kept(null, Ways(Way.Scroll)))
         assertEquals(Showing.List, opened.showing)
         assertClosed(document)
         val late = opened.expect()
@@ -603,7 +615,7 @@ class OpenedTest {
         val entry = open("mixed-sizes.pdf")
         val before = document()
         opened.moved(Place(2, 40f), 0.5f)
-        opened.turnPages(true)
+        opened.choose(Ways(Way.Turn))
         opened.zoomed(Zooms(1.5f, 0f))
         val renewing = opened.renew()!!
         assertEquals(Showing.Opening(entry.id), opened.showing)
@@ -611,7 +623,7 @@ class OpenedTest {
         renewing.show(new)
         assertSame(new, document())
         assertEquals(Place(2, 40f), opened.place)
-        assertTrue(opened.turning)
+        assertEquals(Way.Turn, opened.ways.upright)
         assertEquals(Zooms(1.5f, 0f), opened.zooms)
         assertClosed(before)
     }
