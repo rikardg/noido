@@ -1398,4 +1398,106 @@ class PagesViewTest {
             for (x in seam - 2..seam + 2) assertEquals("$height $x", Color.WHITE, screen.getPixel(x, 2))
         }
     }
+
+    /** Holds a page that was pulled from one place to another. */
+    private fun pull(fromX: Float, toX: Float) {
+        val down = SystemClock.uptimeMillis()
+        touch(MotionEvent.ACTION_DOWN, fromX, 200f, down)
+        for (step in 1..10) {
+            settle(20)
+            touch(MotionEvent.ACTION_MOVE, fromX + (toX - fromX) * step / 10, 200f, down)
+        }
+    }
+
+    @Test
+    fun aSwipeMovesThePagesInsideTheirFrame() {
+        view.setBackgroundColor(Color.BLACK)
+        settle()
+        paired()
+        val before = screen()
+        pull(500f, 300f)
+        val during = screen()
+        // The pair is 533 wide, in the middle of 600.
+        for (x in listOf(2, 20, 32, 568, 580, 597)) assertEquals("$x", Color.BLACK, during.getPixel(x, 200))
+        // The second page is on the left now, and the next pair is right behind.
+        assertEquals(before.getPixel(500, 200), during.getPixel(300, 200))
+        val next = during.getPixel(560, 200)
+        assertNotEquals(Color.BLACK, next)
+        assertNotEquals(before.getPixel(560, 200), next)
+        for (x in 34..565) assertNotEquals("$x", Color.BLACK, during.getPixel(x, 200))
+    }
+
+    @Test
+    fun theEdgesOfThePagesStayOnTheSamePixelsInATurn() {
+        view.setBackgroundColor(Color.BLACK)
+        settle()
+        fun beside() = screen().let { screen -> (0 until screen.width).filter { screen.getPixel(it, 200) == Color.BLACK } }
+        for (wide in 600..603) {
+            paired()
+            view.layout(0, 0, wide, 400)
+            settle()
+            val still = beside()
+            pull(500f, 300f)
+            assertEquals("$wide, swipe", still, beside())
+            touch(MotionEvent.ACTION_CANCEL, 300f, 200f, SystemClock.uptimeMillis())
+            settle()
+            tap(590f, 200f)
+            pull(500f, 200f)
+            assertEquals("$wide, tap", still, beside())
+            touch(MotionEvent.ACTION_CANCEL, 200f, 200f, SystemClock.uptimeMillis())
+            settle()
+        }
+    }
+
+    @Test
+    fun onlyThePagesChangeWhenATapTurnsAPair() {
+        view.setBackgroundColor(Color.BLACK)
+        settle()
+        paired()
+        val before = screen()
+        // The finger holds what the tap began.
+        tap(590f, 200f)
+        pull(500f, 200f)
+        val during = screen()
+        // The pair is 533 wide, in the middle of 600.
+        for (x in listOf(2, 20, 32, 568, 580, 597)) assertEquals("$x", Color.BLACK, during.getPixel(x, 200))
+        for (x in listOf(100, 290, 564)) assertNotEquals("$x", before.getPixel(x, 200), during.getPixel(x, 200))
+        // Each is about half there: the first page is red and the third blue, or the other way round.
+        val (red, blue) = during.getPixel(200, 200).let { Color.red(it) to Color.blue(it) }
+        assertEquals("$red $blue", 255.0, (red + blue).toDouble(), 3.0)
+        assertTrue("$red $blue", minOf(red, blue) > 90)
+        // The next page still has some way to slide, so only the old one is here.
+        assertEquals(before.getPixel(40, 200), during.getPixel(40, 200))
+    }
+
+    @Test
+    fun allOfThePagesIsSharpWhenAFingerHoldsAFade() {
+        document = Document.open(fixture("mixed-sizes.pdf"), ScreenSize(80.0, 160.0))
+        view.show(document, Place(0, 0f), ways(turning = true), Zooms(upright = 0.5f))
+        settle()
+        tap(390f, 300f)
+        pull(300f, 100f)
+        settle()
+        assertEquals(setOf(0, 1), view.sharp.map { it.page }.toSet())
+        for (part in view.sharp) {
+            val wide = document.pages[part.page].width * part.scale
+            assertEquals("${part.page}", 0, part.x)
+            assertEquals("${part.page}", wide, part.image.width.toFloat(), 1.5f)
+        }
+    }
+
+    @Test
+    fun whatIsNoLongerCoveredFadesOut() {
+        view.setBackgroundColor(Color.BLACK)
+        settle()
+        // From two pages to the last one, on the left.
+        paired(at = Place(1, 0f), ways = twoPages.copy(firstAlone = true))
+        val before = screen().getPixel(450, 200)
+        // The finger holds what the tap began.
+        tap(590f, 200f)
+        pull(500f, 200f)
+        val during = screen().getPixel(450, 200)
+        assertNotEquals(before, during)
+        assertNotEquals(Color.BLACK, during)
+    }
 }

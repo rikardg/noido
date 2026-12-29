@@ -115,6 +115,11 @@ there are also pairs of pages: see `2026-12-29-android-two-pages-design.md`.
   the screen is always Back from Android 12 on. An app can keep part of the
   sides for its own swipes, but then the same swipe would sometimes turn
   the page and sometimes be Back.
+- The space beside the pages stays still in a turn. If the whole screen
+  moved, the edges of the paper would sweep across it every time. After a tap the next page fades in over the other while it slides a
+  short way into its place, and going back it does the reverse. In a swipe
+  the pages follow the finger, but only inside the frame that they take up
+  together, with the next page right behind the other.
 - A swipe that brings the system bars back brings the menu too. If the
   same swipe is also Back, it does what it does without the menu.
 - Pinching zooms, and a double tap zooms in and out. The page is drawn
