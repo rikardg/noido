@@ -131,7 +131,7 @@ class PageTurnerTest {
         assertArea(-50f, -90f, 300f, 600f, turner.area(0))
         turner.scrollBy(-500f, -500f)
         assertArea(0f, 0f, 300f, 600f, turner.area(0))
-        turner.zoomBy(0.1f, 0f, 0f)
+        turner.zoomBy(0.5f, 0f, 0f)
         assertArea(25f, 0f, 150f, 300f, turner.area(0))
     }
 
@@ -158,6 +158,97 @@ class PageTurnerTest {
         assertEquals(50f, turner.area(0).left, close)
         turner.scrollBy(900f, 0f)
         assertEquals(350f, turner.area(0).run { left + width }, close)
+    }
+
+    @Test
+    fun aScreenOnItsSideZoomsOutToTheWholePage() {
+        val turner = turner()
+        turner.resize(400, 300, side = 50)
+        turner.zoomBy(0.8f, 200f, 0f)
+        assertArea(80f, 0f, 240f, 480f, turner.area(0))
+        assertEquals(0.8f, turner.zoom, close)
+        assertEquals(180f, turner.maxY, close)
+        turner.zoomBy(0.1f, 200f, 0f)
+        assertArea(125f, 0f, 150f, 300f, turner.area(0))
+        assertEquals(turner.least, turner.zoom, 0f)
+        assertEquals(0.5f, turner.zoom, close)
+        // There is no more of it, so a tap turns the page.
+        assertEquals(null, turner.step(1))
+        // It grows with the fingers at once.
+        turner.zoomBy(1.2f, 200f, 0f)
+        assertEquals(0.6f, turner.zoom, close)
+    }
+
+    @Test
+    fun aZoomInFromAWholePageKeepsWhatIsUnderTheFingers() {
+        val turner = turner()
+        turner.resize(400, 300, side = 50)
+        turner.zoomBy(0.1f, 200f, 0f)
+        // 50 of its 150 pixels from the left, and then 200 of 600.
+        turner.zoomBy(4f, 175f, 0f)
+        assertEquals(-25f, turner.area(0).left, close)
+    }
+
+    @Test
+    fun aPageThatIsZoomedOutIsPulledAndTurned() {
+        val turner = turner()
+        turner.resize(400, 300)
+        turner.zoomBy(0.8f, 200f, 0f)
+        turner.shiftBy(50f)
+        assertEquals(0..1, turner.visible)
+        turner.settle()
+        turner.turn(1)
+        assertEquals(-400f, turner.shift, 0f)
+        turner.settle()
+        assertArea(40f, 0f, 320f, 640f, turner.area(1))
+    }
+
+    @Test
+    fun wholePagesOfAnySizeStayWholeWhenTheyAreTurned() {
+        val turner = turner(PageSize(100f, 200f), PageSize(100f, 220f), PageSize(100f, 80f), PageSize(400f, 100f))
+        turner.resize(400, 300)
+        turner.zoomBy(0.1f, 200f, 0f)
+        assertArea(125f, 0f, 150f, 300f, turner.area(0))
+        turner.turn(1)
+        turner.settle()
+        assertEquals(300f, turner.area(1).height, close)
+        assertEquals(0f, turner.maxY, close)
+        turner.turn(1)
+        turner.settle()
+        // No smaller than it has to be, and never wider than the screen.
+        assertArea(12.5f, 0f, 375f, 300f, turner.area(2))
+        turner.turn(1)
+        turner.settle()
+        assertArea(0f, 100f, 400f, 100f, turner.area(3))
+        assertEquals(1f, turner.zoom, 0f)
+        // Pinching a page that is whole already leaves the others alone.
+        turner.zoomBy(0.5f, 200f, 0f)
+        turner.goTo(Place(0, 0f))
+        assertEquals(300f, turner.area(0).height, close)
+    }
+
+    @Test
+    fun anUprightScreenZoomsOutToHalf() {
+        val turner = turner(PageSize(100f, 200f), PageSize(200f, 100f))
+        assertEquals(0.5f, turner.least, 0f)
+        turner.zoomBy(0.1f, 100f, 0f)
+        assertArea(62.5f, 75f, 75f, 150f, turner.area(0))
+        turner.turn(1)
+        turner.settle()
+        assertArea(50f, 125f, 100f, 50f, turner.area(1))
+        turner.zoomBy(2f, 100f, 0f)
+        assertEquals(1f, turner.zoom, 0f)
+    }
+
+    @Test
+    fun aZoomBackToTheWidthIsExact() {
+        for (steps in 1..50) {
+            val turner = turner()
+            turner.resize(400, 300)
+            turner.zoomBy(0.5f + steps / 101f, 200f, 0f)
+            turner.zoomBy(1f / turner.zoom, 200f, 0f)
+            assertEquals(1f, turner.zoom, 0f)
+        }
     }
 
     @Test

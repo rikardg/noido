@@ -1,5 +1,7 @@
 package io.github.rikardg.noido
 
+import kotlin.math.abs
+
 /** Where something is: on the screen in pixels, or on a page in points. */
 data class Area(val left: Float, val top: Float, val width: Float, val height: Float)
 
@@ -8,7 +10,11 @@ data class Place(val page: Int, val y: Float)
 
 /** Which part of which pages is on the screen, in pixels. */
 interface PageLayout {
+    /** 1 when a page is as large as it is shown at first. */
     val zoom: Float
+
+    /** The least [zoom]: half on an upright screen, and on its side what shows a whole page. */
+    val least: Float
 
     /** How far the pages are scrolled, and how far they can be. */
     val x: Float
@@ -21,6 +27,9 @@ interface PageLayout {
 
     /** Pixels per point on a page. */
     fun scale(page: Int): Float
+
+    /** What [scale] is without zoom. */
+    fun fit(page: Int): Float
 
     /** Where a page is on the screen. */
     fun area(page: Int): Area
@@ -50,5 +59,26 @@ interface PageLayout {
 
     companion object {
         const val MOST_ZOOM = 8f
+
+        /** The [least] on an upright screen. */
+        const val UPRIGHT_LEAST = 0.5f
+
+        /** What a rounding error can be. */
+        private const val NOTHING = 1e-5f
+
+        /**
+         * The zoom to keep after a change from [kept] by [factor]. It is 0 at
+         * the [least], as that differs between pages and screens.
+         */
+        fun zoomed(kept: Float, least: Float, factor: Float): Float {
+            val zoom = maxOf(kept, least) * factor
+            return when {
+                // Nothing to zoom out to here, but there may be elsewhere.
+                zoom <= least && least == 1f -> minOf(kept, 1f)
+                zoom <= least * (1 + NOTHING) && least < 1f -> 0f
+                abs(zoom - 1) < NOTHING -> 1f
+                else -> minOf(zoom, MOST_ZOOM)
+            }
+        }
     }
 }

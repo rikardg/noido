@@ -196,15 +196,20 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
         images.look(column.visible)
         while (true) {
             val draw = images.next() ?: break
-            val area = column.area(draw.page)
-            val (width, height) =
-                imageSize(area.width / column.zoom, area.height / column.zoom, draw.small)
+            val (width, height) = sizeOf(draw.page, draw.small)
             inBackground({ if (hidden) null else document.drawPage(draw.page, width, height) }) {
                 images.done(draw, it)
                 drawPages()
                 invalidate()
             }
         }
+    }
+
+    /** The size to draw an image of a page in, which is the same however it is zoomed. */
+    private fun sizeOf(page: Int, small: Boolean): Pair<Int, Int> {
+        val (document, column) = shown!!
+        val (size, fit) = document.pages[page] to column.fit(page)
+        return imageSize(size.width * fit, size.height * fit, small)
     }
 
     /** Draws what is on the screen as sharp as the screen is. */
@@ -218,8 +223,9 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
         for (page in visible) {
             val area = column.area(page)
             val scale = column.scale(page)
-            val (full, _) = imageSize(area.width / column.zoom, area.height / column.zoom, small = false)
-            if (full >= area.width - 1) {
+            val (full, _) = sizeOf(page, small = false)
+            // An image that is made much smaller isn't sharp either.
+            if (abs(full - area.width) <= 1) {
                 sharp = sharp.filter { it.page != page }
                 continue
             }
@@ -388,7 +394,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     /** Scrolls the pages, or pulls the page aside. */
     private fun drag(byX: Float, byY: Float) {
         val column = shown?.column ?: return
-        if (pulling == null) pulling = column is PageTurner && column.zoom == 1f && abs(byX) > abs(byY)
+        if (pulling == null) pulling = column is PageTurner && column.zoom <= 1f && abs(byX) > abs(byY)
         if (pulling == true) (column as PageTurner).shiftBy(byX) else column.scrollBy(byX, byY)
         moved()
     }
@@ -452,7 +458,8 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
 
         override fun onFling(start: MotionEvent?, end: MotionEvent, speedX: Float, speedY: Float): Boolean {
             val column = shown?.column ?: return false
-            if (pulling == true) return true
+            // A fling counts from the start of the document, which a zoom moves.
+            if (pulling == true || zooming?.isRunning == true) return true
             scroller.fling(
                 column.x.toInt(), column.y.toInt(), -speedX.toInt(), -speedY.toInt(),
                 0, column.maxX.toInt(), 0, column.maxY.toInt(),
@@ -483,7 +490,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
                     swiping || followed || tapAtOnce(event) -> {}
                     // The first one was a tap of its own, and so is this.
                     tapped -> onMenu()
-                    else -> zoomTo(if (column.zoom > 1.01f) 1f else DOUBLE_TAP_ZOOM, event.x, event.y)
+                    else -> zoomTo(if (abs(column.zoom - 1) > 0.01f) 1f else DOUBLE_TAP_ZOOM, event.x, event.y)
                 }
             }
             return true
@@ -505,8 +512,10 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
 
             override fun onScaleEnd(detector: ScaleGestureDetector) {
                 val column = shown?.column ?: return
-                // It looks whole, but could only be moved and not be turned.
-                if (column.zoom < LEAST_ZOOM) zoomTo(1f, detector.focusX, detector.focusY)
+                // It looks whole, or as wide as the screen, but isn't quite.
+                val near = listOf(1f, column.least).minBy { abs(column.zoom - it) }
+                val off = abs(column.zoom / near - 1)
+                if (off > 0 && off < NEAR) zoomTo(near, detector.focusX, detector.focusY)
             }
         }).apply { isQuickScaleEnabled = false }
 
@@ -558,8 +567,8 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
         /** Between the top of the screen and the place a link goes to. */
         private const val ROOM_DP = 16
 
-        /** A pinch that ends below this goes back to the whole page. */
-        private const val LEAST_ZOOM = 1.05f
+        /** A pinch that ends this near the whole page, or its width, goes all the way. */
+        private const val NEAR = 0.05f
 
         /** A swipe that is faster than this in a second turns the page. */
         private const val FAST_DP = 200
