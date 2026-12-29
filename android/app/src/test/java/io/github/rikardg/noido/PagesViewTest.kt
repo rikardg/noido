@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.os.Looper
 import android.os.SystemClock
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import java.time.Duration
@@ -323,9 +324,11 @@ class PagesViewTest {
         val whole = screen()
         pinch(100f, 350f)
         assertTrue("in", difference(whole, screen()) > 1)
-        pinch(390f, 60f)
+        pinchOut()
         assertTrue("out", difference(whole, screen()) > 1)
         doubleTap(200f, 300f)
+        view.goTo(Place(0, 0f))
+        settle()
         assertTrue("back", difference(whole, screen()) < 1)
     }
 
@@ -918,6 +921,24 @@ class PagesViewTest {
         }
         assertEquals(Place(0, 0f), place)
         assertEquals(0.0, difference(first, screen()), 0.0)
+    }
+
+    @Test
+    fun aPinchFeelsWhereTheFullSizeIs() {
+        turned()
+        val whole = screen()
+        pinch(200f, 390f)
+        assertEquals(-1, shadowOf(view).lastHapticFeedbackPerformed())
+        val zoomed = view.zoom
+        // Somewhat past the full size, which would show if it weren't held.
+        // The first tenth of the way isn't counted, until it is a pinch.
+        pinch(390f, 356f / zoomed / 1.09f)
+        assertEquals(1f, view.zoom, 0f)
+        assertEquals(0.0, difference(whole, screen()), 0.0)
+        assertEquals(HapticFeedbackConstants.CLOCK_TICK, shadowOf(view).lastHapticFeedbackPerformed())
+        // The next one goes on at once.
+        pinch(390f, 300f)
+        assertTrue("${view.zoom}", view.zoom < 0.9f)
     }
 
     @Test
