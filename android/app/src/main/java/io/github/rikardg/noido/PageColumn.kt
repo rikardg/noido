@@ -3,7 +3,7 @@ package io.github.rikardg.noido
 /**
  * The pages below each other, and which part of them is on the screen.
  *
- * Every page fills the width of the screen: a wide one among them must not
+ * Every page fills the width between the sides: a wide one among them must not
  * make the others small. [gap] is in pixels and grows with the zoom, so
  * that all of the column is one picture that is made larger.
  */
@@ -11,7 +11,10 @@ class PageColumn(private val pages: List<PageSize>, private val gap: Float) : Pa
     /** The top of each page without zoom, and the end of the last. */
     private val tops = DoubleArray(pages.size + 1)
     private val total get() = tops.last() - gap
+
+    /** Between the sides. */
     private var width = 0
+    private var side = 0
     private var height = 0
 
     // In pixels, from the start of the column. Doubles, as a float is off
@@ -59,14 +62,16 @@ class PageColumn(private val pages: List<PageSize>, private val gap: Float) : Pa
         return low
     }
 
-    override fun resize(width: Int, height: Int) {
-        if (width <= 0 || height <= 0) return
+    override fun resize(width: Int, height: Int, side: Int) {
+        val between = width - 2 * side
+        if (between <= 0 || height <= 0) return
         val place = place()
-        if (this.width > 0) left *= width.toDouble() / this.width
-        this.width = width
+        if (this.width > 0) left *= between.toDouble() / this.width
+        this.width = between
+        this.side = side
         this.height = height
         for ((page, size) in pages.withIndex()) {
-            tops[page + 1] = tops[page] + size.height * (width.toDouble() / size.width) + gap
+            tops[page + 1] = tops[page] + size.height * (between.toDouble() / size.width) + gap
         }
         goTo(place)
     }
@@ -91,15 +96,15 @@ class PageColumn(private val pages: List<PageSize>, private val gap: Float) : Pa
     override fun zoomBy(factor: Float, focusX: Float, focusY: Float) {
         if (width == 0 || !factor.isFinite()) return
         asked = null
-        val pointX = (left + focusX) / zoom
+        val pointX = (left + focusX - side) / zoom
         val pointY = (top + focusY - above()) / zoom
         zoom = (zoom * factor).coerceIn(1f, PageLayout.MOST_ZOOM)
-        move(pointX * zoom - focusX, pointY * zoom - focusY + above())
+        move(pointX * zoom - focusX + side, pointY * zoom - focusY + above())
     }
 
     override fun area(page: Int): Area {
         return Area(
-            left = -left.toFloat(),
+            left = (side - left).toFloat(),
             top = (tops[page] * zoom - top + above()).toFloat(),
             width = width * zoom,
             height = (pages[page].height * scaled(page)).toFloat(),

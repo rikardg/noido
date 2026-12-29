@@ -13,6 +13,10 @@ class PageTurner(private val pages: List<PageSize>) : PageLayout {
     private var page = 0
     private var width = 0
     private var height = 0
+    private var side = 0
+
+    /** The width that a page is fitted to. */
+    private val between get() = width - 2 * side
 
     /** From the top left of the page. */
     private var left = 0f
@@ -42,7 +46,7 @@ class PageTurner(private val pages: List<PageSize>) : PageLayout {
         private set
     override val x get() = left
     override val y get() = top
-    override val maxX get() = maxOf(0f, pages[page].width * scale(page) - width)
+    override val maxX get() = maxOf(0f, pages[page].width * scale(page) - between)
     override val maxY get() = maxOf(0f, pages[page].height * scale(page) - height)
 
     override val visible: IntRange
@@ -53,7 +57,7 @@ class PageTurner(private val pages: List<PageSize>) : PageLayout {
         }
 
     override fun scale(page: Int): Float {
-        val wide = width / pages[page].width
+        val wide = between / pages[page].width
         val fit = if (width > height) wide else minOf(wide, height / pages[page].height)
         return fit * zoom
     }
@@ -65,19 +69,20 @@ class PageTurner(private val pages: List<PageSize>) : PageLayout {
         val fromLeft = if (page == this.page) left else gone?.left ?: 0f
         val fromTop = if (page == this.page) top else gone?.top ?: 0f
         return Area(
-            left = maxOf(0f, (width - wide) / 2) - fromLeft + (page - this.page) * width - shift,
+            left = side + maxOf(0f, (between - wide) / 2) - fromLeft + (page - this.page) * width - shift,
             top = maxOf(0f, (height - high) / 2) - fromTop,
             width = wide,
             height = high,
         )
     }
 
-    override fun resize(width: Int, height: Int) {
-        if (width <= 0 || height <= 0) return
+    override fun resize(width: Int, height: Int, side: Int) {
+        if (width <= 2 * side || height <= 0) return
         val place = place()
         val across = if (maxX > 0) left / maxX else 0f
         this.width = width
         this.height = height
+        this.side = side
         shift = 0f
         goTo(place)
         left = across * maxX
@@ -103,7 +108,7 @@ class PageTurner(private val pages: List<PageSize>) : PageLayout {
         val old = zoom
         zoom = (zoom * factor).coerceIn(1f, PageLayout.MOST_ZOOM)
         val by = zoom / old
-        scrollTo((focusX - before.left) * by - focusX, (focusY - before.top) * by - focusY)
+        scrollTo((focusX - before.left) * by - focusX + side, (focusY - before.top) * by - focusY)
     }
 
     /** Pulls the page aside, as far as there is another. Not one that is zoomed in. */

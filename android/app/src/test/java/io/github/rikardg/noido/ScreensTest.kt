@@ -33,8 +33,12 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
+import androidx.compose.ui.test.DeviceConfigurationOverride
+import androidx.compose.ui.test.WindowInsets
+import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsCompat.Type
 import androidx.core.view.WindowInsetsControllerCompat
 import java.time.Duration
@@ -1243,5 +1247,25 @@ class ScreensTest {
             showing = Showing.List
             compose.waitForIdle()
         }
+    }
+
+    @Test
+    fun pagesAreAsFarFromBothSidesAsTheCameraNeeds() {
+        document = Document.open(fixture("comic.cbz"), ScreenSize(80.0, 160.0))
+        var camera by mutableStateOf(Insets.of(40, 0, 0, 0))
+        compose.setContent {
+            val insets = WindowInsetsCompat.Builder().setInsets(Type.displayCutout(), camera).build()
+            DeviceConfigurationOverride(DeviceConfigurationOverride.WindowInsets(insets)) {
+                App(Showing.Pages("1", document), Listed(emptyList()), Nothing, reader)
+            }
+        }
+        compose.waitForIdle()
+        assertEquals(40, pagesView()!!.side)
+        camera = Insets.of(0, 0, 60, 0)
+        compose.waitForIdle()
+        assertEquals(60, pagesView()!!.side)
+        camera = Insets.of(0, 80, 0, 0)
+        compose.waitForIdle()
+        assertEquals(0, pagesView()!!.side)
     }
 }

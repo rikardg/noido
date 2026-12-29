@@ -50,6 +50,14 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     /** Whether the menu is over the pages. Every tap closes it then. */
     var menuShown = false
 
+    /** What the camera takes of a side of the screen. Pages are fitted between the two. */
+    var side = 0
+        set(value) {
+            if (field == value) return
+            field = value
+            if (width > 0) fit(wider = true)
+        }
+
     private data class Shown(val document: Document, val column: PageLayout, val images: PageImages<Bitmap>) {
         /** Of the pages that were on the screen for a while. */
         val links = mutableMapOf<Int, List<Link>>()
@@ -83,7 +91,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
         val gap = GAP_DP * resources.displayMetrics.density
         val column = if (turning) PageTurner(document.pages) else PageColumn(document.pages, gap)
         column.goTo(place)
-        if (width > 0) column.resize(width, height)
+        if (width > 0) column.resize(width, height, side)
         shown = Shown(document, column, PageImages(document.pages.size, memoryLimit()) {
             it.allocationByteCount.toLong()
         })
@@ -141,12 +149,16 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
         return minOf(memory.totalMem / 8, 256L shl 20)
     }
 
-    override fun onSizeChanged(width: Int, height: Int, oldWidth: Int, oldHeight: Int) {
+    override fun onSizeChanged(width: Int, height: Int, oldWidth: Int, oldHeight: Int) =
+        fit(wider = width != oldWidth)
+
+    /** Fits the pages to the screen, which may be [wider] or less wide than before. */
+    private fun fit(wider: Boolean) {
         val shown = shown ?: return
         stop()
-        shown.column.resize(width, height)
+        shown.column.resize(width, height, side)
         // A page that is turned is fitted to the height as well.
-        if (width != oldWidth || shown.column is PageTurner) {
+        if (wider || shown.column is PageTurner) {
             shown.images.forget()
             sharp = emptyList()
         }

@@ -192,6 +192,28 @@ class PagesViewTest {
     }
 
     @Test
+    fun pagesAreDrawnAnewBesideTheCamera() {
+        for (turning in listOf(false, true)) {
+            show("mixed-sizes.pdf", Place(1, 100f), turning)
+            view.layout(0, 0, 600, 400)
+            settle()
+            view.side = 50
+            settle()
+            assertEquals(Place(1, 100f), place)
+            val size = document.pages[1]
+            val (width, height) = imageSize(500f, 500 / size.width * size.height, small = false)
+            val page = document.drawPage(1, width, height)
+            val beside = Bitmap.createBitmap(screen(), 50, 0, 500, 400)
+            assertTrue("$turning", shifts(page, (500 / size.width * 100).toInt()).any { difference(it, beside) < 1 })
+            // The next document is beside it from the start.
+            val before = screen()
+            show("mixed-sizes.pdf", Place(1, 100f), turning)
+            assertEquals(0.0, difference(before, screen()), 0.0)
+            view.side = 0
+        }
+    }
+
+    @Test
     fun aDocumentIsShownAtItsPlace() {
         show("mixed-sizes.pdf", Place(2, 0f))
         val top = place
@@ -216,7 +238,7 @@ class PagesViewTest {
     /** What the screen shows of [page] with about [top] pixels above it. */
     private fun shifts(page: Bitmap, top: Int) = (top - 2..top + 2)
         .filter { it >= 0 && it + view.height <= page.height }
-        .map { Bitmap.createBitmap(page, 0, it, view.width, view.height) }
+        .map { Bitmap.createBitmap(page, 0, it, page.width, view.height) }
 
     @Test
     fun aPageIsNotBlurredWhereverItIs() {
