@@ -10,12 +10,21 @@ data class Place(val page: Int, val y: Float)
 
 /**
  * The zoom that the reader chose with the screen upright, and with it on its
- * side: the same one would show something else. It is 0 for the least.
+ * side, for one page and for two: the same one would show something else.
+ * It is 0 for the least.
  */
-data class Zooms(val upright: Float = 1f, val onItsSide: Float = 1f) {
-    fun on(itsSide: Boolean) = if (itsSide) onItsSide else upright
+data class Zooms(val upright: Float = 1f, val onItsSide: Float = 1f, val twoPages: Float = 1f) {
+    fun on(itsSide: Boolean, paired: Boolean = false) = when {
+        paired -> twoPages
+        itsSide -> onItsSide
+        else -> upright
+    }
 
-    fun with(zoom: Float, itsSide: Boolean) = if (itsSide) copy(onItsSide = zoom) else copy(upright = zoom)
+    fun with(zoom: Float, itsSide: Boolean, paired: Boolean = false) = when {
+        paired -> copy(twoPages = zoom)
+        itsSide -> copy(onItsSide = zoom)
+        else -> copy(upright = zoom)
+    }
 }
 
 /** Which part of which pages is on the screen, in pixels. */
