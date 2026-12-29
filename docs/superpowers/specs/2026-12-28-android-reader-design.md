@@ -118,6 +118,22 @@ and the choice between turning pages and scrolling.
 - Pinching zooms, and a double tap zooms in and out. The page is drawn
   sharply again after a zoom. In a page that is zoomed in, a drag moves
   it, and only a tap turns the page.
+- On a screen on its side, pinching also zooms out, until the whole page is
+  on the screen. The zoom stays when pages are turned, and swipes still
+  turn them. No page gets smaller than it has to be. A double tap goes
+  back to the full width. The scrolling view has one zoom for all pages. It
+  goes as far as the longest page needs, but not below a fifth of the width.
+- On an upright screen a pinch zooms out to half the size, for either view.
+- A pinch that comes to the size a page has at first is held there for a
+  bit, with a light tick, and goes on when the fingers move 15 % further.
+- A pinch that ends within 5 % of the whole page or the full width goes all
+  the way.
+- The zoom is remembered for each document, separately for an upright screen
+  and one on its side, and is the same for turning and scrolling. How far the
+  page was moved sideways isn't; it starts in the middle.
+- When the camera is at a side of the screen, pages keep clear of it, with
+  as much room on the other side. A page that is zoomed in covers that part
+  too, but both its edges can be moved clear of it.
 - A single tap in the middle has to wait for a possible second one, about
   0.3 s. A tap that turns the page must not wait, so double taps count only
   in the middle.
@@ -185,7 +201,7 @@ exceptions, and the reader sees them as a message.
   leaves the screen, as Android may close it after that without a word.
 - Each document has a folder in the app with the copy and a small TOML file:
   title, original link, whether it was opened from another app, last read,
-  place, and page turning or scrolling. `noido-session` takes over the
+  place, zoom, and page turning or scrolling. `noido-session` takes over the
   place later. Moving old files along then isn't a goal.
 - The path of the copy never changes, also when a new version replaces it.
   noido finds notes by the path first (#462), so notes will work the same
