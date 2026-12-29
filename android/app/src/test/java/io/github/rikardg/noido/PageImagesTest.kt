@@ -160,4 +160,12 @@ class PageImagesTest {
         images.look(5..5)
         assertTrue(images.drawAll().any { it.first == 5 })
     }
+
+    @Test
+    fun aPairHasAPairOnBothSides() {
+        val images = PageImages<Long>(100, 1000, together = 2) { it }
+        images.look(5..6)
+        val full = images.drawAll().filter { !it.second }.map { it.first }
+        assertEquals(listOf(5, 6, 7, 8, 4, 3), full)
+    }
 }

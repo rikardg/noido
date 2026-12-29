@@ -40,6 +40,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -51,6 +52,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -142,6 +144,17 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
     // and null when they let it go. Their place stays the same until then.
     var looking by remember { mutableStateOf<Float?>(null) }
     val context = LocalContext.current
+    val itsSide = LocalWindowInfo.current.containerSize.run { width > height }
+    val tablet = LocalConfiguration.current.smallestScreenWidthDp >= Ways.TABLET_DP
+    val ways = reader.ways
+    val way = ways.on(itsSide, tablet)
+    // Which pages are side by side. The view has the first functions for good.
+    val pairs by rememberUpdatedState(remember(document, way, ways.firstAlone) {
+        if (way == Way.TwoPages) Groups.pairs(document.pages, ways.firstAlone) else null
+    })
+
+    /** The pages that are on the screen together with [page] when they are turned. */
+    fun with(page: Int) = pairs?.run { get(of(page)) } ?: page..page
     var outlineShown by rememberSaveable { mutableStateOf(false) }
     // Null until it is there, which takes a moment for a long document.
     var headings by remember { mutableStateOf<List<Heading>?>(null) }
@@ -151,7 +164,7 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
 
     /** Offers the way back to [place], if the reader isn't on that page. */
     fun offer(place: Place) {
-        from = place.takeIf { it.page != reader.place.page }
+        from = place.takeIf { reader.place.page !in with(it.page) }
         jumps++
     }
 
@@ -196,7 +209,8 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
         while (links.isNotEmpty()) {
             val link = links.last()
             val here = reader.place
-            if (here.page != link.to.page && here.page != link.from.page && pages?.goTo(link.to, across = 0f) == true) {
+            val readOn = here.page !in with(link.to.page) && here.page !in with(link.from.page)
+            if (readOn && pages?.goTo(link.to, across = 0f) == true) {
                 linksBefore = links.size
                 offer(here)
                 return true
@@ -206,7 +220,7 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
             // The reader may have gone back there in another way.
             if (pages?.goTo(link.from, across = link.across) != true) continue
             // The way to where they read on is still offered.
-            if (from?.page == reader.place.page) from = null else jumps++
+            if (from?.let { reader.place.page in with(it.page) } == true) from = null else jumps++
             return true
         }
         return false
@@ -266,7 +280,7 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
         override fun goTo(page: Int) {
             val across = looking
             looking = null
-            if (page != reader.place.page) {
+            if (page !in with(reader.place.page)) {
                 jump(Place(page, 0f))
             } else if (across != null) {
                 // Another finger may have moved the pages.
@@ -274,7 +288,9 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
             }
         }
 
-        override fun turnPages(turning: Boolean) = reader.turnPages(turning)
+        override fun read(way: Way) = reader.choose(reader.ways.with(way, itsSide))
+
+        override fun leaveFirstAlone(alone: Boolean) = reader.choose(reader.ways.copy(firstAlone = alone))
 
         override fun goBack() {
             looking = null
@@ -298,14 +314,14 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
                     it.side = side
                     it.onMoved = { place, progress ->
                         if (looking == null) {
-                            reader.moved(place, progress)
+                            reader.moved(place, progress, it.read)
                             page = place.page
                         }
                     }
                     it.onMenu = { menu = !menu }
                     it.onFollow = ::follow
                     it.onZoomed = reader::zoomed
-                    it.show(document, reader.place, reader.turning, reader.zooms)
+                    it.show(document, reader.place, reader.ways, reader.zooms, reader.read)
                     pages = it
                 }
             },
@@ -314,11 +330,16 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
                 it.setBackgroundColor(behind)
                 it.menuShown = menu
                 it.side = side
-                it.turnPages(reader.turning)
+                it.read(reader.ways)
             },
         )
-        if (reader.hint && !menu) TapAreas(reader::hintSeen)
-        val state = MenuState(title, page, document.pages.size, reader.turning, !headings.isNullOrEmpty())
+        if (reader.hint && way != Way.Scroll && !menu) TapAreas(reader::hintSeen)
+        val state = MenuState(
+            title, page, document.pages.size, !headings.isNullOrEmpty(), way,
+            choices = if (itsSide) Way.entries else Way.entries - Way.TwoPages,
+            firstAlone = ways.firstAlone,
+            with = ::with,
+        )
         Menu(menu, state, from?.page, actions, news)
         // What was unfolded before the device was turned belongs to the headings.
         AnimatedVisibility(

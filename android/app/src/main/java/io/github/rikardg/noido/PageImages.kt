@@ -19,6 +19,8 @@ data class Draw(val page: Int, val small: Boolean, internal val round: Int)
 class PageImages<I>(
     private val count: Int,
     private val limit: Long,
+    /** How many pages are turned together: 1 or 2. */
+    private val together: Int = 1,
     private val bytes: (I) -> Long,
 ) {
     private val full = HashMap<Int, I>()
@@ -47,7 +49,7 @@ class PageImages<I>(
         if (busy.size >= AT_ONCE) return null
         val ahead = listOf(visible.last + 1, visible.last + 2)
         val behind = listOf(visible.first - 1, visible.first - 2)
-        val near = (if (back) behind + ahead.take(1) else ahead + behind.take(1))
+        val near = (if (back) behind + ahead.take(together) else ahead + behind.take(together))
             .filter { it in 0 until count }
         for (pages in listOf(visible.toList(), near)) {
             for (isSmall in listOf(true, false)) {

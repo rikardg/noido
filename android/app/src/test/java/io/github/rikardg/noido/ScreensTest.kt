@@ -10,6 +10,8 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsMatcher.Companion.keyIsDefined
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.StateRestorationTester
@@ -55,8 +57,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowToast
+
+private const val TABLET = "sw700dp-w1100dp-h700dp-land"
+private const val PHONE_ON_ITS_SIDE = "sw360dp-w800dp-h360dp-land"
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -73,19 +79,22 @@ class ScreensTest {
         get() = reader.place
         set(to) {
             reader.place = to
+            reader.read = to.page
         }
 
     private val reader = object : Reader {
         override var place = Place(0, 0f)
-        override var turning by mutableStateOf(true)
+        override var read = 0
+        override var ways by mutableStateOf(Ways(Way.Turn))
         override var hint by mutableStateOf(false)
 
         override fun hintSeen() {
             hint = false
         }
 
-        override fun moved(place: Place, progress: Float) {
+        override fun moved(place: Place, progress: Float, read: Int) {
             this.place = place
+            this.read = read
         }
 
         override var zooms = Zooms()
@@ -94,8 +103,8 @@ class ScreensTest {
             this.zooms = zooms
         }
 
-        override fun turnPages(turning: Boolean) {
-            this.turning = turning
+        override fun choose(ways: Ways) {
+            this.ways = ways
         }
 
         override fun leave() {
@@ -471,7 +480,7 @@ class ScreensTest {
 
     @Test
     fun theSliderBackWhereItStartedLeavesTheReaderAtTheSamePlace() {
-        reader.turning = false
+        reader.ways = Ways(Way.Scroll)
         read(name = "mixed-sizes.pdf")
         compose.runOnUiThread { pagesView()!!.goTo(Place(0, 30f)) }
         val before = place
@@ -638,7 +647,7 @@ class ScreensTest {
         compose.onNodeWithText("Turn pages").assertIsSelected()
         compose.onNodeWithText("Scroll").performClick()
         compose.waitForIdle()
-        assertFalse(reader.turning)
+        assertEquals(Ways(Way.Scroll), reader.ways)
         compose.onNodeWithText("Scroll").assertIsSelected()
         assertEquals(2, place.page)
         // Every tap is for the menu now, also at the side.
@@ -669,6 +678,114 @@ class ScreensTest {
         compose.onNodeWithText("Next page").assertDoesNotExist()
         // That tap was only for the hint.
         assertEquals(0, place.page)
+    }
+
+    @Test
+    fun theTapAreasAreNotShownWhenThePagesAreScrolled() {
+        reader.hint = true
+        reader.ways = Ways(Way.Scroll)
+        read()
+        compose.onNodeWithText("Next page").assertDoesNotExist()
+        reader.ways = Ways(Way.Turn)
+        compose.waitForIdle()
+        compose.onNodeWithText("Next page").assertIsDisplayed()
+    }
+
+    @Test
+    fun anUprightScreenHasNoChoiceOfTwoPages() {
+        read()
+        openMenu()
+        compose.onNodeWithText("Two pages").assertDoesNotExist()
+        compose.onNodeWithText("First page alone").assertDoesNotExist()
+    }
+
+    @Test
+    @Config(qualifiers = TABLET)
+    fun aTabletOnItsSideShowsTwoPagesUntilTheReaderChooses() {
+        reader.hint = true
+        reader.ways = Ways(Way.Scroll)
+        read(at = 1)
+        compose.onNodeWithText("Next page").assertIsDisplayed().performTouchInput { click() }
+        openMenu()
+        compose.onNodeWithText("Two pages").assertIsSelected()
+        compose.onNodeWithText("Pages 2–3 of 4").assertIsDisplayed()
+        compose.onNodeWithText("First page alone").assertIsOn().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("First page alone").assertIsOff()
+        compose.onNodeWithText("Pages 1–2 of 4").assertIsDisplayed()
+        compose.onNodeWithText("Scroll").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("First page alone").assertDoesNotExist()
+        assertEquals(Ways(Way.Scroll, Way.Scroll, firstAlone = false), reader.ways)
+        assertEquals(Tap.Menu, pagesView()!!.tapAt(1f, 300f))
+    }
+
+    @Test
+    @Config(qualifiers = PHONE_ON_ITS_SIDE)
+    fun aPhoneOnItsSideShowsTwoPagesOnceTheReaderChoosesThem() {
+        read()
+        openMenu()
+        compose.onNodeWithText("Turn pages").assertIsSelected()
+        compose.onNodeWithText("Page 1 of 4").assertIsDisplayed()
+        compose.onNodeWithText("Two pages").performClick()
+        compose.waitForIdle()
+        assertEquals(Ways(Way.Turn, Way.TwoPages), reader.ways)
+        compose.onNodeWithText("First page alone").assertIsDisplayed().assertIsOn()
+        slideTo(3f)
+        assertEquals(3, place.page)
+        compose.onNodeWithText("Page 4 of 4").assertIsDisplayed()
+    }
+
+    @Test
+    @Config(qualifiers = TABLET)
+    fun theOtherPageOfAPairOffersNoWayBack() {
+        read(at = 1)
+        openMenu()
+        slideTo(2f)
+        compose.onNodeWithText("Back to page 2").assertDoesNotExist()
+        compose.onNodeWithText("Pages 2–3 of 4").assertIsDisplayed()
+        slideTo(3f)
+        compose.onNodeWithText("Back to page 2").assertIsDisplayed()
+    }
+
+    @Test
+    @Config(qualifiers = TABLET)
+    fun linksAndBackKeepToPairs() {
+        read(name = "outline.pdf")
+        val pages = document.pages.size
+        assertTrue("$pages", pages >= 5)
+        // The view has had its functions since before this.
+        compose.runOnUiThread { reader.choose(reader.ways.copy(firstAlone = false)) }
+        compose.waitForIdle()
+        fun follow(page: Int) {
+            compose.runOnUiThread { pagesView()!!.onFollow(Goes.To(Place(page, 0f))) }
+            compose.waitForIdle()
+        }
+        follow(1)
+        compose.onNodeWithText("Back to page 1").assertDoesNotExist()
+        follow(2)
+        assertEquals(2, place.page)
+        // These two were a pair when the view got its functions.
+        compose.onNodeWithText("Back to page 2").assertIsDisplayed()
+        // The other page of the pair counts now, as after a drag.
+        place = Place(3, 0f)
+        back()
+        compose.waitForIdle()
+        assertEquals(1, place.page)
+        compose.onNodeWithText("Back to page 2").assertDoesNotExist()
+    }
+
+    @Test
+    @Config(qualifiers = TABLET)
+    fun thePairWithThePageThatIsReadIsShown() {
+        place = Place(0, 0f)
+        document = Document.open(fixture("comic.cbz"), ScreenSize(80.0, 160.0))
+        reader.place = Place(0, document.pages[0].height * 0.9f)
+        reader.read = 1
+        showing = Showing.Pages("1", document)
+        start(listOf(Entry("1", "A Title", 1, 1)))
+        compose.waitForIdle()
+        assertEquals(Place(1, 0f), place)
     }
 
     @Test
@@ -1091,7 +1208,7 @@ class ScreensTest {
 
     @Test
     fun backGoesToAHeadingAsTheJumpDid() {
-        reader.turning = false
+        reader.ways = Ways(Way.Scroll)
         read(at = 4, name = "outline.pdf")
         zoomIn()
         goToHeading("Section 1.1")

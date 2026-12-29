@@ -9,15 +9,18 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -29,6 +32,7 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -45,6 +49,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -58,9 +63,15 @@ data class MenuState(
     val title: String,
     val page: Int,
     val pages: Int,
-    val turning: Boolean,
     /** Whether the document has an outline. */
     val outline: Boolean,
+    val way: Way,
+    /** What the reader can choose instead. */
+    val choices: List<Way>,
+    /** Whether the first page has no other beside it, if there are pairs. */
+    val firstAlone: Boolean,
+    /** The pages that are on the screen together with one. */
+    val with: (Int) -> IntRange,
 )
 
 /** What the reader can do in the menu. */
@@ -74,7 +85,9 @@ interface MenuActions {
 
     fun goTo(page: Int)
 
-    fun turnPages(turning: Boolean)
+    fun read(way: Way)
+
+    fun leaveFirstAlone(alone: Boolean)
 
     fun goBack()
 }
@@ -166,16 +179,39 @@ private fun ReadingBar(shown: Boolean, state: MenuState, actions: MenuActions) =
         Alignment.CenterHorizontally,
     ) {
         PageSlider(shown, state, actions::look, actions::goTo)
-        SingleChoiceSegmentedButtonRow(Modifier.widthIn(max = 400.dp).fillMaxWidth()) {
-            for ((index, turning) in listOf(true, false).withIndex()) {
-                SegmentedButton(
-                    state.turning == turning,
-                    { actions.turnPages(turning) },
-                    SegmentedButtonDefaults.itemShape(index, 2),
-                ) { Text(stringResource(if (turning) R.string.turn_pages else R.string.scroll)) }
+        // The switch is below the choices if there is no room beside them.
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterHorizontally),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            SingleChoiceSegmentedButtonRow(Modifier.widthIn(max = if (state.choices.size > 2) 480.dp else 400.dp).fillMaxWidth()) {
+                for ((index, way) in state.choices.withIndex()) {
+                    SegmentedButton(
+                        state.way == way,
+                        { actions.read(way) },
+                        SegmentedButtonDefaults.itemShape(index, state.choices.size),
+                    ) { Text(stringResource(nameOf(way))) }
+                }
             }
+            if (state.way == Way.TwoPages) FirstAlone(state.firstAlone, actions::leaveFirstAlone)
         }
     }
+}
+
+private fun nameOf(way: Way) = when (way) {
+    Way.Turn -> R.string.turn_pages
+    Way.TwoPages -> R.string.two_pages
+    Way.Scroll -> R.string.scroll
+}
+
+@Composable
+private fun FirstAlone(alone: Boolean, onChange: (Boolean) -> Unit) = Row(
+    Modifier.toggleable(alone, role = Role.Switch, onValueChange = onChange).heightIn(min = 48.dp),
+    Arrangement.spacedBy(12.dp),
+    Alignment.CenterVertically,
+) {
+    Text(stringResource(R.string.first_page_alone))
+    Switch(alone, onCheckedChange = null)
 }
 
 /** Shows the pages it passes, and goes to the one where it is let go. */
@@ -183,7 +219,11 @@ private fun ReadingBar(shown: Boolean, state: MenuState, actions: MenuActions) =
 private fun PageSlider(shown: Boolean, state: MenuState, onLook: (Int) -> Unit, onGo: (Int) -> Unit) {
     var chosen by remember { mutableStateOf<Float?>(null) }
     val page = chosen?.roundToInt() ?: state.page
-    val where = stringResource(R.string.page_of, page + 1, state.pages)
+    val together = state.with(page)
+    val where = when (together.first) {
+        together.last -> stringResource(R.string.page_of, page + 1, state.pages)
+        else -> stringResource(R.string.pages_of, together.first + 1, together.last + 1, state.pages)
+    }
     Text(where, style = MaterialTheme.typography.bodyMedium)
     if (state.pages < 2) return
     val name = stringResource(R.string.page)

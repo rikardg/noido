@@ -52,9 +52,11 @@ class PagesViewTest {
     @After
     fun tearDown() = document.close()
 
+    private fun ways(turning: Boolean) = Ways(if (turning) Way.Turn else Way.Scroll)
+
     private fun show(name: String, at: Place = Place(0, 0f), turning: Boolean = false) {
         document = Document.open(fixture(name), ScreenSize(80.0, 160.0))
-        view.show(document, at, turning)
+        view.show(document, at, ways(turning))
         settle()
     }
 
@@ -396,7 +398,7 @@ class PagesViewTest {
 
     /** What the screen shows of a page that nobody touched. */
     private fun untouched(page: Int): Bitmap {
-        view.show(document, Place(page, 0f), true)
+        view.show(document, Place(page, 0f), ways(true))
         settle()
         return screen()
     }
@@ -652,7 +654,7 @@ class PagesViewTest {
         val atRest = screen()
         val blank = Bitmap.createBitmap(400, 600, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
         assertTrue("there is something to compare", difference(atRest, blank) > 1)
-        view.show(document, Place(1, 0f), turning = true)
+        view.show(document, Place(1, 0f), ways(true))
         settle()
         // The clock goes on without the animation: the page is still on its way.
         for (x in listOf(10f, 130f, 130f)) {
@@ -739,13 +741,13 @@ class PagesViewTest {
     @Test
     fun theReaderStaysWhereTheyAreBetweenTurningAndScrolling() {
         turned(at = 2)
-        view.turnPages(false)
+        view.read(ways(false))
         settle()
         assertEquals(Place(2, 0f), place)
         tap(390f, 300f)
         settle()
         assertEquals(2 to 1, place.page to menus)
-        view.turnPages(true)
+        view.read(ways(true))
         settle()
         tap(390f, 300f)
         settle()
@@ -758,11 +760,11 @@ class PagesViewTest {
         val high = 0.9f
         show("comic.cbz")
         view.goTo(Place(1, document.pages[1].height * high))
-        view.turnPages(true)
+        view.read(ways(true))
         assertEquals(Place(2, 0f), place)
-        view.turnPages(false)
+        view.read(ways(false))
         view.goTo(Place(1, document.pages[1].height * (1 - high)))
-        view.turnPages(true)
+        view.read(ways(true))
         assertEquals(1, place.page)
     }
 
@@ -771,7 +773,7 @@ class PagesViewTest {
         show("layout.md")
         doubleTap(200f, 300f)
         val before = screen()
-        view.turnPages(false)
+        view.read(ways(false))
         assertEquals(0.0, difference(before, screen()), 0.0)
     }
 
@@ -938,14 +940,14 @@ class PagesViewTest {
         doubleTap(200f, 300f)
         assertEquals(Zooms(PagesView.DOUBLE_TAP_ZOOM, 0f), told)
         // Another view of it, as when the device was turned.
-        view.show(document, Place(0, 0f), true, told)
+        view.show(document, Place(0, 0f), ways(true), told)
         settle()
         assertEquals(PagesView.DOUBLE_TAP_ZOOM, view.zoom, 0f)
         view.layout(0, 0, 600, 400)
         settle()
         assertEquals(0.0, difference(whole, screen()), 0.0)
         // It is as small in the other view.
-        view.turnPages(false)
+        view.read(ways(false))
         settle()
         assertTrue("${view.zoom}", view.zoom < 0.9f)
         assertEquals(Zooms(PagesView.DOUBLE_TAP_ZOOM, 0f), told)
@@ -955,7 +957,7 @@ class PagesViewTest {
     fun aScreenThatChangesDuringAStepKeepsBothZooms() {
         turnedOnItsSide()
         val told = mutableListOf<Zooms>()
-        view.show(document, Place(0, 0f), true, Zooms(upright = 2f))
+        view.show(document, Place(0, 0f), ways(true), Zooms(upright = 2f))
         settle()
         view.onZoomed = { told += it }
         tap(590f, 300f)
@@ -1206,10 +1208,10 @@ class PagesViewTest {
         show("outline.pdf")
         assertTrue(view.goTo(Place(1, 100f)))
         assertEquals(false, view.goTo(Place(1, 100f)))
-        view.turnPages(true)
+        view.read(ways(true))
         assertTrue(view.goTo(Place(2, 0f)))
         assertEquals("all of the page is there already", false, view.goTo(Place(2, 100f)))
-        view.turnPages(false)
+        view.read(ways(false))
         view.goTo(Place(2, 100f))
         // Less than a line is not worth a jump, but it goes there.
         assertEquals(false, view.goTo(Place(2, 110f)))
@@ -1231,6 +1233,169 @@ class PagesViewTest {
             assertEquals(across, view.across, 0.01f)
             assertEquals(before.page, place.page)
             assertEquals(before.y, place.y, 0.5f)
+        }
+    }
+
+    private val twoPages = Ways(Way.Scroll, Way.TwoPages, firstAlone = false)
+
+    /** Two pages side by side. */
+    private fun paired(name: String = "comic.cbz", at: Place = Place(0, 0f), ways: Ways = twoPages) {
+        view.layout(0, 0, 600, 400)
+        show(name, at)
+        view.read(ways)
+        settle()
+    }
+
+    @Test
+    fun bothPagesOfAPairAreDrawnAndTurned() {
+        paired()
+        fun colours() = screen().run { getPixel(290, 200) to getPixel(310, 200) }
+        // The pages of the comic have one colour each.
+        val (red, green, blue, white) = List(4) { document.drawPart(it, 10f, 0, 0, 50, 50).getPixel(20, 20) }
+        assertEquals(4, setOf(red, green, blue, white).size)
+        assertEquals(red to green, colours())
+        drag(500f, 200f, 150f, 200f)
+        settle()
+        assertEquals(Place(2, 0f), place)
+        assertEquals(blue to white, colours())
+        tap(10f, 300f)
+        settle()
+        assertEquals(Place(0, 0f), place)
+        assertEquals(red to green, colours())
+    }
+
+    @Test
+    fun theFirstPageAloneMovesThePairs() {
+        paired(at = Place(1, 0f))
+        assertEquals(Place(1, 0f), place)
+        val before = screen()
+        view.read(twoPages.copy(firstAlone = true))
+        settle()
+        assertEquals(Place(1, 0f), place)
+        assertTrue(difference(before, screen()) > 1)
+        tap(590f, 300f)
+        settle()
+        assertEquals(Place(3, 0f), place)
+    }
+
+    @Test
+    fun aScreenThatChangesShapeShowsPairsOnlyOnItsSide() {
+        paired(at = Place(2, 0f))
+        assertEquals(1f, view.zoom, 0f)
+        var told = Zooms()
+        view.onZoomed = { told = it }
+        doubleTap(300f, 200f)
+        assertEquals(Zooms(twoPages = PagesView.DOUBLE_TAP_ZOOM), told)
+        view.layout(0, 0, 400, 600)
+        settle()
+        // Scrolled now, at the size a page has at first.
+        assertEquals(1f, view.zoom, 0f)
+        assertEquals(2, place.page)
+        assertEquals(Tap.Menu, view.tapAt(390f, 300f))
+        view.layout(0, 0, 600, 400)
+        settle()
+        assertEquals(PagesView.DOUBLE_TAP_ZOOM, view.zoom, 0f)
+        assertEquals(Tap.Next, view.tapAt(590f, 300f))
+    }
+
+    @Test
+    fun aStripOfThePageBeforeDoesNotDecideWhichPairIsShown() {
+        show("comic.cbz")
+        view.read(twoPages)
+        view.goTo(Place(1, document.pages[1].height * 0.9f))
+        settle()
+        assertEquals(1 to 2, place.page to view.read)
+        view.layout(0, 0, 600, 400)
+        settle()
+        assertEquals(Place(2, 0f), place)
+    }
+
+    @Test
+    fun goingToTheOtherPageOfAPairMovesNothing() {
+        paired()
+        val before = screen()
+        assertEquals(false, view.goTo(Place(1, 0f)))
+        settle()
+        assertEquals(0.0, difference(before, screen()), 0.0)
+        assertEquals(true, view.goTo(Place(2, 0f)))
+    }
+
+    @Test
+    fun aLinkOnTheRightPageOfAPairIsFollowed() {
+        whole = true
+        paired("page-buttons.pdf", ways = twoPages.copy(firstAlone = true))
+        val pages = Groups.pairs(document.pages, firstAlone = true)
+        for (page in document.pages.indices.filter { it > pages[pages.of(it)].first }) {
+            val link = document.links(page).firstOrNull() ?: continue
+            view.goTo(Place(page, 0f))
+            settle()
+            val turner = PageTurner(document.pages, pages).apply { resize(600, 400); goTo(Place(page, 0f)) }
+            val (area, scale) = turner.area(page) to turner.scale(page)
+            val at = link.areas.first()
+            tap(area.left + (at.left + at.width / 2) * scale, area.top + (at.top + at.height / 2) * scale)
+            settle()
+            assertEquals(listOf(link.goes), followed)
+            return
+        }
+        throw AssertionError("no such link")
+    }
+
+    @Test
+    fun aPlaceIsKeptUntilTheScreenHasASize() {
+        document = Document.open(fixture("comic.cbz"), ScreenSize(80.0, 160.0))
+        val at = Place(1, document.pages[1].height * 0.9f)
+        for ((ways, there) in listOf(Ways(Way.Turn, Way.Scroll) to at, Ways(Way.Scroll, Way.Turn) to Place(2, 0f))) {
+            val view = PagesView(view.context) { it.run() }
+            val told = mutableListOf<Place>()
+            view.onMoved = { moved, _ -> told += moved }
+            view.show(document, at, ways, read = 2)
+            view.layout(0, 0, 600, 400)
+            settle()
+            assertEquals(there, told.last())
+            assertEquals(2, view.read)
+            assertEquals(setOf(at, there), told.toSet())
+        }
+    }
+
+    @Test
+    fun theZoomOfAPairThatIsCutShortIsForPairs() {
+        paired()
+        var told = Zooms()
+        view.onZoomed = { told = it }
+        repeat(2) {
+            val down = SystemClock.uptimeMillis()
+            touch(MotionEvent.ACTION_DOWN, 300f, 300f, down)
+            if (it == 0) settle(30)
+            touch(MotionEvent.ACTION_UP, 300f, 300f, down)
+            if (it == 0) settle(70)
+        }
+        view.layout(0, 0, 400, 600)
+        assertEquals(Zooms(twoPages = PagesView.DOUBLE_TAP_ZOOM), told)
+        assertEquals(1f, view.zoom, 0f)
+    }
+
+    @Test
+    fun aLinkInAZoomedPairGoesToItsPage() {
+        paired()
+        doubleTap(300f, 200f)
+        view.goTo(Place(3, 0f), room = true, across = 0f)
+        settle()
+        assertEquals(3, place.page)
+        assertEquals(document.drawPart(3, 10f, 0, 0, 50, 50).getPixel(20, 20), screen().getPixel(5, 200))
+    }
+
+    @Test
+    fun noLineIsSeenBetweenThePagesOfAPair() {
+        document = Document.open(fixture("images.epub"), ScreenSize(80.0, 150.0))
+        view.setBackgroundColor(Color.BLACK)
+        view.show(document, Place(0, 0f), twoPages)
+        for (height in 380..420) {
+            view.layout(0, 0, 601, height)
+            settle()
+            val pairs = Groups.pairs(document.pages, firstAlone = false)
+            val seam = PageTurner(document.pages, pairs).apply { resize(601, height) }.area(1).left.toInt()
+            val screen = screen()
+            for (x in seam - 2..seam + 2) assertEquals("$height $x", Color.WHITE, screen.getPixel(x, 2))
         }
     }
 }

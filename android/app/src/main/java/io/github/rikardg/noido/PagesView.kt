@@ -66,7 +66,26 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
             if (width > 0) fit(wider = true)
         }
 
-    private data class Shown(val document: Document, val column: PageLayout, val images: PageImages<Bitmap>) {
+    private var ways = Ways()
+
+    /** Whether two pages are shown side by side unless the reader chooses otherwise. */
+    private val tablet get() = resources.configuration.smallestScreenWidthDp >= Ways.TABLET_DP
+
+    /** The page that has the largest part of the screen: the one that is read. */
+    var read = 0
+        private set
+
+    /** Which layout the pages have. It is only for good when the screen has a size. */
+    private data class Look(val way: Way, val firstAlone: Boolean, val sized: Boolean) {
+        val paired get() = way == Way.TwoPages
+    }
+
+    private data class Shown(
+        val document: Document,
+        val column: PageLayout,
+        val images: PageImages<Bitmap>,
+        val look: Look,
+    ) {
         /** Of the pages that were on the screen for a while. */
         val links = mutableMapOf<Int, List<Link>>()
     }
@@ -94,17 +113,42 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     @Volatile
     private var hidden = false
 
-    fun show(document: Document, place: Place, turning: Boolean = false, zooms: Zooms = Zooms()) {
+    /** Shows [place]. When the pages are turned, that with the page that was [read] is shown. */
+    fun show(
+        document: Document,
+        place: Place,
+        ways: Ways = Ways(),
+        zooms: Zooms = Zooms(),
+        read: Int = place.page,
+    ) {
         stop()
+        this.ways = ways
         this.zooms = zooms
-        val gap = GAP_DP * resources.displayMetrics.density
-        val column = if (turning) PageTurner(document.pages) else PageColumn(document.pages, gap)
-        column.goTo(place)
+        this.read = read
+        layOut(document, place)
+    }
+
+    /** What the pages should look like on this screen. */
+    private fun look(): Look {
+        val way = ways.on(itsSide = width > height, tablet)
+        // It only makes a difference to pairs.
+        return Look(way, way == Way.TwoPages && ways.firstAlone, width > 0)
+    }
+
+    private fun layOut(document: Document, place: Place) {
+        val look = look()
+        val pages = document.pages
+        val column = when (look.way) {
+            Way.Turn -> PageTurner(pages)
+            Way.TwoPages -> PageTurner(pages, Groups.pairs(pages, look.firstAlone))
+            Way.Scroll -> PageColumn(pages, GAP_DP * resources.displayMetrics.density)
+        }
+        val keep = column is PageColumn || read == place.page || !look.sized
+        column.goTo(if (keep) place else Place(read, 0f))
         onItsSide = width > height
-        if (width > 0) column.resize(width, height, side, zooms.on(onItsSide))
-        shown = Shown(document, column, PageImages(document.pages.size, memoryLimit()) {
-            it.allocationByteCount.toLong()
-        })
+        if (width > 0) column.resize(width, height, side, zooms.on(onItsSide, look.paired))
+        val images = PageImages<Bitmap>(pages.size, memoryLimit(), if (look.paired) 2 else 1) { it.allocationByteCount.toLong() }
+        shown = Shown(document, column, images, look)
         sharp = emptyList()
         moved()
     }
@@ -119,36 +163,38 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
 
     /**
      * Goes to [place] at once, with [room] a little below the top of the
-     * screen. A page that is zoomed in is moved [across], if that is given.
+     * screen. A page that is zoomed in is moved [across], if that is given;
+     * 0 is its left edge.
      * Gives whether the reader sees much of a difference.
      */
     fun goTo(place: Place, room: Boolean = false, across: Float? = null): Boolean {
         val column = shown?.column ?: return false
         stop()
-        val was = column.place().page
+        val was = (column as? PageTurner)?.group
         val page = column.visible.first
         val before = column.area(page)
         val least = ROOM_DP * resources.displayMetrics.density
         val above = if (room) (cutout() + least) / column.scale(place.page) else 0f
         column.goTo(if (room) place.copy(y = maxOf(0f, place.y - above)) else place)
-        if (across != null && column.zoom > 1f) column.scrollTo(across * column.maxX, column.y)
+        // One on the right of a pair is at its left edge already.
+        val there = across == null || (across == 0f && column is PageTurner)
+        if (!there && column.zoom > 1f) column.scrollTo(across * column.maxX, column.y)
         moved()
         // A page that is turned to can be right where the other one was.
-        if (column is PageTurner && column.place().page != was) return true
+        if (column is PageTurner && column.group != was) return true
         val after = column.area(page)
         return hypot(after.left - before.left, after.top - before.top) >= least
     }
 
     /** Turns the pages from now on, or scrolls them, at the same place. */
-    fun turnPages(turning: Boolean) {
-        val (document, column) = shown ?: return
-        if (turning == column is PageTurner) return
-        val place = column.place()
-        val page = if (turning) mostShown(column) else place.page
-        show(document, if (page == place.page) place else Place(page, 0f), turning, zooms)
+    fun read(ways: Ways) {
+        this.ways = ways
+        val (document, column, _, look) = shown ?: return
+        if (look == look()) return
+        stop()
+        layOut(document, column.place())
     }
 
-    /** The page that has the largest part of the screen: the one that is read. */
     private fun mostShown(column: PageLayout) = column.visible.maxBy {
         val area = column.area(it)
         minOf(height.toFloat(), area.top + area.height) - maxOf(0f, area.top)
@@ -168,8 +214,9 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
     private fun fit(wider: Boolean) {
         val shown = shown ?: return
         stop()
+        if (shown.look != look()) return layOut(shown.document, shown.column.place())
         onItsSide = width > height
-        shown.column.resize(width, height, side, zooms.on(onItsSide))
+        shown.column.resize(width, height, side, zooms.on(onItsSide, shown.look.paired))
         // A page that is turned is fitted to the height as well.
         if (wider || shown.column is PageTurner) {
             shown.images.forget()
@@ -195,6 +242,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
 
     private fun moved() {
         val shown = shown ?: return
+        if (width > 0) read = if (shown.column is PageTurner) shown.column.place().page else mostShown(shown.column)
         onMoved(shown.column.place(), shown.column.progress())
         move++
         main.removeCallbacks(sharpen)
@@ -205,7 +253,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
 
     /** The reader has zoomed. The screen may have another shape already. */
     private fun zoomed(column: PageLayout) {
-        zooms = zooms.with(column.kept, onItsSide)
+        zooms = zooms.with(column.kept, onItsSide, shown?.look?.paired == true)
         onZoomed(zooms)
         moved()
     }
@@ -252,7 +300,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
             val x = maxOf(0f, -area.left).toInt()
             val y = maxOf(0f, -area.top).toInt()
             // One more, as the page may start between two pixels.
-            val wide = minOf(ceil(area.width).toInt() - x, width + 1)
+            val wide = minOf(ceil(area.width).toInt() - x, ceil(width - maxOf(0f, area.left)).toInt() + 1)
             val high = minOf(ceil(area.height).toInt() - y, ceil(height - maxOf(0f, area.top)).toInt() + 1)
             if (wide <= 0 || high <= 0) continue
             inBackground({
@@ -289,11 +337,15 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
 
     override fun onDraw(canvas: Canvas) {
         val shown = shown ?: return
+        var end = Float.NaN
         for (page in shown.column.visible) {
             val at = shown.column.area(page)
             val image = shown.images.full(page) ?: shown.images.small(page)
             area.set(at.left, at.top, at.left + at.width, at.top + at.height)
-            if (image == null) canvas.drawRect(area, paper) else canvas.drawImage(image)
+            // Whole pixels could leave a line between the pages of a pair.
+            if (abs(area.left - end) < 2) area.left = end
+            if (image == null) canvas.drawRect(area, paper)
+            end = if (image == null) area.right else canvas.drawImage(image)
             for (part in sharp) {
                 if (part.page != page) continue
                 val scale = shown.column.scale(page) / part.scale
@@ -307,14 +359,17 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
 
     /**
      * Draws [image] over [area]. One that has the size of the area goes on
-     * whole pixels: between them, text would be blurred.
+     * whole pixels: between them, text would be blurred. Gives where it ends
+     * on the right.
      */
-    private fun Canvas.drawImage(image: Bitmap) {
+    private fun Canvas.drawImage(image: Bitmap): Float {
         if (abs(area.width() - image.width) < 1 && abs(area.height() - image.height) < 1) {
-            drawBitmap(image, area.left.roundToInt().toFloat(), area.top.roundToInt().toFloat(), null)
-        } else {
-            drawBitmap(image, null, area, smooth)
+            val left = area.left.roundToInt().toFloat()
+            drawBitmap(image, left, area.top.roundToInt().toFloat(), null)
+            return left + image.width
         }
+        drawBitmap(image, null, area, smooth)
+        return area.right
     }
 
     private fun stop() {
