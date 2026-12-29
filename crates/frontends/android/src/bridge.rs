@@ -526,6 +526,73 @@ pub fn set_turning<'local>(
 }
 
 #[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn set_on_its_side<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+    id: JString<'local>,
+    way: JString<'local>,
+) {
+    env.with_env(|env| -> Result<_, Failure> {
+        let id = id.try_to_string(env)?;
+        let way = way.try_to_string(env)?;
+        Ok(handles::shelf(shelf)?.set_on_its_side(&id, &way)?)
+    })
+    .resolve::<Throw>()
+}
+
+/// What the reader chose for a screen on its side, or null.
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn on_its_side<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+    id: JString<'local>,
+) -> JString<'local> {
+    env.with_env(|env| -> Result<_, Failure> {
+        let id = id.try_to_string(env)?;
+        match handles::shelf(shelf)?.on_its_side(&id) {
+            Some(way) => Ok(env.new_string(way)?),
+            None => Ok(JString::default()),
+        }
+    })
+    .resolve::<Throw>()
+}
+
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn set_first_alone<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+    id: JString<'local>,
+    alone: bool,
+) {
+    env.with_env(|env| -> Result<_, Failure> {
+        let id = id.try_to_string(env)?;
+        Ok(handles::shelf(shelf)?.set_first_alone(&id, alone)?)
+    })
+    .resolve::<Throw>()
+}
+
+/// 1 if the first page has no other beside it, 0 if it has, and -1 before
+/// the reader chose.
+#[jni_mangle("io.github.rikardg.noido.Native")]
+pub fn first_alone<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    shelf: i64,
+    id: JString<'local>,
+) -> i32 {
+    env.with_env(|env| -> Result<_, Failure> {
+        let id = id.try_to_string(env)?;
+        Ok(handles::shelf(shelf)?
+            .first_alone(&id)
+            .map_or(-1, i32::from))
+    })
+    .resolve::<Throw>()
+}
+
+#[jni_mangle("io.github.rikardg.noido.Native")]
 pub fn set_zooms<'local>(
     mut env: EnvUnowned<'local>,
     _: JClass<'local>,
@@ -533,15 +600,17 @@ pub fn set_zooms<'local>(
     id: JString<'local>,
     upright: f32,
     on_its_side: f32,
+    two_pages: f32,
 ) {
     env.with_env(|env| -> Result<_, Failure> {
         let id = id.try_to_string(env)?;
-        Ok(handles::shelf(shelf)?.set_zooms(&id, upright, on_its_side)?)
+        Ok(handles::shelf(shelf)?.set_zooms(&id, upright, on_its_side, two_pages)?)
     })
     .resolve::<Throw>()
 }
 
-/// The zooms that were saved last, upright and on its side, or null.
+/// The zooms that were saved last, upright, on its side and for two pages,
+/// or null.
 #[jni_mangle("io.github.rikardg.noido.Native")]
 pub fn zooms<'local>(
     mut env: EnvUnowned<'local>,
@@ -551,11 +620,11 @@ pub fn zooms<'local>(
 ) -> JFloatArray<'local> {
     env.with_env(|env| -> Result<_, Failure> {
         let id = id.try_to_string(env)?;
-        let Some((upright, on_its_side)) = handles::shelf(shelf)?.zooms(&id) else {
+        let Some(zooms) = handles::shelf(shelf)?.zooms(&id) else {
             return Ok(JFloatArray::default());
         };
-        let array = JFloatArray::new(env, 2)?;
-        array.set_region(env, 0, &[upright, on_its_side])?;
+        let array = JFloatArray::new(env, zooms.len())?;
+        array.set_region(env, 0, &zooms)?;
         Ok(array)
     })
     .resolve::<Throw>()

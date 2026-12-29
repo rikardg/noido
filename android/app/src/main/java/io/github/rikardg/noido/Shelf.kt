@@ -101,10 +101,25 @@ class Shelf(dir: File, private val now: () -> Long = System::currentTimeMillis) 
     /** Null before the reader chose, or if the document is gone. */
     fun turning(id: String): Boolean? = Native.turning(handle, id).takeIf { it >= 0 }?.let { it == 1 }
 
-    fun setZooms(id: String, zooms: Zooms) = Native.setZooms(handle, id, zooms.upright, zooms.onItsSide)
+    /** Saves how the document is read on a screen on its side. */
+    fun setOnItsSide(id: String, way: Way) = Native.setOnItsSide(handle, id, way.saved)
+
+    /** Null before the reader chose, or if the document is gone. */
+    fun onItsSide(id: String): Way? = Native.onItsSide(handle, id)?.let { saved -> Way.entries.find { it.saved == saved } }
+
+    /** Saves whether the first page has no other beside it. */
+    fun setFirstAlone(id: String, alone: Boolean) = Native.setFirstAlone(handle, id, alone)
+
+    /** Null before the reader chose, or if the document is gone. */
+    fun firstAlone(id: String): Boolean? = Native.firstAlone(handle, id).takeIf { it >= 0 }?.let { it == 1 }
+
+    fun setZooms(id: String, zooms: Zooms) =
+        Native.setZooms(handle, id, zooms.upright, zooms.onItsSide, zooms.twoPages)
 
     /** Null before the reader zoomed, or if the document is gone. */
-    fun zooms(id: String): Zooms? = Native.zooms(handle, id)?.let { (upright, onItsSide) -> Zooms(upright, onItsSide) }
+    fun zooms(id: String): Zooms? = Native.zooms(handle, id)?.let { (upright, onItsSide, twoPages) ->
+        Zooms(upright, onItsSide, twoPages)
+    }
 
     fun remove(id: String) = Native.remove(handle, id)
 

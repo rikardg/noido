@@ -133,11 +133,25 @@ internal object Native {
     external fun setTurning(shelf: Long, id: String, turning: Boolean)
 
     @JvmStatic
-    external fun setZooms(shelf: Long, id: String, upright: Float, onItsSide: Float)
+    external fun setZooms(shelf: Long, id: String, upright: Float, onItsSide: Float, twoPages: Float)
 
-    /** The zooms that were saved last, upright and on its side, or null. */
+    /** The zooms that were saved last, upright, on its side and for two pages, or null. */
     @JvmStatic
     external fun zooms(shelf: Long, id: String): FloatArray?
+
+    @JvmStatic
+    external fun setOnItsSide(shelf: Long, id: String, way: String)
+
+    /** What the reader chose for a screen on its side, or null. */
+    @JvmStatic
+    external fun onItsSide(shelf: Long, id: String): String?
+
+    @JvmStatic
+    external fun setFirstAlone(shelf: Long, id: String, alone: Boolean)
+
+    /** 1 if the first page has no other beside it, 0 if it has, and -1 before the reader chose. */
+    @JvmStatic
+    external fun firstAlone(shelf: Long, id: String): Int
 
     /** 1 for turning pages, 0 for scrolling, and -1 before the reader chose. */
     @JvmStatic

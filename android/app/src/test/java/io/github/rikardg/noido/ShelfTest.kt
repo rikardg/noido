@@ -109,8 +109,27 @@ class ShelfTest {
     fun theZoomIsKept() {
         val id = add("words", null)
         assertNull(shelf.zooms(id))
-        shelf.setZooms(id, Zooms(upright = 1.5f, onItsSide = 0f))
-        assertEquals(Zooms(upright = 1.5f, onItsSide = 0f), Shelf(dir).zooms(id))
+        shelf.setZooms(id, Zooms(upright = 1.5f, onItsSide = 0f, twoPages = 2f))
+        assertEquals(Zooms(upright = 1.5f, onItsSide = 0f, twoPages = 2f), Shelf(dir).zooms(id))
+    }
+
+    @Test
+    fun howItIsReadOnItsSideIsKept() {
+        val id = add("words", null)
+        assertNull(shelf.onItsSide(id))
+        assertNull(shelf.firstAlone(id))
+        for (way in Way.entries) {
+            shelf.setOnItsSide(id, way)
+            assertEquals(way, Shelf(dir).onItsSide(id))
+        }
+        for (alone in listOf(false, true)) {
+            shelf.setFirstAlone(id, alone)
+            assertEquals(alone, Shelf(dir).firstAlone(id))
+        }
+        assertNull(shelf.turning(id))
+        // From another version of the app, perhaps.
+        Native.setOnItsSide(Native.openShelf(dir.path), id, "three-pages")
+        assertNull(shelf.onItsSide(id))
     }
 
     @Test

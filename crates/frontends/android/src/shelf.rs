@@ -314,23 +314,65 @@ impl Shelf {
         about.get("turning")?.as_bool()
     }
 
-    /// Saves the zoom on a screen that is upright, and on one on its side.
-    pub fn set_zooms(&self, id: &str, upright: f32, on_its_side: f32) -> Result<(), String> {
+    /// Saves how the document is read on a screen on its side. The app has
+    /// the words for it.
+    pub fn set_on_its_side(&self, id: &str, way: &str) -> Result<(), String> {
+        let _changing = self.lock();
+        self.change(id, |about| {
+            about.insert("on-its-side".into(), way.into());
+        })
+    }
+
+    /// What the reader chose for a screen on its side, if they did.
+    pub fn on_its_side(&self, id: &str) -> Option<String> {
+        let about = read(&self.folder(id).ok()?).ok()?;
+        about.get("on-its-side")?.as_str().map(str::to_owned)
+    }
+
+    /// Saves whether the first page has no other beside it.
+    pub fn set_first_alone(&self, id: &str, alone: bool) -> Result<(), String> {
+        let _changing = self.lock();
+        self.change(id, |about| {
+            about.insert("first-page-alone".into(), alone.into());
+        })
+    }
+
+    /// What the reader chose, if they did.
+    pub fn first_alone(&self, id: &str) -> Option<bool> {
+        let about = read(&self.folder(id).ok()?).ok()?;
+        about.get("first-page-alone")?.as_bool()
+    }
+
+    /// Saves the zoom on a screen that is upright, and on one on its side,
+    /// for one page and for two.
+    pub fn set_zooms(
+        &self,
+        id: &str,
+        upright: f32,
+        on_its_side: f32,
+        two_pages: f32,
+    ) -> Result<(), String> {
         let _changing = self.lock();
         self.change(id, |about| {
             about.insert("zoom-upright".into(), f64::from(upright).into());
             about.insert("zoom-on-its-side".into(), f64::from(on_its_side).into());
+            about.insert("zoom-two-pages".into(), f64::from(two_pages).into());
         })
     }
 
     /// The zooms that were saved last. `None` if one is missing or damaged.
-    pub fn zooms(&self, id: &str) -> Option<(f32, f32)> {
+    /// Only that for two pages may be, and is 1 then: it came later.
+    pub fn zooms(&self, id: &str) -> Option<[f32; 3]> {
         let about = read(&self.folder(id).ok()?).ok()?;
         let zoom = |name| {
             let zoom = about.get(name)?.as_float()? as f32;
             zoom.is_finite().then_some(zoom)
         };
-        Some((zoom("zoom-upright")?, zoom("zoom-on-its-side")?))
+        Some([
+            zoom("zoom-upright")?,
+            zoom("zoom-on-its-side")?,
+            zoom("zoom-two-pages").unwrap_or(1.0),
+        ])
     }
 
     /// Removes the document with all that is known about it.
@@ -679,18 +721,43 @@ mod tests {
         let first = add(&shelf, "first", 1);
         let second = add(&shelf, "second", 2);
         assert_eq!(shelf.zooms(&first), None);
-        shelf.set_zooms(&first, 0.75, 0.0).unwrap();
+        shelf.set_zooms(&first, 0.75, 0.0, 1.5).unwrap();
         shelf.set_place(&first, "4 0", 0.5).unwrap();
         let again = Shelf::at(&shelf.dir).unwrap();
-        assert_eq!(again.zooms(&first), Some((0.75, 0.0)));
+        assert_eq!(again.zooms(&first), Some([0.75, 0.0, 1.5]));
         assert_eq!(again.zooms(&second), None);
         // The file may have been damaged since.
         let about = shelf.folder(&first).unwrap().join(ABOUT);
         let text = fs::read_to_string(&about).unwrap();
+        fs::write(&about, text.replace("1.5", "nan")).unwrap();
+        assert_eq!(shelf.zooms(&first), Some([0.75, 0.0, 1.0]));
+        // From before there were two pages.
+        fs::write(&about, text.replace("zoom-two-pages", "other")).unwrap();
+        assert_eq!(shelf.zooms(&first), Some([0.75, 0.0, 1.0]));
         fs::write(&about, text.replace("0.75", "nan")).unwrap();
         assert_eq!(shelf.zooms(&first), None);
         shelf.remove(&first).unwrap();
-        assert!(shelf.set_zooms(&first, 1.0, 1.0).is_err());
+        assert!(shelf.set_zooms(&first, 1.0, 1.0, 1.0).is_err());
+    }
+
+    #[test]
+    fn how_a_document_is_read_on_its_side_is_remembered() {
+        let (_dir, shelf) = shelf();
+        let first = add(&shelf, "first", 1);
+        let second = add(&shelf, "second", 2);
+        assert_eq!(shelf.on_its_side(&first), None);
+        assert_eq!(shelf.first_alone(&first), None);
+        shelf.set_on_its_side(&first, "two-pages").unwrap();
+        shelf.set_first_alone(&first, false).unwrap();
+        let again = Shelf::at(&shelf.dir).unwrap();
+        assert_eq!(again.on_its_side(&first).as_deref(), Some("two-pages"));
+        assert_eq!(again.first_alone(&first), Some(false));
+        assert_eq!(again.turning(&first), None);
+        assert_eq!(again.on_its_side(&second), None);
+        assert_eq!(again.first_alone(&second), None);
+        shelf.remove(&first).unwrap();
+        assert!(shelf.set_on_its_side(&first, "turn").is_err());
+        assert!(shelf.set_first_alone(&first, true).is_err());
     }
 
     #[test]
