@@ -88,6 +88,12 @@ class ScreensTest {
             this.place = place
         }
 
+        override var zooms = Zooms()
+
+        override fun zoomed(zooms: Zooms) {
+            this.zooms = zooms
+        }
+
         override fun turnPages(turning: Boolean) {
             this.turning = turning
         }
@@ -1247,6 +1253,15 @@ class ScreensTest {
             showing = Showing.List
             compose.waitForIdle()
         }
+    }
+
+    @Test
+    fun theZoomIsRememberedForTheDocument() {
+        reader.zooms = Zooms(upright = 2f)
+        read()
+        assertEquals(2f, pagesView()!!.zoom, 0f)
+        pagesView()!!.onZoomed(Zooms(upright = 3f))
+        assertEquals(Zooms(upright = 3f), reader.zooms)
     }
 
     @Test

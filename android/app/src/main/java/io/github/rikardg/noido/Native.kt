@@ -132,6 +132,13 @@ internal object Native {
     @JvmStatic
     external fun setTurning(shelf: Long, id: String, turning: Boolean)
 
+    @JvmStatic
+    external fun setZooms(shelf: Long, id: String, upright: Float, onItsSide: Float)
+
+    /** The zooms that were saved last, upright and on its side, or null. */
+    @JvmStatic
+    external fun zooms(shelf: Long, id: String): FloatArray?
+
     /** 1 for turning pages, 0 for scrolling, and -1 before the reader chose. */
     @JvmStatic
     external fun turning(shelf: Long, id: String): Int

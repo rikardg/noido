@@ -44,8 +44,8 @@ class PageTurner(private val pages: List<PageSize>) : PageLayout {
     /** What [shift] was when the finger came down. */
     private var grabbed = 0f
 
-    /** The zoom that was asked for. It is 0 for the least there is. */
-    private var kept = 1f
+    override var kept = 1f
+        private set
     override val zoom get() = maxOf(kept, least)
     override val least get() = least(page)
     override val x get() = left
@@ -88,10 +88,12 @@ class PageTurner(private val pages: List<PageSize>) : PageLayout {
         )
     }
 
-    override fun resize(width: Int, height: Int, side: Int) {
+    override fun resize(width: Int, height: Int, side: Int, zoom: Float) {
         if (width <= 2 * side || height <= 0) return
         val place = place()
-        val across = if (maxX > 0) left / maxX else 0f
+        // The middle if it wasn't zoomed in, as the reader may want no margins.
+        val across = if (maxX > 0) left / maxX else 0.5f
+        kept = PageLayout.kept(zoom)
         this.width = width
         this.height = height
         this.side = side

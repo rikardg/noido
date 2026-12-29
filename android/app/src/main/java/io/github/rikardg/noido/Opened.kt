@@ -15,11 +15,12 @@ import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
 /** What the shelf knows of a document that is opened. */
-data class Kept(val place: Place?, val turning: Boolean)
+data class Kept(val place: Place?, val turning: Boolean, val zooms: Zooms = Zooms())
 
 /** What [shelf] knows of [document]. If it can't be read, it is as new. */
 fun kept(shelf: () -> Shelf, id: String, document: Document): Kept = try {
-    Kept(shelf().place(id)?.let(document::find), shelf().turning(id) ?: document.isTurned())
+    val place = shelf().place(id)?.let(document::find)
+    Kept(place, shelf().turning(id) ?: document.isTurned(), shelf().zooms(id) ?: Zooms())
 } catch (_: IOException) {
     Kept(null, document.isTurned())
 }
@@ -65,6 +66,9 @@ class Opened(
     override var turning by mutableStateOf(false)
         private set
 
+    override var zooms = Zooms()
+        private set
+
     // Android reads it from now on, in the background.
     private val seen = app.getSharedPreferences("seen", Context.MODE_PRIVATE)
     private var unseen by mutableStateOf(true)
@@ -92,6 +96,9 @@ class Opened(
 
     /** The place of [last] as it was saved, or found when it was opened. */
     private var saved: String? = null
+
+    /** The same for the zoom. */
+    private var savedZooms: Zooms? = null
 
     /** Goes up with each call, so that only the last one is shown. */
     private var calls = 0
@@ -200,13 +207,15 @@ class Opened(
     inner class Renewing internal constructor(private val call: Int, private val old: Showing.Pages) {
         private val place = textOf(old.document)
         private val turned = turning
+        private val zoomed = zooms
 
         /** Shows it where the reader is in the old one, also if they left and came back. */
         fun show(document: Document) {
             val id = old.id
             val open = last?.takeIf { it.id == id }
             val at = if (open != null) textOf(open.document) else place
-            val kept = Kept(at?.let(document::find), if (open != null) turning else turned)
+            val found = at?.let(document::find)
+            val kept = if (open != null) Kept(found, turning, zooms) else Kept(found, turned, zoomed)
             // It isn't the document any more.
             if (open != null) close()
             if (idOf(showing) == id) {
@@ -233,6 +242,8 @@ class Opened(
     private fun start(id: String, title: String, document: Document, kept: Kept) {
         place = kept.place ?: Place(0, 0f)
         turning = kept.turning
+        zooms = kept.zooms
+        savedZooms = zooms
         unseen = !seen.getBoolean(TAP_AREAS, false)
         progress = 0f
         saved = textOf(document)
@@ -262,6 +273,15 @@ class Opened(
     override fun moved(place: Place, progress: Float) {
         this.place = place
         this.progress = progress
+        saveOnceStill()
+    }
+
+    override fun zoomed(zooms: Zooms) {
+        this.zooms = zooms
+        saveOnceStill()
+    }
+
+    private fun saveOnceStill() {
         main.removeCallbacks(saveSoon)
         main.postDelayed(saveSoon, REST_MS)
     }
@@ -278,10 +298,11 @@ class Opened(
         }
     }
 
-    /** Saves the place now, if it is another than the last time. */
+    /** Saves the place and the zoom now, if they are others than the last time. */
     fun save() {
         main.removeCallbacks(saveSoon)
         val (id, document) = last ?: return
+        saveZooms(id)
         val text = textOf(document) ?: return
         if (text == saved) return
         saved = text
@@ -292,6 +313,19 @@ class Opened(
             } catch (_: IOException) {
                 // Tried again at the next chance.
                 main.post { if (saved == text) saved = null }
+            }
+        }
+    }
+
+    private fun saveZooms(id: String) {
+        val zooms = zooms
+        if (zooms == savedZooms) return
+        savedZooms = zooms
+        saving.execute {
+            try {
+                shelf().setZooms(id, zooms)
+            } catch (_: IOException) {
+                main.post { if (savedZooms == zooms) savedZooms = null }
             }
         }
     }
@@ -352,7 +386,7 @@ class Opened(
         const val SCREEN = "screen"
         const val TAP_AREAS = "tap areas"
 
-        /** How long the reader has to rest before the place is saved. */
+        /** How long the reader has to rest before the place and the zoom are saved. */
         const val REST_MS = 1000L
 
         /** For the whole app: a new screen must not overtake the last one. */

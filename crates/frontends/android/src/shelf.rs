@@ -314,6 +314,25 @@ impl Shelf {
         about.get("turning")?.as_bool()
     }
 
+    /// Saves the zoom on a screen that is upright, and on one on its side.
+    pub fn set_zooms(&self, id: &str, upright: f32, on_its_side: f32) -> Result<(), String> {
+        let _changing = self.lock();
+        self.change(id, |about| {
+            about.insert("zoom-upright".into(), f64::from(upright).into());
+            about.insert("zoom-on-its-side".into(), f64::from(on_its_side).into());
+        })
+    }
+
+    /// The zooms that were saved last. `None` if one is missing or damaged.
+    pub fn zooms(&self, id: &str) -> Option<(f32, f32)> {
+        let about = read(&self.folder(id).ok()?).ok()?;
+        let zoom = |name| {
+            let zoom = about.get(name)?.as_float()? as f32;
+            zoom.is_finite().then_some(zoom)
+        };
+        Some((zoom("zoom-upright")?, zoom("zoom-on-its-side")?))
+    }
+
     /// Removes the document with all that is known about it.
     pub fn remove(&self, id: &str) -> Result<(), String> {
         let _changing = self.lock();
@@ -652,6 +671,26 @@ mod tests {
         let text = fs::read_to_string(&about).unwrap();
         fs::write(&about, text.replace("progress = 0.0", "progress = nan")).unwrap();
         assert_eq!(shelf.entries()[0].progress, None);
+    }
+
+    #[test]
+    fn the_zoom_is_remembered_for_an_upright_screen_and_one_on_its_side() {
+        let (_dir, shelf) = shelf();
+        let first = add(&shelf, "first", 1);
+        let second = add(&shelf, "second", 2);
+        assert_eq!(shelf.zooms(&first), None);
+        shelf.set_zooms(&first, 0.75, 0.0).unwrap();
+        shelf.set_place(&first, "4 0", 0.5).unwrap();
+        let again = Shelf::at(&shelf.dir).unwrap();
+        assert_eq!(again.zooms(&first), Some((0.75, 0.0)));
+        assert_eq!(again.zooms(&second), None);
+        // The file may have been damaged since.
+        let about = shelf.folder(&first).unwrap().join(ABOUT);
+        let text = fs::read_to_string(&about).unwrap();
+        fs::write(&about, text.replace("0.75", "nan")).unwrap();
+        assert_eq!(shelf.zooms(&first), None);
+        shelf.remove(&first).unwrap();
+        assert!(shelf.set_zooms(&first, 1.0, 1.0).is_err());
     }
 
     #[test]

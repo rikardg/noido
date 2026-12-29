@@ -8,10 +8,26 @@ data class Area(val left: Float, val top: Float, val width: Float, val height: F
 /** A page and a height on it, in points. */
 data class Place(val page: Int, val y: Float)
 
+/**
+ * The zoom that the reader chose with the screen upright, and with it on its
+ * side: the same one would show something else. It is 0 for the least.
+ */
+data class Zooms(val upright: Float = 1f, val onItsSide: Float = 1f) {
+    fun on(itsSide: Boolean) = if (itsSide) onItsSide else upright
+
+    fun with(zoom: Float, itsSide: Boolean) = if (itsSide) copy(onItsSide = zoom) else copy(upright = zoom)
+}
+
 /** Which part of which pages is on the screen, in pixels. */
 interface PageLayout {
     /** 1 when a page is as large as it is shown at first. */
     val zoom: Float
+
+    /**
+     * The zoom that the reader chose. It is 0 for the least, as that differs
+     * between pages and screens.
+     */
+    val kept: Float
 
     /** The least [zoom]: half on an upright screen, and on its side what shows a whole page. */
     val least: Float
@@ -36,9 +52,10 @@ interface PageLayout {
 
     /**
      * Keeps the place at the top of the screen. The pages are fitted between
-     * the two sides, which are [side] wide: the camera may be there.
+     * the two sides, which are [side] wide: the camera may be there. [zoom]
+     * is what to keep from now on.
      */
-    fun resize(width: Int, height: Int, side: Int = 0)
+    fun resize(width: Int, height: Int, side: Int = 0, zoom: Float = kept)
 
     /** Scrolls to a point in pixels, or as near as there is one. */
     fun scrollTo(toX: Float, toY: Float)
@@ -63,12 +80,15 @@ interface PageLayout {
         /** The [least] on an upright screen. */
         const val UPRIGHT_LEAST = 0.5f
 
+        /** A [zoom] to keep. The file it is from may be damaged. */
+        fun kept(zoom: Float) = if (zoom.isNaN()) 1f else zoom.coerceIn(0f, MOST_ZOOM)
+
         /** What a rounding error can be. */
         private const val NOTHING = 1e-5f
 
         /**
-         * The zoom to keep after a change from [kept] by [factor]. It is 0 at
-         * the [least], as that differs between pages and screens.
+         * The zoom to keep after a change from [kept] by [factor], where
+         * [least] is the least.
          */
         fun zoomed(kept: Float, least: Float, factor: Float): Float {
             val zoom = maxOf(kept, least) * factor

@@ -440,6 +440,39 @@ class OpenedTest {
     }
 
     @Test
+    fun theZoomIsKeptForEachDocument() {
+        val entry = open("text.pdf")
+        assertEquals(Zooms(), opened.zooms)
+        opened.zoomed(Zooms(1.5f, 0f))
+        assertEquals(Zooms(1.5f, 0f), opened.zooms)
+        // Once the reader rests, also if the place is the same.
+        assertNull(shelf.zooms(entry.id))
+        main(seconds = 2)
+        work()
+        assertEquals(Zooms(1.5f, 0f), shelf.zooms(entry.id))
+        opened.leave()
+        open("two-pages.pdf")
+        assertEquals(Zooms(), opened.zooms)
+        opened.leave()
+        opened.open(entry, screen)
+        work()
+        assertEquals(Zooms(1.5f, 0f), opened.zooms)
+    }
+
+    @Test
+    fun aZoomThatCouldNotBeSavedIsTriedAgain() {
+        val entry = open("text.pdf")
+        opened.zoomed(Zooms(1.5f, 0f))
+        broken = true
+        opened.save()
+        work()
+        broken = false
+        opened.save()
+        work()
+        assertEquals(Zooms(1.5f, 0f), shelf.zooms(entry.id))
+    }
+
+    @Test
     fun aDocumentIsTurnedAlsoWhenThatCannotBeSaved() {
         open("text.pdf")
         broken = true
@@ -455,7 +488,8 @@ class OpenedTest {
             assertEquals(Kept(null, true), kept({ shelf }, entry.id, document))
             shelf.setPlace(entry.id, document.save(Place(2, 0f)), 0.5f)
             shelf.setTurning(entry.id, false)
-            assertEquals(Kept(Place(2, 0f), false), kept({ shelf }, entry.id, document))
+            shelf.setZooms(entry.id, Zooms(1.5f, 0f))
+            assertEquals(Kept(Place(2, 0f), false, Zooms(1.5f, 0f)), kept({ shelf }, entry.id, document))
             assertEquals(Kept(null, true), kept({ throw IOException("full") }, entry.id, document))
         }
     }
@@ -570,6 +604,7 @@ class OpenedTest {
         val before = document()
         opened.moved(Place(2, 40f), 0.5f)
         opened.turnPages(true)
+        opened.zoomed(Zooms(1.5f, 0f))
         val renewing = opened.renew()!!
         assertEquals(Showing.Opening(entry.id), opened.showing)
         val new = Document.open(fixture("outline.pdf"), screen)
@@ -577,7 +612,24 @@ class OpenedTest {
         assertSame(new, document())
         assertEquals(Place(2, 40f), opened.place)
         assertTrue(opened.turning)
+        assertEquals(Zooms(1.5f, 0f), opened.zooms)
         assertClosed(before)
+    }
+
+    @Test
+    fun aNewVersionKeepsTheZoomAlsoWhenTheOldOneWasClosed() {
+        val entry = open("mixed-sizes.pdf")
+        opened.zoomed(Zooms(1.5f, 0f))
+        val renewing = opened.renew()!!
+        opened.leave()
+        open("text.pdf")
+        opened.leave()
+        // It is about to be opened again when the new version is there.
+        opened.open(entry, screen)
+        renewing.show(Document.open(fixture("outline.pdf"), screen))
+        assertEquals(entry.id, (opened.showing as Showing.Pages).id)
+        assertEquals(Zooms(1.5f, 0f), opened.zooms)
+        work()
     }
 
     @Test
