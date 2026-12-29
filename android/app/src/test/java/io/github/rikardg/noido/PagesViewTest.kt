@@ -278,15 +278,18 @@ class PagesViewTest {
         assertEquals("not zoomed", 290f, place.y * 400 / whole, 20f)
     }
 
-    /** One finger may go on for [after] pixels when the other is lifted. */
-    private fun pinch(from: Float, to: Float, after: Float = 0f) {
+    /**
+     * One finger may go on for [after] pixels when the other is lifted, or
+     * [flick] downwards at once.
+     */
+    private fun pinch(from: Float, to: Float, after: Float = 0f, flick: Float = 0f) {
         val down = SystemClock.uptimeMillis()
         val fingers = Array(2) { MotionEvent.PointerProperties().apply { id = it } }
-        fun send(action: Int, count: Int, apart: Float, by: Float = 0f) {
+        fun send(action: Int, count: Int, apart: Float, by: Float = 0f, lower: Float = 0f) {
             val at = Array(2) {
                 MotionEvent.PointerCoords().apply {
                     x = 200f + by + (if (it == 0) -apart else apart) / 2
-                    y = 300f
+                    y = 300f + lower
                     pressure = 1f
                     size = 1f
                 }
@@ -306,10 +309,11 @@ class PagesViewTest {
         }
         send(MotionEvent.ACTION_POINTER_UP or second, 2, to)
         for (step in 1..5) {
-            settle(16)
-            send(MotionEvent.ACTION_MOVE, 1, to, after * step / 5)
+            // Animations end at once when the main thread gets to run.
+            if (flick != 0f) ShadowSystemClock.advanceBy(Duration.ofMillis(10)) else settle(16)
+            send(MotionEvent.ACTION_MOVE, 1, to, after * step / 5, flick * step / 5)
         }
-        send(MotionEvent.ACTION_UP, 1, to, after)
+        send(MotionEvent.ACTION_UP, 1, to, after, flick)
         settle()
     }
 
@@ -320,7 +324,24 @@ class PagesViewTest {
         pinch(100f, 350f)
         assertTrue("in", difference(whole, screen()) > 1)
         pinch(390f, 60f)
-        assertTrue("out", difference(whole, screen()) < 1)
+        assertTrue("out", difference(whole, screen()) > 1)
+        doubleTap(200f, 300f)
+        assertTrue("back", difference(whole, screen()) < 1)
+    }
+
+    @Test
+    fun aFlickWhileAPinchGoesAllTheWayMovesNothing() {
+        show("sample.md", Place(1, 100f))
+        fun nearly(flick: Float): Place {
+            view.goTo(Place(1, 100f))
+            pinch(200f, 260f)
+            pinch(260f, 209f, flick = flick)
+            return place
+        }
+        val still = nearly(flick = 0f)
+        val flicked = nearly(flick = 200f)
+        assertEquals(still.page, flicked.page)
+        assertEquals(still.y, flicked.y, 1f)
     }
 
     @Test
@@ -841,6 +862,75 @@ class PagesViewTest {
         assertEquals(0.0, difference(whole, screen()), 0.0)
         swipe(300f, 200f)
         assertEquals(1, place.page)
+    }
+
+    /** Twice, as fingers that are close together aren't counted. */
+    private fun pinchOut() = repeat(2) { pinch(390f, 60f) }
+
+    /** What the first page looks like when all of it is on the screen. */
+    private fun assertWhole() {
+        assertSharp(400 / document.pages[0].height)
+    }
+
+    /** The start of the first page is in the middle, drawn for that scale. */
+    private fun assertSharp(scale: Float) {
+        val wide = document.pages[0].width * scale
+        val image = document.drawPart(0, scale, 0, 0, wide.toInt(), 400)
+        val left = ((600 - wide) / 2).toInt()
+        val off = (left - 1..left + 1).minOf {
+            difference(image, Bitmap.createBitmap(screen(), it, 0, wide.toInt(), 400))
+        }
+        assertTrue("$off", off < 0.05)
+    }
+
+    @Test
+    fun aPinchZoomsOutToASharpWholePage() {
+        for (turning in listOf(true, false)) {
+            show("sample.md", turning = turning)
+            view.layout(0, 0, 600, 400)
+            settle()
+            val wide = screen()
+            pinchOut()
+            if (turning) assertWhole() else assertSharp(PageColumn(document.pages, 8f).run {
+                resize(600, 400)
+                fit(0) * least
+            })
+            doubleTap(300f, 5f + 200)
+            view.goTo(Place(0, 0f))
+            settle()
+            assertEquals("back to the width", 0.0, difference(wide, screen()), 0.0)
+        }
+    }
+
+    @Test
+    fun wholePagesAreTurnedByTapsAndSwipes() {
+        turnedOnItsSide()
+        pinchOut()
+        val first = screen()
+        tap(590f, 300f)
+        settle()
+        assertEquals(Place(1, 0f), place)
+        swipe(300f, 200f)
+        assertEquals(Place(2, 0f), place)
+        repeat(2) {
+            tap(10f, 300f)
+            settle()
+        }
+        assertEquals(Place(0, 0f), place)
+        assertEquals(0.0, difference(first, screen()), 0.0)
+    }
+
+    @Test
+    fun aPinchThatEndsNearlyAtTheWidthGoesThere() {
+        turnedOnItsSide()
+        val wide = screen()
+        pinchOut()
+        // The first pixels aren't counted, until it is a pinch.
+        val whole = 400 / (600 / document.pages[0].width * document.pages[0].height)
+        pinch(200f, 200 / whole * 0.97f)
+        view.goTo(Place(0, 0f))
+        settle()
+        assertEquals(0.0, difference(wide, screen()), 0.0)
     }
 
     @Test

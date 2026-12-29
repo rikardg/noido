@@ -110,10 +110,45 @@ class PageColumnTest {
     }
 
     @Test
+    fun aScreenOnItsSideZoomsOutUntilAPageFits() {
+        val column = column()
+        column.resize(400, 300, side = 50)
+        column.scrollTo(0f, 610f)
+        column.zoomBy(0.8f, 200f, 0f)
+        assertArea(80f, 0f, 240f, 480f, column.area(1))
+        assertEquals(0f, column.maxX, 0f)
+        column.zoomBy(0.1f, 200f, 0f)
+        assertArea(125f, 0f, 150f, 300f, column.area(1))
+        assertEquals(column.least, column.zoom, 0f)
+        column.zoomBy(1.2f, 200f, 0f)
+        assertEquals(0.6f, column.zoom, close)
+    }
+
+    @Test
+    fun aZoomInFromAWholePageKeepsWhatIsUnderTheFingers() {
+        val column = column()
+        column.resize(400, 300, side = 50)
+        column.zoomBy(0.1f, 200f, 0f)
+        // 50 of its 150 pixels from the left, and then 200 of 600.
+        column.zoomBy(4f, 175f, 0f)
+        assertEquals(-25f, column.area(0).left, close)
+    }
+
+    @Test
+    fun aVeryLongPageDoesNotMakeTheOthersTiny() {
+        val column = column(PageSize(100f, 200f), PageSize(100f, 20000f))
+        column.resize(400, 300)
+        column.zoomBy(0.001f, 200f, 0f)
+        assertEquals(PageColumn.LEAST_ZOOM, column.zoom, close)
+    }
+
+    @Test
     fun zoomHasLimits() {
         val column = column()
         column.zoomBy(0.1f, 0f, 0f)
-        assertEquals(1f, column.zoom, close)
+        assertEquals(0.5f, column.zoom, close)
+        assertArea(50f, 0f, 100f, 200f, column.area(0))
+        assertArea(50f, 205f, 100f, 200f, column.area(1))
         column.zoomBy(1000f, 0f, 0f)
         assertEquals(PageLayout.MOST_ZOOM, column.zoom, close)
         column.zoomBy(Float.NaN, 0f, 0f)

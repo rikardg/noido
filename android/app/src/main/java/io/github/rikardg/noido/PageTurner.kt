@@ -7,7 +7,8 @@ import kotlin.math.ceil
  * One page at a time, and its neighbour while the page is turned.
  *
  * On a screen that is held upright the whole page is there. On its side
- * the page would be too small, so it fills the width and is scrolled.
+ * the page would be small, so it fills the width and is scrolled, until
+ * the reader zooms out.
  */
 class PageTurner(private val pages: List<PageSize>) : PageLayout {
     private var page = 0
@@ -42,8 +43,11 @@ class PageTurner(private val pages: List<PageSize>) : PageLayout {
 
     /** What [shift] was when the finger came down. */
     private var grabbed = 0f
-    override var zoom = 1f
-        private set
+
+    /** The zoom that was asked for. It is 0 for the least there is. */
+    private var kept = 1f
+    override val zoom get() = maxOf(kept, least)
+    override val least get() = least(page)
     override val x get() = left
     override val y get() = top
     override val maxX get() = maxOf(0f, pages[page].width * scale(page) - between)
@@ -56,10 +60,18 @@ class PageTurner(private val pages: List<PageSize>) : PageLayout {
             else -> page..page
         }
 
-    override fun scale(page: Int): Float {
+    override fun scale(page: Int): Float = fit(page) * maxOf(kept, least(page))
+
+    override fun fit(page: Int): Float {
         val wide = between / pages[page].width
-        val fit = if (width > height) wide else minOf(wide, height / pages[page].height)
-        return fit * zoom
+        return if (width > height) wide else minOf(wide, height / pages[page].height)
+    }
+
+    /** On a screen on its side, the zoom that shows all of a page. */
+    private fun least(page: Int) = when {
+        width == 0 -> 1f
+        width <= height -> PageLayout.UPRIGHT_LEAST
+        else -> minOf(1f, height / pages[page].height / fit(page))
     }
 
     override fun area(page: Int): Area {
@@ -106,7 +118,7 @@ class PageTurner(private val pages: List<PageSize>) : PageLayout {
         settle()
         val before = area(page)
         val old = zoom
-        zoom = (zoom * factor).coerceIn(1f, PageLayout.MOST_ZOOM)
+        kept = PageLayout.zoomed(kept, least, factor)
         val by = zoom / old
         scrollTo((focusX - before.left) * by - focusX + side, (focusY - before.top) * by - focusY)
     }
