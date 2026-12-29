@@ -4,14 +4,19 @@ import kotlin.math.abs
 import kotlin.math.ceil
 
 /**
- * One page at a time, and its neighbour while the page is turned.
+ * One page at a time, or a pair, and its neighbour while the page is turned.
  *
  * On a screen that is held upright the whole page is there. On its side
  * the page would be small, so it fills the width and is scrolled, until
- * the reader zooms out.
+ * the reader zooms out. A pair is always whole at first.
  */
-class PageTurner(private val pages: List<PageSize>) : PageLayout {
-    private var page = 0
+class PageTurner(
+    private val pages: List<PageSize>,
+    private val groups: Groups = Groups.single(pages.size),
+) : PageLayout {
+    /** Which of the [groups] is on the screen. */
+    var group = 0
+        private set
     private var width = 0
     private var height = 0
     private var side = 0
@@ -19,12 +24,12 @@ class PageTurner(private val pages: List<PageSize>) : PageLayout {
     /** The width that a page is fitted to. */
     private val between get() = width - 2 * side
 
-    /** From the top left of the page. */
+    /** From the top left of the page or pair. */
     private var left = 0f
     private var top = 0f
 
-    /** The page that is on its way out, and how far it is scrolled. */
-    private class Leaving(val page: Int, val left: Float, val top: Float)
+    /** The group that is on its way out, and how far it is scrolled. */
+    private class Leaving(val group: Int, val left: Float, val top: Float)
 
     private var leaving: Leaving? = null
 
@@ -47,41 +52,63 @@ class PageTurner(private val pages: List<PageSize>) : PageLayout {
     override var kept = 1f
         private set
     override val zoom get() = maxOf(kept, least)
-    override val least get() = least(page)
+    override val least get() = least(group)
     override val x get() = left
     override val y get() = top
-    override val maxX get() = maxOf(0f, pages[page].width * scale(page) - between)
-    override val maxY get() = maxOf(0f, pages[page].height * scale(page) - height)
+    override val maxX get() = room(wide(group) - between)
+    override val maxY get() = room(high(group) - height)
 
     override val visible: IntRange
         get() = when {
-            shift > 0 -> page..page + 1
-            shift < 0 -> page - 1..page
-            else -> page..page
+            shift > 0 -> groups[group].first..groups[group + 1].last
+            shift < 0 -> groups[group - 1].first..groups[group].last
+            else -> groups[group]
         }
 
-    override fun scale(page: Int): Float = fit(page) * maxOf(kept, least(page))
+    override fun scale(page: Int): Float = groups.of(page).let { fit(page, it) * maxOf(kept, least(it)) }
 
-    override fun fit(page: Int): Float {
-        val wide = between / pages[page].width
-        return if (width > height) wide else minOf(wide, height / pages[page].height)
+    override fun fit(page: Int): Float = fit(page, groups.of(page))
+
+    private fun fit(page: Int, group: Int): Float {
+        val size = pages[page]
+        // The pages of a pair are equally tall.
+        val wide = between / (across(group) * size.height)
+        return if (width > height && !groups.paired) wide else minOf(wide, height / size.height)
     }
 
-    /** On a screen on its side, the zoom that shows all of a page. */
-    private fun least(page: Int) = when {
-        width == 0 -> 1f
+    /** How wide a group is when it is 1 tall, with the half that is empty. */
+    private fun across(group: Int): Float {
+        val wide = groups[group].fold(0f) { sum, page -> sum + shape(page) }
+        return if (groups.half(group) == Half.None) wide else 2 * wide
+    }
+
+    /** How wide a page is when it is 1 tall. */
+    private fun shape(page: Int) = pages[page].width / pages[page].height
+
+    private fun high(group: Int) = groups[group].first.let { pages[it].height * scale(it) }
+
+    private fun wide(group: Int) = across(group) * high(group)
+
+    /** The zoom that shows all of a group, on a screen on its side. */
+    private fun least(group: Int) = when {
+        width == 0 || groups.paired -> 1f
         width <= height -> PageLayout.UPRIGHT_LEAST
-        else -> minOf(1f, height / pages[page].height / fit(page))
+        else -> groups[group].first.let { minOf(1f, height / pages[it].height / fit(it)) }
     }
 
     override fun area(page: Int): Area {
-        val scale = scale(page)
-        val (wide, high) = pages[page].width * scale to pages[page].height * scale
-        val gone = leaving?.takeIf { it.page == page }
-        val fromLeft = if (page == this.page) left else gone?.left ?: 0f
-        val fromTop = if (page == this.page) top else gone?.top ?: 0f
+        val all = areaOf(groups.of(page))
+        return all.copy(left = all.left + startOf(page), width = shape(page) * all.height)
+    }
+
+    /** Where a group is on the screen. */
+    private fun areaOf(group: Int): Area {
+        val (wide, high) = wide(group) to high(group)
+        val gone = leaving?.takeIf { it.group == group }
+        val fromLeft = if (group == this.group) left else gone?.left ?: 0f
+        val fromTop = if (group == this.group) top else gone?.top ?: 0f
         return Area(
-            left = side + maxOf(0f, (between - wide) / 2) - fromLeft + (page - this.page) * width - shift,
+            left = side + maxOf(0f, (between - wide) / 2) - fromLeft + (group - this.group) * width - shift,
             top = maxOf(0f, (height - high) / 2) - fromTop,
             width = wide,
             height = high,
@@ -104,8 +131,19 @@ class PageTurner(private val pages: List<PageSize>) : PageLayout {
 
     override fun scrollTo(toX: Float, toY: Float) {
         if (width == 0) return
-        asked = null
+        val before = left to top
         move(toX, toY)
+        if (before != left to top) asked = null
+    }
+
+    /** What can be scrolled. A rounding error can't. */
+    private fun room(over: Float) = if (over < 0.5f) 0f else over
+
+    /** How far a page is from the left edge of its group. */
+    private fun startOf(page: Int): Float {
+        val group = groups.of(page)
+        val right = groups.half(group) == Half.Right || page > groups[group].first
+        return if (right) wide(group) - shape(page) * high(group) else 0f
     }
 
     override fun scrollBy(byX: Float, byY: Float) = scrollTo(left + byX, top + byY)
@@ -118,7 +156,7 @@ class PageTurner(private val pages: List<PageSize>) : PageLayout {
     override fun zoomBy(factor: Float, focusX: Float, focusY: Float) {
         if (width == 0 || !factor.isFinite()) return
         settle()
-        val before = area(page)
+        val before = areaOf(group)
         val old = zoom
         kept = PageLayout.zoomed(kept, least, factor)
         val by = zoom / old
@@ -128,8 +166,8 @@ class PageTurner(private val pages: List<PageSize>) : PageLayout {
     /** Pulls the page aside, as far as there is another. Not one that is zoomed in. */
     fun shiftBy(by: Float) {
         if (width == 0 || zoom > 1f) return
-        val least = if (page > 0) -width.toFloat() else 0f
-        val most = if (page < pages.lastIndex) width.toFloat() else 0f
+        val least = if (group > 0) -width.toFloat() else 0f
+        val most = if (group < groups.size - 1) width.toFloat() else 0f
         shift = (shift + by).coerceIn(least, most)
     }
 
@@ -156,25 +194,34 @@ class PageTurner(private val pages: List<PageSize>) : PageLayout {
     }
 
     /**
-     * Goes [by] pages on, to the top of the page or [atEnd]. What was on the
+     * Goes [by] groups on, to the top of the page or [atEnd]. What was on the
      * screen stays where it is; taking [shift] to 0 brings in the new page.
      */
     fun turn(by: Int, atEnd: Boolean = false) {
-        val to = (page + by).coerceIn(pages.indices)
-        val turned = to - page
+        val to = (group + by).coerceIn(0, groups.size - 1)
+        val turned = to - group
         if (turned == 0) return
-        val back = leaving?.takeIf { it.page == to }
-        leaving = Leaving(page, left, top)
+        val back = leaving?.takeIf { it.group == to }
+        leaving = Leaving(group, left, top)
         val across = if (maxX > 0) left / maxX else 0f
-        page = to
+        group = to
         asked = null
         // The reader may have moved the margin off the screen.
-        left = back?.left ?: (across * maxX)
+        left = back?.left ?: onScreen(across * maxX)
         top = back?.top ?: if (atEnd) maxY else 0f
         shift = when {
             zoom > 1f -> 0f
             else -> (shift - turned * width).coerceIn(-width.toFloat(), width.toFloat())
         }
+    }
+
+    /** The nearest to [left] that shows a page, and not just the empty half beside it. */
+    private fun onScreen(left: Float): Float {
+        if (groups.half(group) == Half.None) return left
+        val page = groups[group].first
+        val start = startOf(page)
+        val end = start + shape(page) * high(group) - between
+        return left.coerceIn(minOf(start, end), maxOf(start, end)).coerceIn(0f, maxX)
     }
 
     /**
@@ -190,16 +237,25 @@ class PageTurner(private val pages: List<PageSize>) : PageLayout {
         }
     }
 
-    override fun place(): Place = asked ?: Place(page, if (width == 0) 0f else top / scale(page))
+    override fun place(): Place = asked ?: seen().let {
+        Place(it, if (width == 0) 0f else top / scale(it))
+    }
+
+    /** The page that has most of the screen. It is the left one when both are there. */
+    private fun seen(): Int {
+        val (first, last) = groups[group].run { first to last }
+        return if (first < last && maxX > 0 && startOf(last) - left < between / 2) last else first
+    }
 
     override fun progress(): Float =
-        if (pages.size == 1) 1f else page.toFloat() / pages.lastIndex
+        if (group == groups.size - 1) 1f else groups[group].first.toFloat() / pages.lastIndex
 
     override fun goTo(place: Place) {
-        page = place.page.coerceIn(pages.indices)
+        val page = place.page.coerceIn(pages.indices)
+        group = groups.of(page)
         asked = place.copy(page = page)
         shift = 0f
-        if (width > 0) move(0f, place.y * scale(page))
+        if (width > 0) move(startOf(page), place.y * scale(page))
     }
 
     private companion object {

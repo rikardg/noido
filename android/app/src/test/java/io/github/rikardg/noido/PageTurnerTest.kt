@@ -426,4 +426,148 @@ class PageTurnerTest {
         // Both are in the middle of what doesn't fit: 100 pixels, and 40.
         assertEquals(20f, turner.x, close)
     }
+
+    /** The same pages in pairs, on a screen of 400 × 300. */
+    private fun pairs(
+        vararg pages: PageSize = Array(6) { PageSize(100f, 200f) },
+        firstAlone: Boolean = false,
+        side: Int = 0,
+    ) = PageTurner(pages.toList(), Groups.pairs(pages.toList(), firstAlone)).apply { resize(400, 300, side) }
+
+    @Test
+    fun aPairIsWholeInTheMiddleAndItsPagesTouch() {
+        val turner = pairs()
+        assertEquals(0..1, turner.visible)
+        assertArea(50f, 0f, 150f, 300f, turner.area(0))
+        assertArea(200f, 0f, 150f, 300f, turner.area(1))
+        assertEquals(1f, turner.zoom, 0f)
+        assertEquals(1f, turner.least, 0f)
+        assertEquals(0f, turner.maxX, close)
+        assertEquals(0f, turner.maxY, close)
+    }
+
+    @Test
+    fun aPairKeepsClearOfTheSides() {
+        val turner = pairs(side = 60)
+        assertArea(60f, 10f, 140f, 280f, turner.area(0))
+        assertArea(200f, 10f, 140f, 280f, turner.area(1))
+    }
+
+    @Test
+    fun thePagesOfAPairAreEquallyTall() {
+        val turner = pairs(PageSize(100f, 200f), PageSize(50f, 100f))
+        assertArea(50f, 0f, 150f, 300f, turner.area(0))
+        assertArea(200f, 0f, 150f, 300f, turner.area(1))
+        assertEquals(1.5f, turner.scale(0), close)
+        assertEquals(3f, turner.scale(1), close)
+    }
+
+    @Test
+    fun aPageWithoutAPartnerIsAsLargeAsInAPair() {
+        val turner = pairs(*Array(4) { PageSize(100f, 200f) }, firstAlone = true)
+        assertArea(200f, 0f, 150f, 300f, turner.area(0))
+        turner.turn(2)
+        turner.settle()
+        assertEquals(3..3, turner.visible)
+        assertArea(50f, 0f, 150f, 300f, turner.area(3))
+    }
+
+    @Test
+    fun aWidePageIsWholeInTheMiddle() {
+        val turner = pairs(PageSize(200f, 100f), PageSize(100f, 200f))
+        assertArea(0f, 50f, 400f, 200f, turner.area(0))
+    }
+
+    @Test
+    fun pairsAreTurnedTogether() {
+        val turner = pairs()
+        turner.turn(1)
+        assertEquals(0..3, turner.visible)
+        assertEquals(450f, turner.area(2).left, close)
+        assertEquals(600f, turner.area(3).left, close)
+        assertEquals(50f, turner.area(0).left, close)
+        turner.settle()
+        assertEquals(2..3, turner.visible)
+        assertEquals(Place(2, 0f), turner.place())
+        turner.turn(1)
+        turner.settle()
+        turner.turn(1)
+        assertEquals(4..5, turner.visible)
+        assertEquals(1f, turner.progress(), 0f)
+        turner.shiftBy(100f)
+        assertEquals(0f, turner.shift, 0f)
+    }
+
+    @Test
+    fun aPairIsZoomedAsOnePage() {
+        val turner = pairs()
+        turner.zoomBy(2f, 200f, 0f)
+        assertArea(-100f, 0f, 300f, 600f, turner.area(0))
+        assertArea(200f, 0f, 300f, 600f, turner.area(1))
+        assertEquals(200f, turner.maxX, close)
+        assertEquals(300f, turner.maxY, close)
+        // The other way is the same, and it can't be smaller than whole.
+        turner.zoomBy(0.1f, 200f, 0f)
+        assertEquals(1f, turner.zoom, 0f)
+        assertEquals(1f, turner.kept, 0f)
+        assertArea(50f, 0f, 150f, 300f, turner.area(0))
+    }
+
+    @Test
+    fun theOtherPageOfAPairIsTheSameGroup() {
+        val turner = pairs()
+        turner.goTo(Place(3, 40f))
+        assertEquals(1, turner.group)
+        assertEquals(Place(3, 40f), turner.place())
+        assertEquals(2..3, turner.visible)
+        turner.goTo(Place(2, 0f))
+        assertEquals(1, turner.group)
+        turner.goTo(Place(3, 40f))
+        // There is nothing to move here, so it is still that one.
+        turner.scrollBy(0f, 5f)
+        assertEquals(Place(3, 40f), turner.place())
+    }
+
+    @Test
+    fun inAPairThatIsZoomedInThePageIsGoneTo() {
+        val turner = pairs()
+        turner.zoomBy(4f, 200f, 0f)
+        turner.goTo(Place(3, 40f))
+        assertEquals(0f, turner.area(3).left, close)
+        turner.goTo(Place(2, 40f))
+        assertEquals(0f, turner.area(2).left, close)
+    }
+
+    @Test
+    fun inAPairThatIsZoomedInThePageThatIsSeenCounts() {
+        val turner = pairs()
+        turner.zoomBy(4f, 0f, 0f)
+        turner.scrollTo(790f, 60f)
+        assertEquals(Place(1, 10f), turner.place())
+        turner.scrollTo(390f, 60f)
+        assertEquals(Place(0, 10f), turner.place())
+    }
+
+    @Test
+    fun aPageWithoutAPartnerIsOnTheScreenAfterATurn() {
+        val turner = pairs(*Array(4) { PageSize(100f, 200f) }, firstAlone = true)
+        turner.zoomBy(4f, 0f, 0f)
+        turner.goTo(Place(0, 0f))
+        assertEquals(0f, turner.area(0).left, close)
+        turner.goTo(Place(1, 0f))
+        turner.turn(-1)
+        assertEquals(0f, turner.area(0).left, close)
+        turner.goTo(Place(2, 0f))
+        turner.scrollTo(turner.maxX, 0f)
+        turner.turn(1)
+        assertEquals(400f, turner.area(3).run { left + width }, close)
+    }
+
+    @Test
+    fun aRoundingErrorIsNoRoomToScroll() {
+        for (width in 300..2200) {
+            val turner = PageTurner(listOf(PageSize(595f, 842f))).apply { resize(width, 3000) }
+            assertEquals("$width", 0f, turner.maxX, 0f)
+        }
+    }
 }
