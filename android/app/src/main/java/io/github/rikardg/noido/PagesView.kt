@@ -12,6 +12,7 @@ import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
 import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.VelocityTracker
@@ -101,6 +102,8 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
 
     /** How far a page that is zoomed in is moved sideways, from 0 to 1. */
     val across get() = shown?.column?.run { if (maxX > 0) x / maxX else 0f } ?: 0f
+
+    internal val zoom get() = shown?.column?.zoom ?: 1f
 
     /** What is at the top of the screen. */
     val place get() = shown?.column?.place()
@@ -502,10 +505,20 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
 
     private val pinches =
         ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            private val pinch = Pinch()
+
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                pinch.start()
+                return true
+            }
+
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 // No page is pulled aside until the next touch.
                 pulling = false
-                shown?.column?.zoomBy(detector.scaleFactor, detector.focusX, detector.focusY)
+                val column = shown?.column ?: return true
+                val by = pinch.by(column.zoom, detector.scaleFactor)
+                column.zoomBy(by.factor, detector.focusX, detector.focusY)
+                if (by.caught) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 moved()
                 return true
             }
