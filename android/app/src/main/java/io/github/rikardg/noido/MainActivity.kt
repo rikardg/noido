@@ -69,6 +69,7 @@ class MainActivity : ComponentActivity() {
                 actions = actions,
                 reader = opened,
                 news = newVersion(),
+                onBack = ::back,
             )
         }
     }
@@ -99,9 +100,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Whether the reader is on the way to the app that sent the document. */
+    private var returning = false
+
+    /** Leaves the document, for the app that sent it or else for the list. */
+    internal fun back() {
+        // On a split screen noido would stay, next to the other app.
+        if (opened.fromOtherApp && isInMultiWindowMode) return finish()
+        // The list would be seen for a moment, so it comes once noido is gone.
+        returning = opened.fromOtherApp && moveTaskToBack(true)
+        if (!returning) opened.leave()
+    }
+
     /** Opens what another app sent, if it did. */
     private fun receive(intent: Intent) {
-        val files = filesIn(intent) ?: return
+        returning = false
+        val files = filesIn(intent) ?: return opened.forgetOtherApp()
         if (files.size == 1) {
             val arriving = opened.expect()
             library.add(files, screen(), fromOtherApp = true, arriving::fail, arriving::show)
@@ -112,11 +126,18 @@ class MainActivity : ComponentActivity() {
         library.add(files, screen(), fromOtherApp = true) { _, _, _ -> }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // The reader came right back, and reads on.
+        returning = false
+    }
+
     /** Android may close the app from here on, without a word. */
     override fun onStop() {
         super.onStop()
         opened.screen = screen()
-        opened.save()
+        if (returning) opened.leave() else opened.save()
+        returning = false
     }
 
     override fun onTrimMemory(level: Int) {

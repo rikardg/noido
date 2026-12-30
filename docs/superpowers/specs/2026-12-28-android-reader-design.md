@@ -92,6 +92,11 @@ and the choice between turning pages and scrolling.
   goes to the list. With gesture navigation, Back is a swipe in from the
   side, close to the one that turns a page, so a single one must not close
   the document. There is no question, as nothing is lost.
+- If another app sent the document, Back goes to that app instead of the
+  list, as Android apps usually do. The arrow in the menu still goes to the
+  list, and so does Back once the reader has opened noido from the home
+  screen. Coming back through the recent apps doesn't change where Back
+  goes. On a split screen, Back closes noido, and the other app is left.
 - After a link, the outline or the slider, a button with "Back to page 87"
   is shown for a few seconds, and also when Back has left the page the
   reader had read on to.

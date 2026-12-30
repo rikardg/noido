@@ -8,6 +8,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -155,6 +156,91 @@ class MainActivityTest {
         val now = showing(activity.get()).showing
         activity.newIntent(Intent(Intent.ACTION_MAIN))
         assertSame(now, showing(activity.get()).showing)
+    }
+
+    @Test
+    fun backFromAFileOfAnotherAppLeadsToThatApp() {
+        val activity = Robolectric.buildActivity(MainActivity::class.java, view("text.pdf")).setup()
+        waitUntil { showing(activity.get()).showing is Showing.Pages }
+        activity.get().back()
+        assertTrue(shadowOf(activity.get()).isTaskMovedToBack)
+        // The list isn't seen on the way out.
+        assertTrue(showing(activity.get()).showing is Showing.Pages)
+        activity.pause().stop()
+        assertEquals(Showing.List, showing(activity.get()).showing)
+    }
+
+    @Test
+    fun aReaderWhoComesRightBackKeepsTheDocument() {
+        val activity = Robolectric.buildActivity(MainActivity::class.java, view("text.pdf")).setup()
+        waitUntil { showing(activity.get()).showing is Showing.Pages }
+        activity.get().back()
+        // Android can wait with the stop until the other app is there.
+        activity.pause().resume()
+        activity.pause().stop()
+        assertTrue(showing(activity.get()).showing is Showing.Pages)
+    }
+
+    @Test
+    fun onASplitScreenBackLeavesTheScreenToTheOtherApp() {
+        val activity = Robolectric.buildActivity(MainActivity::class.java, view("mixed-sizes.pdf")).setup()
+        waitUntil { showing(activity.get()).showing is Showing.Pages }
+        showing(activity.get()).moved(Place(2, 40f), 0.5f)
+        shadowOf(activity.get()).setInMultiWindowMode(true)
+        activity.get().back()
+        assertTrue(activity.get().isFinishing)
+        val shelf = (activity.get().application as Noido).shelf
+        activity.pause().stop().destroy()
+        waitUntil { shelf.entries().single().progress == 0.5f }
+    }
+
+    @Test
+    fun onASplitScreenBackFromADocumentOfNoidoLeadsToTheList() {
+        val activity = Robolectric.buildActivity(MainActivity::class.java).setup()
+        add(activity.get())
+        shadowOf(activity.get()).setInMultiWindowMode(true)
+        activity.get().back()
+        assertFalse(activity.get().isFinishing)
+        assertEquals(Showing.List, showing(activity.get()).showing)
+    }
+
+    @Test
+    fun aSecondFileComesWhileTheReaderLeavesTheFirst() {
+        val activity = Robolectric.buildActivity(MainActivity::class.java, view("text.pdf")).setup()
+        waitUntil { showing(activity.get()).showing is Showing.Pages }
+        activity.get().back()
+        activity.pause().newIntent(view("two-pages.pdf"))
+        activity.stop()
+        waitUntil { showing(activity.get()).showing is Showing.Pages }
+        assertEquals(2, (showing(activity.get()).showing as Showing.Pages).document.pages.size)
+    }
+
+    @Test
+    fun backLeadsToTheOtherAppWhileItsFileIsOpened() {
+        val activity = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val gate = java.util.concurrent.CountDownLatch(1)
+        val slow = Uri.parse("content://mail/slow")
+        shadowOf(RuntimeEnvironment.getApplication().contentResolver).registerInputStreamSupplier(slow) {
+            gate.await()
+            fixture("text.pdf").inputStream()
+        }
+        activity.newIntent(Intent(Intent.ACTION_VIEW, slow))
+        activity.get().back()
+        gate.countDown()
+        assertTrue(shadowOf(activity.get()).isTaskMovedToBack)
+        activity.pause().stop()
+        waitUntil { library(activity.get()).entries?.size == 1 && library(activity.get()).adding.isEmpty() }
+        assertEquals(Showing.List, showing(activity.get()).showing)
+    }
+
+    @Test
+    fun backLeadsToTheListOnceNoidoWasStartedByItself() {
+        val activity = Robolectric.buildActivity(MainActivity::class.java, view("text.pdf")).setup()
+        waitUntil { showing(activity.get()).showing is Showing.Pages }
+        activity.newIntent(Intent(Intent.ACTION_MAIN))
+        activity.get().back()
+        assertFalse(shadowOf(activity.get()).isTaskMovedToBack)
+        assertEquals(Showing.List, showing(activity.get()).showing)
     }
 
     @Test

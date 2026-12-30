@@ -101,14 +101,31 @@ class Opened(
     /** Whether a file from another app was on its way when Android closed the app. */
     val wasExpecting get() = state[EXPECTING] ?: false && showing == Showing.List
 
+    /** Whether another app has sent what is shown, and the reader came from there. */
+    var fromOtherApp: Boolean
+        get() = state[FROM_OTHER_APP] ?: false
+        private set(from) {
+            state[FROM_OTHER_APP] = from
+        }
+
+    /** The reader came to noido by itself. */
+    fun forgetOtherApp() {
+        fromOtherApp = false
+    }
+
     /** Opens what was shown when Android closed the app, if it was a document. */
     fun restore(screen: ScreenSize) {
         val id: String = state[ID] ?: return
-        if (showing == Showing.List) open(Entry(id, state[TITLE] ?: "", 0, 0), screen)
+        if (showing == Showing.List) load(Entry(id, state[TITLE] ?: "", 0, 0), screen)
     }
 
     /** Opens a document of the shelf, laid out for [screen]. */
     fun open(entry: Entry, screen: ScreenSize) {
+        fromOtherApp = false
+        load(entry, screen)
+    }
+
+    private fun load(entry: Entry, screen: ScreenSize) {
         val id = entry.id
         val call = ++calls
         failure = null
@@ -174,6 +191,7 @@ class Opened(
     /** Waits for a file, in the place of what is shown. */
     fun expect(): Arriving {
         save()
+        fromOtherApp = true
         show(Showing.Opening(null), "")
         return Arriving(++calls)
     }
@@ -236,7 +254,10 @@ class Opened(
         is Showing.Pages -> what.id
     }
 
-    private fun showList() = show(Showing.List, "")
+    private fun showList() {
+        fromOtherApp = false
+        show(Showing.List, "")
+    }
 
     override fun moved(place: Place, progress: Float) {
         this.place = place
@@ -327,6 +348,7 @@ class Opened(
         const val ID = "shown"
         const val TITLE = "title"
         const val EXPECTING = "expecting"
+        const val FROM_OTHER_APP = "from other app"
         const val SCREEN = "screen"
         const val TAP_AREAS = "tap areas"
 
