@@ -13,7 +13,7 @@ use noido_core::{
 };
 use noido_engine::{Document, PdfBytes, PdfEngine};
 
-use crate::{Transformed, Transforms, open_transformed};
+use crate::{Transformed, Transforms, caught, open_transformed};
 use noido_text::{PageText, Query, TextHit};
 
 /// The most hits a search finds; past that it stops. One letter on a long
@@ -123,7 +123,8 @@ impl TextSearcher {
                 let Ok(first) = command_rx.recv() else {
                     return;
                 };
-                match open_transformed(engine.as_ref(), bytes, &transforms) {
+                // A panic too: without a wake, the app would wait for ever.
+                match caught(|| open_transformed(engine.as_ref(), bytes, &transforms)) {
                     Ok(document) => {
                         Worker::new(&document, &result_tx, &*waker).run(first, &command_rx)
                     }

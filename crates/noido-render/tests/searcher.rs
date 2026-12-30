@@ -1832,3 +1832,27 @@ fn the_thread_agrees_with_anchoring_in_memory_in_text_that_reflows() {
     let all = format!("{moved} moved, {unsettled} unsettled, {settled} settled");
     assert!(moved > 100 && unsettled > 20 && settled > 20, "{all}");
 }
+
+/// An engine that a document is too much for.
+struct Fragile;
+
+impl PdfEngine for Fragile {
+    fn open(&self, _: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
+        panic!("too much");
+    }
+}
+
+#[test]
+fn an_engine_that_panics_on_opening_is_gone_after_a_wake() {
+    let (woke, wakes) = std::sync::mpsc::channel();
+    let searcher = TextSearcher::start(
+        Arc::new(Fragile),
+        PdfBytes::default(),
+        noido_render::Transforms::default(),
+        Box::new(move || woke.send(()).unwrap()),
+    );
+    searcher.request_text(0);
+    wakes.recv_timeout(HANG).expect("not woken");
+    assert!(searcher.try_recv().is_none());
+    assert!(searcher.is_gone());
+}
