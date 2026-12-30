@@ -76,7 +76,12 @@ fn bar_hangs_from_the_click_on_a_highlight() {
         let line = "the cat sat on the mat by the old door";
         let engine = TextEngine::new(&[&[line, "on the mat"]]);
         let mut h = searching(&engine);
-        h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+        h.until(|h| {
+            matches!(
+                h.app.session.texts().get(0),
+                noido_core::PageTextState::Known(_)
+            )
+        });
         text_size(&mut h, size);
         let caret = |char| Caret { page: 0, char };
         h.app.annotations.add(Annotation::new(
@@ -333,7 +338,12 @@ fn bar_clears_a_knob_scrolled_out_of_view() {
         &["a dog"],
     ]);
     let mut h = searching(&engine);
-    h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(0),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     let caret = |char| Caret { page: 0, char };
     h.app.annotations.add(Annotation::new(
         caret(0),
@@ -507,7 +517,12 @@ fn bar_goes_above_a_shift_click_on_the_first_line() {
 fn no_bar_after_a_double_click_on_a_page_without_text() {
     let engine = TextEngine::new(&[&[]]);
     let mut h = searching(&engine);
-    h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(0),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     click_times(&mut h, (300.0, 400.0), 2, Modifiers::SHIFT);
     h.frames(1, vec![]);
     assert_eq!(h.app.select.selection, None);
@@ -926,7 +941,7 @@ fn a_handle_let_go_past_the_line_leaves_both_at_the_highlight() {
     let bytes = markdown_bytes(&words.repeat(20));
     let dir = tempfile::TempDir::new().unwrap();
     let mut h = markdown_harness(&bytes, dir.path());
-    let noido_core::PageTextState::Known(text) = h.app.texts.get(0) else {
+    let noido_core::PageTextState::Known(text) = h.app.session.texts().get(0) else {
         panic!("no text");
     };
     let line = text.text().lines().next().unwrap().trim_end();
@@ -936,7 +951,7 @@ fn a_handle_let_go_past_the_line_leaves_both_at_the_highlight() {
     let ends = (caret(end - chars), caret(end));
     let rect = text.rects(end - chars..end)[0];
     let middle = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
-    let texts = &h.app.texts;
+    let texts = h.app.session.texts();
     let made = Annotation::from_carets(
         ends.0,
         ends.1,
@@ -974,9 +989,17 @@ fn highlight_let_go_on_a_waiting_page() -> (Harness, TextEngine, noido_core::Doc
         ])
         .gated_pages(&[1]);
     let mut h = searching(&engine);
-    h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(0),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     assert!(
-        matches!(h.app.texts.get(1), noido_core::PageTextState::Unknown),
+        matches!(
+            h.app.session.texts().get(1),
+            noido_core::PageTextState::Unknown
+        ),
         "page 1's text is still to come"
     );
     select_the_highlight(&mut h);
@@ -1022,10 +1045,15 @@ fn highlight_let_go_on_a_waiting_page() -> (Harness, TextEngine, noido_core::Doc
 fn a_highlights_end_let_go_while_its_text_waits_is_kept() {
     let (mut h, engine, point, _) = highlight_let_go_on_a_waiting_page();
     engine.open_gate();
-    h.until(|h| matches!(h.app.texts.get(1), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(1),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     h.frames(2, vec![]);
     let noido_core::Spot::At(caret) =
-        noido_core::spot_at(h.app.view.layout(), point, h.app.texts.get(1))
+        noido_core::spot_at(h.app.view.layout(), point, h.app.session.texts().get(1))
     else {
         panic!("page 1's text came; the end is placed");
     };
@@ -1104,12 +1132,17 @@ fn a_waiting_end_moves_with_its_page_turned() {
         ..point
     };
     engine.open_gate();
-    h.until(|h| matches!(h.app.texts.get(1), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(1),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     h.frames(2, vec![]);
     let placed = |p: noido_core::DocPoint| match noido_core::spot_at(
         h.app.view.layout(),
         p,
-        h.app.texts.get(1),
+        h.app.session.texts().get(1),
     ) {
         noido_core::Spot::At(caret) => caret,
         other => panic!("page 1's text came, so a point on it places: {other:?}"),
@@ -1143,7 +1176,12 @@ fn a_highlights_handle_dragged_off_a_page_paints_nothing_there() {
             2
         ]);
     let mut h = searching(&engine);
-    h.until(|h| matches!(h.app.texts.get(1), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(1),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     select_the_highlight(&mut h);
     // Take the end onto page 1 and let go: the highlight covers both.
     let end = h.app.select.handles[1].expect("the end's handle shows");

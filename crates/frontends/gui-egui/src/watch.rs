@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use noido_engine::{EngineError, PdfBytes, PdfEngine};
-use noido_render::{DocumentInfo, Linker, Renderer, TextSearcher, Thumbnailer, Transforms};
+use noido_render::{DocumentInfo, Linker, Renderer, Thumbnailer, Transforms};
 use noido_state::{DocKey, Finder, Moved};
 use notify::event::{AccessKind, AccessMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode};
@@ -45,19 +45,19 @@ impl Reload {
     }
 }
 
-/// The document opened, with the threads that read it: another file's
-/// contents, or the same laid out anew.
+/// The document opened, with the threads that draw it and read its links:
+/// another file's contents, or the same laid out anew. Its text is read by
+/// the session, which goes on to it.
 pub struct Version {
     pub renderer: Renderer,
     pub thumbnailer: Thumbnailer,
     /// Renders the sidebar's thumbnails.
     pub sidebar: Renderer,
-    pub searcher: TextSearcher,
     pub linker: Linker,
     pub info: DocumentInfo,
     /// What it was opened with.
     pub engine: Arc<dyn PdfEngine>,
-    /// The file's contents, for reading its properties.
+    /// The file's contents, for reading its text and properties.
     pub bytes: PdfBytes,
 }
 
@@ -83,7 +83,6 @@ impl Version {
             renderer,
             thumbnailer: Thumbnailer::start(engine(), read(), turned(), wake()),
             sidebar: Renderer::start_background(engine(), read(), turned(), wake()),
-            searcher: TextSearcher::start(engine(), read(), turned(), wake()),
             linker: Linker::start(engine(), read(), turned(), wake()),
             info,
             engine: engine(),

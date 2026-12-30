@@ -765,7 +765,7 @@ fn a_reload_closes_the_page_menu() {
     let entry = h.text_rect("Add note here").expect("the menu offers it");
     let new = TextEngine::new(&[&["a new first line", "the cat sat"], &["a dog"]]);
     h.reload(Arc::new(new), recompiled_key());
-    h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+    h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
     h.click(entry.center());
     h.frames(1, vec![]);
     assert_eq!(h.app.cards.draft, None);
@@ -787,7 +787,7 @@ fn a_new_layout_closes_the_page_menu() {
     h.app.choose_preset(PresetId::a4());
     h.until(is_a4);
     let page = h.centre().page;
-    h.until(|h| matches!(h.app.texts.get(page), PageTextState::Known(_)));
+    h.until(|h| matches!(h.app.session.texts().get(page), PageTextState::Known(_)));
     h.click(entry.center());
     h.frames(1, vec![]);
     assert_eq!(h.app.cards.draft, None);
@@ -928,11 +928,11 @@ fn add_note_here_follows_a_page_that_is_scaled() {
     let mut h = fitting(&trio_engine(page_of(1190.0, 1684.0)));
     h.app.arrival = Some((Target::Page(2), false));
     h.frames(4, vec![]);
-    h.until(|h| matches!(h.app.texts.get(2), PageTextState::Known(_)));
+    h.until(|h| matches!(h.app.session.texts().get(2), PageTextState::Known(_)));
     // The cat, 11 characters of 6 points from 72.
     h.right_click(screen_pos(&h, 2, 112.0, 95.0));
     toggle_scale_to_fit(&mut h);
-    h.until(|h| matches!(h.app.texts.get(2), PageTextState::Known(_)));
+    h.until(|h| matches!(h.app.session.texts().get(2), PageTextState::Known(_)));
     h.frames(1, vec![]);
     h.click_text("Add note here");
     h.frames(1, vec![]);

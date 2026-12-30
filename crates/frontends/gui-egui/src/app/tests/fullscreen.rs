@@ -477,7 +477,7 @@ fn leaving_fullscreen_brings_the_title_bar_back() {
 
 /// The matches' count, as drawn beside the search field.
 fn counter_rect(h: &Harness) -> Rect {
-    let counter = h.app.search_state.counter();
+    let counter = h.app.session.search().counter();
     assert!(!counter.is_empty(), "no counter");
     h.text_rect(&counter).expect("the counter is not drawn")
 }
@@ -558,10 +558,10 @@ fn typing_in_fullscreen_finds_matches() {
     h.fullscreen = true;
     search_for(&mut h, "cat");
     h.frames(2, vec![]);
-    assert!(h.app.search_state.hits.len() > 1);
+    assert!(h.app.session.search().hits().len() > 1);
     assert!(h.ctx.text_edit_focused(), "the field lost the cursor");
     assert!(counter_rect(&h).left() >= h.app.bar.search.right());
-    let current = |h: &Harness| h.app.search_state.hits.current();
+    let current = |h: &Harness| h.app.session.search().hits().current();
     assert_eq!(current(&h), Some(0));
     h.press(egui::Key::Enter, Modifiers::NONE);
     h.frames(2, vec![]);
@@ -583,13 +583,13 @@ fn what_is_typed_in_fullscreen_is_searched_without_more_input() {
     h.frames(30, vec![]);
     h.frames(1, vec![Event::Text("c".into())]);
     for _ in 0..100 {
-        if h.app.search_state.searched() == Some("c") || h.repaint_delay == Duration::MAX {
+        if h.app.session.search().searched() == Some("c") || h.repaint_delay == Duration::MAX {
             break;
         }
         h.time += h.repaint_delay.as_secs_f64();
         h.frames(1, vec![]);
     }
-    assert_eq!(h.app.search_state.searched(), Some("c"));
+    assert_eq!(h.app.session.search().searched(), Some("c"));
 }
 
 #[test]
@@ -604,7 +604,7 @@ fn f9_while_typing_in_fullscreen_keeps_the_search() {
     assert_eq!(h.app.bar.search, Rect::NOTHING);
     h.press(egui::Key::G, Modifiers::COMMAND);
     h.frames(2, vec![]);
-    assert_eq!(h.app.search_state.hits.current(), Some(1));
+    assert_eq!(h.app.session.search().hits().current(), Some(1));
     h.press(egui::Key::Escape, Modifiers::NONE);
     assert_eq!(fullscreen_left(&h), 1, "the hidden field kept the Esc");
 }
@@ -687,13 +687,13 @@ fn the_green_button_closes_the_menu() {
 fn going_in_and_out_of_fullscreen_keeps_the_search() {
     let mut h = searching(&TextEngine::cats());
     search_for(&mut h, "cat");
-    let hits = h.app.search_state.hits.len();
+    let hits = h.app.session.search().hits().len();
     for fullscreen in [true, false] {
         focus_search(&mut h);
         h.fullscreen = fullscreen;
         h.frames(2, vec![]);
         assert_eq!(h.app.search, "cat");
-        assert_eq!(h.app.search_state.hits.len(), hits);
+        assert_eq!(h.app.session.search().hits().len(), hits);
         assert!(h.app.sidebar.open);
         assert!(!h.ctx.text_edit_focused(), "the cursor stayed");
         // Left behind, as by a click elsewhere: the sidebar stays.

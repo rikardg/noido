@@ -27,7 +27,7 @@ pub struct Texts {
 }
 
 impl Texts {
-    pub fn new(page_count: usize) -> Texts {
+    pub(crate) fn new(page_count: usize) -> Texts {
         Texts {
             pages: (0..page_count).map(|_| Slot::Unasked).collect(),
             touched: vec![0; page_count],
@@ -36,20 +36,27 @@ impl Texts {
         }
     }
 
-    /// Keeps at most `bytes` of page text, for a test that wants a bound
-    /// small enough to see.
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn with_budget(mut self, bytes: usize) -> Texts {
+    pub(crate) fn set_budget(&mut self, bytes: usize) {
         self.budget = bytes;
+    }
+
+    /// With a bound small enough to see.
+    #[cfg(test)]
+    fn with_budget(mut self, bytes: usize) -> Texts {
+        self.set_budget(bytes);
         self
     }
 
     /// Forgets every page's text: a new version has its own, and the bound
     /// stays as it was.
-    pub fn reset(&mut self, page_count: usize) {
+    pub(crate) fn reset(&mut self, page_count: usize) {
         let budget = self.budget;
         *self = Texts::new(page_count);
         self.budget = budget;
+    }
+
+    pub(crate) fn page_count(&self) -> usize {
+        self.pages.len()
     }
 
     /// Drops the pages asked for longest ago until what is kept fits the
@@ -61,7 +68,11 @@ impl Texts {
     /// A copy can need more pages than the budget holds, and then the budget
     /// gives way: it is a bound on what is kept for later, not on what is
     /// being used now.
-    pub fn evict(&mut self, in_view: Range<usize>, pinned: impl Fn(usize) -> bool) -> Vec<usize> {
+    pub(crate) fn evict(
+        &mut self,
+        in_view: Range<usize>,
+        pinned: impl Fn(usize) -> bool,
+    ) -> Vec<usize> {
         let mut total: usize = self
             .pages
             .iter()
@@ -91,7 +102,7 @@ impl Texts {
     /// Asks for `page`'s text with `request` unless asked already, and notes
     /// that the reader can reach it: what was wanted least recently goes
     /// when the budget is over.
-    pub fn want(&mut self, page: usize, request: impl FnOnce(usize)) {
+    pub(crate) fn want(&mut self, page: usize, request: impl FnOnce(usize)) {
         let Some(slot) = self.pages.get(page) else {
             return;
         };
@@ -112,13 +123,13 @@ impl Texts {
     }
 
     /// Forgets `page`'s text, so it is asked for again: the page turned.
-    pub fn forget(&mut self, page: usize) {
+    pub(crate) fn forget(&mut self, page: usize) {
         if let Some(slot) = self.pages.get_mut(page) {
             *slot = Slot::Unasked;
         }
     }
 
-    pub fn insert(&mut self, page: usize, text: Arc<PageText>) {
+    pub(crate) fn insert(&mut self, page: usize, text: Arc<PageText>) {
         if let Some(slot) = self.pages.get_mut(page) {
             *slot = Slot::Known(text);
             self.touch(page);
@@ -153,7 +164,7 @@ pub struct AtHand<'a> {
 
 impl Pages for AtHand<'_> {
     fn count(&self) -> usize {
-        self.texts.pages.len()
+        self.texts.page_count()
     }
 
     fn locations(&self) -> &LocationMap {

@@ -15,8 +15,8 @@ use noido_core::{
     ViewMode, ViewState, drag_kind, fit_page, page_point, render_bytes, render_scale,
     render_side_limit, window_keep, window_order,
 };
-use noido_render::{DocumentInfo, RenderRequest, Renderer, TextSearcher, Thumbnailer};
-use noido_session::{Arrived, AtHand, First, Search, Texts};
+use noido_render::{DocumentInfo, RenderRequest, Renderer, Thumbnailer};
+use noido_session::{Arrived, AtHand, First, Session, Source};
 use noido_settings::Settings;
 use noido_state::{DocState, Frame, Moved, Pagelet, Slot, Store};
 
@@ -395,8 +395,8 @@ pub struct NoidoApp {
     search_focus_requested: bool,
     /// Search opened the sidebar, so Esc in its field closes it again.
     sidebar_opened_by_search: bool,
-    /// The text thread, and the current query's hits.
-    search_state: Search,
+    /// The document's text, and the search in it.
+    session: Session,
     /// The text thread's work on finding the highlights again.
     anchoring: Anchoring,
     /// Where the title bar's parts were drawn last frame, and the search
@@ -455,8 +455,6 @@ pub struct NoidoApp {
     queued: Vec<Action>,
     /// The pages' links.
     links: Links,
-    /// The pages' text, for selecting.
-    texts: Texts,
     /// The text selection and the select tool.
     select: select::State,
     /// The link under the pointer this frame.
@@ -686,7 +684,8 @@ impl NoidoApp {
             name: String::new(),
             search: String::new(),
             sidebar_opened_by_search: false,
-            search_state: Search::new(),
+            // Until `with_session`: without anything to read.
+            session: Session::new(page_count, Arc::new(|| {})),
             anchoring: Anchoring::default(),
             bar: titlebar::Rects::default(),
             escape_down: false,
@@ -712,7 +711,6 @@ impl NoidoApp {
             info_page: None,
             queued: Vec::new(),
             links: Links::new(page_count),
-            texts: Texts::new(page_count),
             select: select::State::default(),
             hovered_link: None,
             clicked_link: None,
@@ -891,9 +889,9 @@ impl NoidoApp {
         self
     }
 
-    /// Searches the document's text with `searcher`.
-    pub fn with_searcher(mut self, searcher: TextSearcher) -> Self {
-        self.search_state.set_searcher(searcher);
+    /// Reads and searches the document's text with `session`.
+    pub fn with_session(mut self, session: Session) -> Self {
+        self.session = session;
         self.anchor_opened();
         self
     }
@@ -1008,7 +1006,7 @@ impl NoidoApp {
         self.links.cancel_named();
         self.chosen = None;
         self.clicked_entry = None;
-        self.search_state.reader_moved();
+        self.session.reader_moved();
         self.searched_away = false;
         // Now, as another move in this frame may lead back.
         self.refit(|_| {});
@@ -1099,7 +1097,7 @@ impl NoidoApp {
     fn jump_to_page(&mut self, page: usize) {
         self.jump_to(|view, _| view.go_to_page(page));
         self.choose_page(page);
-        self.search_state.reader_moved();
+        self.session.reader_moved();
     }
 
     /// Forgets the screen edge and the link flash, showing or to come:
@@ -1157,8 +1155,8 @@ impl NoidoApp {
                 ctx.request_repaint_after(Duration::from_secs_f64(left));
             }
         }
-        if self.search_state.receive() == Some(Arrived::Jump)
-            && let Some(current) = self.search_state.hits.current()
+        if self.session.receive().arrived == Some(Arrived::Jump)
+            && let Some(current) = self.session.search().hits().current()
         {
             self.go_to_hit(current);
         }
@@ -1206,7 +1204,7 @@ impl NoidoApp {
     /// may be hidden once the answer is there. Until then it isn't known which
     /// step of Undo and Redo is the next that the reader can see.
     fn may_hide(&self) -> bool {
-        self.anchoring.sent.is_some() && self.anchoring.relocate && !self.search_state.is_gone()
+        self.anchoring.sent.is_some() && self.anchoring.relocate && !self.session.is_gone()
     }
 
     /// Asks the text thread to find the highlights again, those that moved
@@ -1246,9 +1244,9 @@ impl NoidoApp {
             return;
         }
         let sent = if relocate {
-            self.search_state.find_again(items.clone(), steps, unread)
+            self.session.find_again(items.clone(), steps, unread)
         } else {
-            self.search_state.quote(items.clone())
+            self.session.quote(items.clone())
         };
         if sent {
             self.anchoring = Anchoring {
@@ -1264,7 +1262,7 @@ impl NoidoApp {
     fn quote_at_hand(&mut self) {
         let mut new_spot = self.cards.draft.as_ref().and_then(notes::Draft::spot);
         let pages = AtHand {
-            texts: &self.texts,
+            texts: self.session.texts(),
             locations: &self.locations,
         };
         let quote =
@@ -1306,7 +1304,7 @@ impl NoidoApp {
         if self.select.take_resized() {
             self.anchor(false);
         }
-        for (asked, answer) in self.search_state.take_anchored() {
+        for (asked, answer) in self.session.take_anchored() {
             if self.anchoring.sent.as_ref() != Some(&asked) {
                 // A newer answer is coming.
                 continue;
@@ -1383,18 +1381,18 @@ impl NoidoApp {
     }
 
     /// Takes in the field's text at time `now`, as
-    /// [`Search::edited`] does, and returns the seconds until it
+    /// [`Session::edit_query`] does, and returns the seconds until it
     /// is due to be searched. The first letter typed opens the sidebar and
     /// shows the results list, its search still to come; later ones leave
     /// them be. Deciding that here, where the text is
     /// taken in, keeps it right whichever comes first in a frame: a step
     /// or [`Self::update_search`].
     fn search_edited(&mut self, now: f64) -> Option<f64> {
-        let was_empty = self.search_state.text().is_empty();
-        let was_wanted = self.search_state.wanted();
-        let left = self.search_state.edited(&self.search, now);
+        let was_empty = self.session.search().text().is_empty();
+        let was_wanted = self.session.search().wanted();
+        let left = self.session.edit_query(&self.search, now);
         // Text deleted before it was searched has no search to clear.
-        match (was_wanted, self.search_state.wanted()) {
+        match (was_wanted, self.session.search().wanted()) {
             (false, true) => self.sidebar.search_started(),
             (true, false) => self.sidebar.search_cleared(),
             _ => {}
@@ -1410,14 +1408,14 @@ impl NoidoApp {
     /// where to go, or clears the search if the field is empty.
     fn search_typed(&mut self, first: First) {
         let from = self.current_page().unwrap_or(0);
-        self.search_state.start(from, first);
+        self.session.start_search(from, first);
         self.search_query_changed();
     }
 
     /// A new query was started: its results show. Or the search was
     /// cleared: the tab before them returns.
     fn search_query_changed(&mut self) {
-        if self.search_state.searched().is_some() {
+        if self.session.search().searched().is_some() {
             self.sidebar.search_started();
         } else {
             self.sidebar.search_cleared();
@@ -1444,9 +1442,9 @@ impl NoidoApp {
     /// hit if the view is still where it put it, or still shows it, else
     /// from the view.
     fn hit_target(&self, forward: bool) -> Option<usize> {
-        let hits = &self.search_state.hits;
+        let hits = self.session.search().hits();
         let current = hits.current().and_then(|index| hits.get(index));
-        if current.is_some_and(|hit| self.search_state.at_hit || self.hit_in_view(hit)) {
+        if current.is_some_and(|hit| self.session.search().at_hit() || self.hit_in_view(hit)) {
             return if forward {
                 hits.next()
             } else {
@@ -1497,9 +1495,8 @@ impl NoidoApp {
 
     /// Makes hit `index` current and brings it into view.
     fn go_to_hit(&mut self, index: usize) {
-        self.search_state.hit_picked();
-        self.search_state.hits.set_current(Some(index));
-        let Some(hit) = self.search_state.hits.get(index) else {
+        self.session.pick_hit(index);
+        let Some(hit) = self.session.search().hits().get(index) else {
             return;
         };
         let (page, rects) = (hit.page, hit.text.rects.clone());
@@ -1512,7 +1509,7 @@ impl NoidoApp {
             self.history.leave(from);
         }
         self.chosen = None;
-        self.search_state.at_hit = true;
+        self.session.hit_shown();
     }
 
     /// The best image of `page`: its full render, else its thumbnail.
@@ -1540,7 +1537,7 @@ impl NoidoApp {
     /// small enough to see.
     #[cfg(test)]
     fn with_text_budget(mut self, bytes: usize) -> Self {
-        self.texts = self.texts.with_budget(bytes);
+        self.session.set_text_budget(bytes);
         self
     }
 
@@ -1827,7 +1824,7 @@ impl NoidoApp {
                     self.view.go_to_page(page);
                 }
                 self.choose_page(page);
-                self.search_state.reader_moved();
+                self.session.reader_moved();
             }
             Target::Named(name) => {
                 self.named_leaves = leave;
@@ -1844,7 +1841,7 @@ impl NoidoApp {
                 }
                 if let Some(page) = shown {
                     self.choose_page(page);
-                    self.search_state.reader_moved();
+                    self.session.reader_moved();
                 }
             }
         }
@@ -1861,7 +1858,7 @@ impl NoidoApp {
                 }
                 let last = self.view.layout().page_count().saturating_sub(1);
                 self.choose_page(target.page.min(last));
-                self.search_state.reader_moved();
+                self.session.reader_moved();
             }
             Named::Unknown(name) => {
                 eprintln!("noido: no place named {name:?} in the document");
@@ -2083,7 +2080,6 @@ impl NoidoApp {
         let page_count = self.view.layout().page_count();
         // Every page is asked for anew: a fit's scale may have changed.
         self.tracker = RenderTracker::new(page_count);
-        let mut hits_moved = false;
         for &page in &changed {
             self.textures.remove(&page);
             if let Some(thumbnails) = &mut self.thumbnails {
@@ -2091,16 +2087,11 @@ impl NoidoApp {
                 thumbnails.thumbnailer.refresh(page);
             }
             self.sidebar_view.page_turned(page, page_count);
-            self.texts.forget(page);
-            self.search_state.forget(page);
-            hits_moved |= !self.search_state.hits.on_page(page).is_empty();
         }
         // Only the changed pages' hits moved; the search runs again only
         // for them, and keeps the reader's current hit.
-        if hits_moved {
-            let from = self.view.centre_page().unwrap_or(0);
-            self.search_state.rerun_keeping(from);
-        }
+        let from = self.view.centre_page().unwrap_or(0);
+        self.session.pages_turned(&changed, from);
         self.links.forget_pages();
         self.reshape_pagelet(|page| changed.contains(&page));
     }
@@ -2210,7 +2201,6 @@ impl NoidoApp {
             renderer,
             thumbnailer,
             sidebar,
-            searcher,
             linker,
             info,
             engine,
@@ -2280,10 +2270,14 @@ impl NoidoApp {
         }
         self.sidebar_view
             .replace(sidebar, &old_sizes, self.view.layout().page_sizes());
-        self.search_state.set_searcher(searcher);
+        self.session.replace(Source {
+            engine: engine.clone(),
+            bytes: bytes.clone(),
+            transforms: self.transforms.clone(),
+            page_count,
+        });
         self.anchoring = Anchoring::default();
         self.links.set_linker(linker, page_count);
-        self.texts.reset(page_count);
         if let Some(source) = &mut self.source {
             source.engine = engine;
             source.bytes = bytes;
@@ -2300,7 +2294,7 @@ impl NoidoApp {
         self.menu_point = None;
         self.sidebar_view.close_menu(ctx);
         let from = self.view.centre_page().unwrap_or(0);
-        if self.search_state.rerun(from) {
+        if self.session.rerun_search(from) {
             // Text typed during the delay: a new query, or a cleared one,
             // shown as the delay would have shown it.
             self.search_query_changed();
@@ -2811,8 +2805,8 @@ impl NoidoApp {
             notes: self.settings.show_notes,
             select_tool: self.select.tool,
             keymap: &self.keymap,
-            counter: self.search_state.counter(),
-            counter_means: self.search_state.counter_means(),
+            counter: self.session.search().counter(),
+            counter_means: self.session.search().counter_means(),
             recent: &self.recent,
             typeset_as: typeset_as.as_ref(),
             inert: self.typesetting_page.is_some(),
@@ -2849,7 +2843,7 @@ impl NoidoApp {
             } else {
                 // The first Esc clears the search; the field keeps focus.
                 self.search.clear();
-                self.search_state.clear();
+                self.session.clear_search();
                 self.sidebar.search_cleared();
                 self.search_focus_requested = true;
             }
@@ -3073,7 +3067,7 @@ impl NoidoApp {
                     self.open_info_page(ctx);
                     // The counts are what the reader came for; the walk
                     // starts here rather than at open.
-                    self.search_state.count();
+                    self.session.count();
                 }
             }
             _ => {
@@ -3188,7 +3182,7 @@ impl NoidoApp {
         let hit_pages: Vec<usize> = [true, false]
             .into_iter()
             .filter_map(|forward| self.hit_target(forward))
-            .filter_map(|index| self.search_state.hits.get(index).map(|hit| hit.page))
+            .filter_map(|index| self.session.search().hits().get(index).map(|hit| hit.page))
             .collect();
         self.hovered_link = None;
         if self.typesetting_page.is_some() {
@@ -3519,15 +3513,13 @@ impl NoidoApp {
 
         for page in visible.clone() {
             self.links.want(page);
-            let search = &self.search_state;
-            self.texts.want(page, |page| search.request_text(page));
+            self.session.want_text(page);
         }
         // The pages of the highlight being edited: its ends, and a copy
         // across them, wait for their text.
         if let Some(highlight) = self.select.editing.and_then(|id| self.annotations.get(id)) {
-            let search = &self.search_state;
             for page in highlight.pages(&self.locations) {
-                self.texts.want(page, |page| search.request_text(page));
+                self.session.want_text(page);
             }
         }
         // A highlight made of the selection has its quote at once if the
@@ -3537,16 +3529,14 @@ impl NoidoApp {
             [start.page.checked_sub(1), Some(end.page + 1)]
         });
         for page in beside.into_iter().flatten() {
-            let search = &self.search_state;
-            self.texts.want(page, |page| search.request_text(page));
+            self.session.want_text(page);
         }
         // An end of the selection waiting for its page's text: a drag let go
         // past the pages' edge can leave it on a page out of view.
         if let Some(selection) = self.select.selection {
-            let search = &self.search_state;
             for spot in [selection.anchor, selection.focus] {
                 if let noido_core::Spot::Waiting(p) = spot {
-                    self.texts.want(p.page, |page| search.request_text(page));
+                    self.session.want_text(p.page);
                 }
             }
         }
@@ -3573,9 +3563,7 @@ impl NoidoApp {
                 || copying.as_ref().is_some_and(|pages| pages.contains(&page))
                 || editing.as_ref().is_some_and(|pages| pages.contains(&page))
         };
-        for page in self.texts.evict(visible.clone(), needed) {
-            self.search_state.forget(page);
-        }
+        self.session.trim_texts(visible.clone(), needed);
         // A press that took a handle is not a click on a link under it.
         let on_handle = self
             .select
@@ -3589,7 +3577,7 @@ impl NoidoApp {
                 .is_some_and(|p| self.links.at(p.page, p.x, p.y).is_some())
         });
         let shown = select::Pages {
-            texts: &self.texts,
+            texts: self.session.texts(),
             layout,
             locations: &self.locations,
             content,
@@ -3620,7 +3608,7 @@ impl NoidoApp {
         });
 
         let painter = ui.painter();
-        let hits = &self.search_state.hits;
+        let hits = self.session.search().hits();
         let paper = self.paper_tint(ui.ctx());
         let dark = ui.visuals().dark_mode;
         let now = ui.input(|i| i.time);
@@ -3657,7 +3645,7 @@ impl NoidoApp {
             // matches. The one being edited follows the selection, so a
             // handle resizes it on screen; while an end of the selection
             // waits for its page's text, it shows the range it has.
-            if let PageTextState::Known(text) = self.texts.get(page) {
+            if let PageTextState::Known(text) = self.session.texts().get(page) {
                 for (id, highlight) in self.annotations.iter() {
                     let editing = self.select.editing == Some(id);
                     let placed = self.select.selection.is_some_and(|s| s.carets().is_some());
@@ -3681,7 +3669,7 @@ impl NoidoApp {
             }
             // Notes' icons, over the highlights they belong to; and the
             // icon of one being written, not yet in the list.
-            if let PageTextState::Known(text) = self.texts.get(page) {
+            if let PageTextState::Known(text) = self.session.texts().get(page) {
                 for (id, annotation) in self
                     .annotations
                     .notes()
@@ -3715,7 +3703,7 @@ impl NoidoApp {
             // already shows it in its own colour.
             if self.select.editing.is_none()
                 && let Some(selection) = &self.select.selection
-                && let PageTextState::Known(text) = self.texts.get(page)
+                && let PageTextState::Known(text) = self.session.texts().get(page)
                 && let Some(range) = selection.on_page(page, text.char_count())
             {
                 let fill = ui
@@ -3947,7 +3935,7 @@ impl NoidoApp {
             self.select.copy_pending = None;
             return;
         };
-        let texts = &self.texts;
+        let texts = self.session.texts();
         match selection.text(|page| texts.get(page)) {
             Some(text) => {
                 self.select.copy_pending = None;
@@ -3958,9 +3946,8 @@ impl NoidoApp {
             None => {
                 self.select.copy_pending = Some(selection);
                 if let Some(pages) = selection.pages() {
-                    let search = &self.search_state;
                     for page in pages {
-                        self.texts.want(page, |page| search.request_text(page));
+                        self.session.want_text(page);
                     }
                 }
                 ctx.request_repaint_after(Duration::from_millis(50));
@@ -4136,7 +4123,7 @@ impl NoidoApp {
             return None;
         }
         let highlight = Annotation::from_carets(start, end, colour, &self.locations, |page| {
-            self.texts.get(page)
+            self.session.texts().get(page)
         })?;
         let id = self.annotations.add(highlight)?;
         self.anchor(false);
@@ -4152,7 +4139,7 @@ impl NoidoApp {
     ) -> Option<noido_core::Location> {
         let size = layout.page_size(p.page)?;
         let inside = (0.0..=size.width).contains(&p.x) && (0.0..=size.height).contains(&p.y);
-        let PageTextState::Known(text) = self.texts.get(p.page) else {
+        let PageTextState::Known(text) = self.session.texts().get(p.page) else {
             return None;
         };
         if !inside || text.char_count() == 0 {
@@ -4246,7 +4233,7 @@ impl NoidoApp {
         let on_page = || {
             let item = self.noted(id)?;
             let page = item.caret(&self.locations)?.page;
-            let PageTextState::Known(text) = self.texts.get(page) else {
+            let PageTextState::Known(text) = self.session.texts().get(page) else {
                 return None;
             };
             let at = notes::icon_anchor(item, page, text, &self.locations)?;
@@ -5649,7 +5636,7 @@ impl NoidoApp {
                 self.jump_to(|view, _| view.go_to_target(&target));
                 let last = self.view.layout().page_count().saturating_sub(1);
                 self.choose_page(target.page.min(last));
-                self.search_state.reader_moved();
+                self.session.reader_moved();
                 self.links.start_flash(target);
             }
             noido_engine::LinkTarget::Web(uri) => {
@@ -6450,16 +6437,10 @@ impl NoidoApp {
         self.refit(|view| view.set_margin(margin));
         self.update_search(&ctx);
         self.update_anchoring(&ctx);
-        for (page, text, transform) in self.search_state.take_texts() {
-            // Read before the page last turned.
-            if transform == self.transforms.get(page) {
-                self.texts.insert(page, text);
-            }
-        }
         if let Some(mut pending) = self.select.copy_pending {
             // Placed like the selection, so an end placed when its page's
             // text came doesn't count as a change.
-            let texts = &self.texts;
+            let texts = self.session.texts();
             pending.resolve(|page| texts.get(page));
             if let Some(selection) = &mut self.select.selection {
                 selection.resolve(|page| texts.get(page));
@@ -6480,8 +6461,8 @@ impl NoidoApp {
             let search = fullscreen.then(|| sidebar::SearchRow {
                 text: &mut self.search,
                 focus: std::mem::take(&mut self.search_focus_requested),
-                counter: self.search_state.counter(),
-                counter_means: self.search_state.counter_means(),
+                counter: self.session.search().counter(),
+                counter_means: self.session.search().counter_means(),
             });
             let mut input = sidebar::Input {
                 search,
@@ -6490,10 +6471,13 @@ impl NoidoApp {
                 current,
                 highlighted,
                 paper,
-                results: self.search_state.wanted().then(|| sidebar::Results {
-                    hits: &self.search_state.hits,
-                    generation: self.search_state.generation(),
-                    status: self.search_state.status(self.view.layout().page_count()),
+                results: self.session.search().wanted().then(|| sidebar::Results {
+                    hits: self.session.search().hits(),
+                    generation: self.session.search().generation(),
+                    status: self
+                        .session
+                        .search()
+                        .status(self.view.layout().page_count()),
                     numbers: &self.links.numbers,
                 }),
                 // Within a quarter second: wheel steps and a flick's last
@@ -6502,7 +6486,7 @@ impl NoidoApp {
                     .pages_scrolled_at
                     .is_some_and(|at| ctx.input(|i| i.time) - at < 0.25),
                 highlights: self.annotations.items(),
-                texts: &self.texts,
+                texts: self.session.texts(),
                 numbers: &self.links.numbers,
                 outline: self.links.outline.as_mut(),
                 current_entry,
@@ -6520,8 +6504,7 @@ impl NoidoApp {
             };
             let output = self.sidebar_view.show(ui, &mut self.sidebar, &mut input);
             for page in output.wanted_texts {
-                self.texts
-                    .want(page, |page| self.search_state.request_text(page));
+                self.session.want_text(page);
             }
             if let Some(search) = output.search {
                 self.bar.search = search.rect;
@@ -6856,7 +6839,7 @@ impl NoidoApp {
         // The layout's own pages, rather than a copy of them per frame: a
         // long document's sizes are tens of kilobytes a frame.
         let layout = self.view.layout();
-        let counts = self.search_state.counts();
+        let counts = self.session.counts();
         let Some(asked) = info::show(page, ctx, source, layout.page_sizes(), counts) else {
             return;
         };

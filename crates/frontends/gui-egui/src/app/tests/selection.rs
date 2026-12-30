@@ -154,7 +154,12 @@ fn selection_follows_zoom() {
 fn reload_clears_selection() {
     let (mut h, _) = selecting();
     go_to(&mut h, 2);
-    h.until(|h| matches!(h.app.texts.get(2), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(2),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     drag_text(&mut h, 2, (73.0, 95.0), (90.0, 95.0), Modifiers::SHIFT);
     assert!(selected_on(&h, 2).is_some());
     h.reload(Arc::new(TextEngine::new(&[&["short"]])), recompiled_key());
@@ -574,7 +579,12 @@ fn new_selection_drops_pending_copy() {
         focus: at(0, 7),
     });
     engine.open_gate();
-    h.until(|h| matches!(h.app.texts.get(1), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(1),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     h.frames(3, vec![]);
     assert!(h.copied.is_empty(), "{:?}", h.copied);
 }
@@ -708,7 +718,12 @@ fn hold_selecting_at(h: &mut Harness, at: egui::Pos2, seconds: usize) -> Vec<(f3
 fn long_selecting() -> Harness {
     let engine = TextEngine::new(&[&["the cat sat", "on the mat"] as &[&str]; 30]);
     let mut h = searching(&engine);
-    h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(0),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     h
 }
 

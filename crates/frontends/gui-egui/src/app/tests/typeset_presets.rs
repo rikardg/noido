@@ -96,12 +96,17 @@ fn highlights_notes_and_undo_survive_a_new_layout() {
     );
     let page = 3;
     go_to(&mut h, page);
-    h.until(|h| matches!(h.app.texts.get(page), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(page),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     let words = |h: &Harness| -> String {
         let item = &h.app.annotations.items()[0];
         let mut words = String::new();
         for page in item.pages(&h.app.locations) {
-            if let noido_core::PageTextState::Known(text) = h.app.texts.get(page)
+            if let noido_core::PageTextState::Known(text) = h.app.session.texts().get(page)
                 && let Some(range) = item.on_page(page, text.char_count(), &h.app.locations)
             {
                 words += &text
@@ -120,7 +125,7 @@ fn highlights_notes_and_undo_survive_a_new_layout() {
         at(60),
         HighlightColour::Pink,
         &h.app.locations,
-        |page| h.app.texts.get(page),
+        |page| h.app.session.texts().get(page),
     );
     h.app.annotations.add(highlight.unwrap());
     h.app.anchor(false);
@@ -135,8 +140,12 @@ fn highlights_notes_and_undo_survive_a_new_layout() {
     h.until(is_a4);
     h.until(|h| {
         let item = &h.app.annotations.items()[0];
-        item.pages(&h.app.locations)
-            .all(|page| matches!(h.app.texts.get(page), noido_core::PageTextState::Known(_)))
+        item.pages(&h.app.locations).all(|page| {
+            matches!(
+                h.app.session.texts().get(page),
+                noido_core::PageTextState::Known(_)
+            )
+        })
     });
     assert_eq!(words(&h), covered);
     assert_eq!(h.app.annotations.items(), items);
@@ -1490,7 +1499,7 @@ fn a_markdown_fixture_opens_and_searches() {
     let mut h = markdown_harness(&fixture_markdown(), dir.path());
     assert!(h.app.locations.reflows());
     search_for(&mut h, "strong");
-    assert_eq!(h.app.search_state.hits.len(), 1);
+    assert_eq!(h.app.session.search().hits().len(), 1);
 }
 
 #[test]
@@ -1514,9 +1523,9 @@ fn a_search_finds_words_split_at_a_hyphen_in_the_source() {
     assert!(broken, "no line ends in \"well-\" before \"known\"");
     let mut h = markdown_harness(&bytes, dir.path());
     search_for(&mut h, "well-known");
-    assert_eq!(h.app.search_state.hits.len(), 50);
+    assert_eq!(h.app.session.search().hits().len(), 50);
     search_for(&mut h, "wellknown");
-    assert_eq!(h.app.search_state.hits.len(), 0);
+    assert_eq!(h.app.session.search().hits().len(), 0);
 }
 
 #[test]

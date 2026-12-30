@@ -235,12 +235,8 @@ fn info_with_text(engine: &TextEngine) -> Harness {
     Harness::build_with(Arc::new(engine.clone()), move |app| {
         // The thread shares the app's transforms, as the window's do.
         let transforms = app.transforms.clone();
-        app.with_source(source).with_searcher(TextSearcher::start(
-            Arc::new(searcher),
-            PdfBytes::default(),
-            transforms,
-            Box::new(|| {}),
-        ))
+        app.with_source(source)
+            .with_text(Arc::new(searcher), PdfBytes::default(), transforms)
     })
 }
 
@@ -309,10 +305,10 @@ fn nothing_is_counted_until_the_page_asks() {
     let engine = TextEngine::new(&[&["the cat sat"], &["a dog"]]);
     let mut h = info_with_text(&engine);
     h.frames(20, vec![]);
-    assert!(!h.app.search_state.is_counting(), "counts asked for early");
-    assert!(h.app.search_state.counts().is_none(), "counted unasked");
+    assert!(!h.app.session.is_counting(), "counts asked for early");
+    assert!(h.app.session.counts().is_none(), "counted unasked");
     h.press(egui::Key::I, Modifiers::COMMAND);
-    h.until(|h| h.app.search_state.counts().is_some_and(|c| c.done()));
+    h.until(|h| h.app.session.counts().is_some_and(|c| c.done()));
     assert!(engine.calls() >= 2, "not every page was read");
 }
 

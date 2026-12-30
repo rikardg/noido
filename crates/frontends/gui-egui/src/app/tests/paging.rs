@@ -432,10 +432,10 @@ fn arrow_that_moves_nothing_keeps_place_at_hit() {
     h.click(h.app.last_scroll.unwrap().inner.center());
     h.frames(2, vec![]);
     assert!(!h.ctx.text_edit_focused());
-    assert!(h.app.search_state.at_hit);
+    assert!(h.app.session.search().at_hit());
     h.press(egui::Key::ArrowRight, Modifiers::NONE);
     h.frames(2, vec![]);
-    assert!(h.app.search_state.at_hit);
+    assert!(h.app.session.search().at_hit());
 }
 
 /// What the renders of the pages in `keep` take, as the app counts them.

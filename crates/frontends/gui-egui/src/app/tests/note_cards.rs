@@ -48,7 +48,7 @@ fn noted_at(size: Vec2, y: f32, char: usize, text: &str) -> (Harness, Annotation
     h.size = size;
     h.press(egui::Key::W, Modifiers::NONE);
     go_to(&mut h, 1);
-    h.until(|h| matches!(h.app.texts.get(1), PageTextState::Known(_)));
+    h.until(|h| matches!(h.app.session.texts().get(1), PageTextState::Known(_)));
     let index = add_spot(&mut h, 1, char, text);
     h.app.anchor(false);
     answered(&mut h);
@@ -414,7 +414,7 @@ fn a_peek_in_a_margin_is_clear_of_an_icon_past_the_pages_edge() {
     let mut h = searching(&engine);
     h.size = vec2(1600.0, 1000.0);
     h.press(egui::Key::F, Modifiers::NONE);
-    h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+    h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
     let index = add_spot(&mut h, 0, 80, "at the edge");
     h.app.anchor(false);
     answered(&mut h);
@@ -446,7 +446,7 @@ fn a_card_in_a_tight_margin_is_scrolled_out_of_view_while_written_in() {
         let mut h = searching(&engine);
         h.size = vec2(width as f32, 1000.0);
         h.press(egui::Key::F, Modifiers::NONE);
-        h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+        h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
         let index = add_spot(&mut h, 0, 80, "at the edge");
         h.app.anchor(false);
         answered(&mut h);
@@ -489,7 +489,7 @@ fn noted_lines(height: f32, y: f32, chars: &[usize]) -> Harness {
     let mut h = searching(&engine);
     h.size = vec2(700.0, height);
     h.press(egui::Key::W, Modifiers::NONE);
-    h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+    h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
     for (i, char) in chars.iter().enumerate() {
         add_spot(&mut h, 0, *char, &format!("note {i}\nmore"));
     }
@@ -1850,7 +1850,10 @@ fn deleting_a_highlight_closes_its_card_not_another() {
 fn a_new_note_has_its_quote_while_it_is_written() {
     for from_menu in [false, true] {
         let (mut h, _) = selecting();
-        assert!(!matches!(h.app.texts.get(1), PageTextState::Known(_)));
+        assert!(!matches!(
+            h.app.session.texts().get(1),
+            PageTextState::Known(_)
+        ));
         if from_menu {
             h.right_click(screen_pos(&h, 0, 95.0, 95.0));
             h.click_text("Add note here");
@@ -1990,7 +1993,7 @@ fn scrolling_over_a_card_is_the_reader_moving() {
     open_card(&mut h, index);
     // As after going to a search hit.
     h.app.searched_away = true;
-    h.app.search_state.at_hit = true;
+    h.app.session.hit_shown();
     let spread = h.app.view.current_spread();
     let before = h.app.view.offset().1;
     let controls = controls_of(&h, index);
@@ -1998,7 +2001,7 @@ fn scrolling_over_a_card_is_the_reader_moving() {
     assert!(h.app.view.offset().1 > before, "no scroll");
     assert_eq!(h.app.view.current_spread(), spread, "the spread changed");
     assert!(!h.app.searched_away);
-    assert!(!h.app.search_state.at_hit);
+    assert!(!h.app.session.search().at_hit());
 }
 
 #[test]
@@ -2326,7 +2329,7 @@ fn with_every_card_shown_each_can_be_scrolled_to() {
                     }
                     let (on, key) = [(0, egui::Key::Home), (1, egui::Key::End)][at_end as usize];
                     go_to(&mut h, on);
-                    h.until(|h| matches!(h.app.texts.get(on), PageTextState::Known(_)));
+                    h.until(|h| matches!(h.app.session.texts().get(on), PageTextState::Known(_)));
                     for char in [30, 34, 38] {
                         add_spot(&mut h, on, char, &vec!["line"; lines].join("\n"));
                     }
@@ -2509,7 +2512,12 @@ fn note_in_the_left_margin() -> Harness {
     let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"]])
         .with_sizes(vec![size(792.0), size(500.0)]);
     let mut h = searching(&engine);
-    h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(0),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     h.size = vec2(2200.0, 700.0);
     h.press(egui::Key::D, Modifiers::NONE);
     h.press(egui::Key::F, Modifiers::NONE);
@@ -2736,7 +2744,12 @@ fn with_notes_hidden_margin_cards_keep_clear_of_one_hanging_on_a_page() {
         h.press(egui::Key::W, Modifiers::NONE);
         h.press(egui::Key::Home, Modifiers::NONE);
         h.until(|h| {
-            (0..2).all(|page| matches!(h.app.texts.get(page), noido_core::PageTextState::Known(_)))
+            (0..2).all(|page| {
+                matches!(
+                    h.app.session.texts().get(page),
+                    noido_core::PageTextState::Known(_)
+                )
+            })
         });
         let hanging = add_spot(&mut h, 0, 2, "hanging");
         let margin = add_spot(&mut h, 1, 2, "in the margin");
@@ -2977,7 +2990,12 @@ fn the_left_page_of_a_spread_of_unequal_pages_uses_the_left_margin() {
     let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"]])
         .with_sizes(vec![size(792.0), size(500.0)]);
     let mut h = searching(&engine);
-    h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(0),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     h.size = vec2(2200.0, 1000.0);
     h.press(egui::Key::D, Modifiers::NONE);
     h.press(egui::Key::F, Modifiers::NONE);

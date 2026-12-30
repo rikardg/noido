@@ -96,12 +96,11 @@ fn search_card_shows_both_numbers() {
             noido_render::Transforms::default(),
             Box::new(|| {}),
         ))
-        .with_searcher(TextSearcher::start(
+        .with_text(
             Arc::new(searcher),
             PdfBytes::default(),
             noido_render::Transforms::default(),
-            Box::new(|| {}),
-        ))
+        )
     });
     h.until(numbers_known);
     search_for(&mut h, "cat");
@@ -455,7 +454,7 @@ fn a_hit_already_in_view_adds_no_entry() {
     assert_eq!(h.app.view.offset().1, 0.0);
     assert_eq!(back_count(&h), 0);
     h.press(egui::Key::G, Modifiers::COMMAND);
-    assert_eq!(h.app.search_state.hits.current(), Some(1));
+    assert_eq!(h.app.session.search().hits().current(), Some(1));
     assert_eq!(back_count(&h), 0);
     // The first hit that moves the view adds the search's one entry.
     h.press(egui::Key::G, Modifiers::COMMAND);

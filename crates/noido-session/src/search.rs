@@ -1,13 +1,9 @@
-//! Search state: the text thread, the hits of the current query, when to
-//! search and where to jump, and the document's counts of words and
-//! characters.
+//! A search: the hits of the current query, how far it has come, when to
+//! search and where to jump.
 
-use noido_core::{Anchored, Annotation, Hits};
-use std::sync::Arc;
-
-use noido_core::PageTransform;
-use noido_render::{Counted, SearchUpdate, TextSearcher};
-use noido_text::PageText;
+use noido_core::Hits;
+use noido_render::TextSearcher;
+use noido_text::TextHit;
 
 /// What a search in a document without text says, and the short form of it
 /// beside the search field.
@@ -19,7 +15,7 @@ const UNREAD: &str = "Some pages couldn't be read";
 const UNREAD_SHORT: &str = "Incomplete";
 
 /// Seconds after the last change to the field before it is searched.
-pub const DELAY: f64 = 0.2;
+const DELAY: f64 = 0.2;
 
 /// What to do with the first hit of a query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +39,7 @@ pub enum First {
     },
 }
 
-/// What the app should do with a hit that arrived.
+/// What the app is to do with a hit that arrived.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arrived {
     /// It is current now: go there.
@@ -52,13 +48,23 @@ pub enum Arrived {
     Selected,
 }
 
+/// How far a search has come, for an app with its own words for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub pages_searched: usize,
+    /// Every page was searched, or it was cut short.
+    pub finished: bool,
+    /// It stopped at the most hits a search finds; there may be more.
+    pub cut_short: bool,
+    /// Some pages couldn't be read; there may be more on them.
+    pub unread: bool,
+    /// The document has no text to search.
+    pub no_text: bool,
+}
+
+/// The query, its hits and which one is current. The session changes it.
 pub struct Search {
-    searcher: Option<TextSearcher>,
-    /// Whether the counts were asked for, so a reload asks the new thread too.
-    counting: bool,
-    /// What the text thread has counted so far.
-    counts: Option<Counted>,
-    pub hits: Hits,
+    hits: Hits,
     /// The field's text as last seen, and when it last changed.
     text: String,
     changed_at: Option<f64>,
@@ -78,20 +84,12 @@ pub struct Search {
     first: First,
     /// The view is where the current hit put it: next and previous go from
     /// that hit rather than from the view.
-    pub at_hit: bool,
-    /// Pages' text that arrived, for [`Search::take_texts`].
-    texts: Vec<(usize, Arc<PageText>, PageTransform)>,
-    /// Anchoring answers that arrived, for [`Search::take_anchored`].
-    anchored: Vec<(Vec<Annotation>, Anchored)>,
+    at_hit: bool,
 }
 
 impl Search {
-    #[allow(clippy::new_without_default)]
-    pub fn new() -> Search {
+    pub(crate) fn new() -> Search {
         Search {
-            searcher: None,
-            counting: false,
-            counts: None,
             hits: Hits::new(),
             text: String::new(),
             changed_at: None,
@@ -104,51 +102,40 @@ impl Search {
             unread: false,
             first: First::Done,
             at_hit: false,
-            texts: Vec::new(),
-            anchored: Vec::new(),
         }
     }
 
-    /// Searches with `searcher` from now on, as after a reload. The counts
-    /// are the old document's: they go, and the new one is asked for them.
-    /// So is its having no text.
-    pub fn set_searcher(&mut self, searcher: TextSearcher) {
-        if self.counting {
-            searcher.count();
-        }
-        self.counts = None;
+    /// The next search is in another text, which may have some.
+    pub(crate) fn document_changed(&mut self) {
         self.no_text = false;
-        // Answers of the old document's text thread do not apply.
-        self.anchored.clear();
-        self.searcher = Some(searcher);
     }
 
-    /// Asks for the document's word and character counts, once: the text
-    /// thread reads what it has not read yet and reports as it counts.
-    pub fn count(&mut self) {
-        if self.counting {
-            return;
-        }
-        self.counting = true;
-        if let Some(searcher) = &self.searcher {
-            searcher.count();
-        }
+    /// The hits so far, and which one is current.
+    pub fn hits(&self) -> &Hits {
+        &self.hits
     }
 
-    /// Whether the counts were asked for.
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn is_counting(&self) -> bool {
-        self.counting
+    /// Whether the view is where the current hit put it: next and previous go
+    /// from that hit rather than from the view.
+    pub fn at_hit(&self) -> bool {
+        self.at_hit
     }
 
-    /// What the text thread has counted so far; `None` before it is asked.
-    pub fn counts(&self) -> Option<Counted> {
-        self.counts
+    /// How far the search has come; `None` without one.
+    pub fn progress(&self) -> Option<Progress> {
+        self.searched.as_ref()?;
+        Some(Progress {
+            pages_searched: self.pages_searched,
+            finished: self.done.is_some(),
+            cut_short: self.done == Some(true),
+            unread: self.unread,
+            no_text: self.no_text,
+        })
     }
 
     /// Notes the field's `text` at time `now`. Returns the seconds until it
     /// should be searched, if a search is due: 0 or less means now.
-    pub fn edited(&mut self, text: &str, now: f64) -> Option<f64> {
+    pub(crate) fn edited(&mut self, text: &str, now: f64) -> Option<f64> {
         if text != self.text {
             text.clone_into(&mut self.text);
             self.changed_at = Some(now);
@@ -164,9 +151,14 @@ impl Search {
         self.changed_at.map(|at| at + DELAY - now)
     }
 
-    /// Searches the field's text from `from_page`, or clears the search if
-    /// it is empty; `first` says what to do with the first hit.
-    pub fn start(&mut self, from_page: usize, first: First) {
+    /// Searches the field's text on `thread` from `from_page`, or clears the
+    /// search if it is empty; `first` says what to do with the first hit.
+    pub(crate) fn start(
+        &mut self,
+        from_page: usize,
+        first: First,
+        thread: Option<&mut TextSearcher>,
+    ) {
         self.changed_at = None;
         self.hits.clear();
         self.pages_searched = 0;
@@ -178,28 +170,28 @@ impl Search {
         if self.text.trim().is_empty() {
             self.searched = None;
             self.first = First::Done;
-            if let Some(searcher) = &mut self.searcher {
-                self.generation = searcher.search("", 0);
+            if let Some(thread) = thread {
+                self.generation = thread.search("", 0);
             }
             return;
         }
         self.searched = Some(self.text.clone());
         self.first = first;
-        if let Some(searcher) = &mut self.searcher {
-            self.generation = searcher.search(&self.text, from_page);
+        if let Some(thread) = thread {
+            self.generation = thread.search(&self.text, from_page);
         }
     }
 
     /// Clears the search and forgets the text, as Esc does.
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self, thread: Option<&mut TextSearcher>) {
         self.text.clear();
-        self.start(0, First::Done);
+        self.start(0, First::Done, thread);
     }
 
     /// Re-runs the search, if any, from `from_page`, keeping the current
     /// hit current once it is found again: a page turned, and its hits'
     /// places with it, but not which characters they are.
-    pub fn rerun_keeping(&mut self, from_page: usize) {
+    pub(crate) fn rerun_keeping(&mut self, from_page: usize, thread: Option<&mut TextSearcher>) {
         if self.searched.is_none() {
             return;
         }
@@ -214,16 +206,11 @@ impl Search {
                 end: hit.text.range.end,
                 at_hit,
             });
-        self.start(from_page, keep.unwrap_or(First::Done));
+        self.start(from_page, keep.unwrap_or(First::Done), thread);
     }
 
-    /// Re-runs the search, if any, with the text thread of a new version.
-    /// The view stays, unless the text was edited during the typing delay
-    /// or the search was still on its way to its first jump: then it jumps
-    /// to its first hit, as the delay would have, or, for a step back
-    /// still to come, to the hit before the page. Returns whether the text
-    /// searched is new, a query of its own rather than the old one again.
-    pub fn rerun(&mut self, from_page: usize) -> bool {
+    /// See [`Session::rerun_search`](crate::Session::rerun_search).
+    pub(crate) fn rerun(&mut self, from_page: usize, thread: Option<&mut TextSearcher>) -> bool {
         let Some(searched) = &self.searched else {
             return false;
         };
@@ -233,163 +220,90 @@ impl Search {
             first @ (First::Jump | First::Back) => first,
             _ => First::Select,
         };
-        self.start(from_page, first);
+        self.start(from_page, first, thread);
         new
     }
 
-    /// Takes in the text thread's results. Returns what to do about the
-    /// first hit, when it arrives.
-    pub fn receive(&mut self) -> Option<Arrived> {
-        let searcher = self.searcher.as_ref()?;
-        let mut arrived = None;
-        while let Some(update) = searcher.try_recv() {
-            match update {
-                SearchUpdate::Page {
-                    generation,
-                    page,
-                    hits,
-                } if generation == self.generation && self.searched.is_some() => {
-                    self.pages_searched += 1;
-                    if hits.is_empty() {
-                        continue;
+    /// Whether `generation` is that of the search under way, not of an
+    /// earlier one.
+    pub(crate) fn is_under_way(&self, generation: u64) -> bool {
+        generation == self.generation && self.searched.is_some()
+    }
+
+    /// Takes in the `hits` of `page`. Returns what to do about the first hit,
+    /// if it is among them.
+    pub(crate) fn page_searched(&mut self, page: usize, hits: Vec<TextHit>) -> Option<Arrived> {
+        self.pages_searched += 1;
+        if hits.is_empty() {
+            return None;
+        }
+        self.hits.add_page(page, hits);
+        let arrived = match self.first {
+            First::Jump => Arrived::Jump,
+            First::Select => Arrived::Selected,
+            // The pages before the start come last.
+            First::Back | First::Done => return None,
+            First::Keep {
+                page: kept,
+                start,
+                end,
+                at_hit,
+            } => {
+                if kept == page {
+                    let same =
+                        |hit: &noido_core::Hit| hit.page == kept && hit.text.range == (start..end);
+                    if let Some(index) = self.hits.first_where(same) {
+                        self.hits.set_current(Some(index));
+                        self.at_hit = at_hit;
                     }
-                    self.hits.add_page(page, hits);
-                    // The pages before the start come last.
-                    if self.first == First::Back {
-                        continue;
-                    }
-                    if let First::Keep {
-                        page: kept,
-                        start,
-                        end,
-                        at_hit,
-                    } = self.first
-                    {
-                        if kept == page {
-                            let same = |hit: &noido_core::Hit| {
-                                hit.page == kept && hit.text.range == (start..end)
-                            };
-                            if let Some(index) = self.hits.first_where(same) {
-                                self.hits.set_current(Some(index));
-                                self.at_hit = at_hit;
-                            }
-                            self.first = First::Done;
-                        }
-                        continue;
-                    }
-                    let Some(index) = self.hits.first_on(page) else {
-                        continue;
-                    };
-                    // Made current at once: pages added later in this loop
-                    // may come before it and move its index.
-                    arrived = match std::mem::replace(&mut self.first, First::Done) {
-                        First::Jump => Some(Arrived::Jump),
-                        First::Select => Some(Arrived::Selected),
-                        First::Done | First::Back | First::Keep { .. } => continue,
-                    };
-                    self.hits.set_current(Some(index));
+                    self.first = First::Done;
                 }
-                SearchUpdate::Done {
-                    generation,
-                    cut_short,
-                    no_text,
-                    unread,
-                } if generation == self.generation && self.searched.is_some() => {
-                    self.done = Some(cut_short);
-                    self.no_text = no_text;
-                    self.unread = unread;
-                    if self.first == First::Back {
-                        self.first = First::Done;
-                        let from = self.from_page;
-                        if let Some(index) = self.hits.last_where(|hit| hit.page < from) {
-                            self.hits.set_current(Some(index));
-                            arrived = Some(Arrived::Jump);
-                        }
-                    }
-                }
-                SearchUpdate::Text {
-                    page,
-                    text,
-                    transform,
-                } => self.texts.push((page, text, transform)),
-                SearchUpdate::Counts(counted) => self.counts = Some(counted),
-                SearchUpdate::Anchored { asked, answer } => self.anchored.push((asked, answer)),
-                _ => {}
+                return None;
             }
-        }
-        arrived
-    }
-
-    /// Asks the text thread for `page`'s text; it arrives through
-    /// [`Search::receive`] and [`Search::take_texts`].
-    pub fn request_text(&self, page: usize) {
-        if let Some(searcher) = &self.searcher {
-            searcher.request_text(page);
-        }
-    }
-
-    /// Has the text thread read `page`'s text again: the page turned.
-    pub fn forget(&self, page: usize) {
-        if let Some(searcher) = &self.searcher {
-            searcher.forget(page);
-        }
-    }
-
-    /// Asks the text thread to give a quote to those of `highlights` that may
-    /// take one; the answer comes through [`Search::take_anchored`]. `false`
-    /// with no text thread.
-    pub fn quote(&self, highlights: Vec<Annotation>) -> bool {
-        let Some(searcher) = &self.searcher else {
-            return false;
         };
-        searcher.anchor(highlights, true, false);
-        true
+        // Made current at once: pages added later may come before it and move
+        // its index.
+        let index = self.hits.first_on(page)?;
+        self.first = First::Done;
+        self.hits.set_current(Some(index));
+        Some(arrived)
     }
 
-    /// See [`TextSearcher::find_again`].
-    pub fn find_again(
-        &self,
-        highlights: Vec<Annotation>,
-        steps: Vec<Annotation>,
-        unread: Vec<usize>,
-    ) -> bool {
-        let Some(searcher) = &self.searcher else {
-            return false;
-        };
-        searcher.find_again(highlights, steps, unread);
-        true
-    }
-
-    /// Whether the text thread has ended, so that no answer comes.
-    pub fn is_gone(&self) -> bool {
-        self.searcher.as_ref().is_none_or(TextSearcher::is_gone)
-    }
-
-    /// The anchoring answers that arrived since last asked, each with the
-    /// list that was asked about.
-    pub fn take_anchored(&mut self) -> Vec<(Vec<Annotation>, Anchored)> {
-        std::mem::take(&mut self.anchored)
-    }
-
-    /// The pages' text that arrived since last asked, each with the
-    /// transform its page had when read.
-    pub fn take_texts(&mut self) -> Vec<(usize, Arc<PageText>, PageTransform)> {
-        std::mem::take(&mut self.texts)
+    /// The search has ended. Returns what to do about the first hit, if it was
+    /// to be the last one found.
+    pub(crate) fn done(&mut self, cut_short: bool, no_text: bool, unread: bool) -> Option<Arrived> {
+        self.done = Some(cut_short);
+        self.no_text = no_text;
+        self.unread = unread;
+        if self.first != First::Back {
+            return None;
+        }
+        self.first = First::Done;
+        let from = self.from_page;
+        let index = self.hits.last_where(|hit| hit.page < from)?;
+        self.hits.set_current(Some(index));
+        Some(Arrived::Jump)
     }
 
     /// The reader moved the page view: a jump still to come is dropped, and
     /// next and previous go from the view.
-    pub fn reader_moved(&mut self) {
+    pub(crate) fn reader_moved(&mut self) {
         if matches!(self.first, First::Jump | First::Back) {
             self.first = First::Done;
         }
         self.at_hit = false;
     }
 
-    /// The reader went to a hit: it stays current, whatever the search
+    /// The reader went to hit `index`: it stays current, whatever the search
     /// was still to do with its first hit.
-    pub fn hit_picked(&mut self) {
+    pub(crate) fn pick(&mut self, index: usize) {
         self.first = First::Done;
+        self.hits.set_current(Some(index));
+    }
+
+    /// The view is where the current hit put it.
+    pub(crate) fn shown(&mut self) {
+        self.at_hit = true;
     }
 
     /// Whether there is something to search for and known to be no text to
@@ -464,12 +378,6 @@ impl Search {
         self.searched.is_some() || !self.text.trim().is_empty()
     }
 
-    /// Whether the current query has been searched through.
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn finished(&self) -> bool {
-        self.searched.is_some() && self.done.is_some()
-    }
-
     #[cfg(any(test, feature = "test-util"))]
     pub fn first(&self) -> First {
         self.first
@@ -479,7 +387,7 @@ impl Search {
 /// The match counter beside the search field: "3 of 41", "41 matches",
 /// "No matches"; empty with no query (`blank`) or nothing found yet. A
 /// search that is `done` with more to find (`Some(true)`) has a "+".
-pub fn counter_text(blank: bool, current: Option<usize>, len: usize, done: Option<bool>) -> String {
+fn counter_text(blank: bool, current: Option<usize>, len: usize, done: Option<bool>) -> String {
     let more = if done == Some(true) { "+" } else { "" };
     match (blank, current, len) {
         (true, _, _) => String::new(),
@@ -493,7 +401,7 @@ pub fn counter_text(blank: bool, current: Option<usize>, len: usize, done: Optio
 
 /// The line above the results: progress while searching, "No matches" when
 /// done with none, else nothing. `searched` is `None` without a query.
-pub fn status_text(
+fn status_text(
     searched: Option<usize>,
     page_count: usize,
     hits: usize,

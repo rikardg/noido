@@ -3,8 +3,11 @@
 
 mod engine;
 mod search;
+mod session;
 mod texts;
 
 pub use engine::AnyEngine;
-pub use search::{Arrived, First, NO_TEXT, Search};
+pub use noido_render::Transforms;
+pub use search::{Arrived, First, NO_TEXT, Progress, Search};
+pub use session::{Received, Session, Source, Wake};
 pub use texts::{AtHand, TEXT_BUDGET, Texts};

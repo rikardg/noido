@@ -6,12 +6,14 @@ fn text_that_can_not_be_read_is_asked_for_once_for_a_new_note() {
     let (mut h, _) = selecting();
     let pages: [&[&str]; 3] = [&["the cat sat", "on the mat"], &["a dog"], &["one more"]];
     let gone = TextEngine::new(&pages).unreadable(&[0, 1, 2]);
-    h.app.search_state.set_searcher(TextSearcher::start(
+    h.app.read_text(
         Arc::new(gone.clone()),
         PdfBytes::default(),
         noido_render::Transforms::default(),
-        Box::new(|| {}),
-    ));
+    );
+    let shown = TextEngine::new(&pages).text(0).unwrap();
+    let shown = Arc::new(noido_text::PageText::new(shown));
+    h.app.session.put_text(0, shown);
     begin_note_at_the_cat(&mut h, "x");
     let calls = gone.calls();
     assert!(calls > 0, "never asked");
@@ -30,7 +32,7 @@ fn text_that_can_not_be_read_is_asked_for_once_for_a_new_note() {
 fn a_new_note_takes_no_quote_from_a_later_version() {
     let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"]]);
     let mut h = searching(&engine.clone().gated_pages(&[1]));
-    h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+    h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
     begin_note_unread(&mut h, "x");
     let moved = TextEngine::new(&[&["so the cat sat", "on the mat"], &["a dog"]]);
     h.reload(Arc::new(moved), recompiled_key());
@@ -119,7 +121,9 @@ fn reload_while_typing(h: &mut Harness, engine: &TextEngine, key: DocKey, card: 
     keep_typing(h, card, 4);
     engine.open_gate();
     let deadline = std::time::Instant::now() + Harness::UNTIL;
-    while h.app.anchoring.sent.is_some() || !matches!(h.app.texts.get(0), PageTextState::Known(_)) {
+    while h.app.anchoring.sent.is_some()
+        || !matches!(h.app.session.texts().get(0), PageTextState::Known(_))
+    {
         assert!(std::time::Instant::now() < deadline, "never read");
         std::thread::sleep(std::time::Duration::from_millis(5));
         keep_typing(h, card, 1);
@@ -284,7 +288,7 @@ fn a_card_whose_text_is_gone_stays_until_the_note_is_done() {
 fn a_card_on_a_page_that_is_gone_stays_until_the_note_is_done() {
     let (mut h, _) = selecting();
     go_to(&mut h, 1);
-    h.until(|h| matches!(h.app.texts.get(1), PageTextState::Known(_)));
+    h.until(|h| matches!(h.app.session.texts().get(1), PageTextState::Known(_)));
     h.frames(2, vec![]);
     let index = add_spot(&mut h, 1, 2, "on the dog");
     h.app.anchor(false);
@@ -408,7 +412,7 @@ fn a_card_opened_before_the_answer_stays_when_its_text_is_gone() {
     let engine = no_cat();
     h.reload(Arc::new(engine.clone()), recompiled_key());
     // As if that page had not been edited yet.
-    h.app.texts.insert(0, text);
+    h.app.session.put_text(0, text);
     h.frames(1, vec![]);
     open_card(&mut h, index);
     type_in(&mut h, index, "x");
@@ -682,7 +686,7 @@ fn a_card_waits_for_the_answer_though_its_page_is_read() {
         keep_typing(&mut h, card, 1);
         let text = noido_text::testing::page(&page);
         let text = Arc::new(noido_text::PageText::new(text));
-        h.app.texts.insert(0, text);
+        h.app.session.put_text(0, text);
         keep_typing(&mut h, card, 3);
         assert_eq!(h.app.note_icons.len(), 1, "{name}");
         assert!(h.app.anchoring.sent.is_some(), "{name}: answered");
@@ -872,7 +876,7 @@ fn a_card_that_shrinks_past_the_right_edge_can_be_written_in() {
     let mut h = searching(&TextEngine::new(&[page, page]).placed(|_| (72.0, 300.0)));
     h.size = vec2(700.0, 900.0);
     h.press(egui::Key::W, Modifiers::NONE);
-    h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+    h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
     let lines: Vec<String> = (0..9).map(|n| format!("line {n}")).collect();
     let index = add_spot(&mut h, 0, 40, &lines.join("\n"));
     h.app.anchor(false);
@@ -944,7 +948,7 @@ fn a_new_note_scrolled_away_before_its_answer_is_not_pulled_back() {
         .gated_pages(&[2]);
     let mut h = searching(&engine);
     h.size = vec2(700.0, 1000.0);
-    h.until(|h| matches!(h.app.texts.get(1), PageTextState::Known(_)));
+    h.until(|h| matches!(h.app.session.texts().get(1), PageTextState::Known(_)));
     h.press(egui::Key::W, Modifiers::NONE);
     h.frames(2, vec![]);
     let at = noido_engine::Location { part: 1, char: 2 };
@@ -1067,7 +1071,7 @@ fn a_card_is_written_in_when_its_page_is_fitted_again() {
     let mut h = searching(&engine);
     h.size = vec2(700.0, 700.0);
     h.press(egui::Key::F, Modifiers::NONE);
-    h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+    h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
     let index = add_spot(&mut h, 0, 4, "old");
     h.app
         .annotations
@@ -1134,7 +1138,7 @@ fn a_change_of_the_layout_just_as_writing_begins_leaves_the_card() {
         let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"]])
             .placed(|line| (72.0, 100.0 + 330.0 * line as f32));
         let mut h = searching(&engine);
-        h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+        h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
         h.size = vec2(700.0, 1000.0);
         h.press(egui::Key::W, Modifiers::NONE);
         // Emptied, it goes as the other card is written in.
@@ -1281,7 +1285,7 @@ fn long_note(
     h.size = size;
     h.press(egui::Key::W, Modifiers::NONE);
     go_to(&mut h, page);
-    h.until(|h| matches!(h.app.texts.get(page), PageTextState::Known(_)));
+    h.until(|h| matches!(h.app.session.texts().get(page), PageTextState::Known(_)));
     let index = add_spot(&mut h, page, char, text);
     h.app.annotations.set_card(index, None, offset);
     h.app.anchor(false);
@@ -1450,7 +1454,7 @@ fn a_card_written_in_is_off_its_icon_when_the_margin_goes() {
                 text_size(&mut h, points);
                 h.size = vec2(1600.0, height);
                 h.press(egui::Key::F, Modifiers::NONE);
-                h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+                h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
                 add_spot(&mut h, 0, char - 7, "other\nnote\nhere");
                 let index = add_spot(&mut h, 0, char, &vec!["line"; lines].join("\n"));
                 h.app.anchor(false);
@@ -1564,7 +1568,7 @@ fn the_readers_own_moves_take_a_card_out_of_view() {
     {
         for shown in [false, true] {
             let mut h = searching(&engine);
-            h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+            h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
             h.size = vec2(700.0, 700.0);
             if paged {
                 h.app.queue(Action::ToggleContinuous);
@@ -1603,7 +1607,7 @@ fn a_page_turn_takes_a_card_out_of_view_beside_solid_bars() {
         h.size = vec2(700.0, 700.0);
         h.app.queue(Action::ToggleContinuous);
         h.app.queue(Action::FitWidth);
-        h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+        h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
         h.frames(3, vec![]);
         let index = add_spot(&mut h, 0, 4, "old");
         h.app.anchor(false);
@@ -1636,7 +1640,7 @@ fn a_card_that_comes_into_view_takes_no_keys_from_another() {
     let (mut h, _) = selecting();
     h.size = vec2(700.0, 1200.0);
     h.press(egui::Key::W, Modifiers::NONE);
-    h.until(|h| matches!(h.app.texts.get(1), PageTextState::Known(_)));
+    h.until(|h| matches!(h.app.session.texts().get(1), PageTextState::Known(_)));
     let above = add_spot(&mut h, 0, 4, "above");
     let below = add_spot(&mut h, 1, 2, "below");
     h.app.anchor(false);
@@ -1672,7 +1676,7 @@ fn a_jump_to_a_page_of_another_scale_takes_a_card_out_of_view() {
         let mut h = searching(&engine).solid_bars();
         h.size = vec2(700.0, 700.0);
         h.app.queue(Action::FitPage);
-        h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+        h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
         h.frames(3, vec![]);
         let index = add_spot(&mut h, 0, 4, "old");
         h.app.anchor(false);
@@ -1737,7 +1741,7 @@ fn a_card_is_written_in_through_scale_to_fit_among_pages_of_other_sizes() {
         let mut h = searching(&engine);
         h.size = vec2(700.0, 700.0);
         h.app.queue(Action::FitWidth);
-        h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+        h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
         h.frames(3, vec![]);
         let index = add_spot(&mut h, 0, 4, "old");
         h.app.anchor(false);
@@ -1772,7 +1776,7 @@ fn a_card_is_written_in_when_gaps_move_its_page_out_of_view() {
     h.app.queue(Action::FitWidth);
     h.app.queue(Action::ToggleGapless);
     go_to(&mut h, 20);
-    h.until(|h| matches!(h.app.texts.get(20), PageTextState::Known(_)));
+    h.until(|h| matches!(h.app.session.texts().get(20), PageTextState::Known(_)));
     h.frames(2, vec![]);
     let index = add_spot(&mut h, 20, 4, "old");
     open_card(&mut h, index);
@@ -1864,7 +1868,7 @@ fn a_card_stays_under_the_pointer_when_an_answer_comes() {
         let mut h = searching(&engine);
         h.size = vec2(700.0, 1000.0);
         h.press(egui::Key::W, Modifiers::NONE);
-        h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+        h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
         let index = add_spot(&mut h, 0, 4, "old");
         showing(&mut h);
         let app = &mut h.app;
@@ -2540,7 +2544,10 @@ impl Writer {
                     let event = key_with(egui::Key::Escape, Modifiers::NONE, true);
                     self.frame(vec![event], Typed::Nothing, true);
                 } else if let Some(page) = self.h.app.view.centre_page()
-                    && matches!(self.h.app.texts.get(page), PageTextState::Known(_))
+                    && matches!(
+                        self.h.app.session.texts().get(page),
+                        PageTextState::Known(_)
+                    )
                 {
                     self.log.push(format!("new on {page}"));
                     let at = noido_engine::Location {
