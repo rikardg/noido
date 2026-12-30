@@ -40,7 +40,7 @@ use noido_engine::{Document, EngineError, PdfBytes, PdfEngine, PixelRect, Rgba8I
 
 use crate::notes::CardId;
 use noido_core::{Annotation, AnnotationId, Caret, HighlightColour, SidebarState, ViewState};
-use noido_render::{TextSearcher, Thumbnailer};
+use noido_render::Thumbnailer;
 use noido_settings::{Settings, SettingsFile};
 use noido_state::{DocKey, DocState, Frame, Store};
 
@@ -53,6 +53,39 @@ use crate::settings::SettingsFeed;
 use crate::titlebar::TITLE_BAR_HEIGHT;
 use noido_core::MAX_RENDER_SIDE;
 use painted::*;
+
+impl NoidoApp {
+    /// Has the session read the text of `bytes`, opened with `engine`.
+    fn with_text(
+        mut self,
+        engine: Arc<dyn PdfEngine>,
+        bytes: PdfBytes,
+        transforms: noido_render::Transforms,
+    ) -> Self {
+        self.read_text(engine, bytes, transforms);
+        self.anchor_opened();
+        self
+    }
+
+    fn read_text(
+        &mut self,
+        engine: Arc<dyn PdfEngine>,
+        bytes: PdfBytes,
+        transforms: noido_render::Transforms,
+    ) {
+        self.session.replace(Source {
+            engine,
+            bytes,
+            transforms,
+            page_count: self.view.layout().page_count(),
+        });
+    }
+
+    /// Whether the current query has been searched through.
+    fn is_searched(&self) -> bool {
+        (self.session.search().progress()).is_some_and(|p| p.finished)
+    }
+}
 
 /// Ten Letter pages that render as a single white pixel.
 struct BlankEngine;
@@ -774,18 +807,11 @@ impl Harness {
             self.app.transforms.clone(),
             Box::new(|| {}),
         );
-        let searcher = TextSearcher::start(
-            engine.clone(),
-            bytes.clone(),
-            self.app.transforms.clone(),
-            Box::new(|| {}),
-        );
         self.put(
             crate::watch::Version {
                 renderer,
                 thumbnailer,
                 sidebar,
-                searcher,
                 linker,
                 info,
                 engine,
@@ -828,18 +854,11 @@ impl Harness {
             self.app.transforms.clone(),
             Box::new(|| {}),
         );
-        let searcher = TextSearcher::start(
-            engine.clone(),
-            bytes.clone(),
-            self.app.transforms.clone(),
-            Box::new(|| {}),
-        );
         self.put(
             crate::watch::Version {
                 renderer,
                 thumbnailer,
                 sidebar,
-                searcher,
                 linker,
                 info,
                 engine,
@@ -2215,12 +2234,7 @@ fn searching(engine: &TextEngine) -> Harness {
         // window: a page read after a turn is stamped with its new
         // shape, and one read before it with the old.
         let transforms = app.transforms.clone();
-        app.with_searcher(TextSearcher::start(
-            Arc::new(searcher),
-            PdfBytes::default(),
-            transforms,
-            Box::new(|| {}),
-        ))
+        app.with_text(Arc::new(searcher), PdfBytes::default(), transforms)
     })
 }
 
@@ -2228,8 +2242,7 @@ fn searching(engine: &TextEngine) -> Harness {
 fn search_for(h: &mut Harness, text: &str) {
     focus_search(h);
     h.typed(text);
-    let done =
-        |h: &Harness| h.app.search_state.searched() == Some(text) && h.app.search_state.finished();
+    let done = |h: &Harness| h.app.session.search().searched() == Some(text) && h.app.is_searched();
     h.until(done);
     assert!(done(h), "search never finished");
 }
@@ -2258,12 +2271,12 @@ fn more_cats() -> TextEngine {
 }
 
 fn current(h: &Harness) -> Option<usize> {
-    h.app.search_state.hits.current()
+    h.app.session.search().hits().current()
 }
 
 /// The page of the current hit.
 fn current_hit_page(h: &Harness) -> Option<usize> {
-    let hits = &h.app.search_state.hits;
+    let hits = &h.app.session.search().hits();
     hits.current().and_then(|i| hits.get(i)).map(|hit| hit.page)
 }
 
@@ -2516,7 +2529,12 @@ pub(crate) fn remembered(page: usize) -> DocState {
 fn selecting() -> (Harness, TextEngine) {
     let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"], &["one more"]]);
     let mut h = searching(&engine);
-    h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(0),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     (h, engine)
 }
 
@@ -2538,7 +2556,7 @@ fn drag_text(
 }
 
 fn selected_on(h: &Harness, page: usize) -> Option<std::ops::Range<usize>> {
-    let noido_core::PageTextState::Known(text) = h.app.texts.get(page) else {
+    let noido_core::PageTextState::Known(text) = h.app.session.texts().get(page) else {
         return None;
     };
     h.app.select.selection?.on_page(page, text.char_count())
@@ -2591,14 +2609,18 @@ fn linking_text_with(engine: TextEngine) -> Harness {
             noido_render::Transforms::default(),
             Box::new(|| {}),
         ))
-        .with_searcher(TextSearcher::start(
+        .with_text(
             Arc::new(searcher),
             PdfBytes::default(),
             noido_render::Transforms::default(),
-            Box::new(|| {}),
-        ))
+        )
     });
-    h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(0),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     h
 }
 
@@ -2638,8 +2660,13 @@ fn selecting_gated() -> (Harness, TextEngine) {
         TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"], &["one more"]]).gated();
     engine.open_gate();
     let mut h = searching(&engine);
-    h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
-    h.app.search_state.forget(0);
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(0),
+            noido_core::PageTextState::Known(_)
+        )
+    });
+    h.app.session.forget_on_thread(0);
     engine.close_gate();
     (h, engine)
 }
@@ -2669,16 +2696,16 @@ fn markdown_harness_for(bytes: &PdfBytes, dir: &std::path::Path, key: DocKey) ->
         noido_render::Transforms::default(),
         MAX_RENDER_SIDE as usize,
         move |app| {
-            app.with_searcher(TextSearcher::start(
-                searcher,
-                text,
-                noido_render::Transforms::default(),
-                Box::new(|| {}),
-            ))
-            .with_persistence(store, slot, restored)
+            app.with_text(searcher, text, noido_render::Transforms::default())
+                .with_persistence(store, slot, restored)
         },
     );
-    h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(0),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     h
 }
 
@@ -2761,18 +2788,18 @@ fn typeset_harness(
         noido_render::Transforms::default(),
         MAX_RENDER_SIDE as usize,
         move |app| {
-            app.with_searcher(TextSearcher::start(
-                searcher,
-                text,
-                noido_render::Transforms::default(),
-                Box::new(|| {}),
-            ))
-            .with_source(source)
-            .with_typesetting(typesetting)
-            .with_persistence(store, slot, restored)
+            app.with_text(searcher, text, noido_render::Transforms::default())
+                .with_source(source)
+                .with_typesetting(typesetting)
+                .with_persistence(store, slot, restored)
         },
     );
-    h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(0),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     (h, engines)
 }
 
@@ -3256,12 +3283,7 @@ fn fitting(engine: &TextEngine) -> Harness {
     let searcher = engine.clone();
     let mut h = Harness::build_with(Arc::new(engine.clone()), move |app| {
         let transforms = app.transforms.clone();
-        app.with_searcher(TextSearcher::start(
-            Arc::new(searcher),
-            PdfBytes::default(),
-            transforms,
-            Box::new(|| {}),
-        ))
+        app.with_text(Arc::new(searcher), PdfBytes::default(), transforms)
     });
     h.frames(2, vec![]);
     h
@@ -3325,7 +3347,7 @@ fn noted_cat(h: &mut Harness, text: &str) {
 
 /// Where the caret before char `char` of page `page` stands on screen.
 fn caret_on_screen(h: &Harness, page: usize, char: usize) -> Rect {
-    let noido_core::PageTextState::Known(text) = h.app.texts.get(page) else {
+    let noido_core::PageTextState::Known(text) = h.app.session.texts().get(page) else {
         panic!("page {page}'s text is not known");
     };
     let r = text.caret_rect(char).expect("a caret on the text");
@@ -3617,7 +3639,12 @@ fn write_and_leave(h: &mut Harness, text: &str) {
 fn textless() -> Harness {
     let engine = TextEngine::new(&[&[]]);
     let mut h = searching(&engine);
-    h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(0),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     h
 }
 
@@ -3709,7 +3736,7 @@ fn change_twice(h: &mut Harness, between: impl FnOnce(&mut Harness)) {
     h.reload(Arc::new(second), new_version());
     first.open_gate();
     h.until(|h| h.app.anchoring.sent.is_none());
-    h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+    h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
     h.frames(5, vec![]);
 }
 

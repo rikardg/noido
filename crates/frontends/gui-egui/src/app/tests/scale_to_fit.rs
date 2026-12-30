@@ -280,7 +280,12 @@ fn a_highlight_follows_its_text_when_scaled() {
     ));
     h.app.arrival = Some((Target::Page(4), false));
     h.frames(4, vec![]);
-    h.until(|h| matches!(h.app.texts.get(4), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(4),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     h.frames(3, vec![]);
     let dark = h.ctx.global_style().visuals.dark_mode;
     let fill = select::highlight_fill(HighlightColour::Yellow, dark);
@@ -288,7 +293,12 @@ fn a_highlight_follows_its_text_when_scaled() {
     let at = screen_pos(&h, 4, 80.0, 95.0);
     assert!(filled_with(&h, fill).iter().any(|r| r.contains(at)));
     toggle_scale_to_fit(&mut h);
-    h.until(|h| matches!(h.app.texts.get(4), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(4),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     h.frames(3, vec![]);
     let at = screen_pos(&h, 4, 40.0, 47.5);
     let rects = filled_with(&h, fill);
@@ -309,10 +319,11 @@ fn a_search_hit_is_drawn_at_the_scaled_place() {
     toggle_scale_to_fit(&mut h);
     // "cat" is 18 points wide on the page, 9 once halved.
     h.until(|h| {
-        h.app.search_state.finished()
+        h.app.is_searched()
             && h.app
-                .search_state
-                .hits
+                .session
+                .search()
+                .hits()
                 .on_page(4)
                 .first()
                 .is_some_and(|hit| hit.text.rects[0].width < 12.0)

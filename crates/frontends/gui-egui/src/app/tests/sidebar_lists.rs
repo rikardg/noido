@@ -1104,7 +1104,7 @@ fn sidebar_thumb_jumps_back_from_the_matches() {
     assert_eq!(h.app.view.centre_page(), Some(25));
     focus_search(&mut h);
     h.press(egui::Key::Escape, Modifiers::NONE);
-    assert_eq!(h.app.search_state.searched(), None);
+    assert_eq!(h.app.session.search().searched(), None);
     let first = sidebar_thumb_top(&h);
     assert!(first > top + 100.0, "{top} {first}");
     h.frames(30, vec![]);
@@ -1373,7 +1373,7 @@ fn a_click_that_stops_a_matches_glide_jumps_nowhere() {
     search_for(&mut h, "cat");
     h.frames(2, vec![]);
     assert_eq!(h.app.sidebar.tab, SidebarTab::Results);
-    let current = h.app.search_state.hits.current();
+    let current = h.app.session.search().hits().current();
     let at = h.app.sidebar_view.result_rows()[3].1.center();
     fling_sidebar(&mut h, at, results_list_offset);
     let row = |h: &Harness| {
@@ -1388,7 +1388,7 @@ fn a_click_that_stops_a_matches_glide_jumps_nowhere() {
     h.click(at);
     h.frames(2, vec![]);
     assert_eq!(
-        h.app.search_state.hits.current(),
+        h.app.session.search().hits().current(),
         current,
         "the click jumped"
     );
@@ -1400,7 +1400,7 @@ fn a_click_that_stops_a_matches_glide_jumps_nowhere() {
     let under = row(&h);
     h.click(at);
     h.frames(2, vec![]);
-    assert_eq!(h.app.search_state.hits.current(), Some(under));
+    assert_eq!(h.app.session.search().hits().current(), Some(under));
 }
 
 // Text highlights on the thumbnails.
@@ -1446,7 +1446,7 @@ fn sidebar_paints_highlights_on_thumbnails() {
     assert_eq!(marks.len(), 1, "{marks:?}");
 
     // Scaled from the highlight's page-point rectangle, as on the page.
-    let noido_core::PageTextState::Known(text) = h.app.texts.get(0) else {
+    let noido_core::PageTextState::Known(text) = h.app.session.texts().get(0) else {
         panic!("page 0's text is not known");
     };
     let area = text.rects(0..7)[0];
@@ -1475,7 +1475,12 @@ fn sidebar_paints_a_highlight_across_pages_on_each_thumbnail() {
         Caret { page: 1, char: 3 },
         HighlightColour::Blue,
     ));
-    h.until(|h| matches!(h.app.texts.get(1), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(1),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     h.frames(2, vec![]);
     let dark = h.ctx.global_style().visuals.dark_mode;
     let fill = select::highlight_fill(HighlightColour::Blue, dark);
@@ -1498,7 +1503,12 @@ fn a_highlight_out_of_view_is_marked_on_its_thumbnail() {
     h.press(egui::Key::F9, Modifiers::NONE);
     // Only the sidebar shows the page.
     h.until(|h| drawn_pages(h).contains(&2));
-    let unread = |h: &Harness| matches!(h.app.texts.get(2), noido_core::PageTextState::Unknown);
+    let unread = |h: &Harness| {
+        matches!(
+            h.app.session.texts().get(2),
+            noido_core::PageTextState::Unknown
+        )
+    };
     assert!(unread(&h), "its text was there without the sidebar");
     h.app.annotations.add(Annotation::new(
         Caret { page: 2, char: 0 },
@@ -1532,7 +1542,12 @@ fn sidebar_waits_for_a_pages_text_before_marking_its_thumbnail() {
     );
 
     engine.open_gate();
-    h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(0),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     h.frames(2, vec![]);
     assert!(
         !marks_in(&h, sidebar_thumb(&h, 0), fill).is_empty(),

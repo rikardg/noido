@@ -6,7 +6,7 @@ use std::sync::Arc;
 use eframe::egui;
 use noido_core::{Target, TextKind, preset_of};
 use noido_engine::PdfBytes;
-use noido_session::AnyEngine;
+use noido_session::{AnyEngine, Session, Source};
 use noido_settings::{PresetsFile, SettingsFile};
 use noido_state::{DocKey, DocState, Slot, Store};
 
@@ -76,7 +76,7 @@ pub fn shared_waker(ctx: &egui::Context, viewport: egui::ViewportId) -> watch::W
     clippy::disallowed_methods,
     reason = "on the worker that loads the document"
 )]
-fn session(store: &Store, key: DocKey, wake: watch::Waker) -> (Store, Slot, Option<DocState>) {
+fn load_state(store: &Store, key: DocKey, wake: watch::Waker) -> (Store, Slot, Option<DocState>) {
     let (mut slot, restored) = store.load(key);
     store.wake_on_failure(&mut slot, wake);
     (store.clone(), slot, restored)
@@ -97,14 +97,14 @@ pub fn open(
     let bytes = load_document(path)?;
     let key = crate::load::doc_key(&bytes, real);
     // Read before the app is built: `with_persistence` takes the state.
-    let session = shared
+    let saved = shared
         .store
         .as_ref()
-        .map(|store| session(store, key.clone(), shared_waker(ctx, viewport)));
+        .map(|store| load_state(store, key.clone(), shared_waker(ctx, viewport)));
 
     // The reader's turns, from the start: the threads hand out pages turned.
     let transforms = noido_render::Transforms::new(
-        session
+        saved
             .as_ref()
             .and_then(|(_, _, restored)| restored.as_ref())
             .map(|state| state.transforms.clone())
@@ -115,7 +115,7 @@ pub fn open(
     read_both(&shared.settings, &shared.presets, READ_WAIT);
     let (_, presets) = shared.presets.latest();
     let kind = text_kind(&bytes);
-    let restored = (session.as_ref()).and_then(|(_, _, restored)| restored.as_ref());
+    let restored = (saved.as_ref()).and_then(|(_, _, restored)| restored.as_ref());
     let preset = preset_of(
         restored.and_then(|state| state.preset.clone()),
         restored.is_some(),
@@ -138,13 +138,19 @@ pub fn open(
         renderer,
         thumbnailer,
         sidebar,
-        searcher,
         linker,
         info,
         engine,
         bytes,
     } = Version::start(&engine, &transforms, bytes, &shared_waker(ctx, viewport))
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut session = Session::new(info.engine_sizes.len(), shared_waker(ctx, viewport));
+    session.replace(Source {
+        engine: engine.clone(),
+        bytes: bytes.clone(),
+        transforms: transforms.clone(),
+        page_count: info.engine_sizes.len(),
+    });
     let source = info::Source {
         engine: engine.clone(),
         bytes: bytes.clone(),
@@ -172,7 +178,7 @@ pub fn open(
         .with_link_path(real.to_owned())
         .with_thumbnails(thumbnailer)
         .with_sidebar_renderer(sidebar)
-        .with_searcher(searcher)
+        .with_session(session)
         .with_linker(linker)
         .with_source(source)
         .with_typesetting(typesetting);
@@ -182,7 +188,7 @@ pub fn open(
     };
     let waker = shared_waker(ctx, viewport);
     let app = app.with_settings(Choices::new(shared.settings.clone(), waker));
-    let app = match session {
+    let app = match saved {
         Some((store, slot, restored)) => app.with_persistence(store, slot, restored),
         None => app,
     };
@@ -216,7 +222,7 @@ mod tests {
         let _ = ctx.run_logic(&egui::RawInput::default(), |_| {});
         let key = DocKey::new(b"x", Path::new("/x.pdf"));
         let store = Store::at(dir.path());
-        let (store, slot, _) = session(&store, key, shared_waker(&ctx, id));
+        let (store, slot, _) = load_state(&store, key, shared_waker(&ctx, id));
         assert!(!ctx.has_requested_repaint_for(&id));
         let state = crate::app::tests::blank_state();
         store.save(&slot, &state).unwrap();

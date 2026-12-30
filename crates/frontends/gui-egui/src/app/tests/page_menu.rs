@@ -98,21 +98,16 @@ fn rotating_a_page_redoes_the_search() {
     let searcher = engine.clone();
     let mut h = Harness::build_with(Arc::new(engine), move |app| {
         let transforms = app.transforms.clone();
-        app.with_searcher(TextSearcher::start(
-            Arc::new(searcher),
-            PdfBytes::default(),
-            transforms,
-            Box::new(|| {}),
-        ))
+        app.with_text(Arc::new(searcher), PdfBytes::default(), transforms)
     });
     search_for(&mut h, "World");
-    let rect = |h: &Harness| h.app.search_state.hits.on_page(0)[0].text.rects[0];
+    let rect = |h: &Harness| h.app.session.search().hits().on_page(0)[0].text.rects[0];
     let wide = rect(&h);
     assert!(wide.width > wide.height, "{wide:?}");
     h.app.set_rotation(0, Rotation::R90);
     h.until(|h| {
-        h.app.search_state.finished()
-            && !h.app.search_state.hits.on_page(0).is_empty()
+        h.app.is_searched()
+            && !h.app.session.search().hits().on_page(0).is_empty()
             && rect(h).height > rect(h).width
     });
     let tall = rect(&h);
@@ -126,12 +121,7 @@ fn turned_search(pages: &[&[&str]], query: &str) -> Harness {
     let searcher = engine.clone();
     let mut h = Harness::build_with(Arc::new(engine), move |app| {
         let transforms = app.transforms.clone();
-        app.with_searcher(TextSearcher::start(
-            Arc::new(searcher),
-            PdfBytes::default(),
-            transforms,
-            Box::new(|| {}),
-        ))
+        app.with_text(Arc::new(searcher), PdfBytes::default(), transforms)
     });
     search_for(&mut h, query);
     h
@@ -140,12 +130,12 @@ fn turned_search(pages: &[&[&str]], query: &str) -> Harness {
 #[test]
 fn turning_a_page_without_hits_leaves_the_search_alone() {
     let mut h = turned_search(&[&["cat"], &["dog"], &["cat"]], "cat");
-    h.app.search_state.hits.set_current(Some(1));
-    let generation = h.app.search_state.generation();
+    h.app.session.pick_hit(1);
+    let generation = h.app.session.search().generation();
     h.app.set_rotation(1, Rotation::R90);
     h.frames(4, vec![]);
-    assert_eq!(h.app.search_state.generation(), generation);
-    assert_eq!(h.app.search_state.hits.current(), Some(1));
+    assert_eq!(h.app.session.search().generation(), generation);
+    assert_eq!(h.app.session.search().hits().current(), Some(1));
 }
 
 #[test]
@@ -153,13 +143,13 @@ fn turning_a_page_with_hits_keeps_the_current_hit() {
     // Each hit in turn, so one is not where a plain re-run would land.
     for current in 0..3 {
         let mut h = turned_search(&[&["cat"], &["cat"], &["cat"]], "cat");
-        h.app.search_state.hits.set_current(Some(current));
+        h.app.session.pick_hit(current);
         h.app.set_rotation(1, Rotation::R90);
         h.frames(2, vec![]);
-        h.until(|h| h.app.search_state.finished() && h.app.search_state.hits.len() == 3);
-        let kept = h.app.search_state.hits.current();
+        h.until(|h| h.app.is_searched() && h.app.session.search().hits().len() == 3);
+        let kept = h.app.session.search().hits().current();
         let page = kept
-            .and_then(|i| h.app.search_state.hits.get(i))
+            .and_then(|i| h.app.session.search().hits().get(i))
             .map(|hit| hit.page);
         assert_eq!(page, Some(current), "current {kept:?}");
     }

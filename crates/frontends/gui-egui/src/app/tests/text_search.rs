@@ -61,13 +61,8 @@ fn searching_with_text(engine: &TextEngine, bytes: usize) -> Harness {
     let searcher = engine.clone();
     Harness::build_with(Arc::new(engine.clone()), move |app| {
         let transforms = app.transforms.clone();
-        app.with_searcher(TextSearcher::start(
-            Arc::new(searcher),
-            PdfBytes::default(),
-            transforms,
-            Box::new(|| {}),
-        ))
-        .with_text_budget(bytes)
+        app.with_text(Arc::new(searcher), PdfBytes::default(), transforms)
+            .with_text_budget(bytes)
     })
 }
 
@@ -107,11 +102,11 @@ fn prose() -> TextEngine {
 fn a_book_read_through_keeps_only_what_the_budget_holds() {
     let engine = prose();
     let mut h = searching_with_text(&engine, 1 << 20);
-    h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+    h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
     go_to(&mut h, 40);
     h.until(|h| h.centre().page >= 40);
     h.frames(2, vec![]);
-    let kept = h.app.texts.retained_bytes();
+    let kept = h.app.session.texts().retained_bytes();
     assert!(
         kept <= 1 << 20,
         "{kept} bytes of text kept after forty pages, on a megabyte budget"
@@ -133,7 +128,7 @@ fn a_search_leaves_the_app_holding_only_the_page_shown() {
         "the search read only {} pages",
         engine.calls()
     );
-    let kept = h.app.texts.retained_bytes();
+    let kept = h.app.session.texts().retained_bytes();
     assert!(
         kept <= 1 << 20,
         "{kept} bytes of text kept after searching, on a megabyte budget"
@@ -180,7 +175,8 @@ fn the_pages_beside_a_selection_are_read_once_whatever_the_budget() {
     let engine = TextEngine::new(&pages);
     let mut h = searching_with_text(&engine, 1);
     go_to(&mut h, 4);
-    let known = |h: &Harness, page| matches!(h.app.texts.get(page), PageTextState::Known(_));
+    let known =
+        |h: &Harness, page| matches!(h.app.session.texts().get(page), PageTextState::Known(_));
     h.until(|h| pages_shown(h).all(|page| known(h, page)));
     let shown: Vec<usize> = pages_shown(&h).collect();
     let (first, last) = (shown[0], shown[shown.len() - 1]);
@@ -206,18 +202,18 @@ fn text_of_a_page_out_of_reach_is_let_go() {
     let engine = TextEngine::cats();
     // Room for barely one page: only what is on screen stays.
     let mut h = searching_with_text(&engine, 200);
-    h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+    h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
     go_to(&mut h, 3);
     h.until(|h| h.centre().page >= 3);
-    h.until(|h| matches!(h.app.texts.get(3), PageTextState::Known(_)));
+    h.until(|h| matches!(h.app.session.texts().get(3), PageTextState::Known(_)));
     h.frames(2, vec![]);
     assert!(
-        matches!(h.app.texts.get(0), PageTextState::Unknown),
+        matches!(h.app.session.texts().get(0), PageTextState::Unknown),
         "page 1's text stayed with the reader on page {}",
         h.centre().page
     );
     assert!(
-        matches!(h.app.texts.get(3), PageTextState::Known(_)),
+        matches!(h.app.session.texts().get(3), PageTextState::Known(_)),
         "the page on screen lost its text"
     );
 
@@ -226,7 +222,7 @@ fn text_of_a_page_out_of_reach_is_let_go() {
     while h.centre().page > 0 {
         h.press(egui::Key::PageUp, Modifiers::NONE);
     }
-    h.until(|h| matches!(h.app.texts.get(0), PageTextState::Known(_)));
+    h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
     assert!(
         engine.calls() > calls,
         "page 1's text came back without being read again"
@@ -243,7 +239,7 @@ fn reload_brings_new_searcher() {
     let arrived = |h: &Harness| {
         let mut visible = pages_shown(h);
         !visible.is_empty()
-            && visible.all(|p| matches!(h.app.texts.get(p), PageTextState::Known(_)))
+            && visible.all(|p| matches!(h.app.session.texts().get(p), PageTextState::Known(_)))
     };
     h.until(arrived);
     assert!(arrived(&h), "the pages on screen never got their text");
@@ -268,9 +264,9 @@ fn typing_searches_after_delay() {
     focus_search(&mut h);
     h.typed("cat");
     h.frames(5, vec![]);
-    assert_eq!(h.app.search_state.searched(), None);
+    assert_eq!(h.app.session.search().searched(), None);
     h.frames(15, vec![]);
-    assert_eq!(h.app.search_state.searched(), Some("cat"));
+    assert_eq!(h.app.session.search().searched(), Some("cat"));
 }
 
 #[test]
@@ -278,10 +274,10 @@ fn first_hit_is_jumped_to_once() {
     let engine = TextEngine::cats();
     let mut h = searching(&engine);
     search_for(&mut h, "cat");
-    assert_eq!(h.app.search_state.hits.len(), 2);
-    assert_eq!(h.app.search_state.hits.current(), Some(0));
+    assert_eq!(h.app.session.search().hits().len(), 2);
+    assert_eq!(h.app.session.search().hits().current(), Some(0));
     assert_eq!(h.app.view.centre_page(), Some(2));
-    assert_eq!(h.app.search_state.first(), First::Done);
+    assert_eq!(h.app.session.search().first(), First::Done);
 }
 
 #[test]
@@ -290,7 +286,7 @@ fn search_starts_at_current_page() {
     let mut h = searching(&engine);
     go_to(&mut h, 5);
     search_for(&mut h, "cat");
-    assert_eq!(h.app.search_state.hits.current(), Some(1));
+    assert_eq!(h.app.session.search().hits().current(), Some(1));
     assert_eq!(h.app.view.centre_page(), Some(7));
 }
 
@@ -301,16 +297,16 @@ fn reader_move_cancels_pending_jump() {
     focus_search(&mut h);
     h.typed("cat");
     h.frames(20, vec![]);
-    assert_eq!(h.app.search_state.searched(), Some("cat"));
+    assert_eq!(h.app.session.search().searched(), Some("cat"));
     h.press(egui::Key::PageDown, Modifiers::NONE);
     h.frames(3, vec![]);
     let offset = h.app.view.offset();
     engine.open_gate();
-    h.until(|h| h.app.search_state.finished());
+    h.until(|h| h.app.is_searched());
     h.frames(3, vec![]);
-    assert_eq!(h.app.search_state.hits.len(), 2);
+    assert_eq!(h.app.session.search().hits().len(), 2);
     assert_eq!(h.app.view.offset(), offset);
-    assert_eq!(h.app.search_state.hits.current(), None);
+    assert_eq!(h.app.session.search().hits().current(), None);
 }
 
 #[test]
@@ -319,9 +315,9 @@ fn stale_generation_is_ignored() {
     let mut h = searching(&engine);
     search_for(&mut h, "a");
     h.typed("t");
-    h.until(|h| h.app.search_state.searched() == Some("at") && h.app.search_state.finished());
+    h.until(|h| h.app.session.search().searched() == Some("at") && h.app.is_searched());
     // "cat", "sat" on page 2, "cat" on page 7.
-    let hits = &h.app.search_state.hits;
+    let hits = &h.app.session.search().hits();
     assert_eq!(hits.len(), 3);
     for i in 0..3 {
         assert_eq!(hits.get(i).unwrap().text.range.len(), 2);
@@ -351,8 +347,8 @@ fn esc_clears_search_and_keeps_focus() {
     h.press(egui::Key::Escape, Modifiers::NONE);
     h.frames(2, vec![]);
     assert_eq!(h.app.search, "");
-    assert!(h.app.search_state.hits.is_empty());
-    assert_eq!(h.app.search_state.searched(), None);
+    assert!(h.app.session.search().hits().is_empty());
+    assert_eq!(h.app.session.search().searched(), None);
     assert!(h.ctx.text_edit_focused());
     assert!(h.app.sidebar.open);
 }
@@ -426,14 +422,14 @@ fn the_first_letter_shows_the_results_list_at_once() {
     // Through the typing delay and into the search, which finds
     // nothing until the gate opens.
     for _ in 0..30 {
-        waited += usize::from(h.app.search_state.searched().is_none());
+        waited += usize::from(h.app.session.search().searched().is_none());
         assert_eq!(h.app.sidebar.tab, SidebarTab::Results);
         assert!(h.app.sidebar_view.drawn().is_empty(), "thumbnails");
         assert!(h.texts().contains(&line), "{:?}", h.texts());
         h.frames(1, vec![]);
     }
     assert!(waited > 5, "searched at once");
-    assert_eq!(h.app.search_state.searched(), Some("c"));
+    assert_eq!(h.app.session.search().searched(), Some("c"));
     engine.open_gate();
     h.until(|h| !h.app.sidebar_view.result_rows().is_empty());
 }
@@ -449,7 +445,7 @@ fn a_letter_deleted_before_it_is_searched_returns_from_results() {
         assert_eq!(h.app.sidebar.tab, SidebarTab::Results);
         h.app.search = left.into();
         h.frames(1, vec![]);
-        assert_eq!(h.app.search_state.searched(), None);
+        assert_eq!(h.app.session.search().searched(), None);
         assert_eq!(h.app.sidebar.tab, SidebarTab::Outline, "{left:?}");
         h.frames(20, vec![]);
         assert_eq!(h.app.sidebar.tab, SidebarTab::Outline, "{left:?}");
@@ -478,7 +474,7 @@ fn new_query_from_another_tab_goes_to_results() {
     click_tab(&mut h, SidebarTab::Thumbnails);
     assert_eq!(h.app.sidebar.tab, SidebarTab::Thumbnails);
     h.app.search = "dog".into();
-    h.until(|h| h.app.search_state.searched() == Some("dog") && h.app.search_state.finished());
+    h.until(|h| h.app.session.search().searched() == Some("dog") && h.app.is_searched());
     h.frames(2, vec![]);
     assert_eq!(h.app.sidebar.tab, SidebarTab::Results);
 }
@@ -501,11 +497,11 @@ fn search_stays_while_on_another_tab() {
     let mut h = searching(&more_cats());
     h.press(egui::Key::F9, Modifiers::NONE);
     search_for(&mut h, "cat");
-    let hits = h.app.search_state.hits.len();
+    let hits = h.app.session.search().hits().len();
     click_tab(&mut h, SidebarTab::Outline);
     h.frames(3, vec![]);
-    assert_eq!(h.app.search_state.searched(), Some("cat"));
-    assert_eq!(h.app.search_state.hits.len(), hits);
+    assert_eq!(h.app.session.search().searched(), Some("cat"));
+    assert_eq!(h.app.session.search().hits().len(), hits);
     assert!(hits > 0);
     click_tab(&mut h, SidebarTab::Results);
     assert!(!h.app.sidebar_view.result_rows().is_empty());
@@ -518,7 +514,7 @@ fn reload_rerunning_the_search_does_not_switch() {
     search_for(&mut h, "cat");
     click_tab(&mut h, SidebarTab::Thumbnails);
     h.reload(Arc::new(more_cats()), recompiled_key());
-    h.until(|h| h.app.search_state.finished() && !h.app.search_state.hits.is_empty());
+    h.until(|h| h.app.is_searched() && !h.app.session.search().hits().is_empty());
     h.frames(2, vec![]);
     assert_eq!(h.app.sidebar.tab, SidebarTab::Thumbnails);
 }
@@ -533,9 +529,9 @@ fn reload_while_typing_goes_to_results() {
     click_tab(&mut h, SidebarTab::Thumbnails);
     focus_search(&mut h);
     h.typed("dog");
-    assert_eq!(h.app.search_state.searched(), Some("cat"));
+    assert_eq!(h.app.session.search().searched(), Some("cat"));
     h.reload(Arc::new(more_cats()), recompiled_key());
-    assert_eq!(h.app.search_state.searched(), Some("dog"));
+    assert_eq!(h.app.session.search().searched(), Some("dog"));
     h.frames(2, vec![]);
     assert_eq!(h.app.sidebar.tab, SidebarTab::Results);
 }
@@ -552,9 +548,9 @@ fn reload_while_typing_blank_returns_from_results() {
     assert_eq!(h.app.sidebar.tab, SidebarTab::Results);
     focus_search(&mut h);
     h.typed("  ");
-    assert_eq!(h.app.search_state.searched(), Some("cat"));
+    assert_eq!(h.app.session.search().searched(), Some("cat"));
     h.reload(Arc::new(more_cats()), recompiled_key());
-    assert_eq!(h.app.search_state.searched(), None);
+    assert_eq!(h.app.session.search().searched(), None);
     h.frames(2, vec![]);
     assert_eq!(h.app.sidebar.tab, SidebarTab::Thumbnails);
 }
@@ -610,9 +606,9 @@ fn reload_reruns_search_without_moving() {
     pages[4] = &["cat"];
     pages[8] = &["cat"];
     h.reload(Arc::new(TextEngine::new(&pages)), recompiled_key());
-    h.until(|h| h.app.search_state.finished() && !h.app.search_state.hits.is_empty());
+    h.until(|h| h.app.is_searched() && !h.app.session.search().hits().is_empty());
     h.frames(2, vec![]);
-    let hits = &h.app.search_state.hits;
+    let hits = &h.app.session.search().hits();
     let found: Vec<usize> = (0..hits.len()).map(|i| hits.get(i).unwrap().page).collect();
     assert_eq!(found, [4, 8]);
     assert_eq!(hits.current(), Some(0));
@@ -631,8 +627,8 @@ fn reload_while_typing_jumps_to_new_text() {
     pages[2] = &["a cat"];
     pages[6] = &["the cat sat"];
     h.reload(Arc::new(TextEngine::new(&pages)), recompiled_key());
-    assert_eq!(h.app.search_state.searched(), Some("cat sat"));
-    h.until(|h| h.app.search_state.finished() && !h.app.search_state.hits.is_empty());
+    assert_eq!(h.app.session.search().searched(), Some("cat sat"));
+    h.until(|h| h.app.is_searched() && !h.app.session.search().hits().is_empty());
     h.frames(3, vec![]);
     assert_eq!(current(&h), Some(0));
     assert_eq!(h.app.view.centre_page(), Some(6));
@@ -647,8 +643,8 @@ fn reload_before_first_hit_keeps_the_jump() {
     focus_search(&mut h);
     h.typed("cat");
     h.frames(20, vec![]);
-    assert_eq!(h.app.search_state.searched(), Some("cat"));
-    assert_eq!(h.app.search_state.hits.current(), None);
+    assert_eq!(h.app.session.search().searched(), Some("cat"));
+    assert_eq!(h.app.session.search().hits().current(), None);
     let offset = h.app.view.offset();
     let mut pages: Vec<&[&str]> = vec![&["a dog"]; 10];
     pages[6] = &["the cat sat"];
@@ -657,7 +653,7 @@ fn reload_before_first_hit_keeps_the_jump() {
     h.frames(3, vec![]);
     assert_eq!(h.app.view.offset(), offset);
     reloaded.open_gate();
-    h.until(|h| h.app.search_state.finished() && !h.app.search_state.hits.is_empty());
+    h.until(|h| h.app.is_searched() && !h.app.session.search().hits().is_empty());
     h.frames(3, vec![]);
     assert_eq!(current(&h), Some(0));
     assert_eq!(h.app.view.centre_page(), Some(6));
@@ -717,10 +713,10 @@ fn step_while_typing_searches_new_text(key: egui::Key, modifiers: Modifiers) {
     h.typed(" sat");
     h.press(key, modifiers);
     assert_eq!(h.app.view.centre_page(), Some(2), "went to an old hit");
-    assert_eq!(h.app.search_state.searched(), Some("cat sat"));
-    h.until(|h| h.app.search_state.finished());
+    assert_eq!(h.app.session.search().searched(), Some("cat sat"));
+    h.until(|h| h.app.is_searched());
     h.frames(3, vec![]);
-    assert_eq!(h.app.search_state.hits.len(), 1);
+    assert_eq!(h.app.session.search().hits().len(), 1);
     assert_eq!(current(&h), Some(0));
     assert_eq!(h.app.view.centre_page(), Some(2));
 }
@@ -755,8 +751,8 @@ fn step_while_typing_from(
     focus_search(&mut h);
     h.typed("cat");
     h.press(key, modifiers);
-    assert_eq!(h.app.search_state.searched(), Some("cat"));
-    h.until(|h| h.app.search_state.finished());
+    assert_eq!(h.app.session.search().searched(), Some("cat"));
+    h.until(|h| h.app.is_searched());
     h.frames(3, vec![]);
     (h.app.view.centre_page(), current(&h))
 }
@@ -816,9 +812,9 @@ fn back_pending(engine: &TextEngine) -> Harness {
     focus_search(&mut h);
     h.typed("cat");
     h.press(egui::Key::Enter, Modifiers::SHIFT);
-    h.until(|h| h.app.search_state.hits.len() == 3);
-    assert!(!h.app.search_state.finished());
-    assert_eq!(h.app.search_state.first(), First::Back);
+    h.until(|h| h.app.session.search().hits().len() == 3);
+    assert!(!h.app.is_searched());
+    assert_eq!(h.app.session.search().first(), First::Back);
     h
 }
 
@@ -831,7 +827,7 @@ fn second_step_drops_pending_back() {
     h.press(egui::Key::Enter, Modifiers::SHIFT);
     assert_eq!(current_hit_page(&h), Some(3));
     engine.open_gate();
-    h.until(|h| h.app.search_state.finished());
+    h.until(|h| h.app.is_searched());
     h.frames(3, vec![]);
     assert_eq!(current_hit_page(&h), Some(3));
     assert_eq!(h.app.view.centre_page(), Some(3));
@@ -848,7 +844,7 @@ fn click_on_result_drops_pending_back() {
     h.frames(2, vec![]);
     assert_eq!(current_hit_page(&h), Some(10));
     engine.open_gate();
-    h.until(|h| h.app.search_state.finished());
+    h.until(|h| h.app.is_searched());
     h.frames(3, vec![]);
     assert_eq!(current_hit_page(&h), Some(10));
     assert_eq!(h.app.view.centre_page(), Some(10));
@@ -864,7 +860,7 @@ fn reader_move_cancels_pending_back() {
     h.frames(3, vec![]);
     let offset = h.app.view.offset();
     engine.open_gate();
-    h.until(|h| h.app.search_state.finished());
+    h.until(|h| h.app.is_searched());
     h.frames(3, vec![]);
     assert_eq!(h.app.view.offset(), offset);
     assert_eq!(current(&h), None);
@@ -880,7 +876,7 @@ fn reload_keeps_pending_back() {
     reloaded.open_gate();
     h.reload(Arc::new(reloaded), recompiled_key());
     engine.open_gate();
-    h.until(|h| h.app.search_state.finished());
+    h.until(|h| h.app.is_searched());
     h.frames(3, vec![]);
     assert_eq!(current_hit_page(&h), Some(1));
     assert_eq!(h.app.view.centre_page(), Some(1));
@@ -911,8 +907,8 @@ fn step_on_emptied_field_clears_search() {
     h.frames(1, events);
     assert_eq!(h.app.search, "");
     assert_eq!(h.app.view.centre_page(), Some(2), "went to an old hit");
-    assert_eq!(h.app.search_state.searched(), None);
-    assert!(h.app.search_state.hits.is_empty());
+    assert_eq!(h.app.session.search().searched(), None);
+    assert!(h.app.session.search().hits().is_empty());
 }
 
 #[test]
@@ -937,8 +933,9 @@ fn previous_after_scrolling_goes_from_view() {
     // 6's view reaches page 7's top.
     let page = h
         .app
-        .search_state
-        .hits
+        .session
+        .search()
+        .hits()
         .get(current(&h).unwrap())
         .unwrap()
         .page;
@@ -1213,9 +1210,9 @@ fn cleared_search_shows_thumbnails_again() {
 fn counter_and_status() {
     let mut h = searching(&more_cats());
     search_for(&mut h, "cat");
-    assert_eq!(h.app.search_state.counter(), "1 of 4");
+    assert_eq!(h.app.session.search().counter(), "1 of 4");
     search_for(&mut h, "zebra");
-    assert_eq!(h.app.search_state.counter(), "No matches");
+    assert_eq!(h.app.session.search().counter(), "No matches");
 }
 
 const NO_TEXT: &str = "This document has no text to search";
@@ -1297,19 +1294,19 @@ fn no_text_is_not_said_before_every_page_is_read() {
     let mut h = searching(&engine);
     focus_search(&mut h);
     h.typed("cat");
-    h.until(|h| h.app.search_state.status(3) == "Searching… page 2 of 3");
+    h.until(|h| h.app.session.search().status(3) == "Searching… page 2 of 3");
     h.frames(2, vec![]);
     assert_eq!(drawn(&h, NO_TEXT) + drawn(&h, "No text"), 0);
     engine.open_gate();
-    h.until(|h| h.app.search_state.finished());
+    h.until(|h| h.app.is_searched());
     h.frames(2, vec![]);
     assert_eq!(drawn(&h, NO_TEXT), 1);
     // The next letter doesn't take it away while its search runs.
     h.typed("s");
     h.frames(1, vec![]);
     assert_eq!(drawn(&h, NO_TEXT), 1);
-    h.until(|h| h.app.search_state.searched() == Some("cats"));
-    assert_eq!(h.app.search_state.status(3), NO_TEXT);
+    h.until(|h| h.app.session.search().searched() == Some("cats"));
+    assert_eq!(h.app.session.search().status(3), NO_TEXT);
 }
 
 #[test]
@@ -1326,13 +1323,13 @@ fn text_on_one_page_is_an_ordinary_no_matches() {
 fn a_reload_that_brings_text_is_searched() {
     let mut h = searching(&no_pages_with_text());
     search_for(&mut h, "cat");
-    assert_eq!(h.app.search_state.status(3), NO_TEXT);
+    assert_eq!(h.app.session.search().status(3), NO_TEXT);
     let new = TextEngine::cats().gated();
     h.reload(Arc::new(new.clone()), recompiled_key());
-    assert!(h.app.search_state.status(10).starts_with("Searching"));
-    assert_eq!(h.app.search_state.counter(), "");
+    assert!(h.app.session.search().status(10).starts_with("Searching"));
+    assert_eq!(h.app.session.search().counter(), "");
     new.open_gate();
-    h.until(|h| h.app.search_state.finished() && !h.app.search_state.hits.is_empty());
+    h.until(|h| h.app.is_searched() && !h.app.session.search().hits().is_empty());
     h.frames(2, vec![]);
     assert_eq!(drawn(&h, NO_TEXT) + drawn(&h, "No text"), 0);
 }
@@ -1416,28 +1413,28 @@ fn missed_pages_are_told_when_the_search_is_done() {
     let mut h = searching(&engine);
     focus_search(&mut h);
     h.typed("cat");
-    h.until(|h| h.app.search_state.status(10) == "Searching… page 9 of 10");
-    assert_eq!(h.app.search_state.counter(), "1 of 4");
+    h.until(|h| h.app.session.search().status(10) == "Searching… page 9 of 10");
+    assert_eq!(h.app.session.search().counter(), "1 of 4");
     engine.open_gate();
-    h.until(|h| h.app.search_state.finished());
-    assert_eq!(h.app.search_state.status(10), UNREAD);
-    assert_eq!(h.app.search_state.counter(), "1 of 4+");
+    h.until(|h| h.app.is_searched());
+    assert_eq!(h.app.session.search().status(10), UNREAD);
+    assert_eq!(h.app.session.search().counter(), "1 of 4+");
     // The next query misses them too.
     h.app.search = "one".into();
-    h.until(|h| h.app.search_state.searched() == Some("one") && h.app.search_state.finished());
-    assert_eq!(h.app.search_state.status(10), UNREAD);
+    h.until(|h| h.app.session.search().searched() == Some("one") && h.app.is_searched());
+    assert_eq!(h.app.session.search().status(10), UNREAD);
 }
 
 #[test]
 fn a_reload_that_reads_every_page_forgets_the_missed_ones() {
     let mut h = searching(&more_cats().unreadable(&[5]));
     search_for(&mut h, "cat");
-    assert_eq!(h.app.search_state.status(10), UNREAD);
+    assert_eq!(h.app.session.search().status(10), UNREAD);
     h.reload(Arc::new(more_cats()), recompiled_key());
-    h.until(|h| h.app.search_state.finished());
-    assert_eq!(h.app.search_state.status(10), "");
-    assert_eq!(h.app.search_state.counter(), "1 of 4");
-    assert_eq!(h.app.search_state.counter_means(), None);
+    h.until(|h| h.app.is_searched());
+    assert_eq!(h.app.session.search().status(10), "");
+    assert_eq!(h.app.session.search().counter(), "1 of 4");
+    assert_eq!(h.app.session.search().counter_means(), None);
 }
 
 /// Also a comic with pages that can't be shown.
@@ -1447,14 +1444,13 @@ fn a_comic_has_no_text_to_search() {
         let path = format!("{}/../../../fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         let bytes = PdfBytes::from(std::fs::read(path).unwrap());
         let mut h = Harness::new();
-        h.app.search_state.set_searcher(TextSearcher::start(
+        h.app.read_text(
             Arc::new(engine_comic::ComicEngine),
             bytes,
             noido_render::Transforms::default(),
-            Box::new(|| {}),
-        ));
+        );
         search_for(&mut h, "cat");
-        assert_eq!(h.app.search_state.status(1), NO_TEXT, "{name}");
+        assert_eq!(h.app.session.search().status(1), NO_TEXT, "{name}");
     }
 }
 
@@ -1485,7 +1481,7 @@ fn at_hit_in_columns(at: usize) -> Harness {
     let mut h = searching(&two_columns());
     h.size = vec2(900.0, 500.0);
     search_for(&mut h, "cat");
-    assert_eq!(h.app.search_state.hits.len(), 6);
+    assert_eq!(h.app.session.search().hits().len(), 6);
     for _ in 0..at {
         h.press(egui::Key::G, Modifiers::COMMAND);
     }
@@ -1517,7 +1513,7 @@ fn look_at(h: &mut Harness, page: usize, y: f32, down: f32) {
     scroll_pages(h, to - down * height - h.app.view.offset().1);
     let (_, now) = h.app.view.offset();
     assert!((now + down * height - to).abs() < 1.0, "{now}, not {to}");
-    assert!(!h.app.search_state.at_hit);
+    assert!(!h.app.session.search().at_hit());
 }
 
 fn previous(h: &mut Harness) -> Option<usize> {
@@ -1529,9 +1525,9 @@ fn previous(h: &mut Harness) -> Option<usize> {
 /// Scrolls a little from hit `at`, which stays in view.
 fn nudge(h: &mut Harness, at: usize) {
     scroll_pages(h, 30.0);
-    assert!(!h.app.search_state.at_hit);
+    assert!(!h.app.session.search().at_hit());
     assert_eq!(current(h), Some(at));
-    let hit = h.app.search_state.hits.get(at).unwrap();
+    let hit = h.app.session.search().hits().get(at).unwrap();
     assert!(h.app.hit_in_view(hit), "hit {at}");
 }
 
@@ -1543,7 +1539,7 @@ fn a_hit_is_in_view_up_to_the_last_of_it_at_each_edge() {
     while h.app.view.scale() < 4.0 {
         h.app.view.apply(Action::ZoomIn);
     }
-    let hit = h.app.search_state.hits.get(4).unwrap().clone();
+    let hit = h.app.session.search().hits().get(4).unwrap().clone();
     let rect = hit.text.rects[0];
     let corner = |x, y| {
         let page = hit.page;
@@ -1661,7 +1657,7 @@ fn steps_pass_over_a_header_drawn_last_and_a_footer_drawn_first() {
         assert_eq!(next(&mut h), Some(2));
         look_at(&mut h, 2, 400.0, down);
         // The page's text has come: its order could be gone by.
-        h.until(|h| matches!(h.app.texts.get(2), PageTextState::Known(_)));
+        h.until(|h| matches!(h.app.session.texts().get(2), PageTextState::Known(_)));
         assert_eq!(step(&mut h), Some(to));
     }
 }
@@ -1725,9 +1721,9 @@ fn blank_query_is_no_search() {
     focus_search(&mut h);
     h.typed("  ");
     h.frames(20, vec![]);
-    assert_eq!(h.app.search_state.searched(), None);
-    assert_eq!(h.app.search_state.counter(), "");
-    assert_eq!(h.app.search_state.status(10), "");
+    assert_eq!(h.app.session.search().searched(), None);
+    assert_eq!(h.app.session.search().counter(), "");
+    assert_eq!(h.app.session.search().status(10), "");
 }
 
 #[test]
@@ -1745,7 +1741,7 @@ fn results_scroll_to_new_querys_first_hit() {
             .any(|&(i, _)| i == 0)
     );
     h.typed("t");
-    h.until(|h| h.app.search_state.searched() == Some("cat") && h.app.search_state.finished());
+    h.until(|h| h.app.session.search().searched() == Some("cat") && h.app.is_searched());
     h.frames(3, vec![]);
     assert_eq!(current(&h), Some(0));
     let rows = h.app.sidebar_view.result_rows();

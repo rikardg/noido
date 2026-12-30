@@ -90,9 +90,14 @@ fn change_during_anchoring_is_kept() {
         TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"], &["one more"]]).gated();
     engine.open_gate();
     let mut h = searching(&engine);
-    h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(0),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     // The text thread forgets the page, and reads it again behind the gate.
-    h.app.search_state.forget(0);
+    h.app.session.forget_on_thread(0);
     engine.close_gate();
     highlight_the_cat(&mut h);
     // A second highlight, on the line below, while the first waits.
@@ -227,12 +232,11 @@ fn opened_with(
     let searcher = engine.clone();
     let path = dir.path().to_owned();
     let h = Harness::build_with(Arc::new(engine), move |app| {
-        app.with_searcher(TextSearcher::start(
+        app.with_text(
             Arc::new(searcher),
             PdfBytes::default(),
             noido_render::Transforms::default(),
-            Box::new(|| {}),
-        ))
+        )
         .with_persistence(Store::at(&path), slot, restored)
     });
     (h, dir)
@@ -472,8 +476,13 @@ fn text_after_a_highlight_to_a_paragraphs_end_leaves_it_there() {
     let bytes = markdown_bytes(PARAGRAPHS);
     let dir = tempfile::TempDir::new().unwrap();
     let mut h = markdown_harness(&bytes, dir.path());
-    h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
-    let noido_core::PageTextState::Known(text) = h.app.texts.get(0) else {
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(0),
+            noido_core::PageTextState::Known(_)
+        )
+    });
+    let noido_core::PageTextState::Known(text) = h.app.session.texts().get(0) else {
         unreachable!()
     };
     let text = text.text();
@@ -507,7 +516,7 @@ fn text_after_a_highlight_to_a_paragraphs_end_leaves_it_there() {
         char: start,
     };
     let app = &mut h.app;
-    let texts = |page| app.texts.get(page);
+    let texts = |page| app.session.texts().get(page);
     let second = app.annotations.ids()[1];
     let resized = (app.annotations).set_range(second, from, next, &app.locations, texts);
     assert!(resized);
@@ -899,7 +908,7 @@ fn resized_off_an_edit(h: &mut Harness) {
     let app = &mut h.app;
     let to = highlight_on(&bytes, "lazy dog").carets(&app.locations);
     let (start, end) = to.unwrap();
-    let texts = |page| app.texts.get(page);
+    let texts = |page| app.session.texts().get(page);
     let first = app.annotations.ids()[0];
     assert!((app.annotations).set_range(first, start, end, &app.locations, texts));
     h.app.anchor(false);
@@ -1195,12 +1204,11 @@ fn undo_is_not_held_for_good_where_the_text_can_not_be_read() {
             .set_colour(h.app.annotations.ids()[0], HighlightColour::Green);
         h.reload(Arc::new(UnreadableEngine), recompiled_key());
         if !opens {
-            h.app.search_state.set_searcher(TextSearcher::start(
+            h.app.read_text(
                 Arc::new(NeverOpens),
                 PdfBytes::default(),
                 noido_render::Transforms::default(),
-                Box::new(|| {}),
-            ));
+            );
             h.app.anchor(true);
         }
         at_once(&mut h, &[Action::Undo, Action::Undo]);
@@ -1314,12 +1322,11 @@ fn text_opened_from(engine: &TextEngine, store: &Store) -> Harness {
     assert!(restored.is_some(), "not found");
     let (searcher, store) = (engine.clone(), store.clone());
     Harness::build_with(Arc::new(engine.clone()), move |app| {
-        app.with_searcher(TextSearcher::start(
+        app.with_text(
             Arc::new(searcher),
             PdfBytes::default(),
             noido_render::Transforms::default(),
-            Box::new(|| {}),
-        ))
+        )
         .with_persistence(store, slot, restored)
     })
 }
@@ -1731,7 +1738,7 @@ fn changes_from_before_a_pdf_was_saved_again_are_undone_where_the_text_is() {
     answered(&mut h);
     h.app.annotations.set_colour(cat, Pink);
     let app = &mut h.app;
-    let texts = |page| app.texts.get(page);
+    let texts = |page| app.session.texts().get(page);
     let [from, to] = [0, 11].map(|char| Caret { page: 0, char });
     assert!((app.annotations).set_range(cat, from, to, &app.locations, texts));
     h.app.anchor(false);
@@ -1983,12 +1990,13 @@ fn a_highlight_has_its_quote_as_soon_as_it_is_made() {
     let engine = TextEngine::new(&[&[CAT_LINE], &["a dog"], &["one more"]]).gated();
     engine.open_gate();
     let mut h = searching(&engine);
-    let known = |h: &Harness, page| matches!(h.app.texts.get(page), PageTextState::Known(_));
+    let known =
+        |h: &Harness, page| matches!(h.app.session.texts().get(page), PageTextState::Known(_));
     h.until(|h| known(h, 0));
     assert!(!known(&h, 1), "out of view");
     select_the_cat(&mut h);
     h.until(|h| known(h, 1));
-    h.app.search_state.forget(0);
+    h.app.session.forget_on_thread(0);
     engine.close_gate();
     highlight_the_cat(&mut h);
     assert_eq!(quotes(&h), [Some("the cat".to_owned())]);
@@ -2003,7 +2011,7 @@ fn a_highlight_has_its_quote_as_soon_as_it_is_made() {
     // The thread would have given it the same.
     engine.open_gate();
     let mut h = searching(&engine);
-    h.app.texts.reset(3);
+    h.app.session.forget_texts();
     h.app.annotations.add(the_cat());
     h.app.anchor(false);
     assert_eq!(quotes(&h), [None], "the text is not at hand");

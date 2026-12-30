@@ -657,7 +657,12 @@ fn text_everywhere() -> Harness {
     let lines = vec![line.as_str(); 34];
     let engine = TextEngine::new(&[lines.as_slice(); 11]);
     let mut h = searching(&engine);
-    h.until(|h| matches!(h.app.texts.get(0), noido_core::PageTextState::Known(_)));
+    h.until(|h| {
+        matches!(
+            h.app.session.texts().get(0),
+            noido_core::PageTextState::Known(_)
+        )
+    });
     h.press(egui::Key::S, Modifiers::NONE);
     h.frames(2, vec![]);
     h
@@ -813,7 +818,7 @@ fn forward_drops_the_screen_edge() {
 fn a_search_hit_drops_the_screen_edge() {
     let mut h = searching(&TextEngine::cats());
     search_for(&mut h, "cat");
-    assert_eq!(h.app.search_state.hits.current(), Some(0), "no hit");
+    assert_eq!(h.app.session.search().hits().current(), Some(0), "no hit");
     // Set after the search, so it can't time out while that runs.
     fading_edge(&mut h);
     let before = h.app.view.offset();
@@ -826,7 +831,7 @@ fn a_search_hit_drops_the_screen_edge() {
 fn a_search_hit_in_view_keeps_the_screen_edge() {
     let mut h = searching(&TextEngine::cats());
     search_for(&mut h, "dog");
-    assert_eq!(h.app.search_state.hits.current(), Some(0), "no hit");
+    assert_eq!(h.app.session.search().hits().current(), Some(0), "no hit");
     // Set after the search, so it can't time out while that runs.
     fading_edge(&mut h);
     let before = h.app.view.offset();

@@ -857,7 +857,8 @@ mod tests {
             editing: id,
             ..State::default()
         };
-        state.settle(&Texts::new(3), &map, &mut highlights);
+        let session = noido_session::Session::new(3, std::sync::Arc::new(|| {}));
+        state.settle(session.texts(), &map, &mut highlights);
         assert_eq!(
             state.selection.and_then(|s| s.carets()),
             Some((Caret { page: 1, char: 5 }, Caret { page: 1, char: 10 }))
