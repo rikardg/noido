@@ -480,7 +480,7 @@ fn a_note_being_written_in_markdown_stays_through_edits_of_the_file() {
         let before = card_rect_of(&h, 0).min;
         let bytes = markdown_bytes(&edited);
         let key = markdown_key(&bytes);
-        h.bring(Arc::new(crate::document::AnyEngine::new()), bytes, key);
+        h.bring(Arc::new(noido_session::AnyEngine::default()), bytes, key);
         keep_typing(&mut h, 0, 1);
         let deadline = std::time::Instant::now() + Harness::UNTIL;
         while h.app.anchoring.sent.is_some() || (!gone && h.app.cards.held.is_some()) {

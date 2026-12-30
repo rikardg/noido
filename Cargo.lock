@@ -1864,7 +1864,6 @@ dependencies = [
  "directories",
  "eframe",
  "engine-comic",
- "engine-hayro",
  "interprocess",
  "native-theme",
  "noido-core",
@@ -1872,6 +1871,7 @@ dependencies = [
  "noido-epub",
  "noido-macos",
  "noido-render",
+ "noido-session",
  "noido-settings",
  "noido-state",
  "noido-text",
@@ -2888,15 +2888,12 @@ checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 name = "noido-android"
 version = "0.1.0"
 dependencies = [
- "engine-comic",
- "engine-hayro",
  "jni",
  "memmap2",
  "noido-core",
  "noido-engine",
- "noido-epub",
+ "noido-session",
  "noido-state",
- "noido-typeset",
  "tempfile",
  "toml",
 ]
@@ -2986,6 +2983,18 @@ dependencies = [
  "noido-core",
  "noido-engine",
  "noido-text",
+]
+
+[[package]]
+name = "noido-session"
+version = "0.1.0"
+dependencies = [
+ "engine-comic",
+ "engine-hayro",
+ "noido-core",
+ "noido-engine",
+ "noido-epub",
+ "noido-typeset",
 ]
 
 [[package]]

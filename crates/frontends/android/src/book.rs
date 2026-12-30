@@ -13,8 +13,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use memmap2::Mmap;
 use noido_core::Typography;
 use noido_engine::{Document, EngineError, LocationMap, PdfBytes, PixelRect, Rgba8Image, Size};
+use noido_session::AnyEngine;
 
-use crate::engine::{AnyEngine, Engine};
+use crate::engine::Engine;
 
 /// How many pages are drawn at once.
 const WORKERS: usize = 2;
@@ -121,7 +122,10 @@ impl Book {
     /// file must be the app's own copy: it is mapped, so it may be replaced
     /// by another file, but never written to.
     pub fn open(path: &Path, typography: &Typography) -> Result<Self, String> {
-        Self::start(Box::new(AnyEngine::new(typography)), map(path)?)
+        // Markdown has no images: the app has a copy of the file alone, not
+        // of its folder.
+        let engine = AnyEngine::new(None, typography);
+        Self::start(Box::new(engine), map(path)?)
     }
 
     fn start(engine: Box<dyn Engine>, bytes: PdfBytes) -> Result<Self, String> {

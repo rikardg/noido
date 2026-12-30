@@ -8,6 +8,7 @@ members = [
     "crates/noido-core",
     "crates/noido-macos",
     "crates/noido-render",
+    "crates/noido-session",
     "crates/noido-settings",
     "crates/noido-state",
     "crates/noido-text",
@@ -33,6 +34,7 @@ engine-comic = { path = "crates/engine-comic" }
 noido-image = { path = "crates/noido-image" }
 noido-render = { path = "crates/noido-render" }
 noido-core = { path = "crates/noido-core" }
+noido-session = { path = "crates/noido-session" }
 noido-settings = { path = "crates/noido-settings" }
 noido-state = { path = "crates/noido-state" }
 noido-text = { path = "crates/noido-text" }

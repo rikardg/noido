@@ -1,0 +1,20 @@
+[package]
+name = "noido-session"
+description = "noido open documents: what every app does with one"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine-comic.workspace = true
+engine-hayro.workspace = true
+noido-core.workspace = true
+noido-engine.workspace = true
+noido-epub.workspace = true
+noido-typeset.workspace = true
+
+[lints]
+workspace = true

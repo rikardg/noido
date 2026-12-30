@@ -2657,7 +2657,7 @@ fn markdown_harness(bytes: &PdfBytes, dir: &std::path::Path) -> Harness {
 
 /// [`markdown_harness`] for the document `key`.
 fn markdown_harness_for(bytes: &PdfBytes, dir: &std::path::Path, key: DocKey) -> Harness {
-    let engine = Arc::new(crate::document::AnyEngine::new());
+    let engine = Arc::new(noido_session::AnyEngine::default());
     let searcher = engine.clone();
     let text = bytes.clone();
     let store = Store::at(dir);
@@ -2689,7 +2689,7 @@ struct Engines {
     shut: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
 }
 
-struct GatedAny(crate::document::AnyEngine, Engines);
+struct GatedAny(noido_session::AnyEngine, Engines);
 
 impl PdfEngine for GatedAny {
     fn open(&self, bytes: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
@@ -2714,8 +2714,7 @@ impl Engines {
         let engines = self.clone();
         Box::new(move |typography| {
             engines.made.lock().unwrap().push(typography.clone());
-            let path = std::path::Path::new("/nowhere/text.md");
-            let any = crate::document::AnyEngine::for_document(path, typography);
+            let any = noido_session::AnyEngine::new(Some("/nowhere".into()), typography);
             Arc::new(GatedAny(any, engines.clone()))
         })
     }
@@ -2900,7 +2899,7 @@ fn markdown_key(bytes: &PdfBytes) -> DocKey {
 fn edit(h: &mut Harness, source: &str) {
     let bytes = markdown_bytes(source);
     let key = markdown_key(&bytes);
-    h.reload_as(Arc::new(crate::document::AnyEngine::new()), bytes, key);
+    h.reload_as(Arc::new(noido_session::AnyEngine::default()), bytes, key);
     h.until(|h| h.app.anchoring.sent.is_none());
 }
 
