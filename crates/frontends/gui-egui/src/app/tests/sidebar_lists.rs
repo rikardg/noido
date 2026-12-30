@@ -1493,6 +1493,26 @@ fn sidebar_paints_a_highlight_across_pages_on_each_thumbnail() {
 }
 
 #[test]
+fn a_highlight_out_of_view_is_marked_on_its_thumbnail() {
+    let (mut h, _) = selecting();
+    h.press(egui::Key::F9, Modifiers::NONE);
+    // Only the sidebar shows the page.
+    h.until(|h| drawn_pages(h).contains(&2));
+    let unread = |h: &Harness| matches!(h.app.texts.get(2), noido_core::PageTextState::Unknown);
+    assert!(unread(&h), "its text was there without the sidebar");
+    h.app.annotations.add(Annotation::new(
+        Caret { page: 2, char: 0 },
+        Caret { page: 2, char: 7 },
+        HighlightColour::Green,
+    ));
+    h.until(|h| !unread(h));
+    h.frames(2, vec![]);
+    let dark = h.ctx.global_style().visuals.dark_mode;
+    let fill = select::highlight_fill(HighlightColour::Green, dark);
+    assert_eq!(marks_in(&h, sidebar_thumb(&h, 2), fill).len(), 1);
+}
+
+#[test]
 fn sidebar_waits_for_a_pages_text_before_marking_its_thumbnail() {
     let engine = TextEngine::new(&[&["the cat sat"], &["a dog"]]).gated();
     let mut h = searching(&engine);
