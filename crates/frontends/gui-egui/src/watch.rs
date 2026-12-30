@@ -471,7 +471,7 @@ impl Watcher {
         let watcher = Watcher {
             _events: None,
             newest: newest.clone(),
-            engine: Arc::new(Mutex::new(Arc::new(crate::document::AnyEngine::new()))),
+            engine: Arc::new(Mutex::new(Arc::new(noido_session::AnyEngine::default()))),
             changed: mpsc::channel().1,
             dir: std::path::PathBuf::new(),
         };
@@ -768,8 +768,8 @@ mod tests {
             }
             data
         };
-        let engine: Arc<dyn PdfEngine> = Arc::new(crate::document::AnyEngine::for_document(
-            &path,
+        let engine: Arc<dyn PdfEngine> = Arc::new(noido_session::AnyEngine::new(
+            path.parent().map(Path::to_owned),
             &noido_core::Typography::pocketbook(),
         ));
         let version = |source: &str, current: &DocKey| {

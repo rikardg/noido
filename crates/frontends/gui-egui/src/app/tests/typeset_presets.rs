@@ -58,10 +58,8 @@ fn the_last_of_two_quick_choices_wins() {
     h.app.choose_preset(PresetId::a4());
     h.frames(2, vec![]);
     let a4_pages = {
-        let any = crate::document::AnyEngine::for_document(
-            std::path::Path::new("/nowhere/text.md"),
-            &noido_core::Typography::a4(),
-        );
+        let any =
+            noido_session::AnyEngine::new(Some("/nowhere".into()), &noido_core::Typography::a4());
         any.open(bytes.clone()).unwrap().page_count()
     };
     h.app.choose_preset(my_preset(20.0).id);
@@ -253,8 +251,7 @@ fn deleting_the_preset_in_use_goes_to_the_default() {
 fn a_file_that_changes_during_a_new_layout_ends_in_both() {
     let (old, new) = (numbered_markdown(300), numbered_markdown(900));
     let pages_of = |typography: &noido_core::Typography, bytes: &PdfBytes| {
-        let path = std::path::Path::new("/nowhere/text.md");
-        crate::document::AnyEngine::for_document(path, typography)
+        noido_session::AnyEngine::new(Some("/nowhere".into()), typography)
             .open(bytes.clone())
             .unwrap()
             .page_count()
@@ -1507,7 +1504,7 @@ fn a_search_finds_words_split_at_a_hyphen_in_the_source() {
     let bytes = markdown_bytes(&source);
     // A line really ends at a source hyphen, and the next starts with
     // the rest of the word.
-    let document = crate::document::AnyEngine::new()
+    let document = noido_session::AnyEngine::default()
         .open(bytes.clone())
         .unwrap();
     assert_eq!(document.page_count(), 1);
@@ -1529,7 +1526,7 @@ fn a_highlight_on_markdown_comes_back_on_the_same_characters() {
     let mut h = markdown_harness(&bytes, dir.path());
     // The glyphs of "heading" (the first page is the title) from the
     // engine itself.
-    let document = crate::document::AnyEngine::new()
+    let document = noido_session::AnyEngine::default()
         .open(bytes.clone())
         .unwrap();
     let glyphs = document.text(0).unwrap();

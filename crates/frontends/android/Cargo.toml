@@ -13,15 +13,12 @@ publish.workspace = true
 crate-type = ["lib", "cdylib"]
 
 [dependencies]
-engine-comic.workspace = true
-engine-hayro.workspace = true
 jni.workspace = true
 memmap2.workspace = true
 noido-core.workspace = true
 noido-engine.workspace = true
-noido-epub.workspace = true
+noido-session.workspace = true
 noido-state.workspace = true
-noido-typeset.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
