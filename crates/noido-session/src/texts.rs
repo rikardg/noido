@@ -38,7 +38,7 @@ impl Texts {
 
     /// Keeps at most `bytes` of page text, for a test that wants a bound
     /// small enough to see.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn with_budget(mut self, bytes: usize) -> Texts {
         self.budget = bytes;
         self
@@ -126,7 +126,7 @@ impl Texts {
     }
 
     /// The bytes of page text held now.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn retained_bytes(&self) -> usize {
         self.pages
             .iter()

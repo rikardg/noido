@@ -16,6 +16,7 @@ use noido_core::{
     render_side_limit, window_keep, window_order,
 };
 use noido_render::{DocumentInfo, RenderRequest, Renderer, TextSearcher, Thumbnailer};
+use noido_session::{Arrived, AtHand, First, Search, Texts};
 use noido_settings::Settings;
 use noido_state::{DocState, Frame, Moved, Pagelet, Slot, Store};
 
@@ -31,13 +32,12 @@ use crate::notes::{self, CardId};
 use crate::open;
 use crate::page_number::PageNumber;
 use crate::relayout::Typesetting;
-use crate::search::{self, Search};
+use crate::search;
 use crate::search_field;
 use crate::select;
 use crate::settings;
 use crate::shrink::{self, Shrink};
 use crate::sidebar::{self, SidebarView};
-use crate::texts::{AtHand, Texts};
 use crate::titlebar::{self, TypesetAs};
 use crate::typesetting;
 use crate::watch::{Reload, Version, Watcher};
@@ -1152,12 +1152,12 @@ impl NoidoApp {
         let now = ctx.input(|i| i.time);
         if let Some(left) = self.search_edited(now) {
             if left <= 0.0 {
-                self.search_typed(search::First::Jump);
+                self.search_typed(First::Jump);
             } else {
                 ctx.request_repaint_after(Duration::from_secs_f64(left));
             }
         }
-        if self.search_state.receive() == Some(search::Arrived::Jump)
+        if self.search_state.receive() == Some(Arrived::Jump)
             && let Some(current) = self.search_state.hits.current()
         {
             self.go_to_hit(current);
@@ -1383,7 +1383,7 @@ impl NoidoApp {
     }
 
     /// Takes in the field's text at time `now`, as
-    /// [`search::Search::edited`] does, and returns the seconds until it
+    /// [`Search::edited`] does, and returns the seconds until it
     /// is due to be searched. The first letter typed opens the sidebar and
     /// shows the results list, its search still to come; later ones leave
     /// them be. Deciding that here, where the text is
@@ -1408,7 +1408,7 @@ impl NoidoApp {
 
     /// Searches the field's text from the current page, `first` saying
     /// where to go, or clears the search if the field is empty.
-    fn search_typed(&mut self, first: search::First) {
+    fn search_typed(&mut self, first: First) {
         let from = self.current_page().unwrap_or(0);
         self.search_state.start(from, first);
         self.search_query_changed();
@@ -1432,11 +1432,7 @@ impl NoidoApp {
     fn step_hit(&mut self, forward: bool, now: f64) {
         // Also takes in the field's text, which `search_typed` searches.
         if self.search_edited(now).is_some() {
-            self.search_typed(if forward {
-                search::First::Jump
-            } else {
-                search::First::Back
-            });
+            self.search_typed(if forward { First::Jump } else { First::Back });
             return;
         }
         if let Some(index) = self.hit_target(forward) {

@@ -2994,6 +2994,8 @@ dependencies = [
  "noido-core",
  "noido-engine",
  "noido-epub",
+ "noido-render",
+ "noido-text",
  "noido-typeset",
 ]
 

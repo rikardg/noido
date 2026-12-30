@@ -39,7 +39,6 @@ mod shrink;
 mod sidebar;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod single;
-mod texts;
 mod theme;
 mod titlebar;
 mod typesetting;
