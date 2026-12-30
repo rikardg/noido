@@ -64,7 +64,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
-/** All of the app, for what it is [showing]. */
+/** All of the app, for what it is [showing]. Back from a document is [onBack]. */
 @Composable
 fun App(
     showing: Showing,
@@ -72,6 +72,7 @@ fun App(
     actions: ListActions,
     reader: Reader,
     news: NewVersion? = null,
+    onBack: () -> Unit = reader::leave,
 ) {
     // Outlives the document that is shown, so the list is where it was.
     val screens = rememberSaveableStateHolder()
@@ -79,14 +80,14 @@ fun App(
         Surface(Modifier.fillMaxSize()) {
             when (showing) {
                 Showing.List -> screens.SaveableStateProvider("list") { ListScreen(listed, actions) }
-                is Showing.Opening -> Opening(reader::leave)
+                is Showing.Opening -> Opening(onBack)
                 is Showing.Pages -> key(showing.id) {
                     val title = listed.entries?.find { it.id == showing.id }?.title.orEmpty()
                     // A new version starts afresh. The first one has no key of its
                     // own, to be known again after Android closed the app.
                     val first = remember { showing.document }
                     key(showing.document.takeIf { it !== first }) {
-                        Pages(showing.document, title, reader, news)
+                        Pages(showing.document, title, reader, news, onBack)
                     }
                 }
             }
@@ -114,8 +115,8 @@ private fun Middle(content: @Composable () -> Unit) = Column(
 ) { content() }
 
 @Composable
-private fun Opening(onLeave: () -> Unit) {
-    BackHandler(onBack = onLeave)
+private fun Opening(onBack: () -> Unit) {
+    BackHandler(onBack = onBack)
     Middle {
         CircularProgressIndicator()
         Text(stringResource(R.string.opening))
@@ -123,7 +124,7 @@ private fun Opening(onLeave: () -> Unit) {
 }
 
 @Composable
-private fun Pages(document: Document, title: String, reader: Reader, news: NewVersion?) {
+private fun Pages(document: Document, title: String, reader: Reader, news: NewVersion?, onBack: () -> Unit) {
     var menu by rememberSaveable { mutableStateOf(false) }
     var page by remember { mutableIntStateOf(reader.place.page) }
     // Where the button goes that is shown after a jump.
@@ -227,7 +228,15 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
             withBars && returnFromLink() -> menu = false
             // The menu is what this Back is for.
             menu && first -> {}
-            menu -> reader.leave()
+            menu -> {
+                // Android may save the state before this is off the screen, and
+                // give it back when the document is opened again.
+                menu = false
+                links = emptyList()
+                linksBefore = 0
+                from = null
+                onBack()
+            }
             !returnFromLink() -> menu = true
         }
     }

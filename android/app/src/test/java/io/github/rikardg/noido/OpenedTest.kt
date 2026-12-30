@@ -532,6 +532,33 @@ class OpenedTest {
     }
 
     @Test
+    fun itIsKnownWhetherAnotherAppSentTheDocument() {
+        assertFalse(opened.fromOtherApp)
+        val arriving = opened.expect()
+        assertTrue(opened.fromOtherApp)
+        val document = Document.open(fixture("text.pdf"), screen)
+        arriving.show("99", document, kept({ shelf }, "99", document))
+        assertTrue(opened.fromOtherApp)
+        assertTrue("also after Android closed the app", app().fromOtherApp)
+        opened.leave()
+        assertFalse(opened.fromOtherApp)
+        opened.expect()
+        open("mixed-sizes.pdf")
+        assertFalse(opened.fromOtherApp)
+    }
+
+    @Test
+    fun aRestoredDocumentStillComesFromTheOtherApp() {
+        val entry = entry("text.pdf")
+        val document = Document.open(fixture("text.pdf"), screen)
+        opened.expect().show(entry.id, document, kept({ shelf }, entry.id, document))
+        val again = app()
+        again.restore(screen)
+        assertEquals(Showing.Opening(entry.id), again.showing)
+        assertTrue(again.fromOtherApp)
+    }
+
+    @Test
     fun aFileThatFailsLeadsToTheList() {
         opened.expect().fail()
         assertEquals(Showing.List, opened.showing)

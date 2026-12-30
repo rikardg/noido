@@ -64,6 +64,7 @@ class ScreensTest {
 
     private var showing: Showing by mutableStateOf(Showing.List)
     private var leaves = 0
+    private var backs = 0
     private var place
         get() = reader.place
         set(to) {
@@ -99,7 +100,7 @@ class ScreensTest {
 
     private fun start(entries: List<Entry> = emptyList()) = restored.setContent {
         val showing = remember { next } ?: showing
-        App(showing, Listed(entries, failures = failures), Nothing, reader, news)
+        App(showing, Listed(entries, failures = failures), Nothing, reader, news, onBack = { backs++ })
     }
 
     private lateinit var document: Document
@@ -193,7 +194,7 @@ class ScreensTest {
         start()
         compose.onNodeWithText("Opening…").assertIsDisplayed()
         back()
-        assertEquals(1, leaves)
+        assertEquals(1, backs)
     }
 
     @Test
@@ -228,9 +229,22 @@ class ScreensTest {
     fun backShowsTheMenuAndThenTheList() {
         read()
         openMenu()
-        assertEquals(0, leaves)
+        assertEquals(0, backs)
         back()
-        assertEquals(1, leaves)
+        assertEquals(1, backs)
+    }
+
+    @Test
+    fun aDocumentThatWasLeftHasNoMenuWhenItIsShownAgain() {
+        read()
+        openMenu()
+        back()
+        // It may still be there for a while, and Android may save it like this.
+        assertFalse(isMenuShown())
+        compose.waitForIdle()
+        back()
+        assertEquals("there is nothing to go back to", 1, backs)
+        assertTrue(isMenuShown())
     }
 
     @Test
@@ -239,6 +253,7 @@ class ScreensTest {
         openMenu()
         compose.onNodeWithContentDescription("Back to the list").performClick()
         assertEquals(1, leaves)
+        assertEquals(0, backs)
     }
 
     private val bars get() = compose.activity.window.let { WindowCompat.getInsetsController(it, it.decorView) }
@@ -290,9 +305,9 @@ class ScreensTest {
         read()
         swipeBack()
         assertTrue(isMenuShown())
-        assertEquals(0, leaves)
+        assertEquals(0, backs)
         swipeBack()
-        assertEquals(1, leaves)
+        assertEquals(1, backs)
     }
 
     @Test
@@ -302,7 +317,7 @@ class ScreensTest {
         swipeBack()
         assertEquals(1, place.page)
         assertFalse(isMenuShown())
-        assertEquals(0, leaves)
+        assertEquals(0, backs)
     }
 
     @Test
@@ -311,7 +326,7 @@ class ScreensTest {
         compose.runOnUiThread { bars.show(Type.systemBars()) }
         compose.waitForIdle()
         swipeBack()
-        assertEquals(1, leaves)
+        assertEquals(1, backs)
     }
 
     /** The buttons of Android aren't in the window of noido. */
@@ -321,7 +336,7 @@ class ScreensTest {
         swipeBarsIn()
         back()
         compose.waitForIdle()
-        assertEquals(1, leaves)
+        assertEquals(1, backs)
     }
 
     @Test
@@ -330,7 +345,7 @@ class ScreensTest {
         swipeBarsIn(lifted = true)
         back()
         compose.waitForIdle()
-        assertEquals(1, leaves)
+        assertEquals(1, backs)
     }
 
     @Test
@@ -342,7 +357,7 @@ class ScreensTest {
         compose.waitForIdle()
         assertEquals(1, place.page)
         assertFalse(isMenuShown())
-        assertEquals(0, leaves)
+        assertEquals(0, backs)
     }
 
     /** On an older Android the first swipe only brings the bars. */
@@ -354,7 +369,7 @@ class ScreensTest {
         swipeBack()
         assertEquals(1, place.page)
         assertFalse(isMenuShown())
-        assertEquals(0, leaves)
+        assertEquals(0, backs)
     }
 
     @Test
@@ -368,7 +383,7 @@ class ScreensTest {
         assertTrue(isMenuShown())
         back()
         compose.waitForIdle()
-        assertEquals(1, leaves)
+        assertEquals(1, backs)
     }
 
     @Test
@@ -727,7 +742,7 @@ class ScreensTest {
         assertEquals(3, place.page)
         back()
         assertEquals(1, place.page)
-        assertEquals(0, leaves)
+        assertEquals(0, backs)
         assertFalse(isMenuShown())
     }
 
@@ -966,7 +981,7 @@ class ScreensTest {
         assertFalse(isMenuShown())
         // There is nothing more to return to.
         openMenu()
-        assertEquals(0, leaves)
+        assertEquals(0, backs)
     }
 
     @Test
@@ -983,7 +998,7 @@ class ScreensTest {
         back()
         assertEquals(4, place.page)
         openMenu()
-        assertEquals(0, leaves)
+        assertEquals(0, backs)
     }
 
     private fun pressBackTo(page: Int) {
@@ -1136,9 +1151,9 @@ class ScreensTest {
         compose.waitForIdle()
         assertFalse(describes("Close"))
         assertTrue(isMenuShown())
-        assertEquals(0, leaves)
+        assertEquals(0, backs)
         back()
-        assertEquals(1, leaves)
+        assertEquals(1, backs)
     }
 
     @Test
