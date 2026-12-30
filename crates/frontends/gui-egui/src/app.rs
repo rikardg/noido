@@ -6502,8 +6502,7 @@ impl NoidoApp {
                     .pages_scrolled_at
                     .is_some_and(|at| ctx.input(|i| i.time) - at < 0.25),
                 highlights: self.annotations.items(),
-                texts: &mut self.texts,
-                request_text: &|page| self.search_state.request_text(page),
+                texts: &self.texts,
                 numbers: &self.links.numbers,
                 outline: self.links.outline.as_mut(),
                 current_entry,
@@ -6520,6 +6519,10 @@ impl NoidoApp {
                 inert: self.typesetting_page.is_some(),
             };
             let output = self.sidebar_view.show(ui, &mut self.sidebar, &mut input);
+            for page in output.wanted_texts {
+                self.texts
+                    .want(page, |page| self.search_state.request_text(page));
+            }
             if let Some(search) = output.search {
                 self.bar.search = search.rect;
                 // The search was brought up to date before the sidebar was

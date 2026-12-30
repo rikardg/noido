@@ -111,9 +111,7 @@ pub struct Input<'a> {
     /// The document's highlights, drawn on the thumbnails they cover.
     pub highlights: &'a [Annotation],
     /// The pages' text layouts, for placing the highlights.
-    pub texts: &'a mut Texts,
-    /// How to ask the text thread for a page's text.
-    pub request_text: &'a dyn Fn(usize),
+    pub texts: &'a Texts,
     /// How pages are numbered.
     pub numbers: &'a PageNumbers,
     /// The document's outline; `None` until it is known.
@@ -192,6 +190,10 @@ pub struct Output {
     pub action: Option<Action>,
     /// In the search field, if it is here.
     pub search: Option<search_field::Output>,
+    /// The pages near the view that hold a highlight. Their text is needed
+    /// to place the marks, also if it is there already: asking for it keeps
+    /// it.
+    pub wanted_texts: Vec<usize>,
 }
 
 /// A visible outline row, for the tests.
@@ -1001,9 +1003,10 @@ impl SidebarView {
             render_side_limit(ui.ctx().input(|i| i.max_texture_side)),
             input.layout,
         );
+        let mut wanted_texts = Vec::new();
         if pages.is_none() {
             let margins = with_margin(&visible, input.layout.page_count());
-            want_texts(input, margins);
+            wanted_texts = highlighted_pages(input, margins);
             self.visible = visible.clone();
         } else {
             self.visible = 0..0;
@@ -1215,6 +1218,7 @@ impl SidebarView {
             ui.ctx().request_repaint();
         }
         Output {
+            wanted_texts,
             clicked,
             toggle_pin: toggled,
             pagelet,
@@ -2001,24 +2005,11 @@ fn mark_rect(thumb: Rect, page_width: f32, area: noido_text::Rect) -> Rect {
     .intersect(thumb)
 }
 
-/// Asks for the text of `pages` that hold a highlight, so their marks can be
-/// placed.
-fn want_texts(input: &mut Input, pages: Range<usize>) {
-    let Input {
-        texts,
-        request_text,
-        highlights,
-        locations,
-        ..
-    } = input;
-    for page in pages {
-        if highlights
-            .iter()
-            .any(|h| h.pages(locations).contains(&page))
-        {
-            texts.want(page, *request_text);
-        }
-    }
+/// Those of `pages` that hold a highlight.
+fn highlighted_pages(input: &Input, pages: Range<usize>) -> Vec<usize> {
+    let holds =
+        |page: &usize| (input.highlights.iter()).any(|h| h.pages(input.locations).contains(page));
+    pages.filter(holds).collect()
 }
 
 /// The width an overlay bar covers at the right of a list `content_height`
