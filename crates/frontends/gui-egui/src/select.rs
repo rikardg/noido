@@ -6,8 +6,7 @@ use noido_core::{
     AnnotationId, Annotations, Caret, DocPoint, DragKind, HighlightColour, Layout, PageTextState,
     Selection, Spot, spot_at,
 };
-
-use crate::texts::Texts;
+use noido_session::Texts;
 
 /// A press on the pages and what it does.
 #[derive(Clone, Copy, Debug)]

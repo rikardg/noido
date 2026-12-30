@@ -14,7 +14,16 @@ engine-hayro.workspace = true
 noido-core.workspace = true
 noido-engine.workspace = true
 noido-epub.workspace = true
+noido-render.workspace = true
+noido-text.workspace = true
 noido-typeset.workspace = true
+
+[dev-dependencies]
+noido-text = { workspace = true, features = ["testing"] }
+
+[features]
+# What the tests of the apps look at.
+test-util = []
 
 [lints]
 workspace = true

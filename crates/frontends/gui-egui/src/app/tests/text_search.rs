@@ -281,7 +281,7 @@ fn first_hit_is_jumped_to_once() {
     assert_eq!(h.app.search_state.hits.len(), 2);
     assert_eq!(h.app.search_state.hits.current(), Some(0));
     assert_eq!(h.app.view.centre_page(), Some(2));
-    assert_eq!(h.app.search_state.first(), search::First::Done);
+    assert_eq!(h.app.search_state.first(), First::Done);
 }
 
 #[test]
@@ -818,7 +818,7 @@ fn back_pending(engine: &TextEngine) -> Harness {
     h.press(egui::Key::Enter, Modifiers::SHIFT);
     h.until(|h| h.app.search_state.hits.len() == 3);
     assert!(!h.app.search_state.finished());
-    assert_eq!(h.app.search_state.first(), search::First::Back);
+    assert_eq!(h.app.search_state.first(), First::Back);
     h
 }
 

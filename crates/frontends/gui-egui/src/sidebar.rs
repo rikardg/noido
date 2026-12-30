@@ -16,11 +16,11 @@ use noido_core::{
 };
 use noido_engine::{LinkTarget, Size};
 use noido_render::{RenderRequest, Renderer};
+use noido_session::Texts;
 
 use crate::image::{Fades, PageImage, paint_page};
 use crate::search_field;
 use crate::select::highlight_fill;
-use crate::texts::Texts;
 use crate::theme;
 
 /// How far the current page's highlight reaches around its thumbnail, and

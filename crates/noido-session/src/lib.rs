@@ -2,5 +2,9 @@
 //! screen.
 
 mod engine;
+mod search;
+mod texts;
 
 pub use engine::AnyEngine;
+pub use search::{Arrived, First, NO_TEXT, Search};
+pub use texts::{AtHand, TEXT_BUDGET, Texts};
