@@ -103,7 +103,7 @@ fn highlights_notes_and_undo_survive_a_new_layout() {
         )
     });
     let words = |h: &Harness| -> String {
-        let item = &h.app.annotations.items()[0];
+        let item = &h.app.session.annotations().items()[0];
         let mut words = String::new();
         for page in item.pages(&h.app.locations) {
             if let noido_core::PageTextState::Known(text) = h.app.session.texts().get(page)
@@ -127,19 +127,19 @@ fn highlights_notes_and_undo_survive_a_new_layout() {
         &h.app.locations,
         |page| h.app.session.texts().get(page),
     );
-    h.app.annotations.add(highlight.unwrap());
-    h.app.anchor(false);
-    h.until(|h| h.app.annotations.items()[0].quote.is_some());
+    h.app.session.annotations_mut().add(highlight.unwrap());
+    h.app.session.look_again(false);
+    h.until(|h| h.app.session.annotations().items()[0].quote.is_some());
     let covered = words(&h);
     assert!(covered.contains("much at all"), "{covered}");
     h.app.save_now();
-    let items = h.app.annotations.items().to_vec();
+    let items = h.app.session.annotations().items().to_vec();
     let edited = |h: &Harness| h.app.persistence.as_ref().unwrap().slot.edited();
     let before = edited(&h);
     h.app.choose_preset(PresetId::a4());
     h.until(is_a4);
     h.until(|h| {
-        let item = &h.app.annotations.items()[0];
+        let item = &h.app.session.annotations().items()[0];
         item.pages(&h.app.locations).all(|page| {
             matches!(
                 h.app.session.texts().get(page),
@@ -148,11 +148,11 @@ fn highlights_notes_and_undo_survive_a_new_layout() {
         })
     });
     assert_eq!(words(&h), covered);
-    assert_eq!(h.app.annotations.items(), items);
-    assert_eq!(h.app.anchoring.sent, None);
+    assert_eq!(h.app.session.annotations().items(), items);
+    assert!(!h.app.session.is_looking());
     assert_eq!(edited(&h), before);
     h.app.apply(&h.ctx.clone(), None, Action::Undo);
-    assert!(h.app.annotations.items().is_empty());
+    assert!(h.app.session.annotations().items().is_empty());
 }
 
 #[test]
@@ -1286,7 +1286,7 @@ fn a_notes_icon_is_still_behind_the_page() {
     h.drag(icon, vec2(30.0, 30.0));
     h.frames(5, vec![]);
     assert_eq!(h.app.cards.open, open);
-    assert!(h.app.annotations.items().len() == 1);
+    assert!(h.app.session.annotations().items().len() == 1);
     h.press(egui::Key::Escape, Modifiers::NONE);
     h.frames(5, vec![]);
     h.click(icon);
@@ -1569,7 +1569,7 @@ fn a_highlight_on_markdown_comes_back_on_the_same_characters() {
     let swatch = h.app.select.swatches[0].expect("the bar offers the colours");
     h.click(swatch.center());
     h.frames(1, vec![]);
-    let made = h.app.annotations.items().to_vec();
+    let made = h.app.session.annotations().items().to_vec();
     assert_eq!(made.len(), 1);
 
     let state = h.app.doc_state().unwrap();
@@ -1578,7 +1578,7 @@ fn a_highlight_on_markdown_comes_back_on_the_same_characters() {
     store.flush();
     drop(h);
     let again = markdown_harness(&bytes, dir.path());
-    let restored = again.app.annotations.items();
+    let restored = again.app.session.annotations().items();
     assert_eq!(
         (restored[0].span().0, restored[0].span().1),
         (made[0].span().0, made[0].span().1)

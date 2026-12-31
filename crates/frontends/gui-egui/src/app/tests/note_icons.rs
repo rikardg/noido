@@ -196,11 +196,11 @@ fn an_emptied_note_clicked_away_leaves_no_peek_at_those_under_it() {
             h.click(icon);
             h.frames(1, vec![]);
         }
-        h.app.cards.write(emptied, &mut h.app.annotations);
-        h.app.cards.draft.as_mut().unwrap().text.clear();
+        h.app.cards.write(emptied, &mut h.app.session);
+        h.app.session.write_text("");
         h.click(icon);
         for _ in 0..30 {
-            assert_eq!(h.app.annotations.items().len(), 1, "{char}");
+            assert_eq!(h.app.session.annotations().items().len(), 1, "{char}");
             assert!(notes_drawn(&h).is_empty(), "{char}");
             h.frames(1, vec![]);
         }
@@ -239,7 +239,11 @@ fn a_note_emptied_at_a_spot_gives_way_to_the_one_before_it() {
     let icon = icon_of(&h, second).center();
     h.click(icon);
     h.frames(2, vec![]);
-    assert_eq!(h.app.annotations.items().len(), 1, "not taken away");
+    assert_eq!(
+        h.app.session.annotations().items().len(),
+        1,
+        "not taken away"
+    );
     assert_eq!(note_text(&h, first).as_deref(), Some("first"));
     assert_eq!(h.app.cards.open, vec![first]);
 }
@@ -255,7 +259,7 @@ fn begin_note(h: &mut Harness, text: &str) -> egui::Pos2 {
         h.typed(text);
     }
     h.frames(1, vec![]);
-    assert!(h.app.cards.draft_is(CardId::New), "not begun");
+    assert!(notes::draft_is(&h.app.session, CardId::New), "not begun");
     icon_of(h, CardId::New).center()
 }
 
@@ -305,7 +309,7 @@ fn a_click_on_the_icon_of_a_new_note_saves_it_and_closes_its_card() {
             assert_eq!(notes_drawn(&h), [h.id(0)]);
             assert_eq!(in_the_margin(&h, 0), in_margin);
         }
-        assert_eq!(h.app.annotations.items().len(), 1);
+        assert_eq!(h.app.session.annotations().items().len(), 1);
     }
 }
 
@@ -351,11 +355,11 @@ fn a_click_on_the_icon_of_an_empty_new_note_shows_no_other() {
             let icon = begin_note(&mut h, "");
             // Where the icon of the older one is too.
             let icon = icon - vec2(2.0, 0.0);
-            let count = h.app.annotations.items().len();
+            let count = h.app.session.annotations().items().len();
             let drawn = drawn_during_a_click(&mut h, icon);
             assert!(drawn.is_empty(), "{name}: {drawn:?}");
-            assert_eq!(h.app.annotations.items().len(), count, "{name}");
-            assert_eq!(h.app.cards.draft, None, "{name}");
+            assert_eq!(h.app.session.annotations().items().len(), count, "{name}");
+            assert_eq!(h.app.session.draft(), None, "{name}");
             if char.is_some() {
                 let off = away(&h);
                 hover(&mut h, off);
@@ -416,7 +420,7 @@ fn with_notes_shown_a_click_on_the_icon_of_an_empty_new_note_hides_no_other() {
     let icon = begin_note(&mut h, "");
     h.click(icon);
     h.frames(30, vec![]);
-    assert_eq!(h.app.annotations.items().len(), 1);
+    assert_eq!(h.app.session.annotations().items().len(), 1);
     assert_eq!(notes_drawn(&h), [older]);
 }
 
@@ -473,8 +477,8 @@ fn a_tap_on_the_icon_of_a_new_note_saves_it_and_closes_its_card() {
         assert!(notes_drawn(&h).is_empty());
         h.frames(1, vec![]);
     }
-    assert_eq!(h.app.annotations.items().len(), 1);
-    assert_eq!(h.app.cards.draft, None);
+    assert_eq!(h.app.session.annotations().items().len(), 1);
+    assert_eq!(h.app.session.draft(), None);
 }
 
 #[test]
@@ -500,11 +504,15 @@ fn click_away_an_emptied_note(h: &mut Harness, emptied: AnnotationId, here: Opti
     h.press(egui::Key::End, Modifiers::NONE);
     h.press(egui::Key::Backspace, Modifiers::NONE);
     h.frames(1, vec![]);
-    let count = h.app.annotations.items().len();
+    let count = h.app.session.annotations().items().len();
     let icon = icon_of(h, emptied).center();
     h.click(icon);
     for frame in 0..5 {
-        assert_eq!(h.app.annotations.items().len(), count - 1, "not taken away");
+        assert_eq!(
+            h.app.session.annotations().items().len(),
+            count - 1,
+            "not taken away"
+        );
         let peek = h.app.cards.peek;
         assert!(
             peek.is_none() || peek == here,
@@ -560,9 +568,7 @@ fn a_click_on_a_peeked_cards_body_opens_it() {
     for show_notes in [false, true] {
         let (mut h, _) = selecting();
         let index = add_spot(&mut h, 0, 7, "one line");
-        h.app
-            .annotations
-            .set_card(index, Some([360.0, 160.0]), None);
+        h.app.session.set_card(index, Some([360.0, 160.0]), None);
         if show_notes {
             // Hidden by a click, it peeks all the same.
             showing(&mut h);
@@ -585,7 +591,15 @@ fn a_click_on_a_peeked_cards_body_opens_it() {
         h.click(c.grip.center());
         h.frames(1, vec![]);
         assert_eq!(h.app.cards.peek, Some(index), "opened by a control");
-        assert!(h.app.annotations.get(index).unwrap().colour.is_some());
+        assert!(
+            h.app
+                .session
+                .annotations()
+                .get(index)
+                .unwrap()
+                .colour
+                .is_some()
+        );
         // Between the colours and the buttons, and under the text.
         for at in [
             pos2(
@@ -603,7 +617,7 @@ fn a_click_on_a_peeked_cards_body_opens_it() {
             hover(&mut h, away);
             h.frames(30, vec![]);
             assert_eq!(notes_drawn(&h), vec![index], "{at}");
-            assert_eq!(h.app.cards.draft, None, "written in");
+            assert_eq!(h.app.session.draft(), None, "written in");
             // On an open card it does nothing.
             h.click(at);
             h.frames(1, vec![]);

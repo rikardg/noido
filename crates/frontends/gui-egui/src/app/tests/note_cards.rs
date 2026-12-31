@@ -50,7 +50,7 @@ fn noted_at(size: Vec2, y: f32, char: usize, text: &str) -> (Harness, Annotation
     go_to(&mut h, 1);
     h.until(|h| matches!(h.app.session.texts().get(1), PageTextState::Known(_)));
     let index = add_spot(&mut h, 1, char, text);
-    h.app.anchor(false);
+    h.app.session.look_again(false);
     answered(&mut h);
     h.frames(2, vec![]);
     let view = h.app.last_scroll.unwrap().inner;
@@ -127,14 +127,21 @@ fn a_click_on_an_icon_hits_no_button_of_its_peek() {
                 ] {
                     let name = format!("{size:?}, {y}, {char}, {text:.10}");
                     let (mut h, index) = noted_at(size, y, char, text);
-                    h.app.annotations.set_card(index, given, offset);
+                    h.app.session.set_card(index, given, offset);
                     peeks_off_its_icon(&mut h, index, &name);
                     let peek = controls_of(&h, index);
                     let icon = icon_of(&h, index).center();
                     let on_icon = !peek.card.contains(icon);
                     h.click(icon);
                     h.frames(2, vec![]);
-                    let note = h.app.annotations.get(index).unwrap().note.as_ref();
+                    let note = h
+                        .app
+                        .session
+                        .annotations()
+                        .get(index)
+                        .unwrap()
+                        .note
+                        .as_ref();
                     assert_eq!(note.map(|n| n.text.as_str()), Some(text), "{name}");
                     if on_icon {
                         assert_eq!(h.app.cards.open, [index], "{name}: not opened");
@@ -171,7 +178,7 @@ fn an_open_card_moved_by_hand_stays_off_its_icon_as_the_pages_scroll() {
         for given in [None, Some([330.0, 200.0])] {
             for (y, write) in [(400.0, false), (832.0 - 60.0, false), (400.0, true)] {
                 let (mut h, index) = noted_at(vec2(700.0, 900.0), y, 40, text);
-                h.app.annotations.set_card(index, given, Some(offset));
+                h.app.session.set_card(index, given, Some(offset));
                 open_card(&mut h, index);
                 if write {
                     type_in(&mut h, index, "x");
@@ -215,7 +222,7 @@ fn an_open_card_moved_by_hand_stays_off_its_icon_as_the_pages_scroll() {
 fn a_card_moved_by_hand_stays_off_its_icon_as_it_grows() {
     for (y, offset) in [(640.0, [-200.0, 40.0]), (150.0, [-200.0, -100.0])] {
         let (mut h, index) = noted_at(vec2(700.0, 900.0), y, 40, "line");
-        h.app.annotations.set_card(index, None, Some(offset));
+        h.app.session.set_card(index, None, Some(offset));
         open_card(&mut h, index);
         type_in(&mut h, index, "x");
         let view = h.app.last_scroll.unwrap().inner;
@@ -239,9 +246,7 @@ fn a_card_moved_by_hand_stays_off_its_icon_as_it_grows() {
 #[test]
 fn a_card_above_its_icon_follows_the_grip_past_that() {
     let (mut h, index) = noted_at(vec2(700.0, 900.0), 300.0, 40, "line");
-    h.app
-        .annotations
-        .set_card(index, None, Some([-200.0, -100.0]));
+    h.app.session.set_card(index, None, Some([-200.0, -100.0]));
     open_card(&mut h, index);
     let before = controls_of(&h, index);
     let at = before.grip.center();
@@ -296,13 +301,13 @@ fn from_the_bottom(up: f32) -> f32 {
 /// Begins a new note whose icon is `y` points below the top of the pages.
 fn new_note_at(y: f32, shown: bool) -> Harness {
     let (mut h, _) = noted_at(vec2(700.0, 900.0), y, 40, "gone");
-    let at = h.app.annotations.items()[0].span().0;
-    h.app.annotations.remove(h.app.annotations.ids()[0]);
+    let at = h.app.session.annotations().items()[0].span().0;
+    h.app.session.remove(h.app.session.annotations().ids()[0]);
     if shown {
         showing(&mut h);
     }
     let app = &mut h.app;
-    app.cards.write_new(at, &mut app.annotations);
+    app.cards.write_new(at, &mut app.session);
     h.frames(3, vec![]);
     h
 }
@@ -378,7 +383,7 @@ fn a_click_on_delete_over_its_own_icon_deletes_nothing() {
             open_card(&mut h, index);
             let c = controls_of(&h, index);
             let offset = vec2(11.0, 11.0) - (c.delete.center() - c.card.min);
-            (h.app.annotations).set_card(index, None, Some(offset.into()));
+            h.app.session.set_card(index, None, Some(offset.into()));
             if shown {
                 showing(&mut h);
             }
@@ -401,7 +406,7 @@ fn a_click_on_delete_over_its_own_icon_deletes_nothing() {
         let beside = pos2(delete.min.x + 2.0, delete.center().y);
         assert!(!icon_of(&h, index).contains(beside));
         h.click(beside);
-        assert!(h.app.annotations.items().is_empty(), "{shown}");
+        assert!(h.app.session.annotations().items().is_empty(), "{shown}");
     }
 }
 
@@ -416,7 +421,7 @@ fn a_peek_in_a_margin_is_clear_of_an_icon_past_the_pages_edge() {
     h.press(egui::Key::F, Modifiers::NONE);
     h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
     let index = add_spot(&mut h, 0, 80, "at the edge");
-    h.app.anchor(false);
+    h.app.session.look_again(false);
     answered(&mut h);
     let icon = icon_of(&h, index);
     hover(&mut h, icon.center());
@@ -448,7 +453,7 @@ fn a_card_in_a_tight_margin_is_scrolled_out_of_view_while_written_in() {
         h.press(egui::Key::F, Modifiers::NONE);
         h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
         let index = add_spot(&mut h, 0, 80, "at the edge");
-        h.app.anchor(false);
+        h.app.session.look_again(false);
         answered(&mut h);
         open_card(&mut h, index);
         if !controls_of(&h, index).stand.in_margin {
@@ -493,7 +498,7 @@ fn noted_lines(height: f32, y: f32, chars: &[usize]) -> Harness {
     for (i, char) in chars.iter().enumerate() {
         add_spot(&mut h, 0, *char, &format!("note {i}\nmore"));
     }
-    h.app.anchor(false);
+    h.app.session.look_again(false);
     answered(&mut h);
     let view = h.app.last_scroll.unwrap().inner;
     let by = icon_of(&h, 0).min.y - view.min.y - y;
@@ -537,7 +542,7 @@ fn a_new_note_keeps_off_the_icon_of_the_note_below() {
             showing(&mut h);
         }
         let at = noido_core::Location { part: 0, char: new };
-        h.app.cards.write_new(at, &mut h.app.annotations);
+        h.app.cards.write_new(at, &mut h.app.session);
         for frame in 0..10 {
             h.frames(1, vec![]);
             let (card, other) = (card_rect_of(&h, CardId::New), icon_of(&h, 0));
@@ -597,7 +602,7 @@ fn near_the_first(text: f32, second: usize, other: Other) -> Harness {
         Other::Open => open_card(&mut h, 1),
         Other::Hidden => {
             showing(&mut h);
-            h.app.cards.hidden = h.app.annotations.ids().to_vec();
+            h.app.cards.hidden = h.app.session.annotations().ids().to_vec();
         }
         Other::New(text) => {
             let at = noido_core::Location {
@@ -605,7 +610,7 @@ fn near_the_first(text: f32, second: usize, other: Other) -> Harness {
                 char: second,
             };
             let app = &mut h.app;
-            app.cards.write_new(at, &mut app.annotations);
+            app.cards.write_new(at, &mut app.session);
             h.frames(4, vec![]);
             if !text.is_empty() {
                 h.typed(text);
@@ -655,7 +660,7 @@ fn a_click_on_an_icon_under_the_buttons_of_a_peek_is_one_on_the_icon() {
             {
                 let name = format!("{text}, button {nth}, {other:?}, {hovered} frames, {way:?}");
                 let mut h = near_the_first(text, second, other);
-                let before = h.app.annotations.items().to_vec();
+                let before = h.app.session.annotations().items().to_vec();
                 let icon = icon_of(&h, 0).center();
                 hover(&mut h, icon);
                 h.frames(hovered - 1, vec![]);
@@ -665,7 +670,7 @@ fn a_click_on_an_icon_under_the_buttons_of_a_peek_is_one_on_the_icon() {
                     h.frames(1, events.clone());
                 }
                 h.frames(3, vec![]);
-                let now = h.app.annotations.items();
+                let now = h.app.session.annotations().items();
                 assert!(now.starts_with(&before), "{name}: {now:?}");
                 let made: Vec<_> = (now.iter().skip(before.len()))
                     .map(|a| a.note.as_ref().unwrap().text.as_str())
@@ -680,7 +685,7 @@ fn a_click_on_an_icon_under_the_buttons_of_a_peek_is_one_on_the_icon() {
                 let cards = &h.app.cards;
                 assert_eq!(made, new, "{name}");
                 assert_eq!((&cards.open, &cards.hidden), (&open, &hidden), "{name}");
-                assert_eq!(cards.draft, None, "{name}");
+                assert_eq!(h.app.session.draft(), None, "{name}");
             }
         }
     }
@@ -699,7 +704,11 @@ fn delete_works_over_an_icon_in_a_card_that_was_opened() {
         assert!(controls_of(&h, 0).delete.contains(at), "{text}");
         assert!(icon_of(&h, 1).contains(at), "{text}");
         h.click(at);
-        assert_eq!(h.app.annotations.items().len(), 1, "{text}: not deleted");
+        assert_eq!(
+            h.app.session.annotations().items().len(),
+            1,
+            "{text}: not deleted"
+        );
     }
 }
 
@@ -853,7 +862,7 @@ fn the_wheel_over_the_sidebar_passes_a_card_hidden_under_it() {
     let view = h.app.last_scroll.unwrap().inner;
     let to_sidebar = view.left() - icon_of(&h, index).left() - 200.0;
     h.app
-        .annotations
+        .session
         .set_card(index, None, Some([to_sidebar, 40.0]));
     showing(&mut h);
     let c = controls_of(&h, index);
@@ -869,7 +878,7 @@ fn the_wheel_over_the_sidebar_passes_a_card_hidden_under_it() {
     // Still written in.
     h.typed("!");
     h.frames(1, vec![]);
-    let draft = h.app.cards.draft.as_ref().expect("the field let go");
+    let draft = h.app.session.draft().expect("the field let go");
     assert!(draft.text.contains('!'), "{draft:?}");
     // A drag goes on out there.
     let grip = controls_of(&h, index).grip.center();
@@ -964,11 +973,11 @@ fn mod_z_in_the_field_undoes_typing_not_the_document() {
     h.press(egui::Key::Z, Modifiers::COMMAND);
     h.frames(1, vec![]);
     assert_eq!(
-        h.app.annotations.items().len(),
+        h.app.session.annotations().items().len(),
         1,
         "the document was undone"
     );
-    assert!(h.app.cards.draft.is_some());
+    assert!(h.app.session.draft().is_some());
 }
 
 /// The card stays open over the undo, and its field with it.
@@ -986,7 +995,7 @@ fn mod_z_in_the_field_does_not_bring_back_what_was_undone_in_the_document() {
             h.click(at);
             h.frames(1, vec![]);
             if delete {
-                h.app.annotations.remove(index);
+                h.app.session.remove(index);
                 h.frames(1, vec![]);
                 h.press(egui::Key::Z, Modifiers::COMMAND);
                 h.frames(1, vec![]);
@@ -1000,7 +1009,7 @@ fn mod_z_in_the_field_does_not_bring_back_what_was_undone_in_the_document() {
             type_in(&mut h, index, typed);
             h.press(egui::Key::Z, Modifiers::COMMAND);
             h.frames(1, vec![]);
-            let draft = h.app.cards.draft.as_ref().expect("in the field");
+            let draft = h.app.session.draft().expect("in the field");
             assert_eq!(draft.text, "old", "typed {typed:?}, deleted: {delete}");
         }
     }
@@ -1015,7 +1024,7 @@ fn esc_in_the_field_commits_and_closes() {
     h.press(egui::Key::Escape, Modifiers::NONE);
     h.frames(1, vec![]);
     assert!(note_text(&h, index).unwrap().contains("abc"));
-    assert!(!h.app.cards.shown().contains(&index.into()));
+    assert!(!h.app.cards.shown(&h.app.session).contains(&index.into()));
 }
 
 #[test]
@@ -1026,7 +1035,7 @@ fn delete_on_a_spot_card_removes_the_spot() {
     let at = controls_of(&h, index).delete.center();
     h.click(at);
     h.frames(1, vec![]);
-    assert!(h.app.annotations.items().is_empty());
+    assert!(h.app.session.annotations().items().is_empty());
     assert!(h.app.cards.open.is_empty());
 }
 
@@ -1036,14 +1045,14 @@ fn deleting_an_earlier_spot_keeps_the_highlight_being_edited() {
     let spot = add_spot(&mut h, 0, 18, "going");
     let caret = |char| Caret { page: 0, char };
     for (start, end) in [(0, 3), (8, 11)] {
-        h.app.annotations.add(Annotation::new(
+        h.app.session.annotations_mut().add(Annotation::new(
             caret(start),
             caret(end),
             HighlightColour::Yellow,
         ));
     }
-    let the = h.app.annotations.items()[1].clone();
-    let sat = h.app.annotations.items()[2].clone();
+    let the = h.app.session.annotations().items()[1].clone();
+    let sat = h.app.session.annotations().items()[2].clone();
     open_card(&mut h, spot);
     past_double_click(&mut h);
     let at = screen_pos(&h, 0, 81.0, 95.0);
@@ -1054,11 +1063,11 @@ fn deleting_an_earlier_spot_keeps_the_highlight_being_edited() {
     let at = controls_of(&h, spot).delete.center();
     h.click(at);
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.items(), [the, sat.clone()]);
+    assert_eq!(h.app.session.annotations().items(), [the, sat.clone()]);
     assert_eq!(selected_on(&h, 0), Some(0..3));
     h.press(egui::Key::Backspace, Modifiers::NONE);
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.items(), [sat]);
+    assert_eq!(h.app.session.annotations().items(), [sat]);
 }
 
 #[test]
@@ -1069,8 +1078,8 @@ fn delete_on_a_highlight_card_keeps_the_highlight() {
     let at = controls_of(&h, 0).delete.center();
     h.click(at);
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.items().len(), 1);
-    assert_eq!(h.app.annotations.items()[0].note, None);
+    assert_eq!(h.app.session.annotations().items().len(), 1);
+    assert_eq!(h.app.session.annotations().items()[0].note, None);
     assert!(h.app.cards.open.is_empty());
 }
 
@@ -1087,7 +1096,7 @@ fn a_swatch_on_a_spot_card_colours_it() {
     h.click(at);
     h.frames(1, vec![]);
     assert_eq!(
-        h.app.annotations.get(index).unwrap().colour,
+        h.app.session.annotations().get(index).unwrap().colour,
         Some(HighlightColour::Pink)
     );
     assert!(h.app.cards.open.contains(&index), "the card stays open");
@@ -1165,12 +1174,16 @@ fn undo_leaves_the_cards_of_the_other_notes_open() {
     hover(&mut h, at);
     h.press(egui::Key::Z, Modifiers::COMMAND);
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.items().len(), 1, "the second was undone");
+    assert_eq!(
+        h.app.session.annotations().items().len(),
+        1,
+        "the second was undone"
+    );
     assert_eq!(notes_drawn(&h), [first]);
     assert_eq!(note_text(&h, first).as_deref(), Some("first"));
     h.press(egui::Key::Z, Modifiers::COMMAND.plus(Modifiers::SHIFT));
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.items().len(), 2);
+    assert_eq!(h.app.session.annotations().items().len(), 2);
     assert_eq!(notes_drawn(&h), [first], "one brought back is closed");
 }
 
@@ -1182,7 +1195,7 @@ fn undoing_a_deletion_leaves_each_card_with_its_own_note() {
     open_card(&mut h, second);
     let at = away(&h);
     hover(&mut h, at);
-    h.app.annotations.remove(first);
+    h.app.session.remove(first);
     let texts = |h: &Harness| -> Vec<_> {
         (notes_drawn(h).into_iter())
             .map(|card| note_text(h, card).unwrap())
@@ -1192,7 +1205,7 @@ fn undoing_a_deletion_leaves_each_card_with_its_own_note() {
     assert_eq!(texts(&h), ["second"]);
     h.press(egui::Key::Z, Modifiers::COMMAND);
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.items().len(), 2, "not undone");
+    assert_eq!(h.app.session.annotations().items().len(), 2, "not undone");
     assert_eq!(texts(&h), ["second"]);
 }
 
@@ -1200,7 +1213,8 @@ fn undoing_a_deletion_leaves_each_card_with_its_own_note() {
 
 fn card_of(h: &Harness, index: impl Which) -> Option<noido_core::Note> {
     h.app
-        .annotations
+        .session
+        .annotations()
         .get(index.card(h).note()?)
         .and_then(|a| a.note.clone())
 }
@@ -1467,7 +1481,7 @@ fn a_press_on_a_sized_cards_grip_keeps_the_size_it_was_given() {
     let (mut h, _) = selecting();
     let index = add_spot(&mut h, 0, 7, "narrow");
     let given = Some([150.0, 120.0]);
-    h.app.annotations.set_card(index, given, None);
+    h.app.session.set_card(index, given, None);
     open_card(&mut h, index);
     assert!(controls_of(&h, index).card.width() > 160.0);
     press_the_grip(&mut h, index);
@@ -1476,8 +1490,8 @@ fn a_press_on_a_sized_cards_grip_keeps_the_size_it_was_given() {
     let mut h = three_notes(vec2(1600.0, 1000.0), egui::Key::F);
     let given = Some([900.0, 200.0]);
     h.app
-        .annotations
-        .set_card(h.app.annotations.ids()[1], given, None);
+        .session
+        .set_card(h.app.session.annotations().ids()[1], given, None);
     showing(&mut h);
     let shown = controls_of(&h, 1).card;
     assert!(shown.width() < 800.0, "not held narrower: {shown:?}");
@@ -1512,7 +1526,7 @@ fn a_sized_card_shows_all_the_text_it_has_room_for() {
         let text = numbered(10);
         let index = add_spot(&mut h, 0, 7, &text);
         let given = Some([330.0, 300.0]);
-        h.app.annotations.set_card(index, given, None);
+        h.app.session.set_card(index, given, None);
         if peek {
             let at = icon_of(&h, index).center();
             hover(&mut h, at);
@@ -1539,7 +1553,7 @@ fn a_sized_cards_long_text_scrolls_in_all_the_room_it_has() {
     let text = numbered(60);
     let index = add_spot(&mut h, 0, 7, &text);
     let given = Some([330.0, 300.0]);
-    h.app.annotations.set_card(index, given, None);
+    h.app.session.set_card(index, given, None);
     open_card(&mut h, index);
     let controls = controls_of(&h, index);
     assert!(controls.scrolls);
@@ -1708,8 +1722,8 @@ fn a_resized_laid_out_card_keeps_its_size_as_it_is_let_go() {
     ] {
         let mut h = three_notes(window, egui::Key::F);
         h.app
-            .annotations
-            .set_card(h.app.annotations.ids()[1], Some(given), None);
+            .session
+            .set_card(h.app.session.annotations().ids()[1], Some(given), None);
         showing(&mut h);
         let before = controls_of(&h, 1);
         let button = |at, pressed| Event::PointerButton {
@@ -1756,7 +1770,7 @@ fn dragging_one_axis_saves_only_that_one() {
     let index = add_spot(&mut h, 0, 7, "narrow");
     // Narrower than its buttons need, so shown wider.
     let given = Some([150.0, 120.0]);
-    h.app.annotations.set_card(index, given, None);
+    h.app.session.set_card(index, given, None);
     open_card(&mut h, index);
     let before = controls_of(&h, index).card;
     assert!(before.width() > 160.0);
@@ -1776,7 +1790,7 @@ fn a_smallest_card_dragged_smaller_is_not_resized() {
     let index = add_spot(&mut h, 0, 7, "small");
     // Narrower than it is shown, as an earlier version could leave it.
     let given = Some([150.0, 80.0]);
-    h.app.annotations.set_card(index, given, None);
+    h.app.session.set_card(index, given, None);
     open_card(&mut h, index);
     let before = controls_of(&h, index).card;
     let grip = controls_of(&h, index).grip.center();
@@ -1839,7 +1853,7 @@ fn deleting_a_highlight_closes_its_card_not_another() {
     click_the_highlight(&mut h);
     h.press(egui::Key::Backspace, Modifiers::NONE);
     h.frames(2, vec![]);
-    assert_eq!(h.app.annotations.items().len(), 1);
+    assert_eq!(h.app.session.annotations().items().len(), 1);
     assert_eq!(h.app.cards.open, [h.id(0)]);
     assert!(h.texts().iter().any(|t| t == "on the mat"));
     assert!(!h.texts().iter().any(|t| t == "on the cat"));
@@ -1862,7 +1876,7 @@ fn a_new_note_has_its_quote_while_it_is_written() {
             begin_note_unread(&mut h, "x");
         }
         let quoted = |h: &Harness| {
-            let draft = h.app.cards.draft.as_ref().expect("no draft");
+            let draft = h.app.session.draft().expect("no draft");
             draft.spot().unwrap().quote.is_some()
         };
         h.until(quoted);
@@ -1877,19 +1891,19 @@ fn note_on_a_fresh_selection_makes_a_highlight_and_opens_its_note() {
     select_the_cat(&mut h);
     h.frames(1, vec![]);
     press_note(&mut h);
-    assert_eq!(h.app.annotations.items().len(), 1);
+    assert_eq!(h.app.session.annotations().items().len(), 1);
     assert!(focused_on(&h, 0), "the note's field has no focus");
     write_and_leave(&mut h, "x");
-    let item = &h.app.annotations.items()[0];
+    let item = &h.app.session.annotations().items()[0];
     assert_eq!(item.colour, Some(HighlightColour::Yellow));
     assert_eq!(item.note.as_ref().map(|n| n.text.as_str()), Some("x"));
     assert!(item.is_highlight());
     h.press(egui::Key::Z, Modifiers::COMMAND);
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.items()[0].note, None);
+    assert_eq!(h.app.session.annotations().items()[0].note, None);
     h.press(egui::Key::Z, Modifiers::COMMAND);
     h.frames(1, vec![]);
-    assert!(h.app.annotations.items().is_empty());
+    assert!(h.app.session.annotations().items().is_empty());
 }
 
 #[test]
@@ -1898,12 +1912,12 @@ fn note_uses_the_colour_last_picked() {
     highlight_the_cat_in(&mut h, HighlightColour::Pink);
     h.press(egui::Key::Backspace, Modifiers::NONE);
     h.frames(1, vec![]);
-    assert!(h.app.annotations.items().is_empty());
+    assert!(h.app.session.annotations().items().is_empty());
     select_the_cat(&mut h);
     h.frames(1, vec![]);
     press_note(&mut h);
     assert_eq!(
-        h.app.annotations.items()[0].colour,
+        h.app.session.annotations().items()[0].colour,
         Some(HighlightColour::Pink)
     );
 }
@@ -1917,8 +1931,8 @@ fn note_on_a_selected_highlight_opens_its_card_with_its_text() {
     press_note(&mut h);
     assert_eq!(h.app.select.editing, None, "the bar stayed");
     assert!(h.app.cards.open.contains(&h.id(0)));
-    assert_eq!(h.app.cards.draft_on(), Some(h.id(0)));
-    assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "hello");
+    assert!(notes::draft_is(&h.app.session, h.id(0).into()));
+    assert_eq!(h.app.session.draft().unwrap().text, "hello");
     assert!(focused_on(&h, 0));
 }
 
@@ -1931,7 +1945,7 @@ fn n_then_a_click_on_text_starts_a_note_there() {
     h.click(at);
     h.frames(1, vec![]);
     assert!(!h.app.placing_note);
-    let draft = h.app.cards.draft.clone().expect("a draft");
+    let draft = h.app.session.draft().cloned().expect("a draft");
     let cat = noido_core::Location { part: 0, char: 7 };
     assert_eq!(draft.target, noido_session::DraftTarget::NewSpot(cat));
     assert!(
@@ -1940,7 +1954,7 @@ fn n_then_a_click_on_text_starts_a_note_there() {
     );
     assert_eq!(h.app.select.selection, None, "the click selected");
     write_and_leave(&mut h, "here");
-    let item = &h.app.annotations.items()[0];
+    let item = &h.app.session.annotations().items()[0];
     assert_eq!(item.span(), (cat, cat));
     assert_eq!(item.note.as_ref().unwrap().text, "here");
 }
@@ -1953,9 +1967,9 @@ fn n_then_a_click_on_a_note_opens_it_and_places_nothing() {
     h.click(icon_of(&h, index).center());
     h.frames(1, vec![]);
     assert!(!h.app.placing_note, "still placing");
-    assert_eq!(h.app.cards.draft, None, "a new note was started");
+    assert_eq!(h.app.session.draft(), None, "a new note was started");
     assert!(h.app.cards.open.contains(&index), "the note did not open");
-    assert_eq!(h.app.annotations.items().len(), 1);
+    assert_eq!(h.app.session.annotations().items().len(), 1);
 }
 
 /// Whether no two of `cards` share more than an edge.
@@ -2333,7 +2347,7 @@ fn with_every_card_shown_each_can_be_scrolled_to() {
                     for char in [30, 34, 38] {
                         add_spot(&mut h, on, char, &vec!["line"; lines].join("\n"));
                     }
-                    h.app.anchor(false);
+                    h.app.session.look_again(false);
                     answered(&mut h);
                     showing(&mut h);
                     h.press(key, Modifiers::NONE);
@@ -2614,9 +2628,7 @@ fn a_card_kept_narrower_than_its_buttons_need_is_shown_wide_enough() {
         text_size(&mut h, size);
         let index = add_spot(&mut h, 0, 7, "narrow");
         // Resized by an earlier version, at a smaller text size.
-        h.app
-            .annotations
-            .set_card(index, Some([150.0, 120.0]), None);
+        h.app.session.set_card(index, Some([150.0, 120.0]), None);
         open_card(&mut h, index);
         let c = controls_of(&h, index);
         assert!(
@@ -2756,7 +2768,7 @@ fn with_notes_hidden_margin_cards_keep_clear_of_one_hanging_on_a_page() {
         let icons = icon_of(&h, margin).min - icon_of(&h, hanging).min;
         let beside = page_on_screen(&h, 1).right() - icon_of(&h, hanging).left() + 20.0;
         let offset = [beside, icons.y - 30.0];
-        h.app.annotations.set_card(hanging, None, Some(offset));
+        h.app.session.set_card(hanging, None, Some(offset));
         for index in if hanging_first {
             [hanging, margin]
         } else {
@@ -2951,7 +2963,7 @@ fn hiding_an_emptied_card_hides_no_other() {
     h.click(controls_of(&h, 1).close.center());
     h.frames(2, vec![]);
     assert_eq!(
-        h.app.annotations.items().len(),
+        h.app.session.annotations().items().len(),
         2,
         "the emptied spot stayed"
     );
@@ -3029,7 +3041,7 @@ fn a_new_note_near_the_bottom_opens_in_view() {
     h.press(egui::Key::N, Modifiers::NONE);
     h.click(at);
     h.frames(2, vec![]);
-    assert!(h.app.cards.draft.is_some(), "no note started");
+    assert!(h.app.session.draft().is_some(), "no note started");
     let card = controls_of(&h, CardId::New).card;
     let view = h.app.last_scroll.unwrap().inner;
     assert!(view.contains_rect(card), "{card:?} out of {view:?}");
@@ -3061,7 +3073,7 @@ fn n_then_esc_places_nothing() {
     let at = screen_pos(&h, 0, 112.0, 95.0);
     h.click(at);
     h.frames(1, vec![]);
-    assert_eq!(h.app.cards.draft, None);
+    assert_eq!(h.app.session.draft(), None);
 }
 
 #[test]
@@ -3072,7 +3084,7 @@ fn n_then_a_click_on_a_page_without_text_keeps_placing() {
     h.click(at);
     h.frames(1, vec![]);
     assert!(h.app.placing_note);
-    assert_eq!(h.app.cards.draft, None);
+    assert_eq!(h.app.session.draft(), None);
 }
 
 #[test]
@@ -3082,11 +3094,14 @@ fn a_new_note_left_empty_leaves_nothing() {
     let at = screen_pos(&h, 0, 112.0, 95.0);
     h.click(at);
     h.frames(1, vec![]);
-    assert!(h.app.cards.draft.is_some());
+    assert!(h.app.session.draft().is_some());
     write_and_leave(&mut h, "");
-    assert_eq!(h.app.cards.draft, None);
-    assert!(h.app.annotations.items().is_empty());
-    assert!(!h.app.annotations.undo(), "an undo step for nothing");
+    assert_eq!(h.app.session.draft(), None);
+    assert!(h.app.session.annotations().items().is_empty());
+    assert!(
+        !h.app.session.annotations_mut().undo(),
+        "an undo step for nothing"
+    );
 }
 
 #[test]
@@ -3097,7 +3112,7 @@ fn add_note_here_places_at_the_right_click() {
     let entry = h.text_rect("Add note here").expect("the menu offers it");
     h.click(entry.center());
     h.frames(1, vec![]);
-    let draft = h.app.cards.draft.clone().expect("a draft");
+    let draft = h.app.session.draft().cloned().expect("a draft");
     let cat = noido_core::Location { part: 0, char: 7 };
     assert_eq!(draft.target, noido_session::DraftTarget::NewSpot(cat));
     assert!(focused_on(&h, CardId::New));

@@ -9,14 +9,16 @@ use eframe::egui::{self, Color32, Rect, ScrollArea, Sense, Stroke, Vec2, WidgetI
 use noido_core::note_layout::Margins;
 use noido_core::note_place::{self, Hung, Stand};
 use noido_core::{
-    Action, Annotation, AnnotationId, Annotations, Defaults, Direction, DragKind, HighlightColour,
-    History, Keep, Key, KeyPress, Keymap, LocationMap, OFFSET_EPSILON, PageRect, PageTextState,
-    Pins, PresetId, RenderTracker, SidebarState, Spot, Stop, THUMBNAIL_BUDGET, Target, View,
-    ViewMode, ViewState, drag_kind, fit_page, page_point, render_bytes, render_scale,
-    render_side_limit, window_keep, window_order,
+    Action, Annotation, AnnotationId, Defaults, Direction, DragKind, HighlightColour, History,
+    Keep, Key, KeyPress, Keymap, LocationMap, OFFSET_EPSILON, PageRect, PageTextState, Pins,
+    PresetId, RenderTracker, SidebarState, Spot, Stop, THUMBNAIL_BUDGET, Target, View, ViewMode,
+    ViewState, drag_kind, fit_page, page_point, render_bytes, render_scale, render_side_limit,
+    window_keep, window_order,
 };
 use noido_render::{DocumentInfo, RenderRequest, Renderer, Thumbnailer};
-use noido_session::{Arrived, AtHand, Draft, DraftTarget, First, Session, Source};
+use noido_session::{
+    Arrived, Change, DraftTarget, First, Saved, Searched, Session, Source, Stepped,
+};
 use noido_settings::Settings;
 use noido_state::{DocState, Frame, Moved, Pagelet, Slot, Store};
 
@@ -274,17 +276,6 @@ fn zoom_delta(ctx: &egui::Context) -> f32 {
     })
 }
 
-/// Asking the text thread to find the highlights again, and what is
-/// owed from it.
-#[derive(Default)]
-struct Anchoring {
-    /// The list last sent; an answer to any other is out of date.
-    sent: Option<Vec<Annotation>>,
-    /// Whether the request under way lets moved highlights be searched for in
-    /// the document.
-    relocate: bool,
-}
-
 pub struct NoidoApp {
     renderer: Renderer,
     /// How the reader turns pages, shared with every thread's document.
@@ -329,7 +320,7 @@ pub struct NoidoApp {
     /// Where Back and Forward go.
     history: History,
     /// Where each page's characters sit in the document's parts.
-    locations: noido_engine::LocationMap,
+    locations: Arc<noido_engine::LocationMap>,
     /// The settings the text was laid out under: the key of its anchors.
     layout_key: Option<String>,
     /// How the document is typeset. Nothing to one that isn't.
@@ -338,8 +329,6 @@ pub struct NoidoApp {
     /// text it shows: the page may start before it, and layouts in a row
     /// would walk backwards.
     pagelet_text: Option<(usize, noido_core::Place)>,
-    /// The document's highlights.
-    annotations: Annotations,
     /// The pages the reader pinned.
     pins: Pins,
     /// The pagelet, while it is open.
@@ -395,10 +384,8 @@ pub struct NoidoApp {
     search_focus_requested: bool,
     /// Search opened the sidebar, so Esc in its field closes it again.
     sidebar_opened_by_search: bool,
-    /// The document's text, and the search in it.
+    /// The document's text, the search in it, its highlights and notes.
     session: Session,
-    /// The text thread's work on finding the highlights again.
-    anchoring: Anchoring,
     /// Where the title bar's parts were drawn last frame, and the search
     /// field also in the sidebar.
     bar: titlebar::Rects,
@@ -657,11 +644,10 @@ impl NoidoApp {
             frame: None,
             maximized_pending: false,
             history: History::default(),
-            locations: info.locations,
+            locations: info.locations.clone(),
             layout_key: info.layout_key,
             typesetting: None,
             pagelet_text: None,
-            annotations: Annotations::default(),
             pins: Pins::default(),
             pagelet: None,
             pending_pagelet: None,
@@ -685,8 +671,7 @@ impl NoidoApp {
             search: String::new(),
             sidebar_opened_by_search: false,
             // Until `with_session`: without anything to read.
-            session: Session::new(page_count, Arc::new(|| {})),
-            anchoring: Anchoring::default(),
+            session: Session::new(page_count, info.locations, Arc::new(|| {})),
             bar: titlebar::Rects::default(),
             escape_down: false,
             escape_fullscreen: None,
@@ -853,8 +838,7 @@ impl NoidoApp {
         self.hold_card(ctx);
         let pagelet = self.pagelet_page().zip(self.pagelet_place());
         let old_sizes = self.view.layout().page_sizes().to_vec();
-        let asked = std::mem::take(&mut self.anchoring);
-        self.replace_version(version, |app, page_sizes, old| {
+        self.replace_version(version, Change::LaidOut, |app, page_sizes, old| {
             app.view.reflow(page_sizes, old, &app.locations);
             // A page of the old layout.
             app.clamped = None;
@@ -863,8 +847,6 @@ impl NoidoApp {
         if let Some((page, text)) = pagelet {
             self.move_pagelet(page, text);
         }
-        // What was asked of the old pages' text thread went with it.
-        self.anchor(asked.relocate);
         self.settle_version(ctx);
     }
 
@@ -889,10 +871,11 @@ impl NoidoApp {
         self
     }
 
-    /// Reads and searches the document's text with `session`.
+    /// Reads and searches the document's text with `session`, which gets the
+    /// highlights in [`Self::with_persistence`]: that comes after this.
     pub fn with_session(mut self, session: Session) -> Self {
+        debug_assert!(self.session.annotations().items().is_empty());
         self.session = session;
-        self.anchor_opened();
         self
     }
 
@@ -1162,29 +1145,24 @@ impl NoidoApp {
         }
     }
 
-    /// Anchors the highlights a document opened with, once both the saved
-    /// state and the text thread are in place. Only in a file that was edited
-    /// since they were last looked for may they have moved.
-    fn anchor_opened(&mut self) {
-        if let Some(persistence) = &self.persistence {
-            // Any other is not to have all of its text read.
-            let edited = persistence.slot.edited();
-            // Only if one of these can be read now is there more to find.
-            let unread = persistence.slot.unread_pages().to_vec();
-            self.anchor_with(edited, unread);
-        }
-    }
-
-    /// Undoes a change of the highlights and notes, or redoes one if not
-    /// `back`.
-    fn step_changes(&mut self, back: bool, ctx: &egui::Context) {
-        let stepped = if back {
-            self.annotations.undo()
-        } else {
-            self.annotations.redo()
+    /// Has the slot note how far the text was searched for the highlights, if
+    /// that is new. For when the slot is the one of the document shown.
+    fn note_searched(&mut self) {
+        let Some(searched) = self.session.take_searched() else {
+            return;
         };
-        if stepped {
-            self.stepped(ctx);
+        let Some(persistence) = &mut self.persistence else {
+            return;
+        };
+        match searched {
+            Searched::NothingToFind => persistence.slot.set_anchored(),
+            Searched::Read { unread } => {
+                if persistence.slot.set_searched(unread) {
+                    // Saved also if none moved, or each opening would look for
+                    // them again.
+                    persistence.saved = None;
+                }
+            }
         }
     }
 
@@ -1193,149 +1171,23 @@ impl NoidoApp {
         self.select.clear();
         self.settle_cards();
         // What was typed before the step isn't for the field to undo.
-        for (id, _) in self.annotations.notes() {
+        for (id, _) in self.session.annotations().notes() {
             notes::forget_typing(ctx, id.into());
         }
-        // Undo may bring back one made before it was given a quote.
-        self.anchor(false);
+        self.note_searched();
     }
 
-    /// Whether highlights are being looked for in the document's text, and
-    /// may be hidden once the answer is there. Until then it isn't known which
-    /// step of Undo and Redo is the next that the reader can see.
-    fn may_hide(&self) -> bool {
-        self.anchoring.sent.is_some() && self.anchoring.relocate && !self.session.is_gone()
-    }
-
-    /// Asks the text thread to find the highlights again, those that moved
-    /// only with `relocate`. A request still under way is replaced, and a
-    /// walk only skipped if neither needs it.
-    fn anchor(&mut self, relocate: bool) {
-        self.anchor_with(relocate, Vec::new());
-    }
-
-    /// [`anchor`](Self::anchor), where the pages `unread` could not be read
-    /// when all of the highlights were last looked for in this very text.
-    fn anchor_with(&mut self, relocate: bool, unread: Vec<usize>) {
-        if self.to_anchor().is_empty() && !(relocate && self.annotations.has_steps()) {
-            // Nothing to find: those made from here on are in this text.
-            if let Some(persistence) = &mut self.persistence {
-                persistence.slot.set_anchored();
-            }
-            return;
-        }
-        self.quote_at_hand();
-        let pending = self.anchoring.sent.is_some();
-        let relocate = relocate || (pending && self.anchoring.relocate);
-        let items = self.to_anchor();
-        // In text that reflows one with a quote is only looked for after a
-        // change. Without one there is nothing to look for, and nothing to
-        // ask where none is to be taken either.
-        let asks = |h: &Annotation| match h.quote {
-            Some(_) => relocate,
-            None => !h.old_place,
-        };
-        let steps: Vec<_> = if relocate {
-            self.annotations.in_steps().cloned().collect()
-        } else {
-            Vec::new()
-        };
-        if self.locations.reflows() && !items.iter().chain(&steps).any(asks) {
-            return;
-        }
-        let sent = if relocate {
-            self.session.find_again(items.clone(), steps, unread)
-        } else {
-            self.session.quote(items.clone())
-        };
-        if sent {
-            self.anchoring = Anchoring {
-                sent: Some(items),
-                relocate,
-            };
-        }
-    }
-
-    /// Gives the highlights without a quote one from the pages' text, where
-    /// the window has it: they are found by it should the document change
-    /// before the text thread gets to them.
-    fn quote_at_hand(&mut self) {
-        let mut new_spot = self.cards.draft.as_ref().and_then(Draft::spot);
-        let pages = AtHand {
-            texts: self.session.texts(),
-            locations: &self.locations,
-        };
-        let quote =
-            |highlight: &Annotation| noido_core::read_quote(highlight, &pages).ok().flatten();
-        self.annotations.fill_quotes(quote);
-        if let Some(spot) = &mut new_spot
-            && spot.quote.is_none()
-            && !spot.old_place
-        {
-            spot.quote = quote(spot);
-        }
-        if let (Some(draft), Some(spot)) = (&mut self.cards.draft, new_spot) {
-            draft.found(spot);
-        }
-    }
-
-    /// What is looked for in the text: the annotations, and after them the
-    /// new note being written, which isn't one yet.
-    fn to_anchor(&self) -> Vec<Annotation> {
-        let new_spot = self.cards.draft.as_ref().and_then(Draft::spot);
-        let items = self.annotations.items().iter().cloned();
-        items.chain(new_spot).collect()
-    }
-
-    /// Has `change` made to what is known of the new note being written, if
-    /// one is.
-    fn with_new_spot(&mut self, change: impl FnOnce(&mut Annotation)) {
-        if let Some(draft) = &mut self.cards.draft
-            && let Some(mut spot) = draft.spot()
-        {
-            change(&mut spot);
-            draft.found(spot);
-        }
-    }
-
-    /// Takes in the answers about where the highlights are.
+    /// Puts in what was found about where the highlights are, and carries out
+    /// the presses of Undo and Redo that waited for that.
     fn update_anchoring(&mut self, ctx: &egui::Context) {
-        for (asked, answer) in self.session.take_anchored() {
-            if self.anchoring.sent.as_ref() != Some(&asked) {
-                // A newer answer is coming.
-                continue;
-            }
+        if self.session.has_found() {
             // What is found may take its icon out of view.
-            let held = self.cards.held().is_some();
+            let held = self.cards.held(&self.session).is_some();
             self.hold_card(ctx);
             let before = self.held_at();
-            let Anchoring { relocate, .. } = std::mem::take(&mut self.anchoring);
-            if asked == self.to_anchor() {
-                let mut items = answer.items;
-                self.with_new_spot(|spot| {
-                    if let Some(found) = items.pop() {
-                        *spot = found;
-                    }
-                });
-                self.annotations.anchored(items, &answer.steps);
-                if answer.relocated {
-                    // The selection and the edited highlight are at the old place.
-                    self.select.clear();
-                }
-                if let Some(persistence) = &mut self.persistence
-                    && relocate
-                    // With some still to be looked for the document counts as
-                    // edited, for each opening until they are found.
-                    && !answer.unsettled
-                    && persistence.slot.set_searched(answer.unread)
-                {
-                    // Saved also if none moved, or each opening would look
-                    // for them again.
-                    persistence.saved = None;
-                }
-            } else {
-                // Changed in a way that sent nothing, a colour or a removal.
-                self.anchor(relocate);
+            if self.session.apply_found().relocated {
+                // The selection and the edited highlight are at the old place.
+                self.select.clear();
             }
             if !held && self.held_at() == before {
                 // It is where it was: if it is cut off, the reader has
@@ -1343,36 +1195,20 @@ impl NoidoApp {
                 self.cards.held = None;
             }
         }
-        if self.may_hide() {
-            return;
-        }
+        self.note_searched();
         // Answered, or nothing is to be asked, or no one answers.
-        if self.anchoring.sent.is_none() && self.draft_is_hidden() && self.cards.held().is_none() {
+        if !self.session.is_looking()
+            && self.session.draft_is_hidden()
+            && self.cards.held(&self.session).is_none()
+        {
             // Out of view, its card has no icon to be drawn at again: it is
             // as any other note whose text is gone.
-            self.cards.commit(&mut self.annotations);
+            self.cards.commit(&mut self.session);
         }
-        if self.cards.draft.is_some() {
-            // A note begun after the presses, also with nothing typed yet:
-            // the reader has gone on to that, and nothing is to change
-            // meanwhile.
-            self.annotations.forget_waiting();
-        }
-        while !self.may_hide()
-            && let Some(back) = self.annotations.release()
-        {
-            self.step_changes(back, ctx);
-        }
-    }
-
-    /// Whether the note being written is on text that is no longer there.
-    fn draft_is_hidden(&self) -> bool {
-        let Some(draft) = &self.cards.draft else {
-            return false;
-        };
-        match draft.target {
-            DraftTarget::Note(id) => self.annotations.get(id).is_some_and(|a| a.orphaned),
-            DraftTarget::NewSpot(_) => draft.spot().is_some_and(|spot| spot.orphaned),
+        while let Some(stepped) = self.session.step_waiting() {
+            if let Stepped::Changed(_) = stepped {
+                self.stepped(ctx);
+            }
         }
     }
 
@@ -1904,7 +1740,7 @@ impl NoidoApp {
             }
             _ => {
                 // While the text they were made in is at hand.
-                self.quote_at_hand();
+                self.session.quote_at_hand();
                 self.save_now();
                 arriving.again = self.look_again(&arriving.reload, ctx);
                 if arriving.again.is_some() {
@@ -1963,7 +1799,7 @@ impl NoidoApp {
         self.close_pagelet();
         self.pending_pagelet = None;
         let (width, height) = self.view.viewport_size();
-        self.replace_version(version, |app, page_sizes, _| {
+        self.replace_version(version, Change::Other, |app, page_sizes, _| {
             app.view = View::with_defaults(page_sizes, &app.settings.new_documents);
             app.view.set_viewport_size(width, height);
             app.clamped = None;
@@ -1977,7 +1813,7 @@ impl NoidoApp {
         // The window stays as it is, and is saved with the rest.
         persistence.saved = None;
         self.persistence = Some(persistence);
-        self.anchor_opened();
+        self.note_searched();
         self.settle_version(ctx);
     }
 
@@ -2095,8 +1931,6 @@ impl NoidoApp {
     /// Shows `reload`, a new version of the document, at the same place.
     fn reload(&mut self, reload: Reload, ctx: &egui::Context) {
         self.hold_card(ctx);
-        // While the text they were made in is at hand.
-        self.quote_at_hand();
         let Reload { version, key, .. } = reload;
         // Laid out by another preset than the pages shown, which follow it or
         // have gone before: the place is then the text's, not the page's.
@@ -2131,7 +1965,7 @@ impl NoidoApp {
             .flatten();
         let old_sizes = self.view.layout().page_sizes().to_vec();
         let (width, height) = self.view.viewport_size();
-        self.replace_version(version, |app, page_sizes, old| {
+        self.replace_version(version, Change::Edited, |app, page_sizes, old| {
             if other_preset {
                 app.view.reflow(page_sizes, old, &app.locations);
                 // A page of the other layout.
@@ -2171,17 +2005,14 @@ impl NoidoApp {
             let sizes = self.view.layout().page_sizes().to_vec();
             self.reshape_pagelet(|page| sizes.get(page) != old_sizes.get(page));
         }
-        // Also under the same key: a sampled one doesn't see every change.
-        self.annotations.contents_changed();
-        self.with_new_spot(|spot| spot.old_place = spot.quote.is_none());
-        // Before the highlights are looked for: they are for the new key.
         if let Some(persistence) = &mut self.persistence {
             persistence.store.rekey(&mut persistence.slot, key);
             // Also under the same key: it is saved though nothing else is new.
             persistence.slot.set_unanchored();
             persistence.saved = None;
         }
-        self.anchor(true);
+        // Only now: it is for the new key.
+        self.note_searched();
         self.settle_version(ctx);
     }
 
@@ -2191,6 +2022,7 @@ impl NoidoApp {
     fn replace_version(
         &mut self,
         version: Version,
+        change: Change,
         place: impl FnOnce(&mut Self, Vec<noido_engine::Size>, &noido_engine::LocationMap),
     ) {
         let Version {
@@ -2230,7 +2062,7 @@ impl NoidoApp {
             .collect();
         self.transforms.replace(fitted);
         self.engine_sizes = info.engine_sizes;
-        if self.locations != info.locations {
+        if *self.locations != *info.locations {
             self.history.forget_centres();
         }
         let old_locations = std::mem::replace(&mut self.locations, info.locations);
@@ -2266,13 +2098,14 @@ impl NoidoApp {
         }
         self.sidebar_view
             .replace(sidebar, &old_sizes, self.view.layout().page_sizes());
-        self.session.replace(Source {
+        let source = Source {
             engine: engine.clone(),
             bytes: bytes.clone(),
             transforms: self.transforms.clone(),
             page_count,
-        });
-        self.anchoring = Anchoring::default();
+            locations: self.locations.clone(),
+        };
+        self.session.replace(source, change);
         self.links.set_linker(linker, page_count);
         if let Some(source) = &mut self.source {
             source.engine = engine;
@@ -2338,6 +2171,8 @@ impl NoidoApp {
         let unnamed = slot.goes_by_name();
         if let Some(state) = &restored {
             self.restore(state, &mut slot);
+        } else {
+            self.restore_highlights(Vec::new(), &mut slot);
         }
         #[allow(
             clippy::disallowed_methods,
@@ -2358,7 +2193,7 @@ impl NoidoApp {
             warned: false,
             unqueued: None,
         });
-        self.anchor_opened();
+        self.note_searched();
         self
     }
 
@@ -2379,11 +2214,7 @@ impl NoidoApp {
         );
         self.sidebar = state.sidebar;
         self.history = state.history.clone();
-        self.annotations.replace(state.annotations.clone());
-        // Older noidos never looked for highlights in text that reflows.
-        if self.locations.reflows() && slot.distrust_name() {
-            self.annotations.contents_changed();
-        }
+        self.restore_highlights(state.annotations.clone(), slot);
         self.pins = state.pins.clone();
         self.pagelet = state.pagelet.map(|pagelet| Pagelet {
             page: None,
@@ -2393,6 +2224,22 @@ impl NoidoApp {
             self.pending_pagelet = text.page(&self.locations);
             self.pagelet_text = self.pending_pagelet.map(|page| (page, text));
         }
+    }
+
+    /// Hands the highlights that were saved to the session. Only in a file
+    /// that was edited since they were last looked for may they have moved.
+    fn restore_highlights(&mut self, annotations: Vec<Annotation>, slot: &mut Slot) {
+        // Older noidos never looked for highlights in text that reflows.
+        // First, as it changes what the slot says of the rest.
+        let old_places = self.locations.reflows() && slot.distrust_name();
+        self.session.restore(Saved {
+            annotations,
+            // Any other is not to have all of its text read.
+            edited: slot.edited(),
+            // Only if one of these can be read now is there more to find.
+            unread: slot.unread_pages().to_vec(),
+            old_places,
+        });
     }
 
     /// What is remembered about the document now; `None` without pages.
@@ -2405,7 +2252,7 @@ impl NoidoApp {
             view: self.view.state()?,
             sidebar: self.sidebar,
             history: self.history.clone(),
-            annotations: self.cards.written(&self.annotations),
+            annotations: self.session.to_save(),
             pins: self.pins.clone(),
             pagelet: self.pagelet.map(|pagelet| Pagelet {
                 page: self.pagelet_place(),
@@ -2668,7 +2515,7 @@ impl NoidoApp {
             let delete = ctx
                 .input(|i| i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete));
             if delete && let Some(id) = self.select.editing {
-                self.annotations.remove(id);
+                self.session.remove(id);
                 self.settle_cards();
                 self.select.clear();
             }
@@ -2923,17 +2770,19 @@ impl NoidoApp {
             // Behind the settings or info page, where it can't be seen.
             Action::Undo | Action::Redo if self.page_open() => {}
             Action::Undo | Action::Redo => {
-                if let Some(id) = self.cards.draft_card() {
+                if let Some(id) = notes::draft_card(&self.session) {
                     // Its field would go on as a note begun after the press.
                     let field = notes::field_id(id);
                     ctx.memory_mut(|m| m.surrender_focus(field));
                 }
-                self.cards.commit(&mut self.annotations);
-                let back = action == Action::Undo;
-                if self.may_hide() {
-                    self.annotations.hold(back);
+                self.cards.commit(&mut self.session);
+                let stepped = if action == Action::Undo {
+                    self.session.undo()
                 } else {
-                    self.step_changes(back, ctx);
+                    self.session.redo()
+                };
+                if let Stepped::Changed(_) = stepped {
+                    self.stepped(ctx);
                 }
             }
             Action::Copy => self.copy_selection(ctx),
@@ -3228,7 +3077,7 @@ impl NoidoApp {
                     // Inline: `layout` holds the view.
                     self.placing_note = false;
                     self.select.clear();
-                    self.cards.write_new(at, &mut self.annotations);
+                    self.cards.write_new(at, &mut self.session);
                 }
             } else if ui.input(|i| i.pointer.primary_clicked())
                 && !response.hovered()
@@ -3278,7 +3127,7 @@ impl NoidoApp {
                         // Inline: `layout` holds the view.
                         self.placing_note = false;
                         self.select.clear();
-                        self.cards.write_new(at, &mut self.annotations);
+                        self.cards.write_new(at, &mut self.session);
                     }
                 }
                 Some(None) => {}
@@ -3513,10 +3362,13 @@ impl NoidoApp {
         }
         // The pages of the highlight being edited: its ends, and a copy
         // across them, wait for their text.
-        if let Some(highlight) = self.select.editing.and_then(|id| self.annotations.get(id)) {
-            for page in highlight.pages(&self.locations) {
-                self.session.want_text(page);
-            }
+        let editing = self
+            .select
+            .editing
+            .and_then(|id| self.session.annotations().get(id))
+            .map(|highlight| highlight.pages(&self.locations));
+        for page in editing.clone().into_iter().flatten() {
+            self.session.want_text(page);
         }
         // A highlight made of the selection has its quote at once if the
         // pages beside its ends are at hand.
@@ -3543,11 +3395,6 @@ impl NoidoApp {
         // them, which each frame would ask for again.
         let selection = self.select.selection;
         let copying = self.select.copy_pending.and_then(|s| s.pages());
-        let editing = self
-            .select
-            .editing
-            .and_then(|id| self.annotations.get(id))
-            .map(|highlight| highlight.pages(&self.locations));
         let needed = |page: usize| {
             let ends = selection.is_some_and(|s| {
                 [s.anchor, s.focus].iter().any(|spot| match *spot {
@@ -3587,14 +3434,11 @@ impl NoidoApp {
             select::Glide::None
         };
         self.select
-            .update(&shown, ui, &self.annotations, on_link, glide);
+            .update(&shown, ui, self.session.annotations(), on_link, glide);
         self.select.place(&shown);
-        let resized = self.select.take_resized().is_some_and(|(id, start, end)| {
-            let texts = self.session.texts();
-            let text = |page| texts.get(page);
-            self.annotations
-                .set_range(id, start, end, &self.locations, text)
-        });
+        if let Some((id, start, end)) = self.select.take_resized() {
+            self.session.resize(id, start, end);
+        }
         let visible_pages = visible.clone();
         // Not over a scroll bar, the sidebar or a popup: the response
         // isn't hovered there. Nor while a menu is open, or during the
@@ -3648,7 +3492,7 @@ impl NoidoApp {
             // handle resizes it on screen; while an end of the selection
             // waits for its page's text, it shows the range it has.
             if let PageTextState::Known(text) = self.session.texts().get(page) {
-                for (id, highlight) in self.annotations.iter() {
+                for (id, highlight) in self.session.annotations().iter() {
                     let editing = self.select.editing == Some(id);
                     let placed = self.select.selection.is_some_and(|s| s.carets().is_some());
                     let range = if editing && placed {
@@ -3673,7 +3517,8 @@ impl NoidoApp {
             // icon of one being written, not yet in the list.
             if let PageTextState::Known(text) = self.session.texts().get(page) {
                 for (id, annotation) in self
-                    .annotations
+                    .session
+                    .annotations()
                     .notes()
                     .map(|(id, noted)| (CardId::Note(id), noted))
                     .chain(drafted.iter().map(|(id, annotation)| (*id, annotation)))
@@ -3828,9 +3673,6 @@ impl NoidoApp {
                 }
                 ui.ctx().request_repaint();
             }
-        }
-        if resized {
-            self.anchor(false);
         }
         if let Some(mode) = view_mode {
             self.pending_view_mode = Some(mode);
@@ -4005,7 +3847,10 @@ impl NoidoApp {
         let mut delete = false;
         let mut note = false;
         // The colour of the highlight being edited, ringed in the bar.
-        let selected = self.select.editing.and_then(|id| self.annotations.get(id));
+        let selected = self
+            .select
+            .editing
+            .and_then(|id| self.session.annotations().get(id));
         let shown = egui::Area::new(egui::Id::unique("selection-bar"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
@@ -4094,7 +3939,7 @@ impl NoidoApp {
             // of the selection and keeps it selected, so the bar stays
             // open on it.
             if let Some(id) = self.select.editing {
-                self.annotations.set_colour(id, colour);
+                self.session.set_colour(id, colour);
             } else {
                 self.select.editing = self.highlight_selection(colour);
             }
@@ -4109,30 +3954,22 @@ impl NoidoApp {
             };
             if let Some(id) = id {
                 self.select.clear();
-                if self.cards.write(id, &mut self.annotations) {
+                if self.cards.write(id, &mut self.session) {
                     self.cards.focus = Some(CardId::Note(id));
                 }
             }
         }
         if delete && let Some(id) = self.select.editing {
-            self.annotations.remove(id);
+            self.session.remove(id);
             self.settle_cards();
         }
     }
 
-    /// Makes the selection a highlight in `colour`, and anchors it; its
-    /// id, or `None` with nothing selected.
+    /// Makes the selection a highlight in `colour`; its id, or `None` with
+    /// nothing selected.
     fn highlight_selection(&mut self, colour: HighlightColour) -> Option<AnnotationId> {
         let (start, end) = self.select.selection.and_then(|s| s.carets())?;
-        if start >= end {
-            return None;
-        }
-        let highlight = Annotation::from_carets(start, end, colour, &self.locations, |page| {
-            self.session.texts().get(page)
-        })?;
-        let id = self.annotations.add(highlight)?;
-        self.anchor(false);
-        Some(id)
+        self.session.add_highlight(start, end, colour)
     }
 
     /// Where a note placed at `p` goes: the caret there, on a page whose
@@ -4157,10 +3994,11 @@ impl NoidoApp {
     /// The note being written that has no icon of its own yet: a new
     /// note's, or a highlight's first; keyed as its card is.
     fn drafted(&self) -> Option<(CardId, Annotation)> {
-        let draft = self.cards.draft.as_ref()?;
+        let draft = self.session.draft()?;
         match draft.target {
             DraftTarget::Note(id) => self
-                .annotations
+                .session
+                .annotations()
                 .get(id)
                 .filter(|a| a.note.is_none() && !a.orphaned)
                 .map(|a| (CardId::Note(id), a.clone())),
@@ -4188,14 +4026,14 @@ impl NoidoApp {
             let card = CardId::Note(id);
             self.cards.pin(card);
             let stand = drawn(&self.cards, card).map(|c| c.stand);
-            self.cards.write(id, &mut self.annotations);
+            self.cards.write(id, &mut self.session);
             self.cards.held = stand.map(|stand| (card, stand));
             return;
         }
-        if self.cards.held().is_some() {
+        if self.cards.held(&self.session).is_some() {
             return;
         }
-        self.cards.held = self.cards.draft_card().and_then(|id| {
+        self.cards.held = notes::draft_card(&self.session).and_then(|id| {
             let to_focus = self.cards.focus == Some(id);
             let stand = match drawn(&self.cards, id) {
                 Some(card) => (card.focused || to_focus).then_some(card.stand),
@@ -4210,7 +4048,7 @@ impl NoidoApp {
     /// start in this one.
     fn begun(&self, ctx: &egui::Context) -> Option<AnnotationId> {
         let begun = self.cards.controls.iter().map(|(id, _)| *id).find(|&id| {
-            !self.cards.draft_is(id) && ctx.memory(|m| m.has_focus(notes::field_id(id)))
+            !notes::draft_is(&self.session, id) && ctx.memory(|m| m.has_focus(notes::field_id(id)))
         });
         begun.and_then(CardId::note)
     }
@@ -4218,17 +4056,17 @@ impl NoidoApp {
     /// Where the note of the held card is in the document, and whether its
     /// text is gone.
     fn held_at(&self) -> Option<(noido_core::Location, bool)> {
-        let (id, _) = self.cards.held()?;
+        let (id, _) = self.cards.held(&self.session)?;
         let note = match id {
-            CardId::New => self.cards.draft.as_ref()?.spot()?,
-            CardId::Note(id) => self.annotations.get(id)?.clone(),
+            CardId::New => self.session.draft()?.spot()?,
+            CardId::Note(id) => self.session.annotations().get(id)?.clone(),
         };
         Some((note.span().1, note.orphaned))
     }
 
     /// The annotation that `id`'s card is for; `None` for a note being made.
     fn noted(&self, id: CardId) -> Option<&Annotation> {
-        self.annotations.get(id.note()?)
+        self.session.annotations().get(id.note()?)
     }
 
     /// Where the card of `id` hangs when it is first drawn: from its icon
@@ -4266,9 +4104,9 @@ impl NoidoApp {
     /// as high as its text needs by now, and where it can be written in.
     fn held_place(&self, ctx: &egui::Context, stand: notes::Stand, view: Rect) -> Option<Rect> {
         let place = stand.place?;
-        let draft = self.cards.draft.as_ref()?;
-        let note = (self.cards.draft_on())
-            .and_then(|id| self.annotations.get(id))
+        let draft = self.session.draft()?;
+        let note = notes::draft_card(&self.session)
+            .and_then(|id| self.noted(id))
             .and_then(|annotation| annotation.note.as_ref());
         let given = note.and_then(|note| note.size);
         let width = given
@@ -4327,7 +4165,7 @@ impl NoidoApp {
         places: &[(CardId, Rect, bool)],
         view: Rect,
     ) -> bool {
-        let Some(id) = self.cards.draft_card() else {
+        let Some(id) = notes::draft_card(&self.session) else {
             return false;
         };
         let place = places.iter().find(|(i, ..)| *i == id);
@@ -4385,7 +4223,7 @@ impl NoidoApp {
         places: &[(CardId, Rect, bool)],
         view: Rect,
     ) -> bool {
-        let Some(id) = self.cards.draft_card() else {
+        let Some(id) = notes::draft_card(&self.session) else {
             return false;
         };
         let place = places.iter().find(|(i, ..)| *i == id);
@@ -4442,7 +4280,7 @@ impl NoidoApp {
     /// Delete, close and text.
     fn note_cards(&mut self, ctx: &egui::Context) {
         self.drag_once_moved(ctx);
-        let before = self.annotations.items().len();
+        let before = self.session.annotations().items().len();
         let (pointer, released, origin, now) = ctx.input(|i| {
             (
                 i.pointer.hover_pos(),
@@ -4541,7 +4379,7 @@ impl NoidoApp {
         if self
             .cards
             .pinned
-            .is_some_and(|(i, _)| !self.cards.draft_is(i))
+            .is_some_and(|(i, _)| !notes::draft_is(&self.session, i))
         {
             self.cards.pinned = None;
         }
@@ -4560,9 +4398,9 @@ impl NoidoApp {
         // The card being written is let go of once it has a place in view, and
         // held where another layout leaves it none. The reader's own scrolling
         // takes it out of view.
-        let answered = self.anchoring.sent.is_none();
-        if let Some(id) = self.cards.draft_card()
-            && (rearranged || self.cards.held().is_some())
+        let answered = !self.session.is_looking();
+        if let Some(id) = notes::draft_card(&self.session)
+            && (rearranged || self.cards.held(&self.session).is_some())
         {
             let mut there = self.has_place(ctx, id, &places, view);
             let icon = self.note_icons.iter().find(|(i, _)| *i == id);
@@ -4591,7 +4429,7 @@ impl NoidoApp {
         }
         if rearranged {
             let begun = self.begun(ctx).map(CardId::Note);
-            let written = begun.or(self.cards.draft_card());
+            let written = begun.or(notes::draft_card(&self.session));
             if written.is_some_and(|id| !self.has_place(ctx, id, &places, view)) {
                 self.hold_card(ctx);
                 // Another note, emptied, may have gone as this one was begun.
@@ -4599,7 +4437,7 @@ impl NoidoApp {
                 places = self.card_places(ctx, view);
             }
         }
-        if self.cards.held().is_none() {
+        if self.cards.held(&self.session).is_none() {
             self.cards.held = None;
             if !rearranged && self.pin_shrunk(ctx, &places, view) {
                 places = self.card_places(ctx, view);
@@ -4608,18 +4446,18 @@ impl NoidoApp {
         self.cards.controls.clear();
         let margins = notes::margins(ctx, view);
         let mut shown: Vec<CardId> = places.iter().map(|(i, ..)| *i).collect();
-        for id in self.cards.shown() {
+        for id in self.cards.shown(&self.session) {
             let extra = !self.settings.show_notes
                 || id == CardId::New
                 || self.is_peek(id)
-                || self.cards.draft_is(id);
+                || notes::draft_is(&self.session, id);
             if extra && !shown.contains(&id) {
                 shown.push(id);
             }
         }
         for id in shown {
             let place = places.iter().find(|(i, ..)| *i == id);
-            let (place, in_margin) = match (self.cards.held(), place) {
+            let (place, in_margin) = match (self.cards.held(&self.session), place) {
                 (Some((held, stand)), _) if held == id => {
                     (self.held_place(ctx, stand, view), stand.in_margin)
                 }
@@ -4630,31 +4468,30 @@ impl NoidoApp {
         }
         self.cards.forget_hung();
         if std::mem::take(&mut self.cards.commit_later) {
-            self.cards.commit(&mut self.annotations);
+            self.cards.commit(&mut self.session);
         }
         self.settle_cards();
-        if self.annotations.items().len() != before {
+        if self.session.annotations().items().len() != before {
             // Its icon is still on the page.
             ctx.request_repaint();
         }
     }
 
-    /// Has the window forget the notes and highlights that are gone, and
-    /// anchors a note made since.
+    /// Has the window forget the notes and highlights that are gone.
     fn settle_cards(&mut self) {
-        self.cards.forget_gone(&self.annotations);
+        self.cards.forget_gone(&self.session);
         let icons = std::mem::take(&mut self.note_icons);
         let pages = std::mem::take(&mut self.note_icon_pages);
         (self.note_icons, self.note_icon_pages) = icons
             .into_iter()
             .zip(pages)
-            .filter(|((id, _), _)| id.note().is_none_or(|id| self.annotations.has(id)))
+            .filter(|((id, _), _)| {
+                id.note()
+                    .is_none_or(|id| self.session.annotations().has(id))
+            })
             .unzip();
-        if (self.select.editing).is_some_and(|id| !self.annotations.has(id)) {
+        if (self.select.editing).is_some_and(|id| !self.session.annotations().has(id)) {
             self.select.clear();
-        }
-        if std::mem::take(&mut self.cards.added) {
-            self.anchor(false);
         }
     }
 
@@ -4696,7 +4533,7 @@ impl NoidoApp {
     fn icon_clicked(&mut self, id: AnnotationId) {
         let mut spot = notes::at_spot_of(&self.note_icons, id);
         if !self.settings.show_notes {
-            self.cards.step(&spot, &mut self.annotations);
+            self.cards.step(&spot, &mut self.session);
             return;
         }
         let shows = |id: &AnnotationId| self.laid_out(CardId::Note(*id));
@@ -4712,18 +4549,15 @@ impl NoidoApp {
     /// then like any other with an open card. Left empty, it is gone; the
     /// click was not for a note under it.
     fn new_icon_clicked(&mut self) {
-        let made = self.cards.commit(&mut self.annotations);
+        let made = self.cards.commit(&mut self.session).added;
         let icon = self.note_icons.iter().position(|(i, _)| *i == CardId::New);
-        if !made {
+        let Some(id) = made else {
             if let Some(icon) = icon {
                 self.note_icons.remove(icon);
                 self.note_icon_pages.remove(icon);
             }
             self.cards.peek = None;
             self.cards.closed_at = Some(Vec::new());
-            return;
-        }
-        let Some(&id) = self.annotations.ids().last() else {
             return;
         };
         if let Some(icon) = icon {
@@ -4744,10 +4578,10 @@ impl NoidoApp {
                 self.cards.peek = None;
             }
         } else {
-            self.cards.close(id, &mut self.annotations);
+            self.cards.close(id, &mut self.session);
             // Writing it may have taken an emptied spot away: then there is
             // nothing to hide.
-            if self.annotations.has(id) {
+            if self.session.annotations().has(id) {
                 self.cards.hidden.push(id);
             }
         }
@@ -4758,14 +4592,14 @@ impl NoidoApp {
     /// one that nobody writes in any more is written first.
     fn cards_afresh(&mut self, ctx: &egui::Context) {
         let written = match self.begun(ctx) {
-            Some(id) => (self.cards.write(id, &mut self.annotations)).then_some(CardId::Note(id)),
-            None => self.cards.draft_card().filter(|&id| {
+            Some(id) => (self.cards.write(id, &mut self.session)).then_some(CardId::Note(id)),
+            None => notes::draft_card(&self.session).filter(|&id| {
                 let mut controls = self.cards.controls.iter();
                 controls.any(|(i, c)| *i == id && c.focused)
             }),
         };
         if written.is_none() {
-            self.cards.commit(&mut self.annotations);
+            self.cards.commit(&mut self.session);
         }
         self.settle_cards();
         (self.cards.open).retain(|&id| Some(CardId::Note(id)) == written);
@@ -4824,8 +4658,8 @@ impl NoidoApp {
         };
         let height = |id: CardId, width: f32| {
             let note = self.noted(id).and_then(|a| a.note.as_ref());
-            let text = match &self.cards.draft {
-                Some(draft) if self.cards.draft_is(id) => draft.text.as_str(),
+            let text = match self.session.draft() {
+                Some(draft) if notes::draft_is(&self.session, id) => draft.text.as_str(),
                 _ => note.map_or("", |n| n.text.as_str()),
             };
             // A card in a margin has no A.
@@ -4847,9 +4681,8 @@ impl NoidoApp {
         // margin (in a margin, cards are always placed for it), the one
         // being written, and those that hang: a note being made does.
         let making = self
-            .cards
-            .draft
-            .as_ref()
+            .session
+            .draft()
             .is_some_and(|d| matches!(d.target, DraftTarget::NewSpot(_)));
         // The layout goes by numbers, in the order the notes were made.
         let mut ids: Vec<CardId> = self.note_icons.iter().map(|(id, _)| *id).collect();
@@ -4978,7 +4811,7 @@ impl NoidoApp {
     /// one that has been [moved to where it can be written
     /// in](Self::pin_shrunk).
     fn hang_new(&self, ctx: &egui::Context, view: Rect) -> Option<(Hung, Rect)> {
-        let draft = self.cards.draft.as_ref()?;
+        let draft = self.session.draft()?;
         let &(_, icon) = self.note_icons.iter().find(|(i, _)| *i == CardId::New)?;
         let pinned = self.cards.pinned.is_some_and(|(i, _)| i == CardId::New);
         if pinned || !view.intersects(icon) {
@@ -5062,7 +4895,9 @@ impl NoidoApp {
         place: Option<Rect>,
         in_margin: bool,
     ) {
-        let held = (self.cards.held())
+        let held = self
+            .cards
+            .held(&self.session)
             .filter(|(i, _)| *i == id)
             .map(|(_, stand)| stand);
         let drawn = self.note_icons.iter().find(|(i, _)| *i == id);
@@ -5072,7 +4907,7 @@ impl NoidoApp {
         // A note being made has no annotation yet: its draft stands in.
         let new = id == CardId::New;
         let (note, colour) = if new {
-            let Some(draft) = &self.cards.draft else {
+            let Some(draft) = self.session.draft() else {
                 return;
             };
             (None, draft.colour)
@@ -5099,19 +4934,19 @@ impl NoidoApp {
         // text until it lets go.
         if let Some(note) = id.note()
             && ctx.memory(|m| m.has_focus(text_id))
-            && !self.cards.draft_is(id)
+            && !notes::draft_is(&self.session, id)
         {
-            if self.cards.draft.is_some() {
+            if self.session.draft().is_some() {
                 // Another note's draft is written once every card is drawn;
                 // this one starts next frame. Drawn meanwhile, the field
                 // keeps focus.
                 self.cards.commit_later = true;
             } else {
-                self.cards.write(note, &mut self.annotations);
+                self.cards.write(note, &mut self.session);
             }
         }
-        let mut text = match &self.cards.draft {
-            Some(draft) if self.cards.draft_is(id) => draft.text.clone(),
+        let mut text = match self.session.draft() {
+            Some(draft) if notes::draft_is(&self.session, id) => draft.text.clone(),
             _ => note.as_ref().map(|n| n.text.clone()).unwrap_or_default(),
         };
         // A drag under way shows where the card goes; it is written to the
@@ -5147,7 +4982,7 @@ impl NoidoApp {
             vec2(width, height)
         } else if let Some(place) = place {
             let mut size = place.size();
-            if self.cards.draft_is(id) {
+            if notes::draft_is(&self.session, id) {
                 // No further than the edge of the view, or the line written
                 // would be past it: the text scrolls.
                 let least = notes::card_least_height(ctx, size.x, with_auto);
@@ -5400,7 +5235,7 @@ impl NoidoApp {
                 .is_some_and(|at| !grip_rect.contains(at));
         // A moved or laid-out card is tied to its icon by a line; a note
         // being made hangs from it. One held for good has no icon to point at.
-        let points = held.is_none() || self.anchoring.sent.is_some();
+        let points = held.is_none() || self.session.is_looking();
         if points && ((place.is_some() && !new) || offset.is_some() || moved != Vec2::ZERO) {
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Middle,
@@ -5451,15 +5286,14 @@ impl NoidoApp {
                         }
                         let offset = at.min - icon.min;
                         if let Some(id) = id.note() {
-                            self.annotations
+                            self.session
                                 .set_card(id, stored_size, Some([offset.x, offset.y]));
                         }
                         self.cards.set_hung(id, None);
                     }
                     notes::Drag::Resize => {
                         if let Some(id) = id.note() {
-                            self.annotations
-                                .set_card(id, Some(kept.into()), stored_offset);
+                            self.session.set_card(id, Some(kept.into()), stored_offset);
                         }
                     }
                 }
@@ -5502,7 +5336,7 @@ impl NoidoApp {
             if place.is_some()
                 && !new
                 && field.has_focus()
-                && self.cards.draft_is(id)
+                && notes::draft_is(&self.session, id)
                 && self.cards.pinned.is_none_or(|(i, _)| i != id)
             {
                 // Writing began: the layout keeps the card where it is.
@@ -5515,15 +5349,13 @@ impl NoidoApp {
                 // Typed before its draft started: start it now, keeping
                 // the keys.
                 if let Some(id) = id.note() {
-                    self.cards.write(id, &mut self.annotations);
+                    self.cards.write(id, &mut self.session);
                 }
-                if self.cards.draft_is(id)
-                    && let Some(draft) = &mut self.cards.draft
-                {
-                    draft.text = text;
+                if notes::draft_is(&self.session, id) {
+                    self.session.write_text(&text);
                 }
             }
-            if field.lost_focus() && self.cards.draft_is(id) {
+            if field.lost_focus() && notes::draft_is(&self.session, id) {
                 // Esc closes the card, which writes it.
                 if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                     close = true;
@@ -5559,47 +5391,42 @@ impl NoidoApp {
         }
         let CardId::Note(annotation) = id else {
             // Its colour waits in the draft; Delete drops it, × writes it.
-            if let Some(colour) = chosen
-                && let Some(draft) = &mut self.cards.draft
-            {
-                draft.colour = Some(colour);
+            if let Some(colour) = chosen {
+                self.session.set_draft_colour(colour);
             }
             if delete {
-                self.cards.draft = None;
+                self.session.drop_note();
             } else if close {
-                self.cards.commit(&mut self.annotations);
+                self.cards.commit(&mut self.session);
             }
             return;
         };
         if let Some(colour) = chosen {
-            self.annotations.set_colour(annotation, colour);
+            self.session.set_colour(annotation, colour);
         }
         if to_auto {
-            self.annotations.set_card(annotation, None, None);
+            self.session.set_card(annotation, None, None);
             if self.cards.pinned.is_some_and(|(i, _)| i == id) {
                 self.cards.pinned = None;
             }
         }
         if delete {
-            if self.cards.draft_on() == Some(annotation) {
-                self.cards.draft = None;
-            }
-            self.annotations.set_note(annotation, None);
-            self.cards.close(annotation, &mut self.annotations);
+            self.session.remove_note(annotation);
+            self.cards.close(annotation, &mut self.session);
         } else if close {
             // With every card shown, closing one hides it; one opened or
             // peeked at, in a margin or not, just closes.
             if self.laid_out(id) {
                 self.hide_or_show(annotation);
             } else {
-                self.cards.close(annotation, &mut self.annotations);
+                self.cards.close(annotation, &mut self.session);
             }
         } else if on_body && self.is_peek(id) {
             // As its own icon would.
             if self.settings.show_notes {
                 self.hide_or_show(annotation);
             } else {
-                self.cards.toggle(annotation, &mut self.annotations);
+                self.cards.toggle(annotation, &mut self.session);
             }
         }
     }
@@ -6490,7 +6317,7 @@ impl NoidoApp {
                 scrolling: self
                     .pages_scrolled_at
                     .is_some_and(|at| ctx.input(|i| i.time) - at < 0.25),
-                highlights: self.annotations.items(),
+                highlights: self.session.annotations().items(),
                 texts: self.session.texts(),
                 numbers: &self.links.numbers,
                 outline: self.links.outline.as_mut(),

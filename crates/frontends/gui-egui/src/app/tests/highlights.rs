@@ -4,19 +4,19 @@ use super::*;
 fn undo_and_redo_highlight_creation() {
     let (mut h, _) = selecting();
     highlight_the_cat(&mut h);
-    assert_eq!(h.app.annotations.items().len(), 1);
+    assert_eq!(h.app.session.annotations().items().len(), 1);
     h.press(egui::Key::Z, Modifiers::COMMAND);
     h.frames(1, vec![]);
-    assert!(h.app.annotations.items().is_empty());
+    assert!(h.app.session.annotations().items().is_empty());
     h.press(egui::Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.items().len(), 1);
+    assert_eq!(h.app.session.annotations().items().len(), 1);
     h.press(egui::Key::Z, Modifiers::COMMAND);
     h.frames(1, vec![]);
-    assert!(h.app.annotations.items().is_empty());
+    assert!(h.app.session.annotations().items().is_empty());
     h.press(egui::Key::Y, Modifiers::COMMAND);
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.items().len(), 1);
+    assert_eq!(h.app.session.annotations().items().len(), 1);
 }
 
 // Editing a highlight.
@@ -84,7 +84,7 @@ fn bar_hangs_from_the_click_on_a_highlight() {
         });
         text_size(&mut h, size);
         let caret = |char| Caret { page: 0, char };
-        h.app.annotations.add(Annotation::new(
+        h.app.session.annotations_mut().add(Annotation::new(
             caret(0),
             caret(line.len()),
             HighlightColour::Yellow,
@@ -162,7 +162,7 @@ fn assert_bar_above_the_start(h: &Harness, x: f32) {
 fn clicking_a_highlight_keeps_the_bar_by_the_mouse() {
     let (mut h, _) = selecting();
     let caret = |char| Caret { page: 0, char };
-    h.app.annotations.add(Annotation::new(
+    h.app.session.annotations_mut().add(Annotation::new(
         caret(0),
         caret(21),
         HighlightColour::Yellow,
@@ -206,7 +206,7 @@ fn bar_goes_above_a_selections_start_handle_let_go() {
 fn bar_goes_above_a_highlights_start_handle_let_go() {
     let (mut h, _) = selecting();
     let caret = |char| Caret { page: 0, char };
-    h.app.annotations.add(Annotation::new(
+    h.app.session.annotations_mut().add(Annotation::new(
         caret(0),
         caret(11),
         HighlightColour::Yellow,
@@ -277,7 +277,7 @@ fn bar_goes_above_an_end_handle_let_go_across_the_start() {
 /// A highlight over the two lines, clicked so that its bar is by the mouse.
 fn two_line_highlight(h: &mut Harness, click: (f32, f32)) {
     let caret = |char| Caret { page: 0, char };
-    h.app.annotations.add(Annotation::new(
+    h.app.session.annotations_mut().add(Annotation::new(
         caret(0),
         caret(21),
         HighlightColour::Yellow,
@@ -345,7 +345,7 @@ fn bar_clears_a_knob_scrolled_out_of_view() {
         )
     });
     let caret = |char| Caret { page: 0, char };
-    h.app.annotations.add(Annotation::new(
+    h.app.session.annotations_mut().add(Annotation::new(
         caret(0),
         caret(55),
         HighlightColour::Yellow,
@@ -431,9 +431,11 @@ fn bar_goes_below_a_shift_click_extending_a_selection_downwards() {
 fn bar_goes_below_a_shift_click_extending_a_highlight_downwards() {
     let (mut h, _) = selecting();
     let caret = |char| Caret { page: 0, char };
-    h.app
-        .annotations
-        .add(Annotation::new(caret(0), caret(7), HighlightColour::Yellow));
+    h.app.session.annotations_mut().add(Annotation::new(
+        caret(0),
+        caret(7),
+        HighlightColour::Yellow,
+    ));
     h.click(screen_pos(&h, 0, 80.0, 95.0));
     h.frames(2, vec![]);
     past_double_click(&mut h);
@@ -451,7 +453,7 @@ fn bar_goes_above_a_shift_click_extending_a_highlight_upwards() {
     let (mut h, _) = selecting();
     let caret = |char| Caret { page: 0, char };
     // Only the second line.
-    h.app.annotations.add(Annotation::new(
+    h.app.session.annotations_mut().add(Annotation::new(
         caret(12),
         caret(21),
         HighlightColour::Yellow,
@@ -638,7 +640,7 @@ fn bar_goes_below_a_drag_down_at_any_zoom() {
 fn clicking_a_highlight_moves_the_bar_off_a_handle_it_would_cover() {
     let (mut h, _) = selecting();
     let caret = |char| Caret { page: 0, char };
-    h.app.annotations.add(Annotation::new(
+    h.app.session.annotations_mut().add(Annotation::new(
         caret(0),
         caret(21),
         HighlightColour::Yellow,
@@ -693,7 +695,7 @@ fn making_a_highlight_leaves_the_bar_where_it_is() {
 fn bar_follows_the_clicked_line_when_the_view_moves() {
     let (mut h, _) = selecting();
     let caret = |char| Caret { page: 0, char };
-    h.app.annotations.add(Annotation::new(
+    h.app.session.annotations_mut().add(Annotation::new(
         caret(0),
         caret(11),
         HighlightColour::Yellow,
@@ -736,7 +738,7 @@ fn bar_follows_the_clicked_line_when_the_view_moves() {
 fn bar_hides_when_the_clicked_line_leaves_the_view() {
     let (mut h, _) = selecting();
     let caret = |char| Caret { page: 0, char };
-    h.app.annotations.add(Annotation::new(
+    h.app.session.annotations_mut().add(Annotation::new(
         caret(0),
         caret(11),
         HighlightColour::Yellow,
@@ -833,7 +835,7 @@ fn the_bar_keeps_its_delete_button_until_there_is_a_highlight() {
     h.click(delete.center());
     h.frames(1, vec![]);
     assert!(
-        h.app.annotations.items().is_empty(),
+        h.app.session.annotations().items().is_empty(),
         "a disabled Delete acted"
     );
     assert_eq!(selected_on(&h, 0), Some(0..7));
@@ -924,12 +926,12 @@ fn drag_highlight_handle_resizes_it_and_undoes_in_one_step() {
     let step = screen_pos(&h, 0, 126.0, 95.0).x - screen_pos(&h, 0, 114.0, 95.0).x;
     h.drag(end, vec2(step, 0.0));
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.items()[0].span().1.char, 9);
+    assert_eq!(h.app.session.annotations().items()[0].span().1.char, 9);
     assert_eq!(h.app.select.editing, Some(h.id(0)));
     h.press(egui::Key::Z, Modifiers::COMMAND);
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.items()[0].span().1.char, 7);
-    assert_eq!(h.app.annotations.items()[0].span().0.char, 0);
+    assert_eq!(h.app.session.annotations().items()[0].span().1.char, 7);
+    assert_eq!(h.app.session.annotations().items()[0].span().0.char, 0);
     assert_eq!(h.app.select.editing, None);
 }
 
@@ -960,7 +962,7 @@ fn a_handle_let_go_past_the_line_leaves_both_at_the_highlight() {
         |page| texts.get(page),
     );
     let made = made.unwrap();
-    h.app.annotations.add(made.clone());
+    h.app.session.annotations_mut().add(made.clone());
     h.frames(2, vec![]);
     h.click(screen_pos(&h, 0, middle.0, middle.1));
     h.frames(1, vec![]);
@@ -969,7 +971,7 @@ fn a_handle_let_go_past_the_line_leaves_both_at_the_highlight() {
     let across = screen_pos(&h, 0, rect.x + rect.width + 30.0, middle.1).x;
     h.drag(start, vec2(across - start.x, 0.0));
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.items()[0].span(), made.span());
+    assert_eq!(h.app.session.annotations().items()[0].span(), made.span());
     let selected = h.app.select.selection.and_then(|s| s.carets());
     assert_eq!(selected, Some(ends));
 }
@@ -1031,7 +1033,7 @@ fn highlight_let_go_on_a_waiting_page() -> (Harness, TextEngine, noido_core::Doc
     );
     h.frames(1, vec![]);
     assert_eq!(
-        h.app.annotations.items()[0].span().1.char,
+        h.app.session.annotations().items()[0].span().1.char,
         7,
         "the highlight keeps its range until the text says what it is"
     );
@@ -1059,7 +1061,7 @@ fn a_highlights_end_let_go_while_its_text_waits_is_kept() {
     };
     assert_eq!(caret.page, 1);
     assert_eq!(
-        h.app.annotations.items()[0].span().1,
+        h.app.session.annotations().items()[0].span().1,
         noido_engine::Location {
             part: 1,
             char: caret.char,
@@ -1154,7 +1156,7 @@ fn a_waiting_end_moves_with_its_page_turned() {
         "the turn must move the caret the point lands at"
     );
     assert_eq!(
-        h.app.annotations.items()[0].span().1,
+        h.app.session.annotations().items()[0].span().1,
         noido_engine::Location {
             part: 1,
             char: here.char,
@@ -1188,7 +1190,7 @@ fn a_highlights_handle_dragged_off_a_page_paints_nothing_there() {
     let onto = screen_pos(&h, 1, 110.0, 110.0);
     h.drag(end, onto - end);
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.items()[0].span().1.part, 1);
+    assert_eq!(h.app.session.annotations().items()[0].span().1.part, 1);
     let dark = h.ctx.global_style().visuals.dark_mode;
     let fill = select::highlight_fill(HighlightColour::Yellow, dark);
     let covered = screen_pos(&h, 1, 75.0, 95.0);
@@ -1236,7 +1238,7 @@ fn dragging_a_handle_draws_the_live_range() {
         }],
     );
     h.frames(1, vec![Event::PointerMoved(end + vec2(step, 0.0))]);
-    assert_eq!(h.app.annotations.items()[0].span().1.char, 7);
+    assert_eq!(h.app.session.annotations().items()[0].span().1.char, 7);
     let dark = h.ctx.global_style().visuals.dark_mode;
     let fill = select::highlight_fill(HighlightColour::Yellow, dark);
     let live = screen_pos(&h, 0, 120.0, 95.0);
@@ -1258,7 +1260,8 @@ fn a_fresh_selection_drag_lets_go_of_the_highlight() {
     assert_eq!(selected_on(&h, 0), Some(3..7));
     let highlight = h
         .app
-        .annotations
+        .session
+        .annotations()
         .items()
         .first()
         .expect("the highlight is kept");
@@ -1275,7 +1278,8 @@ fn collapsing_highlight_handle_reverts_to_stored_range() {
     h.frames(1, vec![]);
     let highlight = h
         .app
-        .annotations
+        .session
+        .annotations()
         .items()
         .first()
         .expect("the highlight is kept");
@@ -1291,7 +1295,7 @@ fn colour_swatch_recolours_selected_highlight_and_keeps_it_selected() {
     h.click(swatch.center());
     h.frames(1, vec![]);
     assert_eq!(
-        h.app.annotations.items()[0].colour,
+        h.app.session.annotations().items()[0].colour,
         Some(HighlightColour::Blue)
     );
     assert_eq!(h.app.select.editing, Some(h.id(0)));
@@ -1300,7 +1304,7 @@ fn colour_swatch_recolours_selected_highlight_and_keeps_it_selected() {
     h.press(egui::Key::Z, Modifiers::COMMAND);
     h.frames(1, vec![]);
     assert_eq!(
-        h.app.annotations.items()[0].colour,
+        h.app.session.annotations().items()[0].colour,
         Some(HighlightColour::Yellow)
     );
 }
@@ -1312,24 +1316,24 @@ fn delete_button_and_backspace_remove_selected_highlight() {
     let delete = h.app.select.delete_rect.expect("the bar offers delete");
     h.click(delete.center());
     h.frames(1, vec![]);
-    assert!(h.app.annotations.items().is_empty());
+    assert!(h.app.session.annotations().items().is_empty());
     assert_eq!(h.app.select.editing, None);
     assert_eq!(h.app.select.selection, None);
 
     h.press(egui::Key::Z, Modifiers::COMMAND);
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.items().len(), 1);
+    assert_eq!(h.app.session.annotations().items().len(), 1);
     click_the_highlight(&mut h);
     h.press(egui::Key::Backspace, Modifiers::NONE);
     h.frames(1, vec![]);
-    assert!(h.app.annotations.items().is_empty());
+    assert!(h.app.session.annotations().items().is_empty());
 
     h.press(egui::Key::Z, Modifiers::COMMAND);
     h.frames(1, vec![]);
     click_the_highlight(&mut h);
     h.press(egui::Key::Delete, Modifiers::NONE);
     h.frames(1, vec![]);
-    assert!(h.app.annotations.items().is_empty());
+    assert!(h.app.session.annotations().items().is_empty());
 }
 
 #[test]
@@ -1348,7 +1352,7 @@ fn backspace_behind_the_settings_page_keeps_the_highlight() {
     open_settings(&mut h);
     h.press(egui::Key::Backspace, Modifiers::NONE);
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.items().len(), 1);
+    assert_eq!(h.app.session.annotations().items().len(), 1);
 }
 
 #[test]
@@ -1358,7 +1362,7 @@ fn delete_behind_the_settings_page_keeps_the_highlight() {
     open_settings(&mut h);
     h.press(egui::Key::Delete, Modifiers::NONE);
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.items().len(), 1);
+    assert_eq!(h.app.session.annotations().items().len(), 1);
 }
 
 #[test]
@@ -1368,11 +1372,11 @@ fn undo_and_redo_behind_the_settings_page_keep_the_highlight() {
     open_settings(&mut h);
     h.press(egui::Key::Z, Modifiers::COMMAND);
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.items().len(), 1);
-    h.app.annotations.undo();
+    assert_eq!(h.app.session.annotations().items().len(), 1);
+    h.app.session.annotations_mut().undo();
     h.press(egui::Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
     h.frames(1, vec![]);
-    assert!(h.app.annotations.items().is_empty());
+    assert!(h.app.session.annotations().items().is_empty());
 }
 
 #[test]
@@ -1382,7 +1386,7 @@ fn undo_from_the_menu_behind_the_settings_page_keeps_the_highlight() {
     open_settings(&mut h);
     h.app.queued.push(Action::Undo);
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.items().len(), 1);
+    assert_eq!(h.app.session.annotations().items().len(), 1);
 }
 
 #[test]
@@ -1394,7 +1398,7 @@ fn backspace_and_undo_in_search_field_leave_highlight_alone() {
     h.press(egui::Key::Backspace, Modifiers::NONE);
     h.press(egui::Key::Z, Modifiers::COMMAND);
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.items().len(), 1);
+    assert_eq!(h.app.session.annotations().items().len(), 1);
 }
 
 #[test]
@@ -1405,7 +1409,8 @@ fn copy_copies_selected_highlight_across_pages() {
     let at = |page, char| noido_core::Spot::At(Caret { page, char });
     let index = h
         .app
-        .annotations
+        .session
+        .annotations_mut()
         .add(Annotation::new(
             Caret { page: 0, char: 0 },
             Caret { page: 1, char: 3 },
@@ -1454,11 +1459,14 @@ fn click_overlapping_highlights_picks_shorter_and_double_click_selects_word() {
     let caret = |char| Caret { page: 0, char };
     let colour = HighlightColour::Yellow;
     h.app
-        .annotations
+        .session
+        .annotations_mut()
         .add(Annotation::new(caret(0), caret(11), colour));
-    h.app
-        .annotations
-        .add(Annotation::new(caret(4), caret(7), HighlightColour::Green));
+    h.app.session.annotations_mut().add(Annotation::new(
+        caret(4),
+        caret(7),
+        HighlightColour::Green,
+    ));
     // A point inside both highlights picks the shorter one.
     let cat = screen_pos(&h, 0, 99.0, 95.0);
     h.click(cat);
@@ -1483,7 +1491,7 @@ fn click_overlapping_highlights_picks_shorter_and_double_click_selects_word() {
 #[test]
 fn link_and_highlight_plain_click_follows_link_shift_click_selects_highlight() {
     let mut h = linking_text();
-    h.app.annotations.add(Annotation::new(
+    h.app.session.annotations_mut().add(Annotation::new(
         Caret { page: 0, char: 0 },
         Caret { page: 0, char: 10 },
         HighlightColour::Yellow,
@@ -1513,7 +1521,7 @@ fn link_and_highlight_plain_click_follows_link_shift_click_selects_highlight() {
     assert_eq!(h.app.chosen, None);
     assert_eq!(selected_on(&h, 0), Some(0..8));
     // The extend reached the stored highlight, not just the selection.
-    assert_eq!(h.app.annotations.items()[0].span().1.char, 8);
+    assert_eq!(h.app.session.annotations().items()[0].span().1.char, 8);
 
     // A Shift+click back onto the start swaps the selection's ends
     // rather than collapsing it, so the stored range stays put.
@@ -1521,7 +1529,8 @@ fn link_and_highlight_plain_click_follows_link_shift_click_selects_highlight() {
     click_times(&mut h, (73.0, 95.0), 1, Modifiers::SHIFT);
     let highlight = h
         .app
-        .annotations
+        .session
+        .annotations()
         .items()
         .first()
         .expect("the highlight is kept");
@@ -1540,7 +1549,8 @@ fn link_and_highlight_plain_click_follows_link_shift_click_selects_highlight() {
     click_times(&mut h, (121.0, 95.0), 1, Modifiers::SHIFT);
     let highlight = h
         .app
-        .annotations
+        .session
+        .annotations()
         .items()
         .first()
         .expect("the highlight is kept");
@@ -1554,7 +1564,7 @@ fn highlights_persist_in_doc_state() {
     let store = Store::at(dir.path());
     let mut h =
         Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
-    h.app.annotations.add(Annotation::new(
+    h.app.session.annotations_mut().add(Annotation::new(
         Caret { page: 0, char: 0 },
         Caret { page: 0, char: 7 },
         HighlightColour::Yellow,
@@ -1562,6 +1572,6 @@ fn highlights_persist_in_doc_state() {
     h.frames(150, vec![]);
     assert_eq!(
         store.load(test_key()).1.unwrap().annotations,
-        h.app.annotations.items()
+        h.app.session.annotations().items()
     );
 }

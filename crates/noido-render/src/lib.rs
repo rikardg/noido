@@ -110,7 +110,7 @@ pub struct DocumentInfo {
     /// write; opening does not touch them.
     pub transforms: noido_core::PageTransforms,
     /// Where each page's characters sit in the document's parts.
-    pub locations: noido_engine::LocationMap,
+    pub locations: Arc<noido_engine::LocationMap>,
     /// The settings the text was laid out under; `None` on fixed pages.
     pub layout_key: Option<String>,
 }
@@ -309,7 +309,7 @@ fn open(
             page_sizes,
             engine_sizes,
             transforms: fitted,
-            locations,
+            locations: Arc::new(locations),
             layout_key,
         },
     ))

@@ -702,7 +702,7 @@ fn a_click_that_stops_a_glide_keeps_the_selection() {
 fn a_click_that_stops_a_glide_selects_no_highlight() {
     let mut h = text_everywhere();
     let caret = |page| Caret { page, char: 0 };
-    h.app.annotations.add(Annotation::new(
+    h.app.session.annotations_mut().add(Annotation::new(
         caret(0),
         caret(10),
         HighlightColour::Yellow,

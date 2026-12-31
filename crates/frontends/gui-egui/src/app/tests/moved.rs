@@ -107,8 +107,8 @@ fn pins(pins: &Pins) -> Vec<usize> {
 #[test]
 fn a_document_moved_over_the_open_one_brings_its_notes_and_place() {
     let mut d = Draft::new();
-    d.h.app.annotations = Annotations::default();
-    d.h.app.annotations.add(note(1, "a draft"));
+    d.h.app.session.annotations_mut().replace(Vec::new());
+    d.h.app.session.annotations_mut().add(note(1, "a draft"));
     d.h.frames(5, vec![]);
     let frame = d.h.app.window_frame();
     let moved = d.find();
@@ -116,7 +116,7 @@ fn a_document_moved_over_the_open_one_brings_its_notes_and_place() {
     d.h.frames(5, vec![]);
     assert_eq!(pins(&d.h.app.pins), [4, 6]);
     let texts = |h: &Harness| -> Vec<String> {
-        let notes = h.app.annotations.items().iter();
+        let notes = h.app.session.annotations().items().iter();
         notes
             .map(|a| a.note.as_ref().unwrap().text.clone())
             .collect()
@@ -145,12 +145,12 @@ fn unpin_page(h: &mut Harness, page: usize) {
 fn a_note_being_written_is_kept_when_another_document_is_moved_there() {
     let mut d = Draft::new();
     let spot = noido_core::Location { part: 1, char: 3 };
-    let target = noido_session::DraftTarget::NewSpot(spot);
-    d.h.app.cards.draft = Some(noido_session::Draft::new(target, "half a".into()));
+    d.h.app.session.begin_note_at(spot);
+    d.h.app.session.write_text("half a");
     let moved = d.find();
     d.arrive(moved);
-    assert_eq!(d.h.app.cards.draft, None);
-    assert_eq!(d.h.app.annotations.items().len(), 1);
+    assert_eq!(d.h.app.session.draft(), None);
+    assert_eq!(d.h.app.session.annotations().items().len(), 1);
     d.store.flush();
     let old = d.store.load(at("/draft-old.pdf", DRAFT)).1.unwrap();
     assert_eq!(old.annotations[0].note.as_ref().unwrap().text, "half a");

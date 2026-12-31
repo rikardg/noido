@@ -62,8 +62,18 @@ impl NoidoApp {
         bytes: PdfBytes,
         transforms: noido_render::Transforms,
     ) -> Self {
+        // As if it had been there before the highlights were restored.
+        let annotations = self.session.annotations().items().to_vec();
         self.read_text(engine, bytes, transforms);
-        self.anchor_opened();
+        if let Some(persistence) = &self.persistence {
+            self.session.restore(Saved {
+                annotations,
+                edited: persistence.slot.edited(),
+                unread: persistence.slot.unread_pages().to_vec(),
+                old_places: false,
+            });
+            self.note_searched();
+        }
         self
     }
 
@@ -73,12 +83,14 @@ impl NoidoApp {
         bytes: PdfBytes,
         transforms: noido_render::Transforms,
     ) {
-        self.session.replace(Source {
+        let source = Source {
             engine,
             bytes,
             transforms,
             page_count: self.view.layout().page_count(),
-        });
+            locations: self.locations.clone(),
+        };
+        self.session.replace(source, noido_session::Change::LaidOut);
     }
 
     /// Whether the current query has been searched through.
@@ -2645,7 +2657,8 @@ fn highlight_the_cat_in(h: &mut Harness, colour: HighlightColour) {
 
 fn quotes(h: &Harness) -> Vec<Option<String>> {
     h.app
-        .annotations
+        .session
+        .annotations()
         .items()
         .iter()
         .map(|i| i.quote.as_ref().map(|q| q.exact.clone()))
@@ -2910,9 +2923,12 @@ const PARAGRAPHS: &str = "The first line is here.\n\nA fox jumps over the lazy d
 fn quoted_in(bytes: &PdfBytes, words: &[&str], dir: &std::path::Path) -> Harness {
     let mut h = markdown_harness(bytes, dir);
     for words in words {
-        h.app.annotations.add(highlight_on(bytes, words));
+        h.app
+            .session
+            .annotations_mut()
+            .add(highlight_on(bytes, words));
     }
-    h.app.anchor(false);
+    h.app.session.look_again(false);
     h.until(|h| quotes(h).iter().all(Option::is_some));
     h
 }
@@ -2927,12 +2943,12 @@ fn edit(h: &mut Harness, source: &str) {
     let bytes = markdown_bytes(source);
     let key = markdown_key(&bytes);
     h.reload_as(Arc::new(noido_session::AnyEngine::default()), bytes, key);
-    h.until(|h| h.app.anchoring.sent.is_none());
+    h.until(|h| !h.app.session.is_looking());
 }
 
 /// Which of the highlights and notes are hidden.
 fn hidden(h: &Harness) -> Vec<bool> {
-    let items = h.app.annotations.items();
+    let items = h.app.session.annotations().items();
     items.iter().map(|a| a.orphaned).collect()
 }
 
@@ -2950,7 +2966,7 @@ fn at_once(h: &mut Harness, actions: &[Action]) {
 }
 
 fn answered(h: &mut Harness) {
-    h.until(|h| h.app.anchoring.sent.is_none());
+    h.until(|h| !h.app.session.is_looking());
 }
 
 /// Presses `key` with nothing held, and says whether it reached the
@@ -2985,7 +3001,13 @@ fn edited_on_disk(h: &mut Harness, dir: &tempfile::TempDir) -> bool {
 /// Where each highlight is, and whether it is orphaned.
 fn places(h: &Harness) -> Vec<((usize, usize), bool)> {
     let place = |a: &Annotation| ((a.span().0.part, a.span().0.char), a.orphaned);
-    h.app.annotations.items().iter().map(place).collect()
+    h.app
+        .session
+        .annotations()
+        .items()
+        .iter()
+        .map(place)
+        .collect()
 }
 
 /// Presses each of `keys`, and waits for the highlights after the last.
@@ -2993,7 +3015,7 @@ fn step(h: &mut Harness, keys: &[(egui::Key, Modifiers)]) {
     for &(key, modifiers) in keys {
         h.press(key, modifiers);
     }
-    h.until(|h| h.app.anchoring.sent.is_none());
+    h.until(|h| !h.app.session.is_looking());
 }
 
 /// Clicks the yellow highlight on "the cat", selecting it for editing.
@@ -3326,7 +3348,8 @@ fn add_spot(h: &mut Harness, page: usize, char: usize, text: &str) -> Annotation
     let at = noido_core::Location { part: page, char };
     let index = h
         .app
-        .annotations
+        .session
+        .annotations_mut()
         .add(Annotation::spot(at, noido_core::Note::new(text)))
         .expect("a spot with a note is kept");
     h.frames(1, vec![]);
@@ -3337,11 +3360,8 @@ fn add_spot(h: &mut Harness, page: usize, char: usize, text: &str) -> Annotation
 fn noted_cat(h: &mut Harness, text: &str) {
     highlight_the_cat(h);
     h.app.select.clear();
-    assert!(
-        h.app
-            .annotations
-            .set_note_text(h.app.annotations.ids()[0], text)
-    );
+    let id = h.app.session.annotations().ids()[0];
+    assert!(h.app.session.annotations_mut().set_note_text(id, text));
     h.frames(1, vec![]);
 }
 
@@ -3389,7 +3409,7 @@ impl Which for usize {
 impl Harness {
     /// The id of the note or highlight at `place` among those there are now.
     fn id(&self, place: usize) -> AnnotationId {
-        self.app.annotations.ids()[place]
+        self.app.session.annotations().ids()[place]
     }
 }
 
@@ -3432,7 +3452,8 @@ fn controls_of(h: &Harness, index: impl Which) -> crate::notes::Controls {
 
 fn note_text(h: &Harness, index: impl Which) -> Option<String> {
     h.app
-        .annotations
+        .session
+        .annotations()
         .get(index.card(h).note()?)
         .and_then(|a| a.note.as_ref())
         .map(|n| n.text.clone())
@@ -3517,11 +3538,11 @@ fn begin_note_unread(h: &mut Harness, text: &str) {
         h.typed(text);
     }
     h.frames(1, vec![]);
-    assert!(h.app.cards.draft_is(CardId::New));
+    assert!(notes::draft_is(&h.app.session, CardId::New));
 }
 
 fn drafted_at(h: &Harness) -> noido_core::Location {
-    let draft = h.app.cards.draft.as_ref().expect("no draft");
+    let draft = h.app.session.draft().expect("no draft");
     let noido_session::DraftTarget::NewSpot(at) = draft.target else {
         panic!("{:?}", draft.target);
     };
@@ -3534,9 +3555,9 @@ fn drafted_at(h: &Harness) -> noido_core::Location {
 fn keep_typing(h: &mut Harness, card: impl Which, presses: usize) {
     let id = card.card(h);
     for _ in 0..presses {
-        let before = h.app.cards.draft.as_ref().unwrap().text.len();
+        let before = h.app.session.draft().unwrap().text.len();
         assert!(!d_is_a_shortcut(h), "D reached the shortcuts");
-        let draft = h.app.cards.draft.as_ref().expect("the card closed");
+        let draft = h.app.session.draft().expect("the card closed");
         assert_eq!(draft.text.len(), before + 1, "a letter is lost");
         assert!(cards_drawn(h).iter().any(|(i, _)| *i == id), "not drawn");
     }
@@ -3735,7 +3756,7 @@ fn change_twice(h: &mut Harness, between: impl FnOnce(&mut Harness)) {
     between(h);
     h.reload(Arc::new(second), new_version());
     first.open_gate();
-    h.until(|h| h.app.anchoring.sent.is_none());
+    h.until(|h| !h.app.session.is_looking());
     h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
     h.frames(5, vec![]);
 }

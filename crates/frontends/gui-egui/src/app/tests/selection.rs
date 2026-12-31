@@ -782,7 +782,8 @@ fn colour_swatch_in_bar_creates_highlight_and_selects_it() {
     // The quote may arrive from the text thread at any time.
     let items: Vec<_> = h
         .app
-        .annotations
+        .session
+        .annotations()
         .items()
         .iter()
         .map(|i| Annotation {

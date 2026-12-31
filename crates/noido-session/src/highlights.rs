@@ -1,0 +1,1501 @@
+//! The highlights and notes of the open document, Undo, and looking for them
+//! again when the text has changed.
+
+use noido_core::{
+    Anchored, Annotation, AnnotationId, Annotations, Caret, HighlightColour, Location, Note,
+};
+
+use crate::draft::{Draft, DraftTarget};
+use crate::session::{Change, Reader, Received, Session};
+use crate::texts::AtHand;
+
+/// The highlights and notes that were saved, and what is known of them.
+#[derive(Debug, Default)]
+pub struct Saved {
+    pub annotations: Vec<Annotation>,
+    /// The file was edited since they were last looked for.
+    pub edited: bool,
+    /// The pages that could not be read then.
+    pub unread: Vec<usize>,
+    /// Their places may be those in other text, as an older noido left them
+    /// in text that reflows: `Slot::distrust_name` in noido-state says so.
+    pub old_places: bool,
+}
+
+/// What came of finishing a note.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Finished {
+    /// Whether the document has another note than before, or one less.
+    pub changed: bool,
+    /// The note that was made, if it was a new one.
+    pub added: Option<AnnotationId>,
+}
+
+/// What Undo or Redo did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stepped {
+    /// This highlight or note is another now, or gone.
+    Changed(AnnotationId),
+    Nothing,
+    /// The highlights are being looked for, so it isn't known yet which
+    /// change is the last that the reader can see.
+    /// [`Session::step_waiting`] carries it out.
+    Waits,
+}
+
+/// What the text thread's answer changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    /// Some are not as they were: a place, a quote, or whether the text is
+    /// there. A list of them is to be shown anew.
+    pub changed: bool,
+    /// Some have another place now, or none.
+    pub relocated: bool,
+}
+
+/// How far the text was searched for the highlights: what an app saves with
+/// them, to know at the next start whether to look for them again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Searched {
+    /// There are none, so those made from here on are in this text.
+    NothingToFind,
+    /// All of it, but for the pages that could not be read.
+    Read { unread: Vec<usize> },
+}
+
+/// What [`Session::update`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Updated {
+    pub received: Received,
+    pub found: Found,
+    /// What each Undo or Redo that waited has changed.
+    pub stepped: Vec<AnnotationId>,
+}
+
+/// The highlights of a session.
+#[derive(Default)]
+pub(crate) struct Highlights {
+    list: Annotations,
+    draft: Option<Draft>,
+    /// What the text thread was last asked, until its answer is put in.
+    request: Option<Request>,
+    /// For [`Session::take_searched`].
+    searched: Option<Searched>,
+}
+
+/// A question to the text thread about the highlights.
+struct Request {
+    /// The list as it was sent. An answer about any other is out of date.
+    asked: Vec<Annotation>,
+    /// Whether those that moved are searched for in the whole document.
+    relocate: bool,
+    /// The answer, until the app has it put in.
+    answer: Option<Anchored>,
+}
+
+impl Highlights {
+    /// Takes in an answer about `asked`, unless another one is coming.
+    pub(crate) fn answered(&mut self, asked: &[Annotation], answer: Anchored) {
+        if let Some(request) = &mut self.request
+            && request.asked == asked
+        {
+            request.answer = Some(answer);
+        }
+    }
+
+    /// What is looked for in the text: the list, and after it the new note
+    /// being written, which isn't in it yet.
+    fn to_find(&self) -> Vec<Annotation> {
+        let new_spot = self.draft.as_ref().and_then(Draft::spot);
+        self.list.items().iter().cloned().chain(new_spot).collect()
+    }
+
+    /// Has `change` made to what is known of the new note being written, if
+    /// one is.
+    fn with_new_spot(&mut self, change: impl FnOnce(&mut Annotation)) {
+        if let Some(draft) = &mut self.draft
+            && let Some(mut spot) = draft.spot()
+        {
+            change(&mut spot);
+            draft.found(spot);
+        }
+    }
+
+    /// The text is another: a place without a quote says nothing in it.
+    fn contents_changed(&mut self) {
+        self.list.contents_changed();
+        self.with_new_spot(|spot| spot.old_place = spot.quote.is_none());
+    }
+
+    /// The highlight or note that the draft is on, if it is on one.
+    fn draft_on(&self) -> Option<AnnotationId> {
+        match self.draft.as_ref()?.target {
+            DraftTarget::Note(id) => Some(id),
+            DraftTarget::NewSpot(_) => None,
+        }
+    }
+
+    /// Whether finishing the draft changes the document.
+    fn draft_changes(&self) -> bool {
+        let Some(draft) = &self.draft else {
+            return false;
+        };
+        let now = match draft.target {
+            DraftTarget::Note(id) => {
+                let Some(annotation) = self.list.get(id) else {
+                    return false;
+                };
+                annotation.note.as_ref().map_or("", |note| &note.text)
+            }
+            DraftTarget::NewSpot(_) => "",
+        };
+        draft.text != now
+    }
+
+    fn finish(&mut self) -> Finished {
+        let draft = self.draft.take();
+        draft.map_or_else(Finished::default, |draft| finish(draft, &mut self.list))
+    }
+}
+
+/// Puts `draft` into `list` as one change.
+fn finish(draft: Draft, list: &mut Annotations) -> Finished {
+    match draft.target {
+        DraftTarget::Note(id) => Finished {
+            changed: list.set_note_text(id, &draft.text),
+            added: None,
+        },
+        DraftTarget::NewSpot(_) => {
+            let spot = draft.spot().filter(|_| !draft.text.is_empty());
+            let added = spot.and_then(|spot| {
+                list.add(Annotation {
+                    colour: draft.colour,
+                    note: Some(Note::new(draft.text)),
+                    ..spot
+                })
+            });
+            Finished {
+                changed: added.is_some(),
+                added,
+            }
+        }
+    }
+}
+
+impl Session {
+    /// Readies the highlights for text that comes in place of what there is,
+    /// and says whether to look for them in it, and if so, whether also for
+    /// those that moved.
+    pub(crate) fn before_text(&mut self, change: Change) -> Option<bool> {
+        let looking = self.highlights.request.take();
+        match change {
+            // What was asked goes with the old text thread.
+            Change::LaidOut => Some(looking.is_some_and(|request| request.relocate)),
+            Change::Edited => {
+                self.quote_at_hand();
+                self.highlights.contents_changed();
+                self.highlights.searched = None;
+                Some(true)
+            }
+            Change::Other => {
+                // Not a new list: no highlight is to get the id of one there
+                // was.
+                self.highlights.list.replace(Vec::new());
+                self.highlights.draft = None;
+                self.highlights.searched = None;
+                None
+            }
+        }
+    }
+
+    /// Asks the text thread about the highlights: a quote for those without
+    /// one, and with `relocate` the places of those that moved. The pages
+    /// `unread` could not be read when all were last looked for in this very
+    /// text. Takes the place of the request under way, and looks as widely as
+    /// that did.
+    pub(crate) fn look(&mut self, relocate: bool, unread: Vec<usize>) {
+        let highlights = &self.highlights;
+        let relocate = relocate || highlights.request.as_ref().is_some_and(|r| r.relocate);
+        if highlights.to_find().is_empty() && !(relocate && highlights.list.has_steps()) {
+            self.highlights.searched = Some(Searched::NothingToFind);
+            return;
+        }
+        self.quote_at_hand();
+        let asked = self.highlights.to_find();
+        let steps: Vec<_> = if relocate {
+            self.highlights.list.in_steps().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        // In text that reflows one with a quote is only looked for after a
+        // change. Without one there is nothing to look for, and nothing to
+        // ask where none is to be taken either.
+        let asks = |h: &Annotation| match h.quote {
+            Some(_) => relocate,
+            None => !h.old_place,
+        };
+        if self.locations.reflows() && !asked.iter().chain(&steps).any(asks) {
+            return;
+        }
+        let Some(Reader { thread, .. }) = &self.reader else {
+            return;
+        };
+        if relocate {
+            thread.find_again(asked.clone(), steps, unread);
+        } else {
+            thread.anchor(asked.clone(), true, false);
+        }
+        self.highlights.request = Some(Request {
+            asked,
+            relocate,
+            answer: None,
+        });
+    }
+
+    /// Whether highlights are being looked for that may be hidden once the
+    /// answer is there. Until then it isn't known which step of Undo and Redo
+    /// is the next that the reader can see.
+    fn may_hide(&self) -> bool {
+        let looking = self.highlights.request.as_ref();
+        looking.is_some_and(|request| request.relocate) && !self.is_gone()
+    }
+
+    fn step(&mut self, back: bool) -> Stepped {
+        self.finish_note();
+        if self.may_hide() {
+            self.highlights.list.hold(back);
+            return Stepped::Waits;
+        }
+        self.step_now(back)
+    }
+
+    fn step_now(&mut self, back: bool) -> Stepped {
+        let list = &mut self.highlights.list;
+        let Some(id) = list.next_step(back) else {
+            return Stepped::Nothing;
+        };
+        if back {
+            list.undo();
+        } else {
+            list.redo();
+        }
+        // It may bring back one made before that was given a quote.
+        self.look(false, Vec::new());
+        Stepped::Changed(id)
+    }
+}
+
+/// Highlights and notes.
+///
+/// A change that leaves one without a quote, the text it is found by, also
+/// asks the text thread for that. The answers come through
+/// [`receive`](Self::receive) and are put in by
+/// [`apply_found`](Self::apply_found), or both by [`update`](Self::update).
+impl Session {
+    /// Takes the highlights and notes that were saved for this document, and
+    /// has them looked for if its file was edited since. For a session just
+    /// made, after [`replace`](Self::replace): only then is there text to look
+    /// in. To be called also with none, as [`take_searched`](Self::take_searched)
+    /// tells then that there are none to look for.
+    pub fn restore(&mut self, saved: Saved) {
+        debug_assert!(self.highlights.draft.is_none(), "its note is replaced");
+        debug_assert!(!self.is_looking(), "the answer is for other highlights");
+        let Saved {
+            annotations,
+            edited,
+            unread,
+            old_places,
+        } = saved;
+        self.highlights.searched = None;
+        self.highlights.list.replace(annotations);
+        if old_places {
+            self.highlights.contents_changed();
+        }
+        self.look(edited, unread);
+    }
+
+    /// All highlights and notes, but for a note being written: see
+    /// [`draft`](Self::draft).
+    pub fn annotations(&self) -> &Annotations {
+        &self.highlights.list
+    }
+
+    /// Highlights the text between two carets, in either order; `None`
+    /// if there is none.
+    ///
+    /// In text that reflows, have the text of the last page at hand, by
+    /// [`want_text`](Self::want_text): without it, spaces that a line is
+    /// broken at may be highlighted too. The same goes for
+    /// [`resize`](Self::resize).
+    pub fn add_highlight(
+        &mut self,
+        a: Caret,
+        b: Caret,
+        colour: HighlightColour,
+    ) -> Option<AnnotationId> {
+        let text = |page| self.texts.get(page);
+        let highlight = Annotation::from_carets(a, b, colour, &self.locations, text)?;
+        let id = self.highlights.list.add(highlight)?;
+        self.look(false, Vec::new());
+        Some(id)
+    }
+
+    /// Puts highlight `id` on the text between two carets. `false`, and no
+    /// change, if it is there already or there is no text.
+    pub fn resize(&mut self, id: AnnotationId, a: Caret, b: Caret) -> bool {
+        let text = |page| self.texts.get(page);
+        let resized = (self.highlights.list).set_range(id, a, b, &self.locations, text);
+        if resized {
+            self.look(false, Vec::new());
+        }
+        resized
+    }
+
+    /// `false` if `id` has that colour already.
+    pub fn set_colour(&mut self, id: AnnotationId, colour: HighlightColour) -> bool {
+        self.highlights.list.set_colour(id, colour)
+    }
+
+    /// Removes a highlight with its note, or a note at a spot; also the text
+    /// being written for it.
+    pub fn remove(&mut self, id: AnnotationId) -> bool {
+        if self.highlights.draft_on() == Some(id) {
+            self.highlights.draft = None;
+        }
+        self.highlights.list.remove(id).is_some()
+    }
+
+    /// Removes the note of `id`, and the text being written for it. A
+    /// highlight stays. `false` if it had no note yet; the text being written
+    /// is gone then too.
+    pub fn remove_note(&mut self, id: AnnotationId) -> bool {
+        if self.highlights.draft_on() == Some(id) {
+            self.highlights.draft = None;
+        }
+        self.highlights.list.set_note(id, None)
+    }
+
+    /// See [`Annotations::set_card`].
+    pub fn set_card(
+        &mut self,
+        id: AnnotationId,
+        size: Option<[f32; 2]>,
+        offset: Option<[f32; 2]>,
+    ) -> bool {
+        self.highlights.list.set_card(id, size, offset)
+    }
+
+    /// The note being written, which isn't in the document yet.
+    pub fn draft(&self) -> Option<&Draft> {
+        self.highlights.draft.as_ref()
+    }
+
+    /// Begins to write the note of `id`, from the text it has; goes on if that
+    /// is being written already. Another being written is finished first.
+    /// `false` if there is no such highlight or note.
+    pub fn begin_note(&mut self, id: AnnotationId) -> bool {
+        if self.highlights.draft_on() == Some(id) {
+            return true;
+        }
+        self.finish_note();
+        let Some(annotation) = self.highlights.list.get(id) else {
+            return false;
+        };
+        let text = (annotation.note.as_ref()).map_or_else(String::new, |note| note.text.clone());
+        self.highlights.draft = Some(Draft::new(DraftTarget::Note(id), text));
+        true
+    }
+
+    /// Begins a new note at a spot in the text. Another being written is
+    /// finished first.
+    pub fn begin_note_at(&mut self, at: Location) {
+        self.highlights.finish();
+        self.highlights.draft = Some(Draft::new(DraftTarget::NewSpot(at), String::new()));
+        // Its quote is asked for now: the text can change while it is written.
+        self.look(false, Vec::new());
+    }
+
+    /// The note being written has this text now. `false`, and the text goes
+    /// nowhere, if none is being written: finishing it, Undo, Redo and
+    /// beginning another note all end that.
+    pub fn write_text(&mut self, text: &str) -> bool {
+        let Some(draft) = &mut self.highlights.draft else {
+            return false;
+        };
+        text.clone_into(&mut draft.text);
+        true
+    }
+
+    /// The colour that a new note being written gets.
+    pub fn set_draft_colour(&mut self, colour: HighlightColour) {
+        if let Some(draft) = &mut self.highlights.draft {
+            draft.colour = Some(colour);
+        }
+    }
+
+    /// Puts the note being written into the document, as one change to undo.
+    /// An empty text removes the note there was, and leaves nothing of a new
+    /// one.
+    pub fn finish_note(&mut self) -> Finished {
+        let finished = self.highlights.finish();
+        if finished.added.is_some() {
+            self.look(false, Vec::new());
+        }
+        finished
+    }
+
+    /// Drops what is being written.
+    pub fn drop_note(&mut self) {
+        self.highlights.draft = None;
+    }
+
+    /// Whether the note being written is on text that is no longer there.
+    pub fn draft_is_hidden(&self) -> bool {
+        let Some(draft) = &self.highlights.draft else {
+            return false;
+        };
+        match draft.target {
+            DraftTarget::Note(id) => (self.highlights.list.get(id)).is_some_and(|a| a.orphaned),
+            DraftTarget::NewSpot(_) => draft.spot().is_some_and(|spot| spot.orphaned),
+        }
+    }
+
+    /// Undoes the last change that the reader can see. A note being written is
+    /// finished first, and is then the last change. So it is no longer being
+    /// written, whatever is returned.
+    pub fn undo(&mut self) -> Stepped {
+        self.step(true)
+    }
+
+    /// Does again what was undone last, as [`undo`](Self::undo) undoes it. If
+    /// finishing the note being written changed something, there is
+    /// [`Nothing`](Stepped::Nothing) left to redo, and that change stays.
+    pub fn redo(&mut self) -> Stepped {
+        self.step(false)
+    }
+
+    /// Whether there is something to undo, as far as is known now. That can
+    /// change in any [`update`](Self::update) or
+    /// [`apply_found`](Self::apply_found), also when that changes none of the
+    /// highlights. The same goes for [`can_redo`](Self::can_redo).
+    pub fn can_undo(&self) -> bool {
+        // A change of what is hidden is passed over.
+        let draft = self.highlights.draft_changes() && !self.draft_is_hidden();
+        draft || self.highlights.list.next_step(true).is_some()
+    }
+
+    /// Whether there is something to redo, as far as is known now.
+    pub fn can_redo(&self) -> bool {
+        // The draft is finished first, and after a change there is nothing to
+        // redo.
+        !self.highlights.draft_changes() && self.highlights.list.next_step(false).is_some()
+    }
+
+    /// Carries out the first Undo or Redo that waits, if it can be now.
+    /// `None` when none is left; call it until then. All that wait are dropped
+    /// if a note is being written: the reader has gone on to that.
+    pub fn step_waiting(&mut self) -> Option<Stepped> {
+        if self.may_hide() {
+            return None;
+        }
+        if self.highlights.draft.is_some() {
+            self.highlights.list.forget_waiting();
+        }
+        let back = self.highlights.list.release()?;
+        Some(self.step_now(back))
+    }
+
+    /// Whether the text thread was asked about the highlights, and its answer
+    /// is not put in yet.
+    pub fn is_looking(&self) -> bool {
+        self.highlights.request.is_some()
+    }
+
+    /// Whether [`apply_found`](Self::apply_found) has an answer to put in.
+    pub fn has_found(&self) -> bool {
+        let request = self.highlights.request.as_ref();
+        request.is_some_and(|request| request.answer.is_some())
+    }
+
+    /// Puts in what the text thread has found. If the highlights have changed
+    /// since it was asked, it is asked again instead.
+    pub fn apply_found(&mut self) -> Found {
+        let request = &mut self.highlights.request;
+        let Some(Request {
+            asked,
+            relocate,
+            answer: Some(answer),
+        }) = request.take_if(|request| request.answer.is_some())
+        else {
+            return Found::default();
+        };
+        if asked != self.highlights.to_find() {
+            // Changed in a way that asked nothing, as a colour or a removal.
+            self.look(relocate, Vec::new());
+            return Found::default();
+        }
+        let Anchored {
+            mut items,
+            relocated,
+            unread,
+            unsettled,
+            steps,
+        } = answer;
+        let changed = items != asked;
+        self.highlights.with_new_spot(|spot| {
+            if let Some(found) = items.pop() {
+                *spot = found;
+            }
+        });
+        self.highlights.list.anchored(items, &steps);
+        // With some still to be looked for the document counts as edited, for
+        // each opening until they are found.
+        if relocate && !unsettled {
+            self.highlights.searched = Some(Searched::Read { unread });
+        }
+        Found { changed, relocated }
+    }
+
+    /// How far the text was searched for the highlights, once for each time
+    /// that is new. For an app that saves it with them.
+    ///
+    /// It says what [`Saved`] is to have the next time. After an edit that is
+    /// `edited`, until this gives something: with
+    /// [`NothingToFind`](Searched::NothingToFind) no longer, and with
+    /// [`Read`](Searched::Read) only if there are `unread` pages, which are
+    /// saved too.
+    pub fn take_searched(&mut self) -> Option<Searched> {
+        self.highlights.searched.take()
+    }
+
+    /// Gives the highlights without a quote one from the pages' text, where it
+    /// is at hand. For before they are saved, if the text thread may not get
+    /// to them in time.
+    pub fn quote_at_hand(&mut self) {
+        let pages = AtHand {
+            texts: &self.texts,
+            locations: &self.locations,
+        };
+        let quote =
+            |highlight: &Annotation| noido_core::read_quote(highlight, &pages).ok().flatten();
+        self.highlights.list.fill_quotes(quote);
+        self.highlights.with_new_spot(|spot| {
+            if spot.quote.is_none() && !spot.old_place {
+                spot.quote = quote(spot);
+            }
+        });
+    }
+
+    /// The highlights and notes with the one being written among them, so that
+    /// quitting doesn't lose it. Call [`quote_at_hand`](Self::quote_at_hand)
+    /// first.
+    pub fn to_save(&self) -> Vec<Annotation> {
+        let Some(draft) = &self.highlights.draft else {
+            return self.annotations().items().to_vec();
+        };
+        // The steps of Undo aren't copied for a save.
+        let mut list = self.annotations().without_steps();
+        finish(draft.clone(), &mut list);
+        list.items().to_vec()
+    }
+
+    /// Takes in all that has come: [`receive`](Self::receive),
+    /// [`apply_found`](Self::apply_found), and
+    /// [`step_waiting`](Self::step_waiting) until none is left.
+    ///
+    /// A note being written whose text is gone stays, as the reader may still
+    /// be typing: see [`draft_is_hidden`](Self::draft_is_hidden).
+    pub fn update(&mut self) -> Updated {
+        let received = self.receive();
+        let found = self.apply_found();
+        let mut stepped = Vec::new();
+        while let Some(step) = self.step_waiting() {
+            if let Stepped::Changed(id) = step {
+                stepped.push(id);
+            }
+        }
+        Updated {
+            received,
+            found,
+            stepped,
+        }
+    }
+}
+
+/// For the tests of the apps.
+#[cfg(any(test, feature = "test-util"))]
+impl Session {
+    /// To change the list without anything being asked of the text thread.
+    pub fn annotations_mut(&mut self) -> &mut Annotations {
+        &mut self.highlights.list
+    }
+
+    /// Asks the text thread about the highlights, and has those that moved
+    /// searched for with `relocate`.
+    pub fn look_again(&mut self, relocate: bool) {
+        self.look(relocate, Vec::new());
+    }
+
+    /// Whether Undo and Redo would wait now.
+    pub fn undo_waits(&self) -> bool {
+        self.may_hide()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use noido_text::{PageText, testing};
+
+    use super::*;
+    use crate::testing::{Closed, HANG, Lines, Open, reading, session, source, until};
+    use HighlightColour::{Blue, Green, Yellow};
+
+    /// Where `word` is on the pages.
+    fn carets(s: &Open, word: &str) -> (Caret, Caret) {
+        let pages = s.lines.pages.iter().map(|lines| lines.join("\n"));
+        let mut found = pages.enumerate().filter_map(|(page, text)| {
+            let start = text[..text.find(word)?].chars().count();
+            let at = |char| Caret { page, char };
+            Some((at(start), at(start + word.chars().count())))
+        });
+        found.next().expect("the word is there")
+    }
+
+    fn mark(s: &mut Open, word: &str) -> AnnotationId {
+        let (a, b) = carets(s, word);
+        s.add_highlight(a, b, Yellow).expect("it is on text")
+    }
+
+    fn place(s: &Open, word: &str) -> Location {
+        let start = carets(s, word).0;
+        (s.locations().location(start.page, start.char)).expect("it is in the text")
+    }
+
+    /// The words that `id` is on; `None` if its text is gone.
+    fn words(s: &Open, id: AnnotationId) -> Option<String> {
+        let highlight = s.annotations().get(id).expect("it is in the list");
+        if highlight.orphaned {
+            return None;
+        }
+        let (a, b) = highlight.carets(s.locations()).expect("it is on a page");
+        let on = |page: usize| {
+            let text = s.lines.pages[page].join("\n");
+            let count = text.chars().count();
+            let from = if page == a.page { a.char } else { 0 };
+            let to = if page == b.page { b.char } else { count };
+            text.chars().take(to).skip(from).collect::<String>()
+        };
+        let words = (a.page..=b.page).map(on).collect::<Vec<_>>().join("\n");
+        // One that ends with its page ends where the next one starts.
+        Some(words.trim_end().to_owned())
+    }
+
+    fn colour(s: &Open, id: AnnotationId) -> Option<HighlightColour> {
+        s.annotations().get(id).unwrap().colour
+    }
+
+    fn note(s: &Open, id: AnnotationId) -> Option<&str> {
+        let note = s.annotations().get(id)?.note.as_ref()?;
+        Some(note.text.as_str())
+    }
+
+    fn notes(s: &Open) -> Vec<&str> {
+        let notes = s.annotations().notes();
+        notes
+            .filter_map(|(_, a)| Some(a.note.as_ref()?.text.as_str()))
+            .collect()
+    }
+
+    /// Puts in answers until nothing more is asked, and returns all that they
+    /// changed.
+    fn settle(s: &mut Open) -> Found {
+        let mut all = Found::default();
+        while s.is_looking() {
+            until(s, Session::has_found);
+            let found = s.apply_found();
+            all.changed |= found.changed;
+            all.relocated |= found.relocated;
+        }
+        all
+    }
+
+    fn page_text(text: &str) -> Arc<PageText> {
+        let lines: Vec<_> = text.lines().collect();
+        Arc::new(PageText::new(testing::page(&lines)))
+    }
+
+    /// Changes the text to that of `engine`, which isn't read before
+    /// [`Lines::hold`] lets it.
+    fn edit_held(s: &mut Open, pages: &[&str]) -> Lines {
+        let engine = Lines::new(pages);
+        engine.hold(true);
+        s.change_to(&engine, Change::Edited);
+        engine
+    }
+
+    #[test]
+    fn a_new_highlight_gets_its_quote_without_being_asked_for() {
+        let mut s = session(&["a cat sat"]);
+        let id = mark(&mut s, "cat");
+        assert!(s.is_looking());
+        settle(&mut s);
+        let quote = s.annotations().get(id).unwrap().quote.clone();
+        assert_eq!(quote.unwrap().exact, "cat");
+    }
+
+    #[test]
+    fn a_resized_highlight_gets_another_quote() {
+        let mut s = session(&["a cat sat"]);
+        let id = mark(&mut s, "cat");
+        settle(&mut s);
+        let (a, b) = carets(&s, "cat sat");
+        assert!(s.resize(id, b, a));
+        assert!(!s.resize(id, a, b), "it is there already");
+        settle(&mut s);
+        let quote = s.annotations().get(id).unwrap().quote.clone();
+        assert_eq!(quote.unwrap().exact, "cat sat");
+    }
+
+    #[test]
+    fn nothing_between_two_carets_is_no_highlight() {
+        let mut s = session(&["a cat"]);
+        let (a, _) = carets(&s, "cat");
+        assert_eq!(s.add_highlight(a, a, Yellow), None);
+        assert!(s.annotations().items().is_empty());
+        assert!(!s.is_looking());
+    }
+
+    #[test]
+    fn a_highlight_follows_its_text_into_an_edited_file() {
+        let mut s = session(&["a cat sat"]);
+        let id = mark(&mut s, "cat");
+        settle(&mut s);
+        s.change_to(
+            &Lines::new(&["a new page", "then a cat sat"]),
+            Change::Edited,
+        );
+        let found = settle(&mut s);
+        assert_eq!(words(&s, id).unwrap(), "cat");
+        assert!(found.changed && found.relocated);
+    }
+
+    /// The file is edited before the text thread got to the new highlight and
+    /// the new note, but the app has the page.
+    #[test]
+    fn what_was_just_made_follows_its_text_too() {
+        let engine = Lines::new(&["a cat sat"]);
+        engine.hold(true);
+        let mut s = reading(&engine);
+        let id = mark(&mut s, "cat");
+        let sat = place(&s, "sat");
+        s.begin_note_at(sat);
+        s.put_text(0, page_text("a cat sat"));
+        s.change_to(
+            &Lines::new(&["a new page", "then a cat sat"]),
+            Change::Edited,
+        );
+        engine.hold(false);
+        settle(&mut s);
+        assert_eq!(words(&s, id).unwrap(), "cat");
+        let sat = place(&s, "sat");
+        assert_eq!(s.draft().unwrap().target, DraftTarget::NewSpot(sat));
+    }
+
+    #[test]
+    fn a_highlight_without_a_quote_takes_none_from_other_text() {
+        let engine = Lines::new(&["a cat sat"]);
+        engine.hold(true);
+        let mut s = reading(&engine);
+        let id = mark(&mut s, "cat");
+        s.change_to(&Lines::new(&["a dog sat"]), Change::Edited);
+        engine.hold(false);
+        settle(&mut s);
+        assert_eq!(s.annotations().get(id).unwrap().quote, None);
+    }
+
+    #[test]
+    fn a_highlight_whose_text_is_gone_is_kept_and_found_when_the_text_is_back() {
+        let mut s = session(&["a cat sat"]);
+        let id = mark(&mut s, "cat");
+        settle(&mut s);
+        s.change_to(&Lines::new(&["a dog ran"]), Change::Edited);
+        assert!(settle(&mut s).relocated);
+        assert_eq!(words(&s, id), None);
+        s.change_to(&Lines::new(&["here", "a cat sat"]), Change::Edited);
+        assert!(settle(&mut s).relocated);
+        assert_eq!(words(&s, id).unwrap(), "cat");
+    }
+
+    const STORY: [&str; 4] = ["a cat sat", "on a mat", "by the door", "all day"];
+
+    #[test]
+    fn a_new_layout_goes_on_looking_for_moved_highlights() {
+        let mut s = reading(&Lines::flowing(&STORY, 2));
+        let id = mark(&mut s, "door");
+        settle(&mut s);
+        let edited = [
+            "once more",
+            "a cat sat",
+            "on a mat",
+            "by the door",
+            "all day",
+        ];
+        let held = Lines::flowing(&edited, 2);
+        held.hold(true);
+        s.change_to(&held, Change::Edited);
+        s.change_to(&Lines::flowing(&edited, 1), Change::LaidOut);
+        held.hold(false);
+        settle(&mut s);
+        assert_eq!(words(&s, id).unwrap(), "door");
+        assert_eq!(s.take_searched(), Some(Searched::Read { unread: vec![] }));
+    }
+
+    #[test]
+    fn a_new_layout_goes_on_asking_for_a_quote() {
+        let held = Lines::flowing(&STORY, 2);
+        held.hold(true);
+        let mut s = reading(&held);
+        mark(&mut s, "door");
+        s.change_to(&Lines::flowing(&STORY, 1), Change::LaidOut);
+        held.hold(false);
+        assert!(settle(&mut s).changed);
+        assert_eq!(s.take_searched(), None, "no more than was asked for");
+    }
+
+    #[test]
+    fn a_new_layout_changes_nothing_by_itself() {
+        let mut s = reading(&Lines::flowing(&STORY, 2));
+        let id = mark(&mut s, "door");
+        settle(&mut s);
+        s.set_colour(id, Green);
+        s.begin_note(id);
+        s.write_text("half");
+        s.change_to(&Lines::flowing(&STORY, 1), Change::LaidOut);
+        assert!(!s.is_looking(), "there is nothing to ask");
+        assert_eq!(words(&s, id).unwrap(), "door");
+        assert_eq!(s.draft().unwrap().text, "half");
+        assert_eq!(s.undo(), Stepped::Changed(id));
+        assert_eq!(s.undo(), Stepped::Changed(id));
+        assert_eq!(colour(&s, id), Some(Yellow));
+    }
+
+    #[test]
+    fn another_document_has_none_of_the_highlights_or_steps_of_the_old_one() {
+        let mut s = session(&["a cat sat"]);
+        let id = mark(&mut s, "cat");
+        let spot = place(&s, "sat");
+        s.begin_note_at(spot);
+        s.write_text("half");
+        s.change_to(&Lines::new(&["a cat sat"]), Change::Other);
+        assert!(s.annotations().items().is_empty());
+        assert_eq!(s.draft(), None);
+        assert!(!s.is_looking());
+        assert!(!s.can_undo());
+        assert_eq!(s.undo(), Stepped::Nothing);
+        assert_ne!(mark(&mut s, "cat"), id);
+    }
+
+    #[test]
+    fn a_change_after_an_answer_came_keeps_the_answer_out() {
+        let mut s = session(&["a cat sat"]);
+        let id = mark(&mut s, "cat");
+        settle(&mut s);
+        s.change_to(
+            &Lines::new(&["a new page", "then a cat sat"]),
+            Change::Edited,
+        );
+        until(&mut s, Session::has_found);
+        s.set_colour(id, Green);
+        assert_eq!(s.apply_found(), Found::default());
+        assert_eq!(s.take_searched(), None);
+        assert!(s.is_looking() && !s.has_found());
+        // Still in the whole document.
+        assert!(settle(&mut s).relocated);
+        assert_eq!(words(&s, id).unwrap(), "cat");
+        assert_eq!(colour(&s, id), Some(Green));
+    }
+
+    /// Its list is shorter than the one there is now.
+    #[test]
+    fn an_answer_to_an_earlier_request_is_dropped() {
+        let engine = Lines::new(&["a cat sat"]);
+        let mut s = reading(&engine);
+        mark(&mut s, "cat");
+        s.wakes.recv_timeout(HANG).expect("not woken");
+        // The next answer has to wait for the page.
+        s.forget_on_thread(0);
+        engine.hold(true);
+        let sat = mark(&mut s, "sat");
+        s.receive();
+        assert!(s.is_looking() && !s.has_found());
+        engine.hold(false);
+        settle(&mut s);
+        let quote = s.annotations().get(sat).unwrap().quote.clone();
+        assert_eq!(quote.unwrap().exact, "sat");
+    }
+
+    /// The first answer came, and isn't put in, when more is asked.
+    #[test]
+    fn a_new_request_looks_as_widely_as_the_one_it_replaces() {
+        let mut s = session(&["a cat sat"]);
+        let id = mark(&mut s, "cat");
+        settle(&mut s);
+        s.change_to(
+            &Lines::new(&["a new page", "then a cat sat"]),
+            Change::Edited,
+        );
+        until(&mut s, Session::has_found);
+        let other = mark(&mut s, "new");
+        assert!(!s.has_found());
+        settle(&mut s);
+        assert_eq!(words(&s, id).unwrap(), "cat");
+        assert_eq!(words(&s, other).unwrap(), "new");
+    }
+
+    #[test]
+    fn a_note_being_written_follows_its_text_when_the_file_is_edited() {
+        let mut s = session(&["a cat sat"]);
+        let spot = place(&s, "cat");
+        s.begin_note_at(spot);
+        s.write_text("half a");
+        settle(&mut s);
+        s.change_to(
+            &Lines::new(&["a new page", "then a cat sat"]),
+            Change::Edited,
+        );
+        s.write_text("half a note");
+        settle(&mut s);
+        assert!(!s.draft_is_hidden());
+        let id = s.finish_note().added.unwrap();
+        let there = s.annotations().get(id).unwrap().span().0;
+        assert_eq!(there, place(&s, "cat"));
+        assert_eq!(note(&s, id), Some("half a note"));
+    }
+
+    #[test]
+    fn a_note_being_written_is_kept_when_its_text_goes() {
+        let mut s = session(&["a cat sat"]);
+        let spot = place(&s, "cat");
+        s.begin_note_at(spot);
+        s.write_text("half");
+        settle(&mut s);
+        s.change_to(&Lines::new(&["something else"]), Change::Edited);
+        settle(&mut s);
+        assert!(s.draft_is_hidden());
+        let id = s.finish_note().added.unwrap();
+        assert!(s.annotations().get(id).unwrap().orphaned);
+
+        // And one on a highlight.
+        let id = mark(&mut s, "else");
+        settle(&mut s);
+        s.begin_note(id);
+        assert!(!s.draft_is_hidden());
+        s.change_to(&Lines::new(&["a third text"]), Change::Edited);
+        settle(&mut s);
+        assert!(s.draft_is_hidden());
+    }
+
+    /// The new spot was not given a quote before the text was another.
+    #[test]
+    fn a_note_begun_just_before_an_edit_takes_no_quote_from_the_new_text() {
+        let engine = Lines::new(&["a cat sat"]);
+        engine.hold(true);
+        let mut s = reading(&engine);
+        let spot = place(&s, "cat");
+        s.begin_note_at(spot);
+        s.change_to(&Lines::new(&["a dog ran"]), Change::Edited);
+        engine.hold(false);
+        settle(&mut s);
+        s.put_text(0, page_text("a dog ran"));
+        s.quote_at_hand();
+        s.write_text("x");
+        let id = s.finish_note().added.unwrap();
+        settle(&mut s);
+        assert_eq!(s.annotations().get(id).unwrap().quote, None);
+    }
+
+    #[test]
+    fn a_note_being_written_is_saved_but_is_no_step_of_undo() {
+        let mut s = session(&["a cat sat"]);
+        let spot = place(&s, "cat");
+        s.begin_note_at(spot);
+        s.set_draft_colour(Blue);
+        s.write_text("half");
+        let saved = s.to_save();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].note.as_ref().unwrap().text, "half");
+        assert_eq!(saved[0].colour, Some(Blue));
+        assert!(s.annotations().items().is_empty());
+        assert!(!s.annotations().has_steps());
+        assert_eq!(s.draft().unwrap().text, "half");
+        s.drop_note();
+        assert!(s.to_save().is_empty());
+
+        let id = mark(&mut s, "sat");
+        s.begin_note(id);
+        s.write_text("on it");
+        assert_eq!(s.to_save()[0].note.as_ref().unwrap().text, "on it");
+        assert_eq!(note(&s, id), None);
+    }
+
+    #[test]
+    fn a_finished_note_is_one_step_of_undo() {
+        let mut s = session(&["a cat sat"]);
+        let spot = place(&s, "cat");
+        s.begin_note_at(spot);
+        s.set_draft_colour(Blue);
+        s.write_text("on");
+        s.write_text("one");
+        let finished = s.finish_note();
+        let id = finished.added.unwrap();
+        assert!(finished.changed);
+        assert_eq!((note(&s, id), colour(&s, id)), (Some("one"), Some(Blue)));
+        assert_eq!(s.finish_note(), Finished::default());
+
+        s.begin_note(id);
+        assert_eq!(s.draft().unwrap().text, "one");
+        assert_eq!(s.finish_note(), Finished::default(), "the same text");
+        s.begin_note(id);
+        s.write_text("two");
+        let only_changed = Finished {
+            changed: true,
+            added: None,
+        };
+        assert_eq!(s.finish_note(), only_changed);
+        assert_eq!(s.undo(), Stepped::Changed(id));
+        assert_eq!(note(&s, id), Some("one"));
+        assert_eq!(s.undo(), Stepped::Changed(id));
+        assert!(s.annotations().items().is_empty());
+        assert_eq!(s.undo(), Stepped::Nothing);
+        assert_eq!(s.redo(), Stepped::Changed(id));
+        assert_eq!(notes(&s), ["one"]);
+    }
+
+    /// The first answer after it is about the finished note.
+    #[test]
+    fn a_finished_note_is_asked_about_at_once() {
+        let engine = Lines::new(&["a cat sat"]);
+        engine.hold(true);
+        let mut s = reading(&engine);
+        let cat = place(&s, "cat");
+        s.begin_note_at(cat);
+        s.write_text("one");
+        s.finish_note();
+        engine.hold(false);
+        until(&mut s, Session::has_found);
+        assert!(s.apply_found().changed);
+        assert!(s.annotations().items()[0].quote.is_some());
+    }
+
+    /// Such an app would lose what is typed from then on.
+    #[test]
+    fn an_app_that_writes_on_after_undo_or_redo_is_told() {
+        for back in [true, false] {
+            let mut s = session(&["a cat sat"]);
+            let sat = place(&s, "sat");
+            s.begin_note_at(sat);
+            assert!(s.write_text("one"));
+            if back {
+                s.undo()
+            } else {
+                s.redo()
+            };
+            assert!(!s.write_text("one more"));
+            assert_eq!(notes(&s), if back { vec![] } else { vec!["one"] });
+        }
+    }
+
+    #[test]
+    fn beginning_a_note_finishes_the_one_before() {
+        let mut s = session(&["a cat sat"]);
+        let id = mark(&mut s, "a");
+        let (cat, sat) = (place(&s, "cat"), place(&s, "sat"));
+        s.begin_note_at(cat);
+        s.write_text("one");
+        s.begin_note_at(sat);
+        assert_eq!(notes(&s), ["one"]);
+        assert_eq!(s.draft().unwrap().target, DraftTarget::NewSpot(sat));
+        s.write_text("two");
+        assert!(s.begin_note(id));
+        assert_eq!(notes(&s), ["one", "two"]);
+        assert_eq!(s.draft().unwrap().text, "");
+        s.write_text("three");
+        assert!(s.begin_note(id), "it goes on");
+        assert_eq!(s.draft().unwrap().text, "three");
+        // Both new ones and the one being written get a quote.
+        settle(&mut s);
+        assert!(s.annotations().items().iter().all(|a| a.quote.is_some()));
+
+        s.remove(id);
+        assert!(!s.begin_note(id));
+        assert_eq!(s.draft(), None);
+    }
+
+    #[test]
+    fn an_emptied_note_is_removed_and_an_empty_new_one_leaves_nothing() {
+        let mut s = session(&["a cat sat"]);
+        let cat = place(&s, "cat");
+        s.begin_note_at(cat);
+        assert_eq!(s.finish_note(), Finished::default());
+        assert!(s.annotations().items().is_empty());
+        assert!(!s.can_undo());
+
+        s.begin_note_at(cat);
+        s.write_text("one");
+        let id = s.finish_note().added.unwrap();
+        s.begin_note(id);
+        s.write_text("");
+        assert!(s.finish_note().changed);
+        assert!(!s.annotations().has(id));
+        assert_eq!(s.undo(), Stepped::Changed(id));
+        assert_eq!(note(&s, id), Some("one"));
+    }
+
+    #[test]
+    fn what_is_written_for_a_removed_note_goes_with_it() {
+        let mut s = session(&["a cat sat"]);
+        let (id, other) = (mark(&mut s, "cat"), mark(&mut s, "sat"));
+        s.begin_note(id);
+        s.write_text("one");
+        assert!(s.remove(other));
+        assert!(s.draft().is_some());
+        assert!(s.remove(id));
+        assert_eq!(s.draft(), None);
+        assert!(!s.remove(id));
+
+        s.undo();
+        s.begin_note(id);
+        s.write_text("two");
+        s.finish_note();
+        s.begin_note(id);
+        s.write_text("three");
+        assert!(s.remove_note(id));
+        assert_eq!(s.draft(), None);
+        assert_eq!(note(&s, id), None);
+        assert!(s.annotations().has(id), "the highlight stays");
+        assert!(!s.remove_note(id));
+    }
+
+    #[test]
+    fn undo_waits_while_moved_highlights_are_looked_for() {
+        // Longer than the neighbours that a quote keeps.
+        let line = "a cat sat on the mat by the door all day long";
+        let mut s = session(&[line, "a dog ran"]);
+        let cat = mark(&mut s, "cat");
+        let dog = mark(&mut s, "dog ran");
+        s.set_colour(cat, Green);
+        s.set_colour(dog, Green);
+        settle(&mut s);
+        let engine = edit_held(&mut s, &[&format!("here {line}")]);
+        assert_eq!(s.undo(), Stepped::Waits);
+        assert_eq!(s.step_waiting(), None);
+        assert_eq!(colour(&s, dog), Some(Green));
+        engine.hold(false);
+        until(&mut s, Session::has_found);
+        assert_eq!(s.step_waiting(), None, "not put in yet");
+        settle(&mut s);
+        // The last change is one that the reader can't see any more.
+        assert_eq!(s.step_waiting(), Some(Stepped::Changed(cat)));
+        assert_eq!(s.step_waiting(), None);
+        assert_eq!(colour(&s, cat), Some(Yellow));
+        assert_eq!(colour(&s, dog), Some(Green));
+    }
+
+    #[test]
+    fn undo_does_not_wait_for_a_quote() {
+        let engine = Lines::new(&["a cat sat"]);
+        engine.hold(true);
+        let mut s = reading(&engine);
+        let id = mark(&mut s, "cat");
+        assert!(s.is_looking());
+        assert_eq!(s.undo(), Stepped::Changed(id));
+        engine.hold(false);
+    }
+
+    /// It was removed before it had a quote.
+    #[test]
+    fn a_highlight_that_undo_brings_back_gets_its_quote() {
+        let mut s = session(&["a cat sat"]);
+        let id = mark(&mut s, "cat");
+        s.remove(id);
+        settle(&mut s);
+        s.undo();
+        settle(&mut s);
+        assert!(s.annotations().get(id).unwrap().quote.is_some());
+    }
+
+    #[test]
+    fn a_note_begun_after_a_waiting_undo_drops_it() {
+        let mut s = session(&["a cat sat"]);
+        let id = mark(&mut s, "cat");
+        s.set_colour(id, Green);
+        settle(&mut s);
+        let engine = edit_held(&mut s, &["here a cat sat"]);
+        assert_eq!(s.undo(), Stepped::Waits);
+        let sat = place(&s, "sat");
+        s.begin_note_at(sat);
+        engine.hold(false);
+        settle(&mut s);
+        assert_eq!(s.step_waiting(), None);
+        s.drop_note();
+        assert_eq!(s.step_waiting(), None);
+        assert_eq!(colour(&s, id), Some(Green));
+    }
+
+    #[test]
+    fn undo_does_not_wait_for_a_text_thread_that_is_gone() {
+        let mut s = session(&["a cat sat"]);
+        let id = mark(&mut s, "cat");
+        settle(&mut s);
+        let transforms = s.transforms.clone();
+        let closed = crate::Source {
+            engine: Arc::new(Closed),
+            ..source(&s.lines, &transforms)
+        };
+        s.replace(closed, Change::Edited);
+        until(&mut s, Session::is_gone);
+        assert_eq!(s.undo(), Stepped::Changed(id));
+    }
+
+    #[test]
+    fn pages_that_can_not_be_read_are_reported_once() {
+        let mut s = session(&["a cat sat", "x"]);
+        mark(&mut s, "cat");
+        settle(&mut s);
+        assert_eq!(s.take_searched(), None, "only a quote was asked for");
+        let mut broken = Lines::new(&["a dog ran", "y"]);
+        broken.unreadable = Some(1);
+        s.change_to(&broken, Change::Edited);
+        assert_eq!(s.take_searched(), None);
+        settle(&mut s);
+        let read = Searched::Read { unread: vec![1] };
+        assert_eq!(s.take_searched(), Some(read));
+        assert_eq!(s.take_searched(), None);
+    }
+
+    /// They are searched only if one of them can be read now.
+    #[test]
+    fn pages_that_can_still_not_be_read_are_not_searched_again() {
+        let mut before = session(&["a cat sat"]);
+        mark(&mut before, "cat");
+        settle(&mut before);
+        let reads = |unread| {
+            let mut broken = Lines::new(&["a dog ran", "x", "y", "z", "and so on"]);
+            broken.unreadable = Some(1);
+            let mut s = reading(&broken);
+            s.restore(Saved {
+                annotations: before.to_save(),
+                edited: true,
+                unread,
+                ..Saved::default()
+            });
+            settle(&mut s);
+            broken.reads.load(Ordering::SeqCst)
+        };
+        assert!(reads(vec![1]) < reads(vec![]));
+    }
+
+    #[test]
+    fn a_text_that_is_searched_no_more_says_nothing_of_the_next() {
+        let mut s = session(&["a cat sat"]);
+        mark(&mut s, "cat");
+        s.change_to(&Lines::new(&["a dog ran"]), Change::Edited);
+        settle(&mut s);
+        s.change_to(&Lines::new(&["a cow ran"]), Change::Edited);
+        assert_eq!(s.take_searched(), None);
+        settle(&mut s);
+        s.change_to(&Lines::new(&["a pig ran"]), Change::Other);
+        assert_eq!(s.take_searched(), None);
+    }
+
+    /// In text that flows, where pages have no numbers to come back to.
+    #[test]
+    fn highlights_still_to_be_looked_for_are_not_told_as_searched() {
+        let mut s = reading(&Lines::flowing(&STORY, 1));
+        mark(&mut s, "door");
+        settle(&mut s);
+        let mut broken = Lines::flowing(&["a dog ran", "over the hill", "all night"], 1);
+        broken.unreadable = Some(1);
+        s.change_to(&broken, Change::Edited);
+        settle(&mut s);
+        assert_eq!(s.take_searched(), None);
+    }
+
+    #[test]
+    fn a_document_without_highlights_has_nothing_to_find() {
+        let mut s = session(&["a cat sat"]);
+        s.restore(Saved {
+            edited: true,
+            ..Saved::default()
+        });
+        assert!(!s.is_looking());
+        assert_eq!(s.take_searched(), Some(Searched::NothingToFind));
+        assert_eq!(s.take_searched(), None);
+    }
+
+    /// What Undo may bring back is looked for though the list is empty.
+    #[test]
+    fn a_removed_highlight_comes_back_where_its_text_is() {
+        let mut s = session(&["a cat sat"]);
+        let id = mark(&mut s, "cat");
+        settle(&mut s);
+        s.remove(id);
+        s.change_to(
+            &Lines::new(&["a new page", "then a cat sat"]),
+            Change::Edited,
+        );
+        assert!(s.is_looking());
+        settle(&mut s);
+        assert_eq!(s.undo(), Stepped::Changed(id));
+        assert_eq!(words(&s, id).unwrap(), "cat");
+    }
+
+    #[test]
+    fn a_restored_document_that_was_edited_is_looked_through() {
+        let mut before = session(&["a cat sat"]);
+        mark(&mut before, "cat");
+        settle(&mut before);
+        let saved = |edited| Saved {
+            annotations: before.to_save(),
+            edited,
+            ..Saved::default()
+        };
+        let mut s = session(&["a new page", "then a cat sat"]);
+        // There were none before, which says nothing of these.
+        s.restore(Saved::default());
+        s.restore(saved(true));
+        assert_eq!(s.take_searched(), None);
+        settle(&mut s);
+        let id = s.annotations().ids()[0];
+        assert_eq!(words(&s, id).unwrap(), "cat");
+        assert!(!s.can_undo());
+        assert_eq!(s.take_searched(), Some(Searched::Read { unread: vec![] }));
+
+        let engine = Lines::new(&["a cat sat"]);
+        let mut same = reading(&engine);
+        same.restore(saved(false));
+        settle(&mut same);
+        assert_eq!(same.take_searched(), None);
+    }
+
+    #[test]
+    fn a_restored_highlight_from_other_text_takes_no_quote() {
+        let mut before = session(&["a cat sat"]);
+        mark(&mut before, "cat");
+        let saved = Saved {
+            annotations: before.to_save(),
+            old_places: true,
+            ..Saved::default()
+        };
+        assert_eq!(saved.annotations[0].quote, None);
+        let mut s = session(&["a dog ran"]);
+        s.restore(saved);
+        settle(&mut s);
+        assert_eq!(s.annotations().items()[0].quote, None);
+    }
+
+    #[test]
+    fn a_quote_that_comes_later_is_a_change_but_not_a_move() {
+        let mut s = session(&["a cat sat"]);
+        mark(&mut s, "cat");
+        let only_quoted = Found {
+            changed: true,
+            relocated: false,
+        };
+        assert_eq!(settle(&mut s), only_quoted);
+        s.look_again(true);
+        assert_eq!(settle(&mut s), Found::default());
+    }
+
+    #[test]
+    fn undo_and_redo_are_offered_only_when_they_would_do_something() {
+        let mut s = session(&["a cat sat"]);
+        let offered = |s: &Open| (s.can_undo(), s.can_redo());
+        assert_eq!(offered(&s), (false, false));
+        let id = mark(&mut s, "cat");
+        assert_eq!(offered(&s), (true, false));
+        s.undo();
+        assert_eq!(offered(&s), (false, true));
+
+        // A new note counts once there is something in it.
+        let sat = place(&s, "sat");
+        s.begin_note_at(sat);
+        assert_eq!(offered(&s), (false, true));
+        s.write_text("x");
+        assert_eq!(offered(&s), (true, false));
+        s.write_text("");
+        assert_eq!(s.redo(), Stepped::Changed(id));
+        s.undo();
+        s.redo();
+        assert_eq!(s.draft(), None);
+
+        // And one on a highlight if it is another than it was.
+        s.undo();
+        s.redo();
+        s.begin_note(id);
+        s.write_text("y");
+        s.finish_note();
+        s.undo();
+        s.begin_note(id);
+        assert_eq!(offered(&s), (true, true));
+        s.write_text("z");
+        assert_eq!(offered(&s), (true, false));
+        s.drop_note();
+        settle(&mut s);
+
+        // Nothing that the reader can see is left to undo.
+        s.begin_note(id);
+        s.write_text("z");
+        s.change_to(&Lines::new(&["something else"]), Change::Edited);
+        settle(&mut s);
+        assert_eq!(offered(&s), (false, false));
+        assert_eq!(s.undo(), Stepped::Nothing);
+        assert_eq!(note(&s, id), Some("z"));
+    }
+
+    #[test]
+    fn update_puts_in_what_was_found_and_steps_back() {
+        let mut s = session(&["a cat sat"]);
+        let id = mark(&mut s, "cat");
+        s.set_colour(id, Green);
+        s.set_colour(id, Blue);
+        settle(&mut s);
+        let engine = edit_held(&mut s, &["a new page", "then a cat sat"]);
+        s.undo();
+        s.undo();
+        s.want_text(0);
+        assert_eq!(s.update(), Updated::default());
+        engine.hold(false);
+        let mut all = Updated::default();
+        while all.stepped.is_empty() || all.received.pages.is_empty() {
+            s.wakes.recv_timeout(HANG).expect("not woken");
+            let new = s.update();
+            all.received.pages.extend(new.received.pages);
+            all.found.relocated |= new.found.relocated;
+            all.stepped.extend(new.stepped);
+        }
+        assert_eq!(all.stepped, [id, id]);
+        assert!(all.found.relocated);
+        assert_eq!(all.received.pages, [0]);
+        assert_eq!(colour(&s, id), Some(Yellow));
+        assert_eq!(words(&s, id).unwrap(), "cat");
+    }
+
+    #[test]
+    fn a_card_keeps_its_size_and_place_without_a_step() {
+        let mut s = session(&["a cat sat"]);
+        let id = mark(&mut s, "cat");
+        assert!(!s.set_card(id, Some([1.0, 2.0]), None), "it has no note");
+        s.begin_note(id);
+        s.write_text("x");
+        s.finish_note();
+        assert!(s.set_card(id, Some([1.0, 2.0]), None));
+        let size = s.annotations().get(id).unwrap().note.as_ref().unwrap().size;
+        assert_eq!(size, Some([1.0, 2.0]));
+        s.undo();
+        assert_eq!(note(&s, id), None);
+    }
+}

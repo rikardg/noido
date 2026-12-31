@@ -1435,7 +1435,7 @@ fn sidebar_paints_highlights_on_thumbnails() {
         "a mark before the highlight was made"
     );
 
-    h.app.annotations.add(Annotation::new(
+    h.app.session.annotations_mut().add(Annotation::new(
         Caret { page: 0, char: 0 },
         Caret { page: 0, char: 7 },
         HighlightColour::Yellow,
@@ -1470,7 +1470,7 @@ fn sidebar_paints_a_highlight_across_pages_on_each_thumbnail() {
     let (mut h, engine) = selecting();
     h.press(egui::Key::F9, Modifiers::NONE);
     h.until(|h| drawn_pages(h).contains(&1));
-    h.app.annotations.add(Annotation::new(
+    h.app.session.annotations_mut().add(Annotation::new(
         Caret { page: 0, char: 5 },
         Caret { page: 1, char: 3 },
         HighlightColour::Blue,
@@ -1510,7 +1510,7 @@ fn a_highlight_out_of_view_is_marked_on_its_thumbnail() {
         )
     };
     assert!(unread(&h), "its text was there without the sidebar");
-    h.app.annotations.add(Annotation::new(
+    h.app.session.annotations_mut().add(Annotation::new(
         Caret { page: 2, char: 0 },
         Caret { page: 2, char: 7 },
         HighlightColour::Green,
@@ -1528,7 +1528,7 @@ fn sidebar_waits_for_a_pages_text_before_marking_its_thumbnail() {
     let mut h = searching(&engine);
     h.press(egui::Key::F9, Modifiers::NONE);
     h.frames(2, vec![]);
-    h.app.annotations.add(Annotation::new(
+    h.app.session.annotations_mut().add(Annotation::new(
         Caret { page: 0, char: 0 },
         Caret { page: 0, char: 7 },
         HighlightColour::Green,
@@ -1560,7 +1560,7 @@ fn search_results_show_no_thumbnail_marks() {
     let (mut h, _) = selecting();
     h.press(egui::Key::F9, Modifiers::NONE);
     h.until(|h| drawn_pages(h).contains(&0));
-    h.app.annotations.add(Annotation::new(
+    h.app.session.annotations_mut().add(Annotation::new(
         Caret { page: 0, char: 0 },
         Caret { page: 0, char: 7 },
         HighlightColour::Pink,

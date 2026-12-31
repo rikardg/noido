@@ -22,7 +22,7 @@ fn text_that_can_not_be_read_is_asked_for_once_for_a_new_note() {
         answered(&mut h);
     }
     assert_eq!(gone.calls(), calls, "asked again");
-    let draft = h.app.cards.draft.as_ref().unwrap();
+    let draft = h.app.session.draft().unwrap();
     assert_eq!(draft.spot().unwrap().quote, None);
 }
 
@@ -37,7 +37,7 @@ fn a_new_note_takes_no_quote_from_a_later_version() {
     let moved = TextEngine::new(&[&["so the cat sat", "on the mat"], &["a dog"]]);
     h.reload(Arc::new(moved), recompiled_key());
     answered(&mut h);
-    let spot = h.app.cards.draft.as_ref().unwrap().spot().unwrap();
+    let spot = h.app.session.draft().unwrap().spot().unwrap();
     assert_eq!((spot.quote, spot.old_place), (None, true));
     write_and_leave(&mut h, "y");
     answered(&mut h);
@@ -53,7 +53,10 @@ fn a_new_note_being_written_follows_its_text_through_a_reload() {
         let moved =
             TextEngine::new(&[&["so the cat sat", "on the mat"], &["a dog"], &["one more"]]);
         h.reload(Arc::new(moved), recompiled_key());
-        assert!(h.app.annotations.items().is_empty(), "written already");
+        assert!(
+            h.app.session.annotations().items().is_empty(),
+            "written already"
+        );
         // A window closed now loses nothing.
         let saved = h.app.doc_state().unwrap().annotations;
         assert_eq!(saved.len(), typed.len().min(1));
@@ -61,9 +64,12 @@ fn a_new_note_being_written_follows_its_text_through_a_reload() {
         answered(&mut h);
         let at = drafted_at(&h);
         assert_eq!((at.part, at.char), (0, from.char + 3), "{typed:?}");
-        let draft = h.app.cards.draft.as_ref().unwrap();
+        let draft = h.app.session.draft().unwrap();
         assert_eq!(draft.text, typed);
-        assert!(h.app.annotations.items().is_empty(), "written already");
+        assert!(
+            h.app.session.annotations().items().is_empty(),
+            "written already"
+        );
     }
 }
 
@@ -76,14 +82,14 @@ fn a_new_note_written_through_a_reload_is_one_step_to_undo() {
     h.reload(Arc::new(moved), recompiled_key());
     answered(&mut h);
     let app = &mut h.app;
-    assert!(app.cards.commit(&mut app.annotations));
+    assert!(app.cards.commit(&mut app.session).changed);
     h.frames(1, vec![]);
     answered(&mut h);
     assert_eq!(places(&h), [((0, from.char + 3), false)]);
     assert_eq!(note_text(&h, 0).as_deref(), Some("here"));
-    assert!(h.app.annotations.undo());
-    assert!(h.app.annotations.items().is_empty());
-    assert!(!h.app.annotations.undo());
+    assert!(h.app.session.annotations_mut().undo());
+    assert!(h.app.session.annotations().items().is_empty());
+    assert!(!h.app.session.annotations_mut().undo());
 }
 
 /// Written before the answer, it is looked for as any other.
@@ -95,7 +101,7 @@ fn a_new_note_finished_before_the_answer_follows_its_text() {
     let moved = cat_further_on();
     h.reload(Arc::new(moved.clone()), recompiled_key());
     let app = &mut h.app;
-    assert!(app.cards.commit(&mut app.annotations));
+    assert!(app.cards.commit(&mut app.session).changed);
     moved.open_gate();
     h.frames(1, vec![]);
     answered(&mut h);
@@ -121,7 +127,7 @@ fn reload_while_typing(h: &mut Harness, engine: &TextEngine, key: DocKey, card: 
     keep_typing(h, card, 4);
     engine.open_gate();
     let deadline = std::time::Instant::now() + Harness::UNTIL;
-    while h.app.anchoring.sent.is_some()
+    while h.app.session.is_looking()
         || !matches!(h.app.session.texts().get(0), PageTextState::Known(_))
     {
         assert!(std::time::Instant::now() < deadline, "never read");
@@ -153,7 +159,7 @@ fn written_cards() -> Vec<(String, Harness, CardId)> {
                     CardId::New
                 } else {
                     let index = add_spot(&mut h, 0, 4, "old");
-                    h.app.anchor(false);
+                    h.app.session.look_again(false);
                     answered(&mut h);
                     if !shown {
                         open_card(&mut h, index);
@@ -196,7 +202,7 @@ fn what_is_typed_through_a_reload_goes_into_the_note() {
         // Esc writes it.
         h.press(egui::Key::Escape, Modifiers::NONE);
         h.frames(2, vec![]);
-        assert_eq!(h.app.cards.draft, None, "{name}");
+        assert_eq!(h.app.session.draft(), None, "{name}");
         let text = note_text(&h, 0).unwrap();
         assert!(text.ends_with("ddd"), "{name}: {text}");
     }
@@ -212,7 +218,7 @@ fn a_letter_typed_between_two_changes_in_a_row_is_kept() {
         assert_eq!(card_rect_of(h, CardId::New).min, at);
     });
     keep_typing(&mut h, CardId::New, 1);
-    assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "oneddd");
+    assert_eq!(h.app.session.draft().unwrap().text, "oneddd");
 }
 
 #[test]
@@ -229,7 +235,7 @@ fn the_cursor_and_the_selection_stay_through_a_reload() {
     h.frames(3, vec![]);
     // C is selected, and D after it.
     h.typed("x");
-    assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "abxd");
+    assert_eq!(h.app.session.draft().unwrap().text, "abxd");
 }
 
 #[test]
@@ -250,7 +256,7 @@ fn half_composed_input_is_finished_after_a_reload() {
     answered(&mut h);
     h.frames(3, vec![]);
     h.frames(1, vec![Event::Ime(egui::ImeEvent::Commit("に".into()))]);
-    assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "aに");
+    assert_eq!(h.app.session.draft().unwrap().text, "aに");
 }
 
 /// Then the note is as any other whose text is gone.
@@ -291,7 +297,7 @@ fn a_card_on_a_page_that_is_gone_stays_until_the_note_is_done() {
     h.until(|h| matches!(h.app.session.texts().get(1), PageTextState::Known(_)));
     h.frames(2, vec![]);
     let index = add_spot(&mut h, 1, 2, "on the dog");
-    h.app.anchor(false);
+    h.app.session.look_again(false);
     answered(&mut h);
     open_card(&mut h, index);
     type_in(&mut h, index, "x");
@@ -337,7 +343,7 @@ fn a_note_left_out_of_view_is_written_if_its_text_is_gone() {
             begin_note_at_the_cat(&mut h, "x");
         } else {
             let index = add_spot(&mut h, 0, 4, "old");
-            h.app.anchor(false);
+            h.app.session.look_again(false);
             answered(&mut h);
             open_card(&mut h, index);
             type_in(&mut h, index, "x");
@@ -352,7 +358,7 @@ fn a_note_left_out_of_view_is_written_if_its_text_is_gone() {
         answered(&mut h);
         h.frames(2, vec![]);
         answered(&mut h);
-        assert_eq!(h.app.cards.draft, None);
+        assert_eq!(h.app.session.draft(), None);
         assert_eq!(hidden(&h), [true]);
         assert!(note_text(&h, 0).unwrap().contains('x'));
     }
@@ -366,20 +372,20 @@ fn a_reload_just_as_writing_begins_leaves_the_card() {
         let (mut h, _) = selecting();
         if first_drawn {
             highlight_the_cat(&mut h);
-            h.until(|h| h.app.annotations.items()[0].quote.is_some());
+            h.until(|h| h.app.session.annotations().items()[0].quote.is_some());
             h.app.select.clear();
             let app = &mut h.app;
             app.cards
-                .write(app.annotations.ids()[0], &mut app.annotations);
-            app.cards.focus = Some(app.annotations.ids()[0].into());
+                .write(app.session.annotations().ids()[0], &mut app.session);
+            app.cards.focus = Some(app.session.annotations().ids()[0].into());
         } else {
             let index = add_spot(&mut h, 0, 4, "old");
-            h.app.anchor(false);
+            h.app.session.look_again(false);
             answered(&mut h);
             open_card(&mut h, index);
             let field = crate::notes::field_id(index.into());
             h.ctx.memory_mut(|m| m.request_focus(field));
-            assert_eq!(h.app.cards.draft, None, "begun already");
+            assert_eq!(h.app.session.draft(), None, "begun already");
         }
         let engine = cat_further_on();
         let bytes = PdfBytes::from(vec![1]);
@@ -391,7 +397,7 @@ fn a_reload_just_as_writing_begins_leaves_the_card() {
             assert!((icon.min.x - cat).abs() < 1.0, "{icon:?} {cat}");
         } else {
             assert!(!d_is_a_shortcut(&mut h));
-            assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "oldd");
+            assert_eq!(h.app.session.draft().unwrap().text, "oldd");
         }
         keep_typing(&mut h, 0, 3);
         engine.open_gate();
@@ -405,7 +411,7 @@ fn a_reload_just_as_writing_begins_leaves_the_card() {
 fn a_card_opened_before_the_answer_stays_when_its_text_is_gone() {
     let (mut h, _) = selecting();
     let index = add_spot(&mut h, 0, 4, "old");
-    h.app.anchor(false);
+    h.app.session.look_again(false);
     answered(&mut h);
     let text = noido_text::testing::page(&["the cat sat", "on the mat"]);
     let text = Arc::new(noido_text::PageText::new(text));
@@ -416,10 +422,10 @@ fn a_card_opened_before_the_answer_stays_when_its_text_is_gone() {
     h.frames(1, vec![]);
     open_card(&mut h, index);
     type_in(&mut h, index, "x");
-    assert!(h.app.anchoring.sent.is_some(), "answered already");
+    assert!(h.app.session.is_looking(), "answered already");
     engine.open_gate();
     let deadline = std::time::Instant::now() + Harness::UNTIL;
-    while h.app.anchoring.sent.is_some() {
+    while h.app.session.is_looking() {
         assert!(std::time::Instant::now() < deadline, "never answered");
         std::thread::sleep(std::time::Duration::from_millis(5));
         keep_typing(&mut h, index, 1);
@@ -438,7 +444,7 @@ fn a_note_finished_before_the_text_is_read_is_as_it_was_left() {
     for emptied in [false, true] {
         let (mut h, _) = selecting();
         let index = add_spot(&mut h, 0, 4, "old");
-        h.app.anchor(false);
+        h.app.session.look_again(false);
         answered(&mut h);
         open_card(&mut h, index);
         type_in(&mut h, index, "x");
@@ -447,7 +453,7 @@ fn a_note_finished_before_the_text_is_read_is_as_it_was_left() {
         if emptied {
             h.press(egui::Key::A, Modifiers::COMMAND);
             h.press(egui::Key::Backspace, Modifiers::NONE);
-            assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "");
+            assert_eq!(h.app.session.draft().unwrap().text, "");
         }
         h.press(egui::Key::Escape, Modifiers::NONE);
         h.frames(2, vec![]);
@@ -456,7 +462,7 @@ fn a_note_finished_before_the_text_is_read_is_as_it_was_left() {
         answered(&mut h);
         h.frames(2, vec![]);
         if emptied {
-            assert!(h.app.annotations.items().is_empty());
+            assert!(h.app.session.annotations().items().is_empty());
         } else {
             assert_eq!(places(&h), [((0, 7), false)]);
             assert!(note_text(&h, 0).unwrap().contains('x'));
@@ -475,9 +481,8 @@ fn a_note_being_written_in_markdown_stays_through_edits_of_the_file() {
         let bytes = markdown_bytes(PARAGRAPHS);
         let dir = tempfile::TempDir::new().unwrap();
         let mut h = quoted_in(&bytes, &["lazy dog"], dir.path());
-        h.app
-            .annotations
-            .set_note_text(h.app.annotations.ids()[0], "dog");
+        let id = h.app.session.annotations().ids()[0];
+        h.app.session.annotations_mut().set_note_text(id, "dog");
         h.until(|h| h.app.note_icons.len() == 1);
         open_card(&mut h, 0);
         type_in(&mut h, 0, "x");
@@ -487,7 +492,7 @@ fn a_note_being_written_in_markdown_stays_through_edits_of_the_file() {
         h.bring(Arc::new(noido_session::AnyEngine::default()), bytes, key);
         keep_typing(&mut h, 0, 1);
         let deadline = std::time::Instant::now() + Harness::UNTIL;
-        while h.app.anchoring.sent.is_some() || (!gone && h.app.cards.held.is_some()) {
+        while h.app.session.is_looking() || (!gone && h.app.cards.held.is_some()) {
             assert!(std::time::Instant::now() < deadline, "never read");
             std::thread::sleep(std::time::Duration::from_millis(5));
             keep_typing(&mut h, 0, 1);
@@ -510,11 +515,13 @@ fn a_note_being_written_stays_through_a_new_layout() {
     let bytes = markdown_bytes(PARAGRAPHS);
     let dir = tempfile::TempDir::new().unwrap();
     let (mut h, engines) = typeset_harness(&bytes, &feed(), PresetId::pocketbook(), dir.path());
-    h.app.annotations.add(highlight_on(&bytes, "lazy dog"));
     h.app
-        .annotations
-        .set_note_text(h.app.annotations.ids()[0], "dog");
-    h.app.anchor(false);
+        .session
+        .annotations_mut()
+        .add(highlight_on(&bytes, "lazy dog"));
+    let id = h.app.session.annotations().ids()[0];
+    h.app.session.annotations_mut().set_note_text(id, "dog");
+    h.app.session.look_again(false);
     answered(&mut h);
     h.until(|h| h.app.note_icons.len() == 1);
     open_card(&mut h, 0);
@@ -541,7 +548,7 @@ fn a_card_nobody_writes_in_is_not_held() {
             CardId::New
         } else {
             let index = add_spot(&mut h, 0, 4, "old");
-            h.app.anchor(false);
+            h.app.session.look_again(false);
             answered(&mut h);
             open_card(&mut h, index);
             type_in(&mut h, index, "x");
@@ -553,7 +560,7 @@ fn a_card_nobody_writes_in_is_not_held() {
         h.press(egui::Key::Home, Modifiers::NONE);
         h.frames(3, vec![]);
         assert_eq!(cards_drawn(&h).len(), 1);
-        assert!(h.app.cards.draft_is(card) && !focused_on(&h, card));
+        assert!(notes::draft_is(&h.app.session, card) && !focused_on(&h, card));
         let engine = no_cat();
         engine.open_gate();
         h.reload(Arc::new(engine), recompiled_key());
@@ -577,7 +584,7 @@ fn a_held_card_is_let_go_of_by_a_page_over_the_document() {
         answered(&mut h);
         assert!(h.app.settings_page.is_none());
         assert!(cards_drawn(&h).is_empty(), "{name}");
-        assert_eq!(h.app.cards.draft, None, "{name}");
+        assert_eq!(h.app.session.draft(), None, "{name}");
         assert_eq!(hidden(&h), [true], "{name}");
         assert!(note_text(&h, 0).unwrap().ends_with("dddd"), "{name}");
     }
@@ -593,7 +600,7 @@ fn esc_closes_the_card_in_the_frame_of_a_reload() {
     h.bring(Arc::new(engine.clone()), bytes, recompiled_key());
     h.press(egui::Key::Escape, Modifiers::NONE);
     h.frames(2, vec![]);
-    assert_eq!(h.app.cards.draft, None);
+    assert_eq!(h.app.session.draft(), None);
     engine.open_gate();
     answered(&mut h);
     assert_eq!(places(&h), [((0, 7), false)]);
@@ -642,12 +649,8 @@ fn a_held_card_cut_off_by_the_top_of_the_view_shows_enough_to_write_in() {
         let least = crate::notes::card_least_height(&h.ctx, 330.0, true);
         let left = if enough { least + 10.0 } else { 20.0 };
         let index = add_spot(&mut h, 0, 4, "old");
-        assert!(
-            h.app
-                .annotations
-                .set_card(index, Some([330.0, 200.0]), None)
-        );
-        h.app.anchor(false);
+        assert!(h.app.session.set_card(index, Some([330.0, 200.0]), None));
+        h.app.session.look_again(false);
         answered(&mut h);
         showing(&mut h);
         type_in(&mut h, index, "x");
@@ -689,7 +692,7 @@ fn a_card_waits_for_the_answer_though_its_page_is_read() {
         h.app.session.put_text(0, text);
         keep_typing(&mut h, card, 3);
         assert_eq!(h.app.note_icons.len(), 1, "{name}");
-        assert!(h.app.anchoring.sent.is_some(), "{name}: answered");
+        assert!(h.app.session.is_looking(), "{name}: answered");
         assert!(h.app.cards.held.is_some(), "{name}");
         assert_eq!(card_rect_of(&h, card).min, before, "{name}");
         engine.open_gate();
@@ -704,7 +707,7 @@ fn a_card_waits_for_the_answer_though_its_page_is_read() {
 fn a_highlights_first_note_has_no_icon_once_its_text_is_gone() {
     let (mut h, _) = selecting();
     highlight_the_cat(&mut h);
-    h.until(|h| h.app.annotations.items()[0].quote.is_some());
+    h.until(|h| h.app.session.annotations().items()[0].quote.is_some());
     press_note(&mut h);
     h.typed("x");
     assert_eq!(h.app.note_icons.len(), 1);
@@ -718,7 +721,7 @@ fn a_highlights_first_note_has_no_icon_once_its_text_is_gone() {
 fn a_card_held_for_good_has_no_line() {
     let (mut h, _) = selecting();
     let index = add_spot(&mut h, 0, 4, "old");
-    h.app.anchor(false);
+    h.app.session.look_again(false);
     answered(&mut h);
     open_card(&mut h, index);
     let header = header_of(&h, index);
@@ -743,7 +746,7 @@ fn a_held_card_in_a_margin_is_as_the_others_there() {
     h.size = vec2(1600.0, 1000.0);
     h.press(egui::Key::F, Modifiers::NONE);
     let index = add_spot(&mut h, 0, 4, "old");
-    h.app.anchor(false);
+    h.app.session.look_again(false);
     answered(&mut h);
     showing(&mut h);
     type_in(&mut h, index, "x");
@@ -762,7 +765,7 @@ fn a_held_card_can_be_moved() {
         h.size = vec2(700.0, 1000.0);
         h.press(egui::Key::W, Modifiers::NONE);
         let index = add_spot(&mut h, 0, 4, "old");
-        h.app.anchor(false);
+        h.app.session.look_again(false);
         answered(&mut h);
         if shown {
             showing(&mut h);
@@ -797,7 +800,7 @@ fn a_page_turn_right_after_a_note_is_begun_takes_its_card_away() {
     h.frames(2, vec![]);
     let at = noido_engine::Location { part: 0, char: 4 };
     let app = &mut h.app;
-    app.cards.write_new(at, &mut app.annotations);
+    app.cards.write_new(at, &mut app.session);
     h.frames(1, vec![]);
     assert_eq!(cards_drawn(&h).len(), 1);
     h.press(egui::Key::PageDown, Modifiers::NONE);
@@ -827,7 +830,7 @@ fn written_cut_off(in_margin: bool, left: f32) -> (Harness, AnnotationId) {
     h.frames(2, vec![]);
     let lines: Vec<String> = (0..9).map(|n| format!("line {n}")).collect();
     let index = add_spot(&mut h, 0, 4, &lines.join("\n"));
-    h.app.anchor(false);
+    h.app.session.look_again(false);
     answered(&mut h);
     showing(&mut h);
     let c = controls_of(&h, index);
@@ -879,7 +882,7 @@ fn a_card_that_shrinks_past_the_right_edge_can_be_written_in() {
     h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
     let lines: Vec<String> = (0..9).map(|n| format!("line {n}")).collect();
     let index = add_spot(&mut h, 0, 40, &lines.join("\n"));
-    h.app.anchor(false);
+    h.app.session.look_again(false);
     answered(&mut h);
     showing(&mut h);
     for _ in 0..2 {
@@ -953,14 +956,14 @@ fn a_new_note_scrolled_away_before_its_answer_is_not_pulled_back() {
     h.frames(2, vec![]);
     let at = noido_engine::Location { part: 1, char: 2 };
     let app = &mut h.app;
-    app.cards.write_new(at, &mut app.annotations);
+    app.cards.write_new(at, &mut app.session);
     go_to(&mut h, 1);
     h.frames(3, vec![]);
     let card = CardId::New;
-    assert!(h.app.anchoring.sent.is_some(), "answered already");
+    assert!(h.app.session.is_looking(), "answered already");
     scroll_to_leave(&mut h, card, 30.0);
     let before = card_rect_of(&h, card);
-    assert!(h.app.anchoring.sent.is_some(), "answered already");
+    assert!(h.app.session.is_looking(), "answered already");
     engine.open_gate();
     answered(&mut h);
     h.frames(2, vec![]);
@@ -995,7 +998,7 @@ fn typed_through(changes: &[(&str, Change)]) {
             can_be_written_in(&h, card, &name);
             h.press(egui::Key::Escape, Modifiers::NONE);
             h.frames(2, vec![]);
-            assert_eq!(h.app.cards.draft, None, "{name}");
+            assert_eq!(h.app.session.draft(), None, "{name}");
             assert!(note_text(&h, 0).unwrap().ends_with("dddddd"), "{name}");
         }
     }
@@ -1013,7 +1016,7 @@ fn a_card_is_written_in_through_another_size_of_the_window() {
             h.fullscreen = true;
         }),
         ("in steps", |h| {
-            let card = h.app.cards.draft_card().unwrap();
+            let card = notes::draft_card(&h.app.session).unwrap();
             let by = if h.size.x < 1000.0 { 30.0 } else { -30.0 };
             for _ in 0..30 {
                 h.size.x += by;
@@ -1031,7 +1034,7 @@ fn a_card_is_written_in_through_another_arrangement_of_the_pages() {
     typed_through(&[
         ("sidebar", |h| h.app.queue(Action::ToggleSidebar)),
         ("sidebar and back", |h| {
-            let card = h.app.cards.draft_card().unwrap();
+            let card = notes::draft_card(&h.app.session).unwrap();
             h.app.queue(Action::ToggleSidebar);
             keep_typing(h, card, 2);
             h.app.queue(Action::ToggleSidebar);
@@ -1073,10 +1076,8 @@ fn a_card_is_written_in_when_its_page_is_fitted_again() {
     h.press(egui::Key::F, Modifiers::NONE);
     h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
     let index = add_spot(&mut h, 0, 4, "old");
-    h.app
-        .annotations
-        .set_card(index, Some([330.0, 200.0]), None);
-    h.app.anchor(false);
+    h.app.session.set_card(index, Some([330.0, 200.0]), None);
+    h.app.session.look_again(false);
     answered(&mut h);
     showing(&mut h);
     h.app.arrival = Some((Target::Page(1), true));
@@ -1108,7 +1109,7 @@ fn a_card_is_written_in_through_a_zoom() {
             }
         }),
         ("in by steps", |h| {
-            let card = h.app.cards.draft_card().unwrap();
+            let card = notes::draft_card(&h.app.session).unwrap();
             for _ in 0..12 {
                 h.app.queue(Action::ZoomIn);
                 keep_typing(h, card, 1);
@@ -1145,7 +1146,7 @@ fn a_change_of_the_layout_just_as_writing_begins_leaves_the_card() {
         let emptied = add_spot(&mut h, 0, gone_at, "gone");
         let index = add_spot(&mut h, 0, 7, "old");
         let others = [12, 20].map(|char| add_spot(&mut h, 0, char, "other"));
-        h.app.anchor(false);
+        h.app.session.look_again(false);
         answered(&mut h);
         if shown {
             showing(&mut h);
@@ -1154,15 +1155,15 @@ fn a_change_of_the_layout_just_as_writing_begins_leaves_the_card() {
             h.frames(1, vec![]);
         }
         let app = &mut h.app;
-        app.cards.write(emptied, &mut app.annotations);
-        app.cards.draft.as_mut().unwrap().text.clear();
+        app.cards.write(emptied, &mut app.session);
+        app.session.write_text("");
         let field = crate::notes::field_id(index.into());
         h.ctx.memory_mut(|m| m.request_focus(field));
         change(&mut h);
         assert!(!d_is_a_shortcut(&mut h));
-        assert_eq!(h.app.annotations.items().len(), 3);
-        assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "oldd");
-        assert_eq!(h.app.cards.draft_on(), Some(h.id(0)));
+        assert_eq!(h.app.session.annotations().items().len(), 3);
+        assert_eq!(h.app.session.draft().unwrap().text, "oldd");
+        assert!(notes::draft_is(&h.app.session, h.id(0).into()));
         // None of the others has the place of another meanwhile.
         for (id, c) in &h.app.cards.controls {
             let place = [index, others[0], others[1]].iter().position(|i| *id == *i);
@@ -1197,7 +1198,7 @@ fn a_card_is_written_in_when_its_page_is_not_the_one_shown() {
         }
         h.frames(3, vec![]);
         let index = add_spot(&mut h, 0, 14, "old");
-        h.app.anchor(false);
+        h.app.session.look_again(false);
         answered(&mut h);
         if !dual {
             let at = away(&h);
@@ -1223,11 +1224,11 @@ fn a_card_is_written_in_when_its_page_is_not_the_one_shown() {
 #[test]
 fn a_card_is_written_in_when_the_others_are_hidden_and_its_icon_is_not_in_view() {
     let mut h = three_notes(vec2(700.0, 700.0), egui::Key::W);
-    assert!(
-        h.app
-            .annotations
-            .set_card(h.app.annotations.ids()[0], None, Some([20.0, 300.0]))
-    );
+    assert!(h.app.session.set_card(
+        h.app.session.annotations().ids()[0],
+        None,
+        Some([20.0, 300.0])
+    ));
     showing(&mut h);
     type_in(&mut h, 0, "x");
     let view = h.app.last_scroll.unwrap().inner;
@@ -1287,8 +1288,8 @@ fn long_note(
     go_to(&mut h, page);
     h.until(|h| matches!(h.app.session.texts().get(page), PageTextState::Known(_)));
     let index = add_spot(&mut h, page, char, text);
-    h.app.annotations.set_card(index, None, offset);
-    h.app.anchor(false);
+    h.app.session.set_card(index, None, offset);
+    h.app.session.look_again(false);
     answered(&mut h);
     h.frames(2, vec![]);
     let from_top = |h: &Harness| icon_of(h, index).min.y - h.app.last_scroll.unwrap().inner.min.y;
@@ -1343,7 +1344,7 @@ fn a_card_written_in_isnt_cut_off_by_the_top_when_all_are_shown() {
             );
             assert_eq!(h.app.cards.held, None, "{name}");
             assert!(
-                h.app.cards.draft.as_ref().unwrap().text.starts_with("ddd"),
+                h.app.session.draft().unwrap().text.starts_with("ddd"),
                 "{name}"
             );
             // It goes with its page.
@@ -1457,7 +1458,7 @@ fn a_card_written_in_is_off_its_icon_when_the_margin_goes() {
                 h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
                 add_spot(&mut h, 0, char - 7, "other\nnote\nhere");
                 let index = add_spot(&mut h, 0, char, &vec!["line"; lines].join("\n"));
-                h.app.anchor(false);
+                h.app.session.look_again(false);
                 answered(&mut h);
                 showing(&mut h);
                 write_at_the_top(&mut h, index);
@@ -1576,7 +1577,7 @@ fn the_readers_own_moves_take_a_card_out_of_view() {
             }
             h.frames(3, vec![]);
             let index = add_spot(&mut h, 0, 4, "old");
-            h.app.anchor(false);
+            h.app.session.look_again(false);
             answered(&mut h);
             if shown {
                 showing(&mut h);
@@ -1587,7 +1588,10 @@ fn the_readers_own_moves_take_a_card_out_of_view() {
             away(&mut h);
             assert_eq!(h.app.cards.held, None, "{paged} {shown}");
             assert!(cards_drawn(&h).is_empty(), "{paged} {shown}");
-            assert!(h.app.cards.draft_is(index.into()), "{paged} {shown}");
+            assert!(
+                notes::draft_is(&h.app.session, index.into()),
+                "{paged} {shown}"
+            );
         }
     }
 }
@@ -1610,7 +1614,7 @@ fn a_page_turn_takes_a_card_out_of_view_beside_solid_bars() {
         h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
         h.frames(3, vec![]);
         let index = add_spot(&mut h, 0, 4, "old");
-        h.app.anchor(false);
+        h.app.session.look_again(false);
         answered(&mut h);
         if shown {
             showing(&mut h);
@@ -1643,7 +1647,7 @@ fn a_card_that_comes_into_view_takes_no_keys_from_another() {
     h.until(|h| matches!(h.app.session.texts().get(1), PageTextState::Known(_)));
     let above = add_spot(&mut h, 0, 4, "above");
     let below = add_spot(&mut h, 1, 2, "below");
-    h.app.anchor(false);
+    h.app.session.look_again(false);
     answered(&mut h);
     open_card(&mut h, below);
     let scroll = |h: &mut Harness, by: f32| {
@@ -1654,7 +1658,7 @@ fn a_card_that_comes_into_view_takes_no_keys_from_another() {
     let shown = |h: &Harness, note: AnnotationId| cards_drawn(h).iter().any(|(i, _)| *i == note);
     scroll(&mut h, -200.0);
     let app = &mut h.app;
-    app.cards.write(above, &mut app.annotations);
+    app.cards.write(above, &mut app.session);
     app.cards.focus = Some(above.into());
     h.frames(2, vec![]);
     assert!(!shown(&h, above));
@@ -1679,7 +1683,7 @@ fn a_jump_to_a_page_of_another_scale_takes_a_card_out_of_view() {
         h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
         h.frames(3, vec![]);
         let index = add_spot(&mut h, 0, 4, "old");
-        h.app.anchor(false);
+        h.app.session.look_again(false);
         answered(&mut h);
         if shown {
             showing(&mut h);
@@ -1707,7 +1711,7 @@ fn a_press_in_a_card_that_is_cut_off_leaves_it_where_it_is() {
         h.press(egui::Key::W, Modifiers::NONE);
         h.frames(2, vec![]);
         let index = add_spot(&mut h, 0, 4, TEXT);
-        h.app.anchor(false);
+        h.app.session.look_again(false);
         answered(&mut h);
         showing(&mut h);
         scroll_to_leave(&mut h, index, left);
@@ -1723,7 +1727,7 @@ fn a_press_in_a_card_that_is_cut_off_leaves_it_where_it_is() {
         h.frames(1, vec![primary(at, false)]);
         h.typed("Z");
         assert_eq!(h.app.cards.held, None, "{left}");
-        let text = h.app.cards.draft.as_ref().unwrap().text.clone();
+        let text = h.app.session.draft().unwrap().text.clone();
         assert_eq!(text.replacen('Z', "", 1), TEXT, "{left}: {text}");
         assert_eq!(text.len(), TEXT.len() + 1, "{left}: {text}");
     }
@@ -1744,7 +1748,7 @@ fn a_card_is_written_in_through_scale_to_fit_among_pages_of_other_sizes() {
         h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
         h.frames(3, vec![]);
         let index = add_spot(&mut h, 0, 4, "old");
-        h.app.anchor(false);
+        h.app.session.look_again(false);
         answered(&mut h);
         if shown {
             showing(&mut h);
@@ -1797,10 +1801,12 @@ fn a_card_is_written_in_when_gaps_move_its_page_out_of_view() {
 #[test]
 fn a_double_click_in_a_card_selects_a_word() {
     let mut h = three_notes(vec2(700.0, 900.0), egui::Key::W);
+    let id = h.app.session.annotations().ids()[0];
     assert!(
         h.app
-            .annotations
-            .set_note_text(h.app.annotations.ids()[0], "wonderful")
+            .session
+            .annotations_mut()
+            .set_note_text(id, "wonderful")
     );
     open_card(&mut h, 0);
     let field = controls_of(&h, 0).text;
@@ -1811,7 +1817,7 @@ fn a_double_click_in_a_card_selects_a_word() {
         h.frames(2, vec![primary(at, false)]);
     }
     h.typed("x");
-    assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "x");
+    assert_eq!(h.app.session.draft().unwrap().text, "x");
 }
 
 /// Where the layout puts a card depends on the others, and on which of
@@ -1845,9 +1851,9 @@ fn a_card_stays_under_the_pointer_when_another_is_written_in() {
                 }
                 h.frames(1, vec![primary(at, false)]);
                 h.typed("Z");
-                let left = h.app.annotations.items().len();
+                let left = h.app.session.annotations().items().len();
                 assert_eq!(left, if emptied { 2 } else { 3 }, "{name}");
-                let draft = h.app.cards.draft.as_ref().unwrap();
+                let draft = h.app.session.draft().unwrap();
                 let old = ["one", "two", "three"][second];
                 assert_eq!(draft.text.replacen('Z', "", 1), old, "{name}");
             }
@@ -1873,7 +1879,7 @@ fn a_card_stays_under_the_pointer_when_an_answer_comes() {
         showing(&mut h);
         let app = &mut h.app;
         let at = noido_engine::Location { part: 0, char: 4 };
-        app.cards.write_new(at, &mut app.annotations);
+        app.cards.write_new(at, &mut app.session);
         h.frames(1, vec![]);
         h.typed("line\nline\nline\nline");
         h.frames(3, vec![]);
@@ -1881,12 +1887,12 @@ fn a_card_stays_under_the_pointer_when_an_answer_comes() {
         let at = controls_of(&h, index).text.center();
         hover(&mut h, at);
         h.frames(1, vec![primary(at, true)]);
-        let waits = h.app.anchoring.sent.is_some();
+        let waits = h.app.session.is_looking();
         engine.open_gate();
         std::thread::sleep(wait);
         wait *= 2;
         h.frames(1, vec![]);
-        if waits && h.app.anchoring.sent.is_none() {
+        if waits && !h.app.session.is_looking() {
             h.frames(2, vec![]);
             assert_eq!(card_rect_of(&h, index).min, before.min);
             return;
@@ -1907,11 +1913,8 @@ fn a_pointer_that_is_still_selects_nothing_in_a_card() {
     for shown in [false, true] {
         let mut h = three_notes(vec2(700.0, 900.0), egui::Key::W);
         let text = "one line\ntwo lines\nthree lines\nfour lines";
-        assert!(
-            h.app
-                .annotations
-                .set_note_text(h.app.annotations.ids()[0], text)
-        );
+        let id = h.app.session.annotations().ids()[0];
+        assert!(h.app.session.annotations_mut().set_note_text(id, text));
         if shown {
             showing(&mut h);
         } else {
@@ -1930,7 +1933,7 @@ fn a_pointer_that_is_still_selects_nothing_in_a_card() {
         let (unit, source) = (egui::MouseWheelUnit::Point, MouseWheelSource::Wheel);
         h.frames(10, vec![wheel(unit, -30.0, source)]);
         h.typed("Z");
-        let draft = h.app.cards.draft.as_ref().unwrap().text.clone();
+        let draft = h.app.session.draft().unwrap().text.clone();
         assert_eq!(draft.replacen("XYZ", "", 1), text, "{shown}: {draft}");
         assert_eq!(selected(&h, 0), 0, "{shown}");
         // Moved after all, it selects as ever.
@@ -1968,8 +1971,8 @@ struct Seen {
 
 /// The text of note `index` with what is being written.
 fn text_with_draft(h: &Harness, index: impl Which) -> String {
-    match &h.app.cards.draft {
-        Some(draft) if h.app.cards.draft_is(index.card(h)) => draft.text.clone(),
+    match h.app.session.draft() {
+        Some(draft) if notes::draft_is(&h.app.session, index.card(h)) => draft.text.clone(),
         _ => note_text(h, index).unwrap_or_default(),
     }
 }
@@ -1989,10 +1992,10 @@ impl Seen {
             .and_then(|id| egui::TextEdit::load_state(&h.ctx, crate::notes::field_id(id)))
             .and_then(|state| state.cursor.char_range())
             .map(|range| range.as_sorted_char_range());
-        let mut texts: Vec<String> = (0..h.app.annotations.items().len())
+        let mut texts: Vec<String> = (0..h.app.session.annotations().items().len())
             .map(|index| text_with_draft(h, index))
             .collect();
-        if h.app.cards.draft_is(CardId::New) {
+        if notes::draft_is(&h.app.session, CardId::New) {
             texts.push(text_with_draft(h, CardId::New));
         }
         let last = h.app.last_scroll.unwrap();
@@ -2002,7 +2005,7 @@ impl Seen {
             text: written.map_or_else(String::new, |index| text_with_draft(h, index)),
             cursor: range.map_or(0..0, |r| r.start.0..r.end.0),
             texts: in_order(texts),
-            held: h.app.cards.held().map(|(index, _)| index),
+            held: h.app.cards.held(&h.app.session).map(|(index, _)| index),
             view: last.inner,
             icons: h.app.note_icons.iter().map(|(i, _)| *i).collect(),
             pages: (h.app.drawn_pages.iter())
@@ -2111,10 +2114,10 @@ impl Writer {
             let index = add_spot(&mut h, page, char, text);
             let size = [None, Some([330.0, 200.0])][dice.below(2)];
             let offset = [None, Some([dice.between(-60.0, 200.0), 60.0])][dice.below(2)];
-            h.app.annotations.set_card(index, size, offset);
+            h.app.session.set_card(index, size, offset);
             log.push(format!("note {index:?}: {size:?} {offset:?}"));
         }
-        h.app.anchor(false);
+        h.app.session.look_again(false);
         answered(&mut h);
         if !dice.one_in(3) {
             showing(&mut h);
@@ -2139,10 +2142,10 @@ impl Writer {
     #[track_caller]
     fn frame(&mut self, events: Vec<Event>, typed: Typed, leaving: bool) {
         let before = Seen::of(&self.h);
-        let waited = self.h.app.anchoring.relocate;
+        let waited = self.h.app.session.undo_waits();
         self.h.frames(1, events);
         let after = Seen::of(&self.h);
-        let waits = self.h.app.anchoring.relocate;
+        let waits = self.h.app.session.undo_waits();
         let laying_out = self.laying_out > 0 || waited || waits;
         self.laying_out = self.laying_out.saturating_sub(1);
         let by = after.moved_since(&before);
@@ -2507,7 +2510,7 @@ impl Writer {
                     self.log.push("read".into());
                     engine.open_gate();
                     let deadline = std::time::Instant::now() + Harness::UNTIL;
-                    while self.h.app.anchoring.sent.is_some() {
+                    while self.h.app.session.is_looking() {
                         assert!(std::time::Instant::now() < deadline, "never read");
                         std::thread::sleep(std::time::Duration::from_millis(1));
                         self.idle(1);
@@ -2528,8 +2531,10 @@ impl Writer {
                     self.idle(1);
                 }
             },
-            22 if self.pressed.is_none() && !self.h.app.annotations.items().is_empty() => {
-                let count = self.h.app.annotations.items().len();
+            22 if self.pressed.is_none()
+                && !self.h.app.session.annotations().items().is_empty() =>
+            {
+                let count = self.h.app.session.annotations().items().len();
                 let place = self.dice.below(count);
                 let index = self.h.id(place);
                 if !self.h.app.cards.open.contains(&index) {
@@ -2566,7 +2571,7 @@ impl Writer {
                     }
                     self.frame(vec![], Typed::Nothing, true);
                     let app = &mut self.h.app;
-                    app.cards.write_new(at, &mut app.annotations);
+                    app.cards.write_new(at, &mut app.session);
                     self.frame(vec![], Typed::Nothing, true);
                 }
             }
@@ -2630,18 +2635,15 @@ fn an_anchoring_answer_keeps_the_draft() {
     let (mut h, engine) = selecting_gated();
     highlight_the_cat(&mut h);
     h.app.select.clear();
-    assert!(
-        h.app
-            .annotations
-            .set_note_text(h.app.annotations.ids()[0], "old")
-    );
+    let id = h.app.session.annotations().ids()[0];
+    assert!(h.app.session.annotations_mut().set_note_text(id, "old"));
     h.frames(1, vec![]);
     open_card(&mut h, 0);
     type_in(&mut h, 0, "typed");
     engine.open_gate();
-    h.until(|h| h.app.annotations.items()[0].quote.is_some());
+    h.until(|h| h.app.session.annotations().items()[0].quote.is_some());
     h.frames(2, vec![]);
-    assert_eq!(h.app.cards.draft_on(), Some(h.id(0)));
+    assert!(notes::draft_is(&h.app.session, h.id(0).into()));
     assert_eq!(note_text(&h, 0).as_deref(), Some("old"));
-    assert!(h.app.cards.draft.as_ref().unwrap().text.contains("typed"));
+    assert!(h.app.session.draft().unwrap().text.contains("typed"));
 }
