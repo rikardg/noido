@@ -677,3 +677,79 @@ fn with_notes_shown_an_icon_hides_and_shows_all_at_its_spot() {
     assert_eq!(click(&mut h), vec![other]);
     assert_eq!(click(&mut h), all);
 }
+
+#[test]
+fn a_note_on_a_list_item_has_its_icon_and_handle_at_the_items_end() {
+    icon_and_handle_are_after_the_seeds("- Clean the tools\n- Order the seeds\n- Mend the gate\n");
+}
+
+/// The text shown for an image that is missing is longer than its place in
+/// the source.
+#[test]
+fn a_note_that_ends_with_a_missing_image_has_its_icon_and_handle_after_its_text() {
+    icon_and_handle_are_after_the_seeds(
+        "- Clean the tools\n- Order ![the seeds](none.png)\n- Mend the gate\n",
+    );
+}
+
+/// The second item of the list in `source` is highlighted and has a note: the
+/// icon and the handle are at its end, not by the next item.
+fn icon_and_handle_are_after_the_seeds(source: &str) {
+    let bytes = markdown_bytes(source);
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut h = markdown_harness(&bytes, dir.path());
+    let known = |h: &Harness| match h.app.session.texts().get(0) {
+        noido_core::PageTextState::Known(text) => text.text().to_owned(),
+        noido_core::PageTextState::Unknown => panic!("no text"),
+    };
+    let text = known(&h);
+    let char_of = |words: &str| text[..text.find(words).unwrap()].chars().count();
+    let (start, end) = (char_of("Order"), char_of("seeds") + "seeds".len());
+    let caret = |char| Caret { page: 0, char };
+    let mut item = Annotation::from_carets(
+        caret(start),
+        caret(end),
+        HighlightColour::Yellow,
+        &h.app.locations,
+        |page| h.app.session.texts().get(page),
+    )
+    .unwrap();
+    item.note = Some(noido_core::Note::new("in March"));
+    h.app.session.annotations_mut().add(item);
+    h.until(|h| h.app.note_icons.len() == 1);
+    let icon = icon_of(&h, 0);
+    let last = caret_on_screen(&h, 0, end);
+    assert!((icon.min.x - last.min.x).abs() < 0.5, "{icon:?} {last:?}");
+    assert!((icon.max.y - last.min.y).abs() < 0.5, "{icon:?} {last:?}");
+
+    let span = |h: &Harness| h.app.session.annotations().items()[0].span();
+    let whole = span(&h);
+    let middle = caret_on_screen(&h, 0, start).center() + vec2(3.0, 0.0);
+    h.click(middle);
+    h.frames(1, vec![]);
+    let handle = |h: &Harness| h.app.select.handles[1].expect("the end's handle shows");
+    assert!((handle(&h).x - last.min.x).abs() < 0.5);
+    assert!(handle(&h).y - last.max.y < last.height());
+    // Shorter, on into the next item, and back.
+    for (to, chars) in [
+        (char_of("der the"), None),
+        (char_of("the gate"), None),
+        (end, Some(whole)),
+    ] {
+        let from = handle(&h);
+        let by = caret_on_screen(&h, 0, to).max - caret_on_screen(&h, 0, shown_end(&h)).max;
+        h.drag(from, by);
+        h.frames(1, vec![]);
+        match chars {
+            Some(whole) => assert_eq!(span(&h), whole),
+            None => assert_ne!(span(&h), whole),
+        }
+        assert_eq!(span(&h).0, whole.0);
+    }
+}
+
+/// The character on the page where the first highlight ends.
+fn shown_end(h: &Harness) -> usize {
+    let item = &h.app.session.annotations().items()[0];
+    item.carets(&h.app.locations).unwrap().1.char
+}

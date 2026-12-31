@@ -19,6 +19,7 @@ fn flow(chars: usize, page: Size, line: f32, per_line: usize) -> (Vec<Size>, Loc
         .map(|i| Run {
             start: at(i * per_line),
             chars: per_line.min(chars - i * per_line),
+            drawn: per_line.min(chars - i * per_line),
             top: MARGIN_Y + (i % per_page) as f32 * line,
             bottom: MARGIN_Y + (i % per_page + 1) as f32 * line,
         })
@@ -333,6 +334,7 @@ fn pictures() -> (Vec<Size>, LocationMap) {
     let run = |chars| Run {
         start: at(0),
         chars,
+        drawn: chars,
         top: MARGIN_Y,
         bottom: page.height - MARGIN_Y,
     };

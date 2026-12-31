@@ -835,6 +835,7 @@ mod tests {
                             char: page * 100,
                         },
                         chars: 100,
+                        drawn: 100,
                         top: 72.0,
                         bottom: 84.0,
                     }]

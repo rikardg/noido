@@ -125,6 +125,7 @@ mod tests {
         let line = |char| Run {
             start: Location { part: 0, char },
             chars: 10,
+            drawn: 10,
             top: 20.0,
             bottom: 30.0,
         };

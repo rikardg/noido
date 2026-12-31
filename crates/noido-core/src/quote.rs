@@ -346,6 +346,7 @@ mod tests {
                         let run = Run {
                             start: at(start),
                             chars,
+                            drawn: chars,
                             top: 0.0,
                             bottom: 10.0,
                         };
@@ -473,6 +474,7 @@ mod tests {
         let run = |start, chars| Run {
             start: at(start),
             chars,
+            drawn: chars,
             top: 0.0,
             bottom: 10.0,
         };

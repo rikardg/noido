@@ -32,6 +32,7 @@ impl Document for PicturesDocument {
             noido_engine::Run {
                 start: noido_engine::Location { part: 0, char },
                 chars: if picture { 0 } else { 100 },
+                drawn: if picture { 0 } else { 100 },
                 top: 72.0,
                 bottom: if picture { 700.0 } else { 84.0 },
             }

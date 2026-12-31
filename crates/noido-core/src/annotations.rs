@@ -201,8 +201,11 @@ impl Annotation {
     /// Where its note's icon goes, as a caret on the pages `map` lays
     /// out: a spot's gap, a highlight's end.
     pub fn caret(&self, map: &LocationMap) -> Option<Caret> {
-        let at = self.span().1;
-        map.page_char(at).map(|(page, char)| Caret { page, char })
+        let (start, end) = self.span();
+        match self.target {
+            AnnotationTarget::Range { .. } => range_end(start, end, map),
+            AnnotationTarget::Spot { .. } => caret_at(end, map),
+        }
     }
 
     /// The highlighted characters on `page`, given its char count, with
@@ -231,13 +234,25 @@ impl Annotation {
         }
     }
 
-    /// Its ends as carets on the pages `map` lays out; `None` off the
+    /// Its ends as carets on the pages `map` lays out, a highlight's right
+    /// before its first character and right after its last; `None` off the
     /// text.
     pub fn carets(&self, map: &LocationMap) -> Option<(Caret, Caret)> {
-        let caret = |at: Location| map.page_char(at).map(|(page, char)| Caret { page, char });
-        let (start, end) = self.span();
-        Some((caret(start)?, caret(end)?))
+        Some((caret_at(self.span().0, map)?, self.caret(map)?))
     }
+}
+
+/// The caret before the character at `at`.
+fn caret_at(at: Location, map: &LocationMap) -> Option<Caret> {
+    map.page_char(at).map(|(page, char)| Caret { page, char })
+}
+
+/// The caret after the last character of a highlight from `start` to `end`.
+/// Without any that is drawn, it is where the highlight starts.
+fn range_end(start: Location, end: Location, map: &LocationMap) -> Option<Caret> {
+    let (page, char) = map.page_end(end)?;
+    let end = Caret { page, char };
+    Some(caret_at(start, map).map_or(end, |start| end.max(start)))
 }
 
 /// Where a highlight between the carets `a` and `b` starts and ends; `None`
@@ -808,6 +823,7 @@ mod tests {
         let run = |char, chars| noido_engine::Run {
             start: Location { part: 0, char },
             chars,
+            drawn: chars,
             top: 36.0,
             bottom: 46.0,
         };
@@ -880,6 +896,7 @@ mod tests {
         let run = |part, char, chars| noido_engine::Run {
             start: Location { part, char },
             chars,
+            drawn: chars,
             top: 36.0,
             bottom: 46.0,
         };
@@ -953,9 +970,9 @@ mod tests {
             HighlightColour::Pink,
         ));
         let (start, end) = list.items()[0].carets(&map).unwrap();
-        assert_eq!((start, end), (at(0, 1), at(0, 9)));
+        assert_eq!((start, end), (at(0, 1), at(0, 8)));
         // Its handles let go of where they were, or as near the words' end.
-        for caret in [end, at(0, 8), at(0, 7)] {
+        for caret in [end, at(0, 9), at(0, 7)] {
             assert!(
                 !list.set_range(list.ids()[0], start, caret, &map, known),
                 "{caret:?}"
@@ -968,6 +985,68 @@ mod tests {
         assert!(!list.set_range(list.ids()[0], start, end, &map, known));
         // Not to a hanging space alone.
         assert!(!list.set_range(list.ids()[0], at(0, 7), at(0, 9), &map, known));
+    }
+
+    /// A list on two pages, "• one\n• two" and "• six", of which the source
+    /// has no place for the bullets.
+    fn list_items() -> LocationMap {
+        let run = |char| noido_engine::Run {
+            start: Location { part: 0, char },
+            chars: 3,
+            drawn: 3,
+            top: 36.0,
+            bottom: 46.0,
+        };
+        LocationMap::from_placed(vec![vec![(2, run(2)), (8, run(8))], vec![(2, run(14))]])
+    }
+
+    fn over(start: usize, end: usize) -> Annotation {
+        let place = |char| Location { part: 0, char };
+        Annotation::range(place(start), place(end), HighlightColour::Yellow)
+    }
+
+    #[test]
+    fn a_highlight_on_a_list_item_leaves_the_next_bullet_out() {
+        let map = list_items();
+        // To its last character, and as saved before, to the next item.
+        for end in [5, 6, 8] {
+            let item = over(2, end);
+            assert_eq!(item.on_page(0, 11, &map), Some(2..5), "{end}");
+        }
+        let last = over(8, 11);
+        assert_eq!(last.on_page(0, 11, &map), Some(8..11));
+        assert_eq!(last.on_page(1, 5, &map), None);
+        assert_eq!(last.pages(&map), 0..=0);
+        // A bullet between two highlighted items is coloured.
+        let all = over(3, 16);
+        assert_eq!(all.on_page(0, 11, &map), Some(3..11));
+        assert_eq!(all.on_page(1, 5, &map), Some(0..4));
+    }
+
+    #[test]
+    fn a_note_on_a_list_item_has_its_icon_at_the_items_end() {
+        let map = list_items();
+        assert_eq!(over(2, 5).caret(&map), Some(at(0, 5)));
+        assert_eq!(over(8, 11).caret(&map), Some(at(0, 11)));
+        assert_eq!(over(8, 99).caret(&map), None);
+        // A note between characters is before the one that comes next.
+        let spot = |char| Annotation::spot(Location { part: 0, char }, Note::new("n"));
+        for (char, caret) in [(5, at(0, 8)), (8, at(0, 8)), (11, at(1, 2))] {
+            assert_eq!(spot(char).caret(&map), Some(caret), "{char}");
+            assert_eq!(spot(char).carets(&map), Some((caret, caret)), "{char}");
+        }
+    }
+
+    #[test]
+    fn a_highlight_on_nothing_drawn_covers_nothing() {
+        let map = list_items();
+        // Its characters are none of those drawn: it ends where it starts.
+        for (from, to, caret) in [(5, 7, at(0, 8)), (11, 13, at(1, 2))] {
+            let hidden = over(from, to);
+            assert_eq!(hidden.carets(&map), Some((caret, caret)));
+            assert_eq!(hidden.caret(&map), Some(caret));
+            assert_eq!(hidden.on_page(caret.page, [11, 5][caret.page], &map), None);
+        }
     }
 
     #[test]

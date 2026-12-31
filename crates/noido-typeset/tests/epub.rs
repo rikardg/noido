@@ -728,6 +728,33 @@ fn a_list_item_that_is_a_figure_keeps_its_marker() {
     assert!(bullet.origin.y > top, "{} {top}", bullet.origin.y);
 }
 
+/// What has more characters on the page than in the source: images, drawn or
+/// not, and the marker of an item with no text. An image that isn't drawn and
+/// starts a paragraph or a cell has no place, and isn't of the text before it.
+#[test]
+fn a_run_counts_all_the_characters_drawn_for_it() {
+    let book = book_of(&[
+        r#"<p>One <img src="i.png" height="8" alt="Art, in a line"/> more.</p>
+        <p>And <img src="none.png" alt="no art"/> here.</p>
+        <p><img src="i.png" alt="Art, alone"/></p><p><img src="none.png" alt="No place"/></p>
+        <table><tr><td>Cell</td><td><img src="none.png" alt="No place"/></td></tr></table>
+        <ol start="10"><li>Two</li><li></li><li>Three</li></ol>"#,
+    ]);
+    let mut longer = Vec::new();
+    for page in 0..book.page_count() {
+        let text: Vec<char> = page_text(&book, page).chars().collect();
+        for (offset, run) in book.locations().runs_on(page) {
+            if run.drawn > run.chars {
+                longer.push(String::from_iter(&text[offset..offset + run.drawn]));
+            }
+        }
+    }
+    assert_eq!(
+        longer,
+        ["One Art, in a line", "And no art", "Art, alone", "11."]
+    );
+}
+
 #[test]
 fn a_link_to_an_empty_list_item_lands_on_its_own_line() {
     let book = book_of(&[

@@ -69,6 +69,7 @@ mod tests {
         let run = |char, chars, top: f32| Run {
             start: at(0, char),
             chars,
+            drawn: chars,
             top,
             bottom: top + 10.0,
         };
