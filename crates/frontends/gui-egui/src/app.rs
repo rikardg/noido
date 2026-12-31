@@ -16,11 +16,9 @@ use noido_core::{
     window_keep, window_order,
 };
 use noido_render::{DocumentInfo, RenderRequest, Renderer, Thumbnailer};
-use noido_session::{
-    Arrived, Change, DraftTarget, First, Persistence, Saved, Searched, Session, Source, Stepped,
-};
+use noido_session::{Arrived, Change, DraftTarget, First, NotSaved, Session, Source, Stepped};
 use noido_settings::Settings;
-use noido_state::{DocState, Frame, Moved, Pagelet, Slot, Store};
+use noido_state::{DocKey, DocState, Frame, Moved, Pagelet, Slot, Store};
 
 use crate::failure::Notice;
 use crate::feed::LastChange;
@@ -309,7 +307,6 @@ pub struct NoidoApp {
     pages_scrolled_at: Option<f64>,
     /// Trackpad distance scrolled towards the next flip, positive downwards.
     flip_distance: f32,
-    persistence: Option<Persistence>,
     /// Where the window was, as last seen; `None` until it has one.
     frame: Option<Frame>,
     /// Whether a restored maximized window still has to be maximized on
@@ -567,7 +564,6 @@ impl NoidoApp {
             last_scroll: None,
             pages_scrolled_at: None,
             flip_distance: 0.0,
-            persistence: None,
             frame: None,
             maximized_pending: false,
             history: History::default(),
@@ -675,7 +671,7 @@ impl NoidoApp {
     }
 
     fn arrive_at(&mut self, target: Option<Target>) {
-        let remembered = self.persistence.as_ref().is_some_and(|p| p.saved.is_some());
+        let remembered = self.session.was_saved();
         self.arrival = target.map(|target| (target, remembered));
     }
 
@@ -1072,27 +1068,6 @@ impl NoidoApp {
         }
     }
 
-    /// Has the slot note how far the text was searched for the highlights, if
-    /// that is new. For when the slot is the one of the document shown.
-    fn note_searched(&mut self) {
-        let Some(searched) = self.session.take_searched() else {
-            return;
-        };
-        let Some(persistence) = &mut self.persistence else {
-            return;
-        };
-        match searched {
-            Searched::NothingToFind => persistence.slot.set_anchored(),
-            Searched::Read { unread } => {
-                if persistence.slot.set_searched(unread) {
-                    // Saved also if none moved, or each opening would look for
-                    // them again.
-                    persistence.saved = None;
-                }
-            }
-        }
-    }
-
     /// The highlights are as a step of Undo or Redo has left them.
     fn stepped(&mut self, ctx: &egui::Context) {
         self.select.clear();
@@ -1101,7 +1076,6 @@ impl NoidoApp {
         for (id, _) in self.session.annotations().notes() {
             notes::forget_typing(ctx, id.into());
         }
-        self.note_searched();
     }
 
     /// Puts in what was found about where the highlights are, and carries out
@@ -1122,7 +1096,6 @@ impl NoidoApp {
                 self.cards.held = None;
             }
         }
-        self.note_searched();
         // Answered, or nothing is to be asked, or no one answers.
         if !self.session.is_looking()
             && self.session.draft_is_hidden()
@@ -1390,13 +1363,13 @@ impl NoidoApp {
         reason = "on the window thread, for a small file of noido's own"
     )]
     fn note_recent(&mut self, path: &Path) {
-        let Some(persistence) = &self.persistence else {
+        let Some(store) = self.session.store() else {
             return;
         };
-        if let Err(e) = persistence.store.note_recent(path) {
+        if let Err(e) = store.note_recent(path) {
             eprintln!("noido: cannot save the recent files: {e}");
         }
-        self.recent = persistence.store.recent();
+        self.recent = store.recent();
     }
 
     /// The frame the window opens at: the saved one, or the last window's
@@ -1436,16 +1409,9 @@ impl NoidoApp {
     pub fn save_now(&mut self) {
         self.choices.hand_over(&self.settings);
         self.save_typed_preset();
-        if let Some(persistence) = &mut self.persistence
-            && persistence.store.take_failure(&persistence.slot)
-        {
-            // A write that failed since the last frame: not saved after all.
-            persistence.saved = None;
-        }
-        if let (Some(state), Some(persistence)) = (self.doc_state(), &mut self.persistence)
-            && persistence.saved.as_ref() != Some(&state)
-        {
-            let _ = persistence.save(state);
+        if let Some(state) = self.doc_state() {
+            self.session.set_state(state);
+            self.session.save();
         }
     }
 
@@ -1459,11 +1425,11 @@ impl NoidoApp {
     )]
     pub fn save_or_why(&mut self, limit: Option<Duration>) -> Option<Unsaved> {
         self.save_now();
-        let persistence = self.persistence.as_ref()?;
+        let store = self.session.store()?;
         match limit {
-            None => persistence.store.flush(),
+            None => store.flush(),
             Some(limit) => {
-                if !persistence.store.flush_within(limit) {
+                if !store.flush_within(limit) {
                     return None;
                 }
             }
@@ -1486,24 +1452,11 @@ impl NoidoApp {
         reason = "on the window thread: closing waits for the save"
     )]
     pub fn unsaved_after(&self, limit: Duration) -> Option<Unsaved> {
-        let Persistence {
-            store,
-            slot,
-            unqueued,
-            ..
-        } = self.persistence.as_ref()?;
-        let landed = store.flush_within(limit) || !store.pending(slot);
-        let why = if landed {
-            unqueued.clone().or_else(|| store.save_error(slot))
-        } else {
-            Some("the disk does not answer".to_owned())
-        };
-        why.map(|why| Unsaved {
+        let NotSaved { why, loses_work } = self.session.wait_saved(limit).err()?;
+        Some(Unsaved {
             name: self.name.clone(),
-            why,
-            lost: self
-                .doc_state()
-                .is_some_and(|state| store.loses_work(slot, &state)),
+            why: why.to_string(),
+            lost: loses_work,
         })
     }
 
@@ -1525,8 +1478,8 @@ impl NoidoApp {
 
     /// Leaves behind what isn't saved: nothing waits for the disk any more.
     pub fn give_up_saving(&self) {
-        if let Some(persistence) = &self.persistence {
-            persistence.store.give_up();
+        if let Some(store) = self.session.store() {
+            store.give_up();
         }
     }
 
@@ -1536,8 +1489,8 @@ impl NoidoApp {
         reason = "on the window thread: closing waits for the save"
     )]
     pub fn flush_saves(&self) {
-        if let Some(persistence) = &self.persistence {
-            persistence.store.flush();
+        if let Some(store) = self.session.store() {
+            store.flush();
         }
     }
 
@@ -1636,7 +1589,7 @@ impl NoidoApp {
         if let Some(reload) = self.watcher.as_ref().and_then(Watcher::try_recv) {
             // In place of one that still waits, unless the file is back to
             // what is shown.
-            let shown = self.persistence.as_ref().map(|p| p.slot.key().hex());
+            let shown = self.session.key().map(DocKey::hex);
             let waiting = self.arriving.take().map(|arriving| arriving.reload);
             let is_back = shown == Some(reload.key.hex());
             let reload = reload.in_place_of(waiting.filter(|_| !is_back));
@@ -1650,7 +1603,7 @@ impl NoidoApp {
         let Some(mut arriving) = self.arriving.take() else {
             return;
         };
-        if arriving.reload.moved.is_none() || self.persistence.is_none() {
+        if arriving.reload.moved.is_none() || self.session.store().is_none() {
             self.reload(arriving.reload, ctx);
             return;
         }
@@ -1666,8 +1619,7 @@ impl NoidoApp {
                 return;
             }
             _ => {
-                // While the text they were made in is at hand.
-                self.session.quote_at_hand();
+                // While the text that the highlights were made in is at hand.
                 self.save_now();
                 arriving.again = self.look_again(&arriving.reload, ctx);
                 if arriving.again.is_some() {
@@ -1686,13 +1638,16 @@ impl NoidoApp {
 
     /// Asks again for what is kept for `reload`, on another thread, once the
     /// notes of the open document are on disk.
-    fn look_again(&self, reload: &Reload, ctx: &egui::Context) -> Option<Receiver<Option<Moved>>> {
-        let persistence = self.persistence.as_ref()?;
+    fn look_again(
+        &mut self,
+        reload: &Reload,
+        ctx: &egui::Context,
+    ) -> Option<Receiver<Option<Moved>>> {
         let key = reload.moved.as_ref()?.key().clone();
         if self.has_unsaved_work() {
             return None;
         }
-        let (finder, ctx) = (persistence.store.finder(), ctx.clone());
+        let (finder, ctx) = (self.session.store()?.finder(), ctx.clone());
         let (answer, again) = mpsc::channel();
         std::thread::Builder::new()
             .name("noido-moved".into())
@@ -1706,11 +1661,12 @@ impl NoidoApp {
 
     /// Whether the document has notes, highlights, pins or page turns that
     /// aren't on disk yet.
-    fn has_unsaved_work(&self) -> bool {
-        let state = self.persistence.as_ref().zip(self.doc_state());
-        state.is_some_and(|(persistence, state)| {
-            persistence.store.loses_work(&persistence.slot, &state)
-        })
+    fn has_unsaved_work(&mut self) -> bool {
+        let Some(state) = self.doc_state() else {
+            return false;
+        };
+        self.session.set_state(state);
+        self.session.loses_work()
     }
 
     /// Shows `reload`, another document that was moved to the path of this
@@ -1718,10 +1674,6 @@ impl NoidoApp {
     /// kept aside there.
     fn show_moved(&mut self, reload: Reload, moved: Moved, ctx: &egui::Context) {
         let Reload { version, key, .. } = reload;
-        let Some(mut persistence) = self.persistence.take() else {
-            return;
-        };
-        let (mut slot, state) = persistence.store.take(&persistence.slot, moved, key);
         self.cards = notes::Cards::default();
         self.close_pagelet();
         self.pending_pagelet = None;
@@ -1731,16 +1683,14 @@ impl NoidoApp {
             app.view.set_viewport_size(width, height);
             app.clamped = None;
         });
-        self.restore(&state, &mut slot);
+        let Some(state) = self.session.restore_moved(moved, key) else {
+            return;
+        };
+        self.restore(&state);
         if let Some(typesetting) = &mut self.typesetting {
             let (kind, presets) = (typesetting.kind, typesetting.presets());
             typesetting.preset = noido_core::preset_of(state.preset, true, kind, &presets);
         }
-        persistence.slot = slot;
-        // The window stays as it is, and is saved with the rest.
-        persistence.saved = None;
-        self.persistence = Some(persistence);
-        self.note_searched();
         self.settle_version(ctx);
     }
 
@@ -1892,7 +1842,7 @@ impl NoidoApp {
             .flatten();
         let old_sizes = self.view.layout().page_sizes().to_vec();
         let (width, height) = self.view.viewport_size();
-        self.replace_version(version, Change::Edited, |app, page_sizes, old| {
+        self.replace_version(version, Change::Edited(key), |app, page_sizes, old| {
             if other_preset {
                 app.view.reflow(page_sizes, old, &app.locations);
                 // A page of the other layout.
@@ -1932,14 +1882,6 @@ impl NoidoApp {
             let sizes = self.view.layout().page_sizes().to_vec();
             self.reshape_pagelet(|page| sizes.get(page) != old_sizes.get(page));
         }
-        if let Some(persistence) = &mut self.persistence {
-            persistence.store.rekey(&mut persistence.slot, key);
-            // Also under the same key: it is saved though nothing else is new.
-            persistence.slot.set_unanchored();
-            persistence.saved = None;
-        }
-        // Only now: it is for the new key.
-        self.note_searched();
         self.settle_version(ctx);
     }
 
@@ -2091,15 +2033,11 @@ impl NoidoApp {
     pub fn with_persistence(
         mut self,
         store: Store,
-        mut slot: Slot,
+        slot: Slot,
         restored: Option<DocState>,
     ) -> Self {
-        // Not under its own name yet, as that says nothing of the places.
-        let unnamed = slot.goes_by_name();
         if let Some(state) = &restored {
-            self.restore(state, &mut slot);
-        } else {
-            self.restore_highlights(Vec::new(), &mut slot);
+            self.restore(state);
         }
         #[allow(
             clippy::disallowed_methods,
@@ -2112,21 +2050,13 @@ impl NoidoApp {
         self.frame = frame;
         self.maximized_pending =
             crate::frame::LIVE_MAXIMIZED && frame.is_some_and(|frame| frame.maximized);
-        self.persistence = Some(Persistence {
-            store,
-            slot,
-            saved: restored.filter(|_| !unnamed),
-            changed: None,
-            warned: false,
-            unqueued: None,
-        });
-        self.note_searched();
+        self.session.keep_in(store, slot, restored);
         self
     }
 
     /// Puts everything back that was saved for the document, but for its
-    /// window.
-    fn restore(&mut self, state: &DocState, slot: &mut Slot) {
+    /// window, and the highlights and notes, which the session has.
+    fn restore(&mut self, state: &DocState) {
         // Before the view: its saved place is on the pages as turned.
         let mut saved = state.transforms.clone();
         // The file keeps the turns and the toggle, not the scales.
@@ -2141,7 +2071,6 @@ impl NoidoApp {
         );
         self.sidebar = state.sidebar;
         self.history = state.history.clone();
-        self.restore_highlights(state.annotations.clone(), slot);
         self.pins = state.pins.clone();
         self.pagelet = state.pagelet.map(|pagelet| Pagelet {
             page: None,
@@ -2153,23 +2082,8 @@ impl NoidoApp {
         }
     }
 
-    /// Hands the highlights that were saved to the session. Only in a file
-    /// that was edited since they were last looked for may they have moved.
-    fn restore_highlights(&mut self, annotations: Vec<Annotation>, slot: &mut Slot) {
-        // Older noidos never looked for highlights in text that reflows.
-        // First, as it changes what the slot says of the rest.
-        let old_places = self.locations.reflows() && slot.distrust_name();
-        self.session.restore(Saved {
-            annotations,
-            // Any other is not to have all of its text read.
-            edited: slot.edited(),
-            // Only if one of these can be read now is there more to find.
-            unread: slot.unread_pages().to_vec(),
-            old_places,
-        });
-    }
-
-    /// What is remembered about the document now; `None` without pages.
+    /// What is remembered about the document now, but for its highlights and
+    /// notes, which the session has; `None` without pages.
     fn doc_state(&self) -> Option<DocState> {
         Some(DocState {
             preset: (self.typesetting.as_ref())
@@ -2179,7 +2093,7 @@ impl NoidoApp {
             view: self.view.state()?,
             sidebar: self.sidebar,
             history: self.history.clone(),
-            annotations: self.session.to_save(),
+            annotations: Vec::new(),
             pins: self.pins.clone(),
             pagelet: self.pagelet.map(|pagelet| Pagelet {
                 page: self.pagelet_place(),
@@ -2194,11 +2108,15 @@ impl NoidoApp {
 
     /// Saves the document's state once it has settled.
     fn persist(&mut self, ctx: &egui::Context) {
-        let (Some(state), Some(persistence)) = (self.doc_state(), &mut self.persistence) else {
+        if self.session.store().is_none() {
+            return;
+        }
+        let Some(state) = self.doc_state() else {
             return;
         };
+        self.session.set_state(state);
         let now = ctx.input(|i| i.time);
-        if let Some(left) = persistence.update(state, now) {
+        if let Some(left) = self.session.save_settled(now) {
             ctx.request_repaint_after(Duration::from_secs_f64(left));
         }
     }
@@ -2734,8 +2652,8 @@ impl NoidoApp {
                 } else {
                     // A window of its own, with no shell: the store is
                     // the window's.
-                    if let Some(persistence) = &self.persistence
-                        && let Err(e) = persistence.store.clear_recent()
+                    if let Some(store) = self.session.store()
+                        && let Err(e) = store.clear_recent()
                     {
                         eprintln!("noido: cannot clear the recent files: {e}");
                     }
@@ -6586,8 +6504,8 @@ impl NoidoApp {
         reason = "on the window thread, for a look in noido's own folder"
     )]
     fn state_path(&self) -> Option<PathBuf> {
-        let persistence = self.persistence.as_ref()?;
-        Some(persistence.store.state_path(&persistence.slot))
+        let session = &self.session;
+        Some(session.store()?.state_path(session.slot()?))
     }
 
     /// Shows the document info page while it is open.

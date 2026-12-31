@@ -67,6 +67,8 @@ disallowed-methods = [
     "noido_state::Store::wait_written",
     "noido_state::Store::forget",
     "noido_state::Store::prune",
+    "noido_session::Session::wait_saved",
+    "noido_session::Session::save_and_wait",
     "noido_engine::PdfBytes::mapped_in",
     "noido_engine::PdfBytes::guarded",
     "noido::desktop_recents::Recents::note",

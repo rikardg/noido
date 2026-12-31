@@ -61,7 +61,7 @@ fn reload_orphans_a_highlight_whose_text_went() {
     let dark = h.ctx.global_style().visuals.dark_mode;
     let fill = select::highlight_fill(HighlightColour::Yellow, dark);
     assert!(filled_with(&h, fill).is_empty(), "still drawn");
-    assert_eq!(h.app.doc_state().unwrap().annotations.len(), 1);
+    assert_eq!(h.app.session.whole_state().unwrap().annotations.len(), 1);
 }
 
 #[test]
@@ -337,8 +337,7 @@ fn a_saved_highlight_in_text_that_reflows_gets_a_quote_once() {
     let h = markdown_harness(&bytes, dir.path());
     assert_eq!(h.app.session.annotations().items()[0].quote, quote_of_400());
     assert!(!h.app.session.is_looking());
-    let saved = &h.app.persistence.as_ref().unwrap().saved;
-    assert_eq!(*saved, h.app.doc_state());
+    assert!(h.app.session.is_saved());
 }
 
 #[test]
@@ -358,7 +357,7 @@ fn a_highlight_in_text_that_was_edited_takes_no_quote() {
     store.flush();
     let mut h = markdown_harness_for(&edited, dir.path(), recompiled_key());
     h.app.session.look_again(true);
-    h.app.session.quote_at_hand();
+    h.app.session.fill_quotes();
     assert!(!h.app.session.is_looking());
     let old = &h.app.session.annotations().items()[0];
     assert_eq!((old.span(), &old.quote), (made.span(), &None));
@@ -394,7 +393,7 @@ fn a_highlight_that_an_older_noido_left_takes_no_quote() {
     // The first opening saves nothing, the second does.
     for opening in 1..=3 {
         let mut h = markdown_harness(&bytes, dir.path());
-        h.app.session.quote_at_hand();
+        h.app.session.fill_quotes();
         if opening == 3 {
             // The second opening's highlight has a quote, which is looked for.
             h.until(|h| !h.app.session.is_looking());
@@ -419,7 +418,7 @@ fn a_highlight_that_an_older_noido_left_takes_no_quote() {
         if opening == 3 {
             assert_eq!(quotes(&h)[1], Some("number410 says".into()));
         }
-        h.app.persistence = None;
+        h.app.session.stop_saving();
     }
 }
 
@@ -651,8 +650,7 @@ fn a_file_edited_between_two_runs_is_searched_once() {
             answered(&mut h);
             assert_eq!(shown_on(&h, source), shown, "{opening}");
             if opening > 1 {
-                let persistence = h.app.persistence.as_ref().unwrap();
-                assert_eq!(persistence.saved, h.app.doc_state(), "saved again");
+                assert!(h.app.session.is_saved(), "saved again");
             }
             close(h);
         }
@@ -1482,7 +1480,7 @@ fn the_first_opening_of_an_older_noidos_entry_searches_only_what_changed() {
             let engine = TextEngine::new(&pages).gated();
             let mut h = text_opened_from(&engine, &Store::at(dir.path()));
             assert!(h.app.session.is_looking(), "anchoring was asked for");
-            h.app.persistence = None;
+            h.app.session.stop_saving();
             engine.open_gate();
             h.until(|h| !h.app.session.is_looking());
             let reads = engine.calls();
@@ -1507,10 +1505,10 @@ fn anchoring_that_changes_nothing_is_saved_too() {
     // All else that opening changes is saved before the answer.
     h.frames(3, vec![]);
     assert!(edited_on_disk(&mut h, &dir));
-    let before = h.app.doc_state();
+    let before = h.app.session.whole_state();
     engine.open_gate();
     h.until(|h| !h.app.session.is_looking());
-    assert_eq!(h.app.doc_state(), before);
+    assert_eq!(h.app.session.whole_state(), before);
     assert!(!edited_on_disk(&mut h, &dir));
 }
 
@@ -2403,7 +2401,7 @@ fn undo_beside_unread_pages_reads_no_more_and_keeps_what_was_missed() {
         assert_eq!(h.app.session.annotations().items().len(), count);
         let read = engine.calls() - read;
         assert!(read < 10, "{read} page reads");
-        let slot = &h.app.persistence.as_ref().unwrap().slot;
+        let slot = h.app.session.slot().unwrap();
         assert_eq!(slot.unread_pages(), [30]);
     }
     h.app.save_now();
@@ -2421,7 +2419,7 @@ fn a_reload_without_annotations_has_nothing_to_look_for() {
     let mut h =
         Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
     h.reload(Arc::new(BlankEngine), recompiled_key());
-    assert!(!h.app.persistence.as_ref().unwrap().slot.edited());
+    assert!(!h.app.session.slot().unwrap().edited());
 }
 
 #[test]

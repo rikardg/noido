@@ -134,7 +134,7 @@ fn highlights_notes_and_undo_survive_a_new_layout() {
     assert!(covered.contains("much at all"), "{covered}");
     h.app.save_now();
     let items = h.app.session.annotations().items().to_vec();
-    let edited = |h: &Harness| h.app.persistence.as_ref().unwrap().slot.edited();
+    let edited = |h: &Harness| h.app.session.slot().unwrap().edited();
     let before = edited(&h);
     h.app.choose_preset(PresetId::a4());
     h.until(is_a4);
@@ -1572,7 +1572,7 @@ fn a_highlight_on_markdown_comes_back_on_the_same_characters() {
     let made = h.app.session.annotations().items().to_vec();
     assert_eq!(made.len(), 1);
 
-    let state = h.app.doc_state().unwrap();
+    let state = h.app.session.whole_state().unwrap();
     let store = Store::at(dir.path());
     store.save(&test_slot(dir.path()), &state).unwrap();
     store.flush();

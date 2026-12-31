@@ -3025,6 +3025,7 @@ dependencies = [
  "noido-state",
  "noido-text",
  "noido-typeset",
+ "tempfile",
 ]
 
 [[package]]

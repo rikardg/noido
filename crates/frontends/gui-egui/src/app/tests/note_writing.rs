@@ -58,7 +58,7 @@ fn a_new_note_being_written_follows_its_text_through_a_reload() {
             "written already"
         );
         // A window closed now loses nothing.
-        let saved = h.app.doc_state().unwrap().annotations;
+        let saved = h.app.session.whole_state().unwrap_or_default().annotations;
         assert_eq!(saved.len(), typed.len().min(1));
         assert!(saved.iter().all(|note| note.quote.is_some()), "no quote");
         answered(&mut h);
@@ -2620,7 +2620,7 @@ fn a_draft_is_saved_with_the_document() {
     let index = add_spot(&mut h, 0, 7, "old");
     open_card(&mut h, index);
     type_in(&mut h, index, "typed");
-    let state = h.app.doc_state().unwrap();
+    let state = h.app.session.whole_state().unwrap();
     let text = &state.annotations[0].note.as_ref().unwrap().text;
     assert!(text.contains("typed"), "{text}");
     assert_eq!(

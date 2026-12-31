@@ -62,18 +62,9 @@ impl NoidoApp {
         bytes: PdfBytes,
         transforms: noido_render::Transforms,
     ) -> Self {
-        // As if it had been there before the highlights were restored.
-        let annotations = self.session.annotations().items().to_vec();
         self.read_text(engine, bytes, transforms);
-        if let Some(persistence) = &self.persistence {
-            self.session.restore(Saved {
-                annotations,
-                edited: persistence.slot.edited(),
-                unread: persistence.slot.unread_pages().to_vec(),
-                old_places: false,
-            });
-            self.note_searched();
-        }
+        // As if it had been there before the highlights were restored.
+        self.session.start_again();
         self
     }
 
@@ -382,10 +373,8 @@ pub(crate) fn pin_first_page(app: &mut NoidoApp) {
 
 /// Calls `then` when a save of `app` has failed.
 pub(crate) fn on_failed_save(app: &mut NoidoApp, then: noido_state::Waker) {
-    let persistence = app.persistence.as_mut().expect("no persistence");
-    persistence
-        .store
-        .wake_on_failure(&mut persistence.slot, then);
+    let store = app.session.store().expect("not saved").clone();
+    store.wake_on_failure(app.session.slot_mut().unwrap(), then);
 }
 
 /// Takes back [`pin_first_page`].
@@ -428,7 +417,7 @@ pub(crate) fn settings_of(app: &NoidoApp) -> Settings {
 /// The path its links point at, the folder watched, and whether a saved
 /// state was found for it.
 pub fn known_by(app: &NoidoApp) -> (Option<&Path>, Option<&Path>, bool) {
-    let found = app.persistence.as_ref().is_some_and(|p| p.saved.is_some());
+    let found = app.session.was_saved();
     let watched = app.watcher.as_ref().map(|w| w.dir.as_path());
     (app.link_path.as_deref(), watched, found)
 }
@@ -2989,15 +2978,15 @@ fn d_is_a_shortcut(h: &mut Harness) -> bool {
 }
 
 fn edited(h: &Harness) -> bool {
-    h.app.persistence.as_ref().expect("a store").slot.edited()
+    h.app.session.slot().expect("a store").edited()
 }
 
 /// Whether the entry on disk says that its highlights were not looked
 /// for since the last change.
 fn edited_on_disk(h: &mut Harness, dir: &tempfile::TempDir) -> bool {
     h.app.save_now();
-    h.app.persistence.as_ref().expect("a store").store.flush();
-    let key = h.app.persistence.as_ref().unwrap().slot.key().clone();
+    h.app.session.store().expect("a store").flush();
+    let key = h.app.session.key().unwrap().clone();
     Store::at(dir.path()).load(key).0.edited()
 }
 
