@@ -3022,6 +3022,7 @@ dependencies = [
  "noido-engine",
  "noido-epub",
  "noido-render",
+ "noido-state",
  "noido-text",
  "noido-typeset",
 ]

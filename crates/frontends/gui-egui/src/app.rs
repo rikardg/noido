@@ -17,7 +17,7 @@ use noido_core::{
 };
 use noido_render::{DocumentInfo, RenderRequest, Renderer, Thumbnailer};
 use noido_session::{
-    Arrived, Change, DraftTarget, First, Saved, Searched, Session, Source, Stepped,
+    Arrived, Change, DraftTarget, First, Persistence, Saved, Searched, Session, Source, Stepped,
 };
 use noido_settings::Settings;
 use noido_state::{DocState, Frame, Moved, Pagelet, Slot, Store};
@@ -71,8 +71,6 @@ const HISTORY_KEEP: usize = 1;
 /// (about one mouse wheel step).
 const TRACKPAD_FLIP_DISTANCE: f32 = 125.0;
 
-/// Seconds the view must stay unchanged before its state is saved.
-const SAVE_DELAY: f64 = 2.0;
 /// How many seconds a document that was moved here waits for the notes of the
 /// one it replaces to be saved, and then for the second look.
 const ARRIVE_WITHIN: f64 = 5.0;
@@ -543,77 +541,6 @@ struct Arriving {
     until: f64,
     /// What a second look for it finds, asked for after the save.
     again: Option<Receiver<Option<Moved>>>,
-}
-
-/// Saves the state of the open document.
-struct Persistence {
-    store: Store,
-    slot: Slot,
-    saved: Option<DocState>,
-    /// A state not saved yet, and the time it was first seen.
-    changed: Option<(DocState, f64)>,
-    /// Whether a failed save was already reported.
-    warned: bool,
-    /// Why the state couldn't even be written out for the store, until it
-    /// can.
-    unqueued: Option<String>,
-}
-
-impl Persistence {
-    /// Saves `state` once it has been unchanged for [`SAVE_DELAY`] at `now`;
-    /// otherwise returns how long until then. The store writes on a thread
-    /// of its own: while a write is under way the delay is reported too, so
-    /// the app wakes to hear whether it failed. A failed one is saved again
-    /// once the state has settled again: nothing else would wake the app.
-    fn update(&mut self, state: DocState, now: f64) -> Option<f64> {
-        if self.store.take_failure(&self.slot) {
-            // Not on disk after all.
-            self.saved = None;
-        }
-        if self.saved.as_ref() == Some(&state) {
-            self.changed = None;
-            return self.store.pending(&self.slot).then_some(SAVE_DELAY);
-        }
-        let since = match &self.changed {
-            Some((changed, since)) if *changed == state => *since,
-            _ => {
-                self.changed = Some((state.clone(), now));
-                now
-            }
-        };
-        let left = SAVE_DELAY - (now - since);
-        if left > 0.0 {
-            return Some(left);
-        }
-        // Either way the app wakes again: to hear how the write went, or
-        // to try again.
-        let _ = self.save(state);
-        Some(SAVE_DELAY)
-    }
-
-    /// Queues `state` for writing, and says whether it was queued.
-    fn save(&mut self, state: DocState) -> bool {
-        match self.store.save(&self.slot, &state) {
-            Ok(()) => {
-                self.saved = Some(state);
-                self.changed = None;
-                self.unqueued = None;
-                true
-            }
-            Err(e) => {
-                if !self.warned {
-                    eprintln!("noido: cannot save view state: {e}");
-                    self.warned = true;
-                }
-                // Not left marked saved, so the state is written once it has
-                // settled again; with the clock started again it is not tried
-                // every frame.
-                self.changed = None;
-                self.unqueued = Some(e.to_string());
-                false
-            }
-        }
-    }
 }
 
 impl NoidoApp {
