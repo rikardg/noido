@@ -688,13 +688,17 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
+    use noido_state::{DocKey, Store};
     use noido_text::{PageText, testing};
 
     use super::*;
-    use crate::testing::{Closed, HANG, Lines, Open, an_edit, reading, session, source, until};
+    use crate::testing::{
+        Closed, HANG, Kept, Lines, Open, an_edit, reading, session, source, until,
+    };
     use HighlightColour::{Blue, Green, Yellow};
 
     /// Where `word` is on the pages.
@@ -1629,6 +1633,12 @@ mod tests {
     /// Highlights and notes, and what they are to be on.
     struct Random {
         s: Open,
+        /// Where it is saved, and the seconds that have passed.
+        kept: Kept,
+        now: f64,
+        disk_fails: bool,
+        /// Whether it was opened anew: Undo goes no further back.
+        reopened: bool,
         dice: Dice,
         /// Whether the lines are one text, or each page its own.
         flows: bool,
@@ -1645,6 +1655,7 @@ mod tests {
         hidden: usize,
         lost: usize,
         waited: usize,
+        unsaved: usize,
     }
 
     impl Drop for Random {
@@ -1661,6 +1672,10 @@ mod tests {
             let flows = dice.below(2) == 0;
             let mut random = Self {
                 s: session(&[""]),
+                kept: Kept::new(),
+                now: 0.0,
+                disk_fails: false,
+                reopened: false,
                 dice,
                 flows,
                 on_page: 1,
@@ -1673,32 +1688,111 @@ mod tests {
                 hidden: 0,
                 lost: 0,
                 waited: 0,
+                unsaved: 0,
             };
-            random.lay_out(Change::Other);
+            random.open();
             random
         }
 
-        fn lay_out(&mut self, change: Change) {
+        /// The text there is now, `on_page` lines on a page.
+        fn engine(&self) -> Lines {
             let lines: Vec<_> = self.lines.iter().map(|&n| line(n)).collect();
             let lines: Vec<_> = lines.iter().map(String::as_str).collect();
-            // Only a text that flows has other pages in another layout.
-            if self.flows || !matches!(change, Change::LaidOut) {
-                self.on_page = 1 + self.dice.below(3);
-            }
-            let on_page = self.on_page;
-            let engine = if self.flows {
-                Lines::flowing(&lines, on_page)
+            if self.flows {
+                Lines::flowing(&lines, self.on_page)
             } else {
-                let pages: Vec<_> = lines.chunks(on_page).map(|p| p.join("\n")).collect();
+                let pages: Vec<_> = lines.chunks(self.on_page).map(|p| p.join("\n")).collect();
                 Lines::new(&pages.iter().map(String::as_str).collect::<Vec<_>>())
-            };
-            self.s.change_to(&engine, change);
-            // The app shows these pages, or doesn't have their text yet. What
-            // is made then has no quote before the text thread gets to it.
-            let at_hand = self.dice.below(4) > 0;
-            for (page, lines) in engine.pages.iter().enumerate().filter(|_| at_hand) {
+            }
+        }
+
+        /// What the file is known by: not by its layout.
+        fn key(&self) -> DocKey {
+            let pages = if self.flows { 0 } else { self.on_page };
+            let contents = format!("{:?} {pages}", self.lines);
+            DocKey::of(contents.as_bytes(), Path::new("/papers/a.md"))
+        }
+
+        fn paginate(&mut self) {
+            self.on_page = 1 + self.dice.below(3);
+        }
+
+        /// The app shows these pages, or doesn't have their text yet. What is
+        /// made then has no quote before the text thread gets to it.
+        fn put_pages(&mut self) {
+            if self.dice.below(4) == 0 {
+                return;
+            }
+            for (page, lines) in self.s.lines.pages.clone().iter().enumerate() {
                 self.s.put_text(page, page_text(&lines.join("\n")));
             }
+        }
+
+        fn lay_out(&mut self) {
+            // Only a text that flows has other pages in another layout.
+            if self.flows {
+                self.paginate();
+            }
+            self.s.change_to(&self.engine(), Change::LaidOut);
+            self.put_pages();
+        }
+
+        /// The file is as `lines` now.
+        fn edited(&mut self) {
+            self.paginate();
+            self.s.change_to(&self.engine(), Change::Edited(self.key()));
+            self.put_pages();
+        }
+
+        /// Opens the document with what is on disk.
+        fn open(&mut self) {
+            let store = Store::at(self.kept.dir.path());
+            let (slot, saved) = store.load(self.key());
+            self.s = reading(&self.engine());
+            self.s.keep_in(store, slot, saved);
+            self.disk_fails = false;
+            self.put_pages();
+        }
+
+        fn fail_disk(&mut self, steps: Option<usize>) {
+            self.s.store().unwrap().fail_after(steps);
+            self.disk_fails = steps.is_some();
+        }
+
+        /// Closes the document, and opens it anew.
+        fn reopen(&mut self) {
+            let saved = self.s.save_and_wait(HANG);
+            if saved.is_err() {
+                assert!(self.disk_fails, "{saved:?}");
+                self.unsaved += 1;
+                // There is room again. The window stayed open.
+                self.fail_disk(None);
+                assert_eq!(self.s.save_and_wait(HANG), Ok(()));
+            }
+            // With the note being written.
+            let mut expected = self.s.to_save();
+            // The file has the notes after the highlights.
+            expected.sort_by_key(|a| !a.is_highlight());
+            let (_, on_disk) = Store::at(self.kept.dir.path()).load(self.key());
+            let on_disk = on_disk.map_or_else(Vec::new, |state| state.annotations);
+            assert_eq!(on_disk, expected);
+            self.s.finish_note();
+            self.know_new();
+            self.begun = None;
+            let mut before: Vec<_> = self.s.annotations().iter().collect();
+            before.sort_by_key(|(_, a)| !a.is_highlight());
+            let put = |(old, _)| self.put[&old].clone();
+            let put: Vec<_> = before.into_iter().map(put).collect();
+            if self.dice.below(3) == 0 {
+                // While it is closed.
+                self.change_lines();
+                self.paginate();
+            }
+            self.open();
+            self.reopened = true;
+            let ids = self.s.annotations().ids().to_vec();
+            assert_eq!(ids.len(), put.len());
+            self.put = ids.into_iter().zip(put).collect();
         }
 
         fn caret(&self, line: usize, char: usize) -> Caret {
@@ -1766,7 +1860,7 @@ mod tests {
         }
 
         fn step(&mut self) {
-            let what = self.dice.below(16);
+            let what = self.dice.below(20);
             // A reader sees what they mark, and a highlight that is looked for
             // may still be on other words.
             let id = self.settled().then(|| self.some_id()).flatten();
@@ -1836,8 +1930,29 @@ mod tests {
                     format!("edit to {:?}", self.lines)
                 }
                 (14, _) => {
-                    self.lay_out(Change::LaidOut);
+                    self.lay_out();
                     "lay out".into()
+                }
+                (16, _) => {
+                    self.now += self.dice.below(4) as f64;
+                    for id in self.s.update(self.now).stepped {
+                        self.know(id);
+                    }
+                    format!("update at {}", self.now)
+                }
+                (17, _) => {
+                    self.s.save();
+                    "save".into()
+                }
+                (18, _) => {
+                    let steps = (!self.disk_fails).then(|| self.dice.below(3));
+                    self.fail_disk(steps);
+                    format!("the disk fails after {steps:?}")
+                }
+                (19, _) => {
+                    self.steps.push("close it and open it again".into());
+                    self.reopen();
+                    format!("it has {:?}", self.lines)
                 }
                 (_, _) if self.dice.below(3) > 0 => {
                     self.steps.push("take in all answers".into());
@@ -1876,6 +1991,11 @@ mod tests {
         }
 
         fn edit(&mut self) {
+            self.change_lines();
+            self.edited();
+        }
+
+        fn change_lines(&mut self) {
             let at = self.dice.below(self.lines.len());
             match self.dice.below(3) {
                 0 if self.lines.len() > 2 => {
@@ -1895,7 +2015,6 @@ mod tests {
                     }
                 }
             }
-            self.lay_out(an_edit());
         }
 
         /// Puts in all answers, and carries out what waited for them.
@@ -1956,7 +2075,7 @@ mod tests {
             self.steps.push("undo and redo all".into());
             // With all of the text there, all can be seen.
             self.lines = (0..self.made).collect();
-            self.lay_out(an_edit());
+            self.edited();
             self.take_in();
             self.s.finish_note();
             self.know_new();
@@ -1973,7 +2092,7 @@ mod tests {
                 self.check();
                 lists.push(self.list());
             }
-            assert_eq!(self.list(), [], "all of it was made here");
+            assert!(self.reopened || self.list().is_empty(), "made here");
             while let Some(list) = lists.pop() {
                 assert_eq!(self.list(), list);
                 assert_eq!(self.s.can_redo(), !lists.is_empty());
@@ -1991,7 +2110,7 @@ mod tests {
             let (from, to) = seeds.split_once("..").expect("a range, as 0..5000");
             from.parse().unwrap()..to.parse().unwrap()
         });
-        let (mut hidden, mut lost, mut waited) = (0, 0, 0);
+        let (mut hidden, mut lost, mut waited, mut unsaved) = (0, 0, 0, 0);
         for seed in seeds.unwrap_or(0..60) {
             let mut random = Random::new(seed);
             for _ in 0..40 {
@@ -2001,8 +2120,9 @@ mod tests {
             hidden += random.hidden;
             lost += random.lost;
             waited += random.waited;
+            unsaved += random.unsaved;
         }
-        let all = [hidden, lost, waited];
+        let all = [hidden, lost, waited, unsaved];
         assert!(!all.contains(&0), "the steps no longer lead there: {all:?}");
     }
 }
