@@ -53,6 +53,7 @@ impl Lines {
                 let run = Run {
                     start: Location { part: 0, char: at },
                     chars,
+                    drawn: chars,
                     top,
                     bottom: top + 10.0,
                 };

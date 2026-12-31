@@ -63,6 +63,18 @@ fn smallest_figure(style: &Style) -> f32 {
     style.column() / 4.0
 }
 
+/// What a character is drawn for if it has no source of its own.
+#[derive(Clone, Copy, PartialEq)]
+enum DrawnFor {
+    /// Nothing in the source: a marker, a hyphen the layout added.
+    Nothing,
+    /// What comes before it in the text: the rest of an image's text.
+    Before,
+    /// An image without a place in the source that starts a paragraph or a
+    /// cell: nothing before it is of the same text.
+    Start,
+}
+
 /// What a page is made of while it is built.
 #[derive(Default)]
 struct Page {
@@ -75,6 +87,7 @@ struct Page {
     /// Per glyph, the source character an image stands at (an image has
     /// no characters of its own); `None` for other glyphs.
     points: Vec<Option<usize>>,
+    drawn_for: Vec<DrawnFor>,
     ink: PageInk,
 }
 
@@ -107,6 +120,9 @@ impl Page {
         // A figure is a run of no characters at its place; an image
         // in a line has no place of its own, as its stand-in had not.
         let figure = matches!(para.role, Role::Figure { .. });
+        let earlier = self.sources.len();
+        // A marker is before the text of the first line.
+        let mut in_text = at.line > 0;
         for (i, g) in line.glyphs.iter().enumerate() {
             self.sources.push(if g.text.is_empty() {
                 Vec::new()
@@ -114,6 +130,16 @@ impl Page {
                 glyph_chars(text, g)
             } else {
                 unsourced(g)
+            });
+            in_text |= g.drawn.is_some() || empty.is_some_and(|(first, _)| first <= i);
+            let hyphen = g.drawn.is_none() && g.text == *"\u{ad}";
+            let placeless = || !figure && self.sources[earlier + i].iter().all(Option::is_none);
+            self.drawn_for.push(if !sourced || !in_text || hyphen {
+                DrawnFor::Nothing
+            } else if g.drawn().is_some_and(|d| starts_text(para, d.start)) && placeless() {
+                DrawnFor::Start
+            } else {
+                DrawnFor::Before
             });
             // A turned page's lines all span its text block.
             self.spans.push(if turned {
@@ -406,6 +432,7 @@ pub(crate) fn set_parts(
             page.sources.extend(line.glyphs.iter().map(unsourced));
             page.spans.push((top, top + height));
             page.points.push(None);
+            page.drawn_for.push(DrawnFor::Nothing);
             page.ink.add_line(style, &line, top);
             // A place for the part all the same, as a title page has.
             map_pages.push(vec![(
@@ -416,6 +443,7 @@ pub(crate) fn set_parts(
                         char: 0,
                     },
                     chars: 0,
+                    drawn: IMAGE_TEXT.len(),
                     top,
                     bottom: top + height,
                 },
@@ -601,6 +629,7 @@ pub(crate) fn set_parts(
                         char: 0,
                     },
                     chars: 0,
+                    drawn: 0,
                     top,
                     bottom,
                 },
@@ -855,6 +884,10 @@ fn page_runs(style: &Style, page: &Page, part: usize) -> Vec<(usize, Run)> {
     let text = PageText::new(glyphs);
     let mut next = vec![0; page.sources.len()];
     let mut out = Vec::new();
+    // The characters without a source that are drawn for what the last run
+    // before them is; and whether one there may be.
+    let mut more = Vec::new();
+    let mut after_source = false;
     let mut line: Vec<Option<usize>> = Vec::new();
     let mut first = 0;
     let mut span = (0.0, 0.0);
@@ -873,19 +906,44 @@ fn page_runs(style: &Style, page: &Page, part: usize) -> Vec<(usize, Run)> {
                     Run {
                         start: Location { part, char },
                         chars: 0,
+                        drawn: 0,
                         top: span.0,
                         bottom: span.1,
                     },
                 ));
             }
             let source = page.sources[g].get(next[g]).copied().flatten();
+            if source.is_some() || page.points[g].is_some() {
+                after_source = true;
+            } else if page.drawn_for[g] == DrawnFor::Start {
+                after_source = false;
+            }
+            if source.is_none() && after_source && page.drawn_for[g] == DrawnFor::Before {
+                more.push(c);
+            }
             next[g] += 1;
             source
         });
         line.push(source);
     }
     flush(&mut out, &line, first, span, part);
+    for c in more {
+        let before = out.partition_point(|(at, _)| *at <= c);
+        let (at, run) = &mut out[before - 1];
+        run.drawn = c + 1 - *at;
+    }
     out
+}
+
+/// Whether the text of `para`, or of a cell of the table it is, starts at
+/// `drawn`.
+fn starts_text(para: &Para, drawn: usize) -> bool {
+    let Role::Table(spec) = &para.role else {
+        return drawn == 0;
+    };
+    let starts = |row: &Vec<Range<usize>>| row.first().is_some_and(|c| c.start <= drawn);
+    let row = spec.rows[..spec.rows.partition_point(starts)].last();
+    row.is_some_and(|row| row.iter().any(|c| c.start == drawn))
 }
 
 fn flush(
@@ -3222,6 +3280,7 @@ mod tests {
             sources: vec![vec![Some(0)], vec![Some(1)], vec![Some(2)]],
             spans: vec![(100.0, 110.0); 3],
             points: vec![None; 3],
+            drawn_for: vec![DrawnFor::Nothing; 3],
             ink: PageInk::default(),
         };
         let offsets: Vec<usize> = page_runs(&page, 0).iter().map(|(at, _)| *at).collect();

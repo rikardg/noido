@@ -19,6 +19,7 @@ pub(crate) fn runs(
             && run.start.char + run.chars == source
         {
             run.chars += 1;
+            run.drawn += 1;
             continue;
         }
         out.push((
@@ -26,6 +27,7 @@ pub(crate) fn runs(
             Run {
                 start: Location { part, char: source },
                 chars: 1,
+                drawn: 1,
                 top,
                 bottom,
             },

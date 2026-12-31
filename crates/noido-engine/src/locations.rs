@@ -10,6 +10,10 @@ use crate::Location;
 pub struct Run {
     pub start: Location,
     pub chars: usize,
+    /// How many of the page's characters are drawn for them, `chars` or more:
+    /// a figure, or the text that stands for one, has more on the page than
+    /// in the source, over several lines if need be. Only those on this page.
+    pub drawn: usize,
     pub top: f32,
     pub bottom: f32,
 }
@@ -104,7 +108,7 @@ impl LocationMap {
         let mut ranges = Vec::with_capacity(pages.len());
         for (page, runs) in pages.into_iter().enumerate() {
             debug_assert!(
-                runs.is_sorted_by(|(a, run), (b, _)| a + run.chars <= *b),
+                runs.is_sorted_by(|(a, run), (b, _)| a + run.drawn.max(run.chars) <= *b),
                 "offsets must not decrease or overlap on page {page}"
             );
             let mut end = lines.last().map(|line| line.run.end());
@@ -186,6 +190,30 @@ impl LocationMap {
         }
         let (line, char) = self.find(at)?;
         Some((line.page, line.offset + char))
+    }
+
+    /// The page and character there where text that ends at `at` ends: right
+    /// after the last character before `at`, and so before anything on the
+    /// page that has no source, such as the next list item's bullet. None
+    /// where [`Self::page_char`] has none.
+    pub fn page_end(&self, at: Location) -> Option<(usize, usize)> {
+        let next = self.page_char(at)?;
+        if !self.reflows() {
+            return Some(next);
+        }
+        let (lines, disordered) = self.lines.split_at(self.ordered);
+        let ends_on = |l: &&Line| l.run.start < at && at <= l.run.end();
+        let before = lines.partition_point(|l| l.run.start < at);
+        let line = disordered.iter().find(ends_on);
+        let Some(line) = line.or(lines[..before].last()) else {
+            return Some(next);
+        };
+        let chars = if at < line.run.end() {
+            at.char - line.run.start.char
+        } else {
+            line.run.drawn
+        };
+        Some((line.page, line.offset + chars))
     }
 
     /// The page `at` is on and the line holding it, as for
@@ -306,6 +334,7 @@ mod tests {
         Run {
             start: at(part, char),
             chars,
+            drawn: chars,
             top,
             bottom: top + 10.0,
         }
@@ -470,6 +499,26 @@ mod tests {
     }
 
     #[test]
+    fn text_ends_after_its_last_character_beside_a_page_out_of_order() {
+        let map = LocationMap::from_disordered(vec![
+            vec![(0, run(0, 0, 10, 36.0))],
+            vec![(0, run(0, 15, 5, 36.0)), (5, run(0, 10, 5, 46.0))],
+            vec![(0, run(0, 20, 10, 36.0))],
+            vec![(0, run(0, 30, 10, 36.0))],
+            vec![(0, run(0, 40, 10, 36.0))],
+        ]);
+        assert!(map.is_out_of_order(1));
+        // On that page, and at the end of each of its lines.
+        assert_eq!(map.page_end(at(0, 17)), Some((1, 2)));
+        assert_eq!(map.page_end(at(0, 20)), Some((1, 5)));
+        assert_eq!(map.page_end(at(0, 15)), Some((1, 10)));
+        // Before it and after it.
+        assert_eq!(map.page_end(at(0, 10)), Some((0, 10)));
+        assert_eq!(map.page_end(at(0, 30)), Some((2, 10)));
+        assert_eq!(map.page_end(at(0, 45)), Some((4, 5)));
+    }
+
+    #[test]
     fn a_page_without_text_has_no_start() {
         let map = LocationMap::from_lines(vec![vec![], vec![run(0, 0, 10, 36.0)]]);
         assert_eq!(map.page_start(0), None);
@@ -540,6 +589,61 @@ mod tests {
     fn a_gap_before_the_first_run_is_its_start() {
         let map = LocationMap::from_placed(vec![vec![(2, run(0, 10, 2, 36.0))]]);
         assert_eq!(map.location(0, 0), Some(at(0, 10)));
+    }
+
+    #[test]
+    fn an_end_is_right_after_the_last_character_before_it() {
+        // Page 0: a line, then one after a bullet; page 1 starts with a
+        // bullet too. Characters 5..7 and 12..14 aren't drawn.
+        let map = LocationMap::from_placed(vec![
+            vec![(2, run(0, 0, 5, 36.0)), (10, run(0, 7, 5, 46.0))],
+            vec![(2, run(0, 14, 5, 36.0))],
+            vec![(3, run(1, 4, 5, 36.0))],
+        ]);
+        let ends =
+            |chars: &[usize]| -> Vec<_> { chars.iter().map(|&c| map.page_end(at(0, c))).collect() };
+        assert_eq!(ends(&[1, 4]), [Some((0, 3)), Some((0, 6))]);
+        // Where the line ends, in the gap, and where the next line starts.
+        assert_eq!(ends(&[5, 6, 7]), [Some((0, 7)); 3]);
+        assert_eq!(ends(&[8]), [Some((0, 11))]);
+        // The same where the next line is on another page, or in another part.
+        assert_eq!(ends(&[12, 13, 14]), [Some((0, 15)); 3]);
+        assert_eq!(ends(&[19]), [Some((1, 7))]);
+        for char in [0, 3, 4] {
+            assert_eq!(map.page_end(at(1, char)), Some((1, 7)), "{char}");
+        }
+        assert_eq!(map.page_end(at(1, 9)), Some((2, 8)));
+        // Nothing is before the first character.
+        assert_eq!(map.page_end(at(0, 0)), Some((0, 2)));
+        // Off the text, as for the place itself.
+        for off in [at(0, 20), at(1, 10), at(2, 0)] {
+            assert_eq!(map.page_char(off), None);
+            assert_eq!(map.page_end(off), None);
+        }
+        assert_eq!(LocationMap::identity().page_end(at(3, 17)), Some((3, 17)));
+    }
+
+    #[test]
+    fn an_end_after_a_figure_is_after_all_that_is_drawn_for_it() {
+        let figure = |char, drawn, top| Run {
+            drawn,
+            ..run(0, char, 0, top)
+        };
+        let map = LocationMap::from_placed(vec![
+            vec![
+                (0, run(0, 0, 10, 36.0)),
+                (11, figure(10, 7, 46.0)),
+                (19, run(0, 20, 5, 90.0)),
+            ],
+            vec![(0, figure(30, 3, 36.0))],
+            vec![(2, run(0, 40, 5, 36.0))],
+        ]);
+        // Before it: the text ends.
+        assert_eq!(map.page_end(at(0, 10)), Some((0, 10)));
+        assert_eq!(map.page_end(at(0, 11)), Some((0, 18)));
+        assert_eq!(map.page_end(at(0, 30)), Some((0, 24)));
+        assert_eq!(map.page_end(at(0, 31)), Some((1, 3)));
+        assert_eq!(map.page_end(at(0, 41)), Some((2, 3)));
     }
 
     #[test]

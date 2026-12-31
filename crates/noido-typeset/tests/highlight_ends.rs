@@ -3,10 +3,12 @@
 
 mod laid_out;
 
+use std::ops::Range;
+
 use laid_out::{LaidOut, epub, presets};
 use noido_core::{
-    Annotation, Annotations, Caret, FlowCheck, HighlightColour, PageTextState, check_in_flow,
-    quote_in_flow,
+    Annotation, Annotations, Caret, FlowCheck, HighlightColour, Location, PageTextState,
+    check_in_flow, quote_in_flow,
 };
 use noido_text::PageText;
 
@@ -210,4 +212,233 @@ fn a_highlights_own_ends_make_the_same_highlight() {
             assert!(made > 20, "only {made} in {name}");
         }
     }
+}
+
+/// Highlights each of `items`, words that `bytes` has once, in every layout:
+/// it covers nothing else, and the icon of its note is at its end. How many of
+/// them have the next on a later page.
+fn colours_only_its_words(bytes: &[u8], items: &[String]) -> usize {
+    let mut at_page_ends = 0;
+    for typography in &presets() {
+        let laid_out = LaidOut::new(bytes.to_vec(), typography);
+        let last_page = |words: &str| {
+            let highlight = laid_out.over(words);
+            let mut covered = String::new();
+            for (page, text) in laid_out.texts.iter().enumerate() {
+                let on = laid_out.on_page(&highlight, page);
+                covered.extend(on.into_iter().flat_map(|on| {
+                    let chars = text.text().chars().skip(on.start).take(on.len());
+                    chars.collect::<Vec<_>>()
+                }));
+            }
+            assert_eq!(unbroken(&covered), unbroken(words));
+
+            // The icon of its note is right after its last character.
+            let caret = highlight.caret(&laid_out.map).unwrap();
+            assert_eq!(caret.page, *highlight.pages(&laid_out.map).end());
+            let text = &laid_out.texts[caret.page];
+            let last = text.rects(caret.char - 1..caret.char);
+            let last = last.first().expect("the last character is drawn");
+            let icon = text.caret_rect(caret.char).unwrap();
+            assert_eq!(icon.y, last.y, "{words:?}");
+            assert!(
+                (icon.x - (last.x + last.width)).abs() < 0.1,
+                "{words:?}: {icon:?} after {last:?}"
+            );
+            caret.page
+        };
+        let pages: Vec<_> = items.iter().map(|words| last_page(words)).collect();
+        at_page_ends += pages.windows(2).filter(|on| on[0] < on[1]).count();
+    }
+    at_page_ends
+}
+
+/// `text` without what the layout adds in words, and without spaces.
+fn unbroken(text: &str) -> String {
+    let added = |c: char| c.is_whitespace() || c == '\u{ad}';
+    text.chars().filter(|&c| !added(c)).collect()
+}
+
+impl LaidOut {
+    fn on_page(&self, highlight: &Annotation, page: usize) -> Option<Range<usize>> {
+        highlight.on_page(page, self.texts[page].char_count(), &self.map)
+    }
+
+    /// A highlight on `words`, which may be on several lines, and which the
+    /// source has as they are.
+    fn over(&self, words: &str) -> Annotation {
+        let mut chars = Vec::new();
+        for (page, text) in self.texts.iter().enumerate() {
+            let text: Vec<char> = text.text().chars().collect();
+            for (offset, run) in self.map.runs_on(page) {
+                let place = |i| Location {
+                    char: run.start.char + i,
+                    ..run.start
+                };
+                chars.extend((0..run.chars).map(|i| (text[offset + i], place(i))));
+            }
+        }
+        chars.retain(|(c, _)| !unbroken(&c.to_string()).is_empty());
+        let words: Vec<char> = unbroken(words).chars().collect();
+        let on = (chars.windows(words.len()))
+            .find(|on| on.iter().map(|(c, _)| c).eq(&words))
+            .unwrap_or_else(|| panic!("no {words:?}"));
+        let last = on[on.len() - 1].1;
+        let end = Location {
+            char: last.char + 1,
+            ..last
+        };
+        Annotation::range(on[0].1, end, HighlightColour::Yellow)
+    }
+}
+
+/// Texts for `count` items, some longer than a line.
+fn items(count: usize) -> Vec<String> {
+    let item = |n: usize| {
+        let more = " and some more words that take up room".repeat(n % 3);
+        format!("Item number{n}x{more}")
+    };
+    (0..count).map(item).collect()
+}
+
+#[test]
+fn a_highlighted_list_item_leaves_the_next_items_mark_as_it_is() {
+    let items = items(60);
+    type Mark = fn(usize) -> String;
+    let marks: [Mark; 4] = [
+        |_| "- ".into(),
+        |n| format!("{}. ", n + 1),
+        |n| ["- ", "  - ", "    - "][n % 3].into(),
+        |_| "- [ ] ".into(),
+    ];
+    for mark in marks {
+        let lines = items.iter().enumerate();
+        let source: String = lines.map(|(n, i)| format!("{}{i}\n", mark(n))).collect();
+        let at_page_ends = colours_only_its_words(source.as_bytes(), &items);
+        assert!(at_page_ends > 5, "only {at_page_ends} ended a page");
+    }
+    let list: String = items.iter().map(|i| format!("<li>{i}</li>")).collect();
+    let book = epub(&[
+        &format!("<ul>{list}</ul>"),
+        &format!("<ol><li>{NEXT}</li></ol>"),
+    ]);
+    let items = [items, vec![NEXT.into()]].concat();
+    let at_page_ends = colours_only_its_words(&book, &items);
+    assert!(at_page_ends > 5, "only {at_page_ends} ended a page");
+}
+
+const NEXT: &str = "The next chapter starts with a list.";
+
+/// A header that is there again on the next page has no place in the source.
+#[test]
+fn a_highlighted_cell_leaves_the_next_and_a_repeated_header_as_they_are() {
+    let cells: Vec<_> = (0..120).map(|n| format!("cell{n}x")).collect();
+    let mut source = String::from("| Name | Size |\n|---|---|\n");
+    for row in cells.chunks(2) {
+        source += &format!("| {} | {} |\n", row[0], row[1]);
+    }
+    let at_page_ends = colours_only_its_words(source.as_bytes(), &cells);
+    assert!(at_page_ends > 2, "only {at_page_ends} ended a page");
+}
+
+/// What stands for an image that isn't shown is longer than its place in the
+/// source, and may be on several lines. On the page where the highlight ends,
+/// it covers all of that, and nothing that comes after.
+#[test]
+fn a_highlight_over_an_image_covers_all_that_stands_for_it() {
+    let alts = [
+        "a dog",
+        "",
+        "a dog -",
+        "a dog ",
+        "a dog that ran far away–over the hills–and never came back–to us",
+        "a dog that ran far away—over the hills—and never came back—to us",
+        "photos/of/a/dog/that/ran/far/away/over/the/hills/and/never/came/back",
+        "a dog that stands far away on the meadow in the last of the sun today",
+    ];
+    type Source = fn(usize, &str) -> String;
+    let sources: [Source; 4] = [
+        |n, alt| format!("- w{n}x ![{alt}](x.png)\n"),
+        |n, alt| format!("{}. w{n}x ![{alt}](x.png)\n", n + 1),
+        |n, alt| format!("w{n}x ![{alt}](x.png) and more.\n\n"),
+        |n, alt| format!("w{n}x\n\n![{alt}](x.png)\n\n- The next.\n\n"),
+    ];
+    let (mut ending_a_page, mut broken_over_pages) = (0, 0);
+    for (alt, source) in alts.iter().flat_map(|alt| sources.map(|s| (alt, s))) {
+        let shown = if alt.is_empty() { "[image]" } else { alt };
+        let source: String = (0..60).map(|n| source(n, alt)).collect();
+        for typography in &presets() {
+            let laid_out = LaidOut::new(source.clone().into_bytes(), typography);
+            for n in 0..60 {
+                let words = format!("w{n}x");
+                let (page, text, from) = (laid_out.texts.iter().enumerate())
+                    .find_map(|(page, text)| Some((page, text, text.text().find(&words)?)))
+                    .unwrap();
+                let chars: Vec<char> = text.text().chars().collect();
+                let from = text.text()[..from].chars().count();
+                let after = from + words.len();
+                let Some(gap) = chars[after..].iter().position(|c| !c.is_whitespace()) else {
+                    continue; // The image is on the next page.
+                };
+                let at = |char| Caret { page, char };
+                let known = |page: usize| PageTextState::Known(&laid_out.texts[page]);
+                let made = |end| {
+                    let colour = HighlightColour::Yellow;
+                    Annotation::from_carets(at(from), at(end), colour, &laid_out.map, known)
+                };
+                // Made with an end anywhere in it.
+                let highlight = made(after + gap + 1).unwrap();
+                let on = laid_out.on_page(&highlight, page).unwrap();
+                assert_eq!(on.start, from);
+                let covered: String = chars[on.clone()].iter().collect();
+                let rest: String = chars[on.end..].iter().collect();
+                let all = unbroken(&format!("{words}{shown}"));
+                if unbroken(&covered) == all {
+                    ending_a_page += usize::from(rest.is_empty());
+                } else {
+                    let is_part = all.starts_with(&unbroken(&covered));
+                    assert!(is_part, "{covered:?} of {all:?}");
+                    assert_eq!(unbroken(&rest), "", "after {covered:?} of {all:?}");
+                    broken_over_pages += 1;
+                }
+                assert!(!covered.ends_with(['\n', '\u{ad}']), "{covered:?}");
+                assert_eq!(made(on.end).as_ref(), Some(&highlight));
+                let (start, end) = highlight.carets(&laid_out.map).unwrap();
+                assert_eq!((start, end), (at(from), at(on.end)));
+                let mut list = Annotations::from_items(vec![highlight]);
+                assert!(!list.set_range(list.ids()[0], start, end, &laid_out.map, known));
+            }
+        }
+    }
+    assert!(ending_a_page > 5, "only {ending_a_page}");
+    assert!(broken_over_pages > 5, "only {broken_over_pages}");
+}
+
+/// The hyphen that the layout adds where a line is broken in a word isn't
+/// coloured by a highlight that ends there.
+#[test]
+fn a_highlight_that_ends_where_a_word_is_broken_leaves_the_hyphen_out() {
+    let source = "Extraordinary responsibilities notwithstanding, internationalization \
+                  incomprehensibly characterizes representatives. "
+        .repeat(20);
+    let mut hyphens = 0;
+    for typography in &presets() {
+        let laid_out = LaidOut::new(source.clone().into_bytes(), typography);
+        for (page, text) in laid_out.texts.iter().enumerate() {
+            let added = |&(_, c): &(usize, char)| c == '\u{ad}';
+            for (hyphen, _) in text.text().chars().enumerate().filter(added) {
+                let at = |char| Caret { page, char };
+                for end in [hyphen, hyphen + 1] {
+                    let colour = HighlightColour::Yellow;
+                    let known = |page: usize| PageTextState::Known(&laid_out.texts[page]);
+                    let (from, to) = (at(hyphen - 2), at(end));
+                    let made = Annotation::from_carets(from, to, colour, &laid_out.map, known);
+                    let on = laid_out.on_page(&made.unwrap(), page);
+                    assert_eq!(on, Some(hyphen - 2..hyphen));
+                }
+                hyphens += 1;
+            }
+        }
+    }
+    assert!(hyphens > 5, "only {hyphens}");
 }

@@ -1008,6 +1008,7 @@ mod tests {
                 let run = noido_engine::Run {
                     start,
                     chars,
+                    drawn: chars,
                     top: 0.0,
                     bottom: 10.0,
                 };
@@ -2523,6 +2524,7 @@ mod tests {
                 let run = noido_engine::Run {
                     start: loc(0, char),
                     chars,
+                    drawn: chars,
                     top: 0.0,
                     bottom: 10.0,
                 };

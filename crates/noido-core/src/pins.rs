@@ -102,6 +102,7 @@ mod tests {
         Run {
             start: Location { part: 0, char },
             chars,
+            drawn: chars,
             top: 36.0,
             bottom: 46.0,
         }

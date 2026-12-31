@@ -152,6 +152,7 @@ impl Document for FlowDocument {
                 char: page * 100,
             },
             chars: 100,
+            drawn: 100,
             top: 72.0,
             bottom: 84.0,
         };
@@ -259,6 +260,7 @@ impl Document for KeyedFlowDocument {
                 char: page * self.chars,
             },
             chars: self.chars,
+            drawn: self.chars,
             top: 72.0,
             bottom: 84.0,
         };
@@ -2126,6 +2128,7 @@ impl Document for TextEngine {
                         char: start,
                     },
                     chars: text.chars().count(),
+                    drawn: text.chars().count(),
                     top: y - 9.6,
                     bottom: y + 2.4,
                 };

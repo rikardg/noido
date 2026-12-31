@@ -89,6 +89,7 @@ impl Document for TextEngine {
                     char: start,
                 },
                 chars,
+                drawn: chars,
                 top: 92.0,
                 bottom: 102.0,
             };
