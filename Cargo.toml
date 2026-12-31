@@ -97,6 +97,7 @@ unicode-general-category = "1.1"
 # The one parley 0.13 uses.
 icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }
 roxmltree = "0.21"
+cssparser = { version = "0.38", default-features = false }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 resvg = { version = "0.50", default-features = false }
 # resvg's own, with the PNG encoder the macOS app's icon needs.

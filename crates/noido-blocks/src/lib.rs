@@ -5,6 +5,7 @@
 //! order but for a table's `caption` after its rows, counted after the
 //! table where it is drawn. Pure: no I/O.
 
+pub mod css;
 mod entities;
 pub mod markdown;
 mod text;
