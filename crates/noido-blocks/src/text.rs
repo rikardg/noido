@@ -45,6 +45,9 @@ pub enum Style {
     Superscript,
     /// Drawn smaller and lowered; EPUB's `sub`.
     Subscript,
+    /// Its small letters drawn as small capitals, if the font has them; from
+    /// an EPUB's CSS.
+    SmallCaps,
     /// An image, drawn as one object character (U+FFFC) standing for
     /// the whole `![alt](src)`.
     Image {

@@ -589,10 +589,11 @@ struct Run {
     raw: bool,
     /// The part characters the run covers.
     span: Option<Range<usize>>,
-    /// The stretches that are upright, and not bold, inside what is not, in
-    /// order: the emphasis around them leaves them out.
+    /// The stretches that take back a style around them, in order; the style
+    /// leaves them out.
     upright: Vec<Stretch>,
     light: Vec<Stretch>,
+    full_size: Vec<Stretch>,
 }
 
 /// A part of a run: the bytes drawn and the part characters.
@@ -606,6 +607,7 @@ struct Stretch {
 struct Marks {
     italic: bool,
     bold: bool,
+    small_caps: bool,
     /// Drawn in capitals.
     capitals: bool,
     /// Counted, not drawn.
@@ -619,6 +621,7 @@ impl Marks {
         Marks {
             italic: said.italic.unwrap_or(self.italic || italic),
             bold: said.bold.unwrap_or(self.bold || bold),
+            small_caps: said.small_caps.unwrap_or(self.small_caps),
             capitals: said.uppercase.unwrap_or(self.capitals),
             hidden: (self.hidden || said.hidden == Some(true)) && !is_note(node),
         }
@@ -640,6 +643,7 @@ impl Run {
         let holes = match style {
             Style::Emphasis => &mut self.upright,
             Style::Strong => &mut self.light,
+            Style::SmallCaps => &mut self.full_size,
             _ => &mut Vec::new(),
         };
         // They come in order, and those in `at` last.
@@ -774,12 +778,15 @@ impl Reader {
             drawn: 0..run.text.string.len(),
             span: run.span.clone().unwrap_or(self.pos..self.pos),
         };
-        let (italic, bold) = (whole(), whole());
+        let (italic, bold, small_caps) = (whole(), whole(), whole());
         if self.marks.italic {
             run.mark(Style::Emphasis, italic);
         }
         if self.marks.bold {
             run.mark(Style::Strong, bold);
+        }
+        if self.marks.small_caps {
+            run.mark(Style::SmallCaps, small_caps);
         }
     }
 
@@ -1284,6 +1291,11 @@ impl Reader {
             (true, false) => run.light.push(whole()),
             _ => {}
         }
+        match (outer.small_caps, inside.small_caps) {
+            (false, true) => run.mark(Style::SmallCaps, whole()),
+            (true, false) => run.full_size.push(whole()),
+            _ => {}
+        }
         let script = said.script.map(|script| match script {
             Script::Super => Style::Superscript,
             Script::Sub => Style::Subscript,
@@ -1544,6 +1556,25 @@ mod tests {
         assert_eq!(text(b).styles[2].span, 7..9);
         let x = styled(LOOKS, "<p class='i'>a <span class='n'>b</span></p>");
         assert_eq!(dressed(&x.tree.blocks[0]), [(Style::Emphasis, "a ")]);
+    }
+
+    #[test]
+    fn small_caps_come_from_the_css() {
+        let css = ".sc {font-variant: small-caps} .n {font-variant: normal}";
+        let x = styled(
+            css,
+            "<p>a <span class='sc'>b <span class='n'>c</span></span></p><p class='sc'>d</p>\
+             <h1 class='sc'>e</h1>",
+        );
+        let all: Vec<_> = x.tree.blocks.iter().map(dressed).collect();
+        assert_eq!(
+            all,
+            [
+                vec![(Style::SmallCaps, "b ")],
+                vec![(Style::SmallCaps, "d")],
+                vec![]
+            ]
+        );
     }
 
     #[test]
