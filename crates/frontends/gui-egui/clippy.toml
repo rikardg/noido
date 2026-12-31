@@ -64,6 +64,8 @@ disallowed-methods = [
     "noido_state::Store::last_frame",
     "noido_state::Store::flush",
     "noido_state::Store::flush_within",
+    "noido_state::Store::wait_written",
+    "noido_state::Store::forget",
     "noido_state::Store::prune",
     "noido_engine::PdfBytes::mapped_in",
     "noido_engine::PdfBytes::guarded",
