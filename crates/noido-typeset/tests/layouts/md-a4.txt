@@ -1,4 +1,4 @@
-key: 595.2756x841.8898 113.385826+368.50394 85.03937+43 12/15 50.12143 Libron LibertinusSans images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs note-numbers source-order code-breaks
+key: 595.2756x841.8898 113.385826+368.50394 85.03937+43 12/15 50.12143 Libron LibertinusSans images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs note-numbers quotes source-order code-breaks
 sample: 51fe6ce2cadf31cd
 
 page 1
@@ -90,17 +90,19 @@ page 10
 page 11
  106.4 19.6  113.4-176.9 Quotes
         (33 lines of filler)
- 628.6 12.0  113.0-484.1 The compositor set each line by hand, letter by letter, and justi¬
- 643.6 12.0  113.4-481.9 fied it with thin spaces until it was tight in the stick. Hyphenation
- 658.6 12.0  112.9-484.1 was a last resort, although extraordinarily long words such as in¬
- 673.6 12.0  113.4-457.4 ternationalisation or counterrevolutionary left little choice.
- 688.6 12.0  112.9-482.9 A quote in it. A page was made up from the galleys afterwards;
- 703.6 12.0  113.4-481.9 the maker-up kept the first and the last line of a paragraph from
+ 636.1 12.0  131.0-463.9 The compositor set each line by hand, letter by letter, and
+ 651.1 12.0  131.4-465.8 justified it with thin spaces until it was tight in the stick.
+ 666.1 12.0  131.4-464.2 Hyphenation was a last resort, although extraordinarily
+ 681.1 12.0  131.4-466.1 long words such as internationalisation or counterrevolu¬
+ 696.1 12.0  131.4-270.6 tionary left little choice.
 
 page 12
-  96.1 12.0  113.4-481.9 standing alone. Where that could not be done, a word was added
- 111.1 12.0  113.4-426.1 or taken out somewhere above, which nobody noticed.
- 126.1 12.0  113.4-183.7 • A list in it.
+  96.1 12.0  148.9-445.9 A quote in it. A page was made up from the galleys
+ 111.1 12.0  149.4-445.9 afterwards; the maker-up kept the first and the last
+ 126.1 12.0  149.4-445.9 line of a paragraph from standing alone. Where that
+ 141.1 12.0  149.4-445.9 could not be done, a word was added or taken out
+ 156.1 12.0  149.4-388.9 somewhere above, which nobody noticed.
+ 178.6 12.0  131.4-201.7 • A list in it.
 
 page 13
  106.4 19.6  113.4-160.1 Code

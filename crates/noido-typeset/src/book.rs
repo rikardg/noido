@@ -301,7 +301,9 @@ pub(crate) fn drawn(role: Role, string: &str) -> Para {
         prefix: None,
         markers: Vec::new(),
         inset: 0.0,
+        inset_right: 0.0,
         new_page: false,
+        quote_edge: false,
         note: None,
         heading: None,
         images: Vec::new(),
@@ -382,7 +384,7 @@ pub(crate) fn set_parts(
             fits.push(tables::fit(
                 style,
                 &want,
-                style.measure - para.inset,
+                para.room(style.measure),
                 style.column() - turned_inset(paras, i),
             ));
         }
@@ -530,7 +532,7 @@ pub(crate) fn set_parts(
                 set[i] = shaper.set(&paras[i], &notes, lang);
             }
         }
-        let flows: Vec<Flow> = (0..paras.len())
+        let mut flows: Vec<Flow> = (0..paras.len())
             .map(|i| {
                 let mut f = flow(style, &paras[i], &set[i], ties[i], tables[i].as_ref());
                 // A caption goes where its table goes.
@@ -541,6 +543,7 @@ pub(crate) fn set_parts(
                 f
             })
             .collect();
+        space_quotes(style, &paras, &ties, &mut flows);
         let (units, count) = paginate(
             &flows,
             style.top,
@@ -697,7 +700,7 @@ fn laid_out(
     let (left, avail) = if turned {
         (turned_inset, style.column() - turned_inset)
     } else {
-        (para.inset, style.measure - para.inset)
+        (para.inset, para.room(style.measure))
     };
     let height = frame(&style, turned);
     let mut table = set_table(shaper, para, notes, lang, place, avail, height, captions);
@@ -1125,6 +1128,31 @@ fn headings_before(
         below = f.before + from_here;
     }
     height
+}
+
+/// Puts half a leading before and after each quote. Where what is on either
+/// side of its edge has space of its own, the largest of them counts. None
+/// between the paragraphs of one caption: the room kept for it beside its
+/// figure or table is that of its lines.
+fn space_quotes(style: &Style, paras: &[Para], ties: &[Tie], flows: &mut [Flow]) {
+    let half = style.leading / 2.0;
+    // The space after the last that has lines, and whether an edge is after
+    // it: that of one without lines is the next one's.
+    let mut after: Option<f32> = None;
+    let mut edge = false;
+    let mut owner = None;
+    for ((para, tie), flow) in paras.iter().zip(ties).zip(flows) {
+        edge |= para.quote_edge && (tie.owner.is_none() || tie.owner != owner);
+        owner = tie.owner;
+        if flow.lines.is_empty() {
+            continue;
+        }
+        if let (true, Some(after)) = (edge, after) {
+            flow.before = (flow.before.max(half) - after).max(0.0);
+        }
+        edge = false;
+        after = Some(if flow.grid_after { half } else { flow.after });
+    }
 }
 
 /// How a paragraph's lines flow: body and code lines are one leading
@@ -2899,6 +2927,255 @@ mod tests {
     }
 
     #[test]
+    fn a_table_in_a_quote_and_its_caption_stay_between_the_insets() {
+        let row = "<td>alpha beta gamma delta epsilon zeta eta theta</td>".repeat(3);
+        let set = set_html(&format!(
+            "<blockquote><table><caption>Cap {}</caption><tr>{row}</tr></table></blockquote>",
+            "word ".repeat(30)
+        ));
+        let part = &set.parts[0];
+        assert!(!part.turned.contains(&true), "upright");
+        let step = 1.5 * crate::house::BODY;
+        for g in part.set.iter().flatten().flat_map(|l| &l.glyphs) {
+            if g.drawn.is_some() && !g.text.trim().is_empty() {
+                assert!(g.x >= step - 1.0, "{:?} at {}", g.text, g.x);
+                let end = g.x + g.advance;
+                assert!(end <= MEASURE - step + 2.0, "{:?} ends at {end}", g.text);
+            }
+        }
+    }
+
+    /// Each line of a chapter: its page, its top, its height, and its text.
+    fn lines_of(set: &SetBook) -> Vec<(usize, f32, f32, String)> {
+        let part = &set.parts[0];
+        (part.placed.iter())
+            .map(|at| {
+                let line = &part.set[at.flow][at.line];
+                let text = line.glyphs.iter().map(|g| g.text.as_str()).collect();
+                let height = match part.paras[at.flow].role {
+                    Role::Figure { height, .. } => height,
+                    _ => LEADING,
+                };
+                (at.page, at.y, height, text)
+            })
+            .collect()
+    }
+
+    /// The space over the line that has `text`, to the line before it.
+    fn space_over(set: &SetBook, text: &str) -> f32 {
+        let lines = lines_of(set);
+        let n = lines.iter().position(|l| l.3.contains(text));
+        let n = n.unwrap_or_else(|| panic!("no {text:?} in {lines:?}"));
+        assert_eq!(lines[n - 1].0, lines[n].0, "{text:?} opens a page");
+        lines[n].1 - lines[n - 1].1 - lines[n - 1].2
+    }
+
+    fn assert_space(set: &SetBook, text: &str, leadings: f32) {
+        let space = space_over(set, text);
+        assert!(
+            (space - leadings * LEADING).abs() < 0.01,
+            "{space} over {text:?}, not {leadings} leadings"
+        );
+    }
+
+    #[test]
+    fn a_quote_has_half_a_line_over_and_under_it_whatever_is_in_it() {
+        for quote in [
+            "<p>first</p><p>last</p>",
+            "<ul><li>first</li><li>last</li></ul>",
+            "<pre>first\nlast</pre>",
+            "first",
+            "<ul><li><p>first</p><p>last</p></li></ul>",
+        ] {
+            let set = set_html(&format!(
+                "<p>before</p><blockquote>{quote}</blockquote><p>after</p>"
+            ));
+            assert_space(&set, "first", 0.5);
+            assert_space(&set, "after", 0.5);
+            if quote.contains("last") {
+                assert_space(&set, "last", 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn where_quotes_meet_their_space_is_not_added_up() {
+        for (body, spaces) in [
+            // One in the middle of another.
+            (
+                "<p>x</p><blockquote><p>a</p><blockquote><p>b</p></blockquote><p>c</p>\
+                 </blockquote><p>d</p>",
+                [("a", 0.5), ("b", 0.5), ("c", 0.5), ("d", 0.5)],
+            ),
+            // At its start and its end; two in a row.
+            (
+                "<p>x</p><blockquote><blockquote><p>a</p></blockquote><p>b</p></blockquote>\
+                 <blockquote><p>c</p><blockquote><p>y</p></blockquote></blockquote><p>d</p>",
+                [("a", 0.5), ("b", 0.5), ("c", 0.5), ("d", 0.5)],
+            ),
+        ] {
+            let set = set_html(body);
+            for (text, leadings) in spaces {
+                assert_space(&set, text, leadings);
+            }
+        }
+    }
+
+    #[test]
+    fn the_larger_space_counts_where_a_quote_meets_something_with_its_own() {
+        // A heading has half a line under it, and a line or half over it.
+        let set = set_html(
+            "<p>x</p><h2>one</h2><blockquote><p>a</p></blockquote><h2>two</h2><p>y</p>\
+             <blockquote><p>b</p></blockquote><h3>three</h3><p>z</p>",
+        );
+        let heading = |set: &SetBook, text: &str| {
+            let part = &set.parts[0];
+            let has = |at: &&crate::pages::Placed| {
+                let glyphs = &part.set[at.flow][at.line].glyphs;
+                glyphs.iter().map(|g| g.text.as_str()).collect::<String>() == text
+            };
+            let at = part.placed.iter().find(has).unwrap();
+            (at.y, at.y + part.set[at.flow][at.line].height)
+        };
+        let top = |text: &str| lines_of(&set).iter().find(|l| l.3 == text).unwrap().1;
+        assert!((top("a") - heading(&set, "one").1 - LEADING / 2.0).abs() < 0.01);
+        let over = heading(&set, "two").0 - top("a") - LEADING;
+        assert!((over - LEADING).abs() < 0.01, "{over}");
+        let over = heading(&set, "three").0 - top("b") - LEADING;
+        assert!((over - LEADING / 2.0).abs() < 0.01, "{over}");
+    }
+
+    #[test]
+    fn figures_and_tables_at_the_edges_of_a_quote_keep_their_one_space() {
+        let image = "<p><img src='50.png'/></p>";
+        let set = set_with(
+            &format!(
+                "<p>x</p><blockquote>{image}</blockquote><p>a</p>\
+             <blockquote><p>b</p>{image}</blockquote><p>c</p>"
+            ),
+            &mut Images::of_heights(&[50]),
+        );
+        let lines = lines_of(&set);
+        for n in [1, 4] {
+            // The figure, and what follows it.
+            let over = lines[n].1 - lines[n - 1].1 - lines[n - 1].2;
+            assert!((over - LEADING / 2.0).abs() < 0.01, "{over}: {lines:?}");
+            let under = lines[n + 1].1 - lines[n].1 - lines[n].2;
+            assert!((under - LEADING / 2.0).abs() < 0.01, "{under}: {lines:?}");
+        }
+        let table = "<table><tr><td>t</td></tr></table>";
+        let plain = set_html(&format!("<p>x</p>{table}<p>a</p>"));
+        let quoted = set_html(&format!("<p>x</p><blockquote>{table}</blockquote><p>a</p>"));
+        let tops = |set: &SetBook| lines_of(set).iter().map(|l| l.1).collect::<Vec<_>>();
+        assert_eq!(tops(&plain), tops(&quoted));
+    }
+
+    #[test]
+    fn quotes_in_a_caption_leave_it_with_its_figure_or_table_and_the_heading_before() {
+        let caption = "<p>one</p><blockquote><p>two</p></blockquote><p>three</p>";
+        let image = "<img src='600.png'/>";
+        let page = |set: &SetBook, text: &str| {
+            let lines = lines_of(set);
+            lines.iter().find(|l| l.3.contains(text)).unwrap().0
+        };
+        for over in [false, true] {
+            let caption = format!("<figcaption>{caption}</figcaption>");
+            let figure = match over {
+                true => format!("<h2>head</h2><figure>{caption}{image}</figure>"),
+                false => format!("<p>x</p><figure>{image}{caption}</figure>"),
+            };
+            let set = set_with(&figure, &mut Images::of_heights(&[600]));
+            let at = images_in(&set)[0].0;
+            assert_eq!([page(&set, "one"), page(&set, "three")], [at; 2], "{over}");
+            if over {
+                assert_eq!(page(&set, "head"), at);
+            }
+        }
+        let quoted = |text: &str| format!("<blockquote><p class='caption'>{text}</p></blockquote>");
+        for words in (100..560).step_by(5) {
+            let set = set_html(&format!(
+                "<p>x</p><table>{}</table><p class='caption'>capa</p>{}\
+                 <p class='caption'>capc</p>{}<p class='caption'>cape</p><p>after</p>",
+                rows_of(1, words, true),
+                quoted("capb"),
+                quoted("capd"),
+            ));
+            let at = page(&set, "capa");
+            assert!(pages_with(&set, "Last").contains(&at), "{words}");
+            assert_eq!(page(&set, "cape"), at, "{words}");
+        }
+    }
+
+    #[test]
+    fn a_quote_edge_before_a_paragraph_without_lines_is_that_of_the_next() {
+        let style = Style::pocketbook();
+        let paras = [false, true, false].map(|quote_edge| Para {
+            quote_edge,
+            ..drawn(Role::Body { indent: false }, "")
+        });
+        let ties = [Tie::default(); 3];
+        let mut flows = [1, 0, 1].map(|n| Flow::plain(vec![style.leading; n], true, false, false));
+        space_quotes(&style, &paras, &ties, &mut flows);
+        assert_eq!(flows.map(|f| f.before), [0.0, 0.0, style.leading / 2.0]);
+    }
+
+    #[test]
+    fn a_quote_that_draws_nothing_has_no_space() {
+        for quote in ["", "<p></p>", "<ul></ul>", "<table></table>"] {
+            let set = set_html(&format!("<p>a</p><blockquote>{quote}</blockquote><p>b</p>"));
+            assert_space(&set, "b", 0.0);
+        }
+    }
+
+    #[test]
+    fn a_quote_has_no_space_at_the_edge_of_a_page() {
+        for before in 0..LINES {
+            for inside in 1..6 {
+                let paras = |n: usize, text: &str| format!("<p>{text}</p>").repeat(n);
+                let set = set_html(&format!(
+                    "{}<blockquote>{}</blockquote>{}",
+                    paras(before, "x"),
+                    paras(inside, "q"),
+                    paras(LINES + 3, "y")
+                ));
+                let lines = lines_of(&set);
+                for two in lines.windows(2) {
+                    let (a, b) = (&two[0], &two[1]);
+                    let case = format!("{before} {inside}: {a:?} {b:?}");
+                    if a.0 != b.0 {
+                        assert!((b.1 - TOP).abs() < 0.01, "{case}");
+                    } else if a.3 == b.3 {
+                        assert!((b.1 - a.1 - LEADING).abs() < 0.01, "{case}");
+                    } else {
+                        assert!((b.1 - a.1 - 1.5 * LEADING).abs() < 0.01, "{case}");
+                    }
+                }
+                assert!((lines[0].1 - TOP).abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_in_a_quote_is_sized_for_the_room_there() {
+        for letters in 6..24 {
+            let cell = format!("<td>{}</td>", "m".repeat(letters));
+            let set = set_html(&format!(
+                "<blockquote><table><tr>{}</tr></table></blockquote>",
+                cell.repeat(3)
+            ));
+            let part = &set.parts[0];
+            let glyphs = || part.set.iter().flatten().flat_map(|l| &l.glyphs);
+            // A line for each cell.
+            let broken = part.set.iter().flatten().count() > 3;
+            let smallest = glyphs().any(|g| g.size < 8.0);
+            if part.turned.contains(&true) || smallest {
+                continue;
+            }
+            assert!(!broken, "a word of {letters} letters is broken");
+        }
+    }
+
+    #[test]
     fn a_marker_beside_a_table_is_read_as_one_beside_text() {
         // The characters of the page, each with its source, up to the end
         // of the first cell.
@@ -3034,7 +3311,9 @@ mod tests {
             prefix: None,
             markers: Vec::new(),
             inset: 0.0,
+            inset_right: 0.0,
             new_page: false,
+            quote_edge: false,
             note: None,
             heading: None,
             images: Vec::new(),

@@ -1,4 +1,4 @@
-key: 595.2756x841.8898 113.385826+368.50394 85.03937+43 12/15 50.12143 Libron LibertinusSans images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs note-numbers source-order code-size
+key: 595.2756x841.8898 113.385826+368.50394 85.03937+43 12/15 50.12143 Libron LibertinusSans images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs note-numbers quotes source-order code-size
 sample: 39307028c6ea4a7d
 
 page 1
@@ -56,16 +56,18 @@ page 6
 page 7
  106.4 19.6  113.4-176.9 Quotes
         (34 lines of filler)
- 643.6 12.0  113.0-484.1 The compositor set each line by hand, letter by letter, and justi¬
- 658.6 12.0  113.4-481.9 fied it with thin spaces until it was tight in the stick. Hyphenation
- 673.6 12.0  112.9-484.1 was a last resort, although extraordinarily long words such as in¬
- 688.6 12.0  113.4-457.4 ternationalisation or counterrevolutionary left little choice.
- 703.6 12.0  112.9-484.0 A page was made up from the galleys afterwards; the maker-
- 718.6 12.0  113.4-481.9 up kept the first and the last line of a paragraph from standing
+ 651.1 12.0  131.0-463.9 The compositor set each line by hand, letter by letter, and
+ 666.1 12.0  131.4-465.8 justified it with thin spaces until it was tight in the stick.
+ 681.1 12.0  131.4-464.2 Hyphenation was a last resort, although extraordinarily
+ 696.1 12.0  131.4-466.1 long words such as internationalisation or counterrevolu¬
+ 711.1 12.0  131.4-270.6 tionary left little choice.
 
 page 8
-  96.1 12.0  113.4-481.9 alone. Where that could not be done, a word was added or taken
- 111.1 12.0  113.4-375.0 out somewhere above, which nobody noticed.
+  96.1 12.0  148.9-445.9 A page was made up from the galleys afterwards; the
+ 111.1 12.0  149.4-448.1 maker-up kept the first and the last line of a para¬
+ 126.1 12.0  149.4-445.9 graph from standing alone. Where that could not
+ 141.1 12.0  149.4-445.9 be done, a word was added or taken out somewhere
+ 156.1 12.0  149.4-320.1 above, which nobody noticed.
 
 page 9
  106.4 19.6  113.4-160.1 Code

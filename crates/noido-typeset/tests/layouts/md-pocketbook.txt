@@ -1,4 +1,4 @@
-key: b-format 11/14 images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs note-numbers source-order
+key: b-format 11/14 images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs note-numbers quotes source-order
 sample: 51fe6ce2cadf31cd
 
 page 1
@@ -100,19 +100,22 @@ page 10
 page 11
   75.8 18.0  47.8-106.1 Quotes
         (21 lines of filler)
- 395.3 11.0  47.5-319.9 The compositor set each line by hand, letter by let¬
- 409.3 11.0  47.8-317.8 ter, and justified it with thin spaces until it was tight
- 423.3 11.0  47.8-317.8 in the stick. Hyphenation was a last resort, although
- 437.3 11.0  47.8-319.9 extraordinarily long words such as internationali¬
- 451.3 11.0  47.8-299.8 sation or counterrevolutionary left little choice.
- 465.3 11.0  47.4-317.8 A quote in it. A page was made up from the galleys
- 479.3 11.0  47.8-317.8 afterwards; the maker-up kept the first and the last
+ 402.3 11.0  64.0-301.6 The compositor set each line by hand, letter
+ 416.3 11.0  64.3-303.4 by letter, and justified it with thin spaces un¬
+ 430.3 11.0  64.3-301.3 til it was tight in the stick. Hyphenation was
+ 444.3 11.0  64.3-301.3 a last resort, although extraordinarily long
+ 458.3 11.0  63.9-303.4 words such as internationalisation or coun¬
+ 472.3 11.0  64.3-240.8 terrevolutionary left little choice.
 
 page 12
-  66.3 11.0  47.8-317.8 line of a paragraph from standing alone. Where that
-  80.3 11.0  47.8-317.8 could not be done, a word was added or taken out
-  94.3 11.0  47.8-267.4 somewhere above, which nobody noticed.
- 108.3 11.0  47.8-112.3 • A list in it.
+  66.3 11.0  80.4-284.8 A quote in it. A page was made up from
+  80.3 11.0  80.8-284.8 the galleys afterwards; the maker-up
+  94.3 11.0  80.8-286.9 kept the first and the last line of a para¬
+ 108.3 11.0  80.8-284.8 graph from standing alone. Where that
+ 122.3 11.0  80.8-285.1 could not be done, a word was added or
+ 136.3 11.0  80.8-286.9 taken out somewhere above, which no¬
+ 150.3 11.0  80.8-152.5 body noticed.
+ 171.3 11.0  64.3-128.8 • A list in it.
 
 page 13
   75.8 18.0  47.8-90.6 Code
