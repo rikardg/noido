@@ -297,6 +297,7 @@ pub(crate) fn paragraphs(
         edges: Vec::new(),
         in_list: false,
         marked: false,
+        in_quote: false,
     };
     out.blocks(&tree.blocks);
     for at in out.edges {
@@ -328,6 +329,8 @@ struct Out<'a> {
     in_list: bool,
     /// Whether the innermost of their lists has markers.
     marked: bool,
+    /// Whether they are in a quote.
+    in_quote: bool,
 }
 
 impl Out<'_> {
@@ -585,7 +588,9 @@ impl Out<'_> {
         match kind {
             BlockKind::Heading { level, text } => {
                 let from = self.paras.len();
-                self.text_blocks(Role::Heading(*level), text, *level == 1);
+                // One in a quote is a part of the text around the quote.
+                let new_page = *level == 1 && !self.in_quote;
+                self.text_blocks(Role::Heading(*level), text, new_page);
                 if let Some(first) = self.paras.get_mut(from) {
                     first.heading = Some(Title::of(*level, text));
                 }
@@ -626,7 +631,9 @@ impl Out<'_> {
                 self.inset += step;
                 self.inset_right += step;
                 let from = self.paras.len();
+                let in_quote = std::mem::replace(&mut self.in_quote, true);
                 self.blocks(blocks);
+                self.in_quote = in_quote;
                 (self.inset, self.inset_right) = outer;
                 let to = self.paras.len();
                 if to > from {
@@ -1288,6 +1295,19 @@ pub(crate) mod tests {
     }
 
     const USUAL: &str = "<p>The usual paragraph, the longest.</p>";
+
+    #[test]
+    fn a_heading_in_a_quote_starts_a_page_only_if_the_css_says_so() {
+        let quoted = "<blockquote><p>a</p><h1>b</h1><p>c</p></blockquote><h1>d</h1>";
+        let starts = |p: &[Para]| p.iter().map(|p| p.new_page).collect::<Vec<_>>();
+        assert_eq!(starts(&html("", quoted)), [false, false, false, true]);
+        assert_eq!(
+            starts(&html("h1 {page-break-before:always}", quoted)),
+            [false, true, false, true]
+        );
+        let nested = "> a\n>\n> - > # b\n>\n> # c\n\n# d\n";
+        assert_eq!(starts(&paras(nested)), [false, false, false, true]);
+    }
 
     #[test]
     fn a_flush_or_aligned_paragraph_is_not_indented() {
