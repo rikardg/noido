@@ -70,15 +70,12 @@ pub fn shared_waker(ctx: &egui::Context, viewport: egui::ViewportId) -> watch::W
 }
 
 /// Where the state of the document `key` is saved, and the one saved last.
-/// `wake` wakes its window when a save fails: the next try is then timed
-/// from the failure, not from whatever pass comes next.
 #[allow(
     clippy::disallowed_methods,
     reason = "on the worker that loads the document"
 )]
-fn load_state(store: &Store, key: DocKey, wake: watch::Waker) -> (Store, Slot, Option<DocState>) {
-    let (mut slot, restored) = store.load(key);
-    store.wake_on_failure(&mut slot, wake);
+fn load_state(store: &Store, key: DocKey) -> (Store, Slot, Option<DocState>) {
+    let (slot, restored) = store.load(key);
     (store.clone(), slot, restored)
 }
 
@@ -100,7 +97,7 @@ pub fn open(
     let saved = shared
         .store
         .as_ref()
-        .map(|store| load_state(store, key.clone(), shared_waker(ctx, viewport)));
+        .map(|store| load_state(store, key.clone()));
 
     // The reader's turns, from the start: the threads hand out pages turned.
     let transforms = noido_render::Transforms::new(
@@ -229,10 +226,13 @@ mod tests {
         let _ = ctx.run_logic(&egui::RawInput::default(), |_| {});
         let key = DocKey::new(b"x", Path::new("/x.pdf"));
         let store = Store::at(dir.path());
-        let (store, slot, _) = load_state(&store, key, shared_waker(&ctx, id));
+        let (store, slot, _) = load_state(&store, key);
+        let mut session = Session::new(1, Arc::default(), shared_waker(&ctx, id));
+        session.keep_in(store.clone(), slot, None);
         assert!(!ctx.has_requested_repaint_for(&id));
         let state = crate::app::tests::blank_state();
-        store.save(&slot, &state).unwrap();
+        session.set_state(state);
+        session.save();
         store.flush();
         assert!(ctx.has_requested_repaint_for(&id), "not woken");
         assert!(!ctx.has_requested_repaint_for(&other), "woke another");

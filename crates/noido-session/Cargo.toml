@@ -20,7 +20,9 @@ noido-text.workspace = true
 noido-typeset.workspace = true
 
 [dev-dependencies]
+noido-state = { workspace = true, features = ["test-util"] }
 noido-text = { workspace = true, features = ["testing"] }
+tempfile.workspace = true
 
 [features]
 # What the tests of the apps look at.

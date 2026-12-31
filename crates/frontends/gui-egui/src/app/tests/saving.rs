@@ -219,30 +219,22 @@ fn a_failed_save_reports_a_wait_so_the_app_wakes() {
         app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), None)
     });
     h.frames(2, vec![]);
-    let state = h.app.doc_state().expect("no state to save");
-    let mut persistence = h.app.persistence.take().expect("no persistence");
-    let store = persistence.store.clone();
+    let session = &mut h.app.session;
+    let store = session.store().expect("not saved").clone();
     // The clock starts, and the save is tried when the delay is up.
-    assert!(
-        persistence
-            .update(state.clone(), 0.0)
-            .is_some_and(|left| left > 0.0)
-    );
+    assert!(session.save_settled(0.0).is_some_and(|left| left > 0.0));
     // The write is queued, and a wait is reported, so the app wakes to
     // hear how it went rather than sleeping until the reader touches
     // something.
-    assert_eq!(persistence.update(state.clone(), 100.0), Some(SAVE_DELAY));
+    assert_eq!(session.save_settled(100.0), Some(SAVE_DELAY));
     store.flush();
     // It failed: the clock starts again from this frame, so the next one
     // waits the whole delay rather than trying the save at once.
-    assert_eq!(
-        persistence.update(state.clone(), 100.0 + 1.0 / 60.0),
-        Some(SAVE_DELAY)
-    );
+    assert_eq!(session.save_settled(100.0 + 1.0 / 60.0), Some(SAVE_DELAY));
     // And the frame after that waits a frame less: the save is not tried
     // on every frame.
-    let left = persistence
-        .update(state, 100.0 + 2.0 / 60.0)
+    let left = session
+        .save_settled(100.0 + 2.0 / 60.0)
         .expect("no wait reported");
     assert!(left > 0.0 && left < SAVE_DELAY, "left {left}");
 }
@@ -256,10 +248,9 @@ fn save_now_tries_again_a_save_that_failed() {
     let mut h =
         Harness::build(|app| app.with_persistence(store.clone(), test_slot(dir.path()), None));
     h.frames(2, vec![]);
-    let state = h.app.doc_state().expect("no state to save");
-    let persistence = h.app.persistence.as_mut().expect("no persistence");
-    let _ = persistence.update(state.clone(), 0.0);
-    let _ = persistence.update(state, 100.0);
+    let session = &mut h.app.session;
+    let _ = session.save_settled(0.0);
+    let _ = session.save_settled(100.0);
     // The write fails before any frame hears of it; the window then
     // closes or the app quits.
     store.flush();
@@ -316,8 +307,7 @@ fn a_save_that_fails_twice_says_why() {
     let unsaved = h.app.save_or_why(None).expect("said to be saved");
     assert_eq!(unsaved.name, "a.pdf");
     assert_eq!(Some(unsaved.why), {
-        let persistence = h.app.persistence.as_ref().unwrap();
-        store.save_error(&persistence.slot)
+        store.save_error(h.app.session.slot().unwrap())
     });
     // The usual tries go on.
     assert!(!store.state_path(&test_slot(dir.path())).exists());
@@ -363,7 +353,7 @@ fn a_failed_save_says_whether_the_readers_work_is_lost() {
 fn a_save_that_lands_the_second_time_is_saved() {
     let dir = tempfile::TempDir::new().unwrap();
     let (mut h, store, blocked) = unsaveable(&dir);
-    let slot = &mut h.app.persistence.as_mut().unwrap().slot;
+    let slot = h.app.session.slot_mut().unwrap();
     let clears = Arc::new(move || {
         let _ = fs::remove_file(&blocked);
     });
@@ -546,12 +536,11 @@ fn a_landed_save_stops_the_waits() {
         app.with_persistence(Store::at(dir.path()), test_slot(dir.path()), None)
     });
     h.frames(2, vec![]);
-    let state = h.app.doc_state().expect("no state to save");
-    let mut persistence = h.app.persistence.take().expect("no persistence");
-    let store = persistence.store.clone();
-    let _ = persistence.update(state.clone(), 0.0);
-    assert_eq!(persistence.update(state.clone(), 100.0), Some(SAVE_DELAY));
+    let session = &mut h.app.session;
+    let store = session.store().expect("not saved").clone();
+    let _ = session.save_settled(0.0);
+    assert_eq!(session.save_settled(100.0), Some(SAVE_DELAY));
     store.flush();
     // Written: nothing is left to wake for.
-    assert_eq!(persistence.update(state, 100.0 + 1.0 / 60.0), None);
+    assert_eq!(session.save_settled(100.0 + 1.0 / 60.0), None);
 }

@@ -1,6 +1,7 @@
 //! A document of lines of text, for the tests of the session.
 
 use std::ops::{Deref, DerefMut};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
@@ -12,7 +13,9 @@ use noido_engine::{
     Rgba8Image, Run, Size,
 };
 use noido_render::Transforms;
+use noido_state::{DocKey, Store};
 use noido_text::testing;
+use tempfile::TempDir;
 
 use crate::{Change, Received, Session, Source};
 
@@ -69,6 +72,10 @@ impl Lines {
             locations: Arc::new(LocationMap::from_placed(pages)),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn key(&self) -> DocKey {
+        DocKey::of(format!("{:?}", self.pages).as_bytes(), Path::new(PATH))
     }
 
     pub(crate) fn hold(&self, held: bool) {
@@ -138,6 +145,11 @@ impl Open {
         self.session
             .replace(source(engine, &self.transforms), change);
     }
+
+    /// The file is edited, and is `engine` now.
+    pub(crate) fn edit_to(&mut self, engine: &Lines) {
+        self.change_to(engine, Change::Edited(engine.key()));
+    }
 }
 
 impl Deref for Open {
@@ -193,11 +205,52 @@ pub(crate) fn until(s: &mut Open, done: impl Fn(&Session) -> bool) -> Received {
         all.search |= new.search;
         all.pages.extend(new.pages);
         all.counts |= new.counts;
+        all.save_failed |= new.save_failed;
         if done(s) {
             return all;
         }
         s.wakes.recv_timeout(HANG).expect("not woken");
     }
+}
+
+/// Where the document is, for its state: no file is there.
+const PATH: &str = "/papers/a.md";
+
+/// An edit of a document that isn't saved.
+pub(crate) fn an_edit() -> Change {
+    Change::Edited(DocKey::of(b"edited", Path::new(PATH)))
+}
+
+/// Where the state of the documents is kept.
+pub(crate) struct Kept {
+    pub(crate) dir: TempDir,
+    pub(crate) store: Store,
+}
+
+impl Kept {
+    pub(crate) fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        Self { dir, store }
+    }
+
+    /// Opens `engine` with what is kept for it.
+    pub(crate) fn open(&self, engine: &Lines) -> Open {
+        open_in(&self.store, engine)
+    }
+
+    /// Opens `engine` as the next start of the app does: from what is on disk
+    /// now, without a wait for the store.
+    pub(crate) fn next_start(&self, engine: &Lines) -> Open {
+        open_in(&Store::at(self.dir.path()), engine)
+    }
+}
+
+fn open_in(store: &Store, engine: &Lines) -> Open {
+    let mut open = reading(engine);
+    let (slot, saved) = store.load(engine.key());
+    open.session.keep_in(store.clone(), slot, saved);
+    open
 }
 
 /// A document that can't be opened.

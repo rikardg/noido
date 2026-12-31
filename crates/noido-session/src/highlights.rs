@@ -11,15 +11,15 @@ use crate::texts::AtHand;
 
 /// The highlights and notes that were saved, and what is known of them.
 #[derive(Debug, Default)]
-pub struct Saved {
-    pub annotations: Vec<Annotation>,
+pub(crate) struct Saved {
+    pub(crate) annotations: Vec<Annotation>,
     /// The file was edited since they were last looked for.
-    pub edited: bool,
+    pub(crate) edited: bool,
     /// The pages that could not be read then.
-    pub unread: Vec<usize>,
+    pub(crate) unread: Vec<usize>,
     /// Their places may be those in other text, as an older noido left them
     /// in text that reflows: `Slot::distrust_name` in noido-state says so.
-    pub old_places: bool,
+    pub(crate) old_places: bool,
 }
 
 /// What came of finishing a note.
@@ -53,10 +53,10 @@ pub struct Found {
     pub relocated: bool,
 }
 
-/// How far the text was searched for the highlights: what an app saves with
-/// them, to know at the next start whether to look for them again.
+/// How far the text was searched for the highlights: what is saved with them,
+/// to know at the next start whether to look for them again.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Searched {
+pub(crate) enum Searched {
     /// There are none, so those made from here on are in this text.
     NothingToFind,
     /// All of it, but for the pages that could not be read.
@@ -75,12 +75,16 @@ pub struct Listed<'a> {
 }
 
 /// What [`Session::update`] did.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Updated {
     pub received: Received,
     pub found: Found,
     /// What each Undo or Redo that waited has changed.
     pub stepped: Vec<AnnotationId>,
+    /// The seconds until `update` is to be called again for a save, if it is.
+    /// It takes the place of what the last `update` gave, also when it is
+    /// `None`.
+    pub save_in: Option<f64>,
 }
 
 /// The highlights of a session.
@@ -197,12 +201,12 @@ impl Session {
     /// Readies the highlights for text that comes in place of what there is,
     /// and says whether to look for them in it, and if so, whether also for
     /// those that moved.
-    pub(crate) fn before_text(&mut self, change: Change) -> Option<bool> {
+    pub(crate) fn before_text(&mut self, change: &Change) -> Option<bool> {
         let looking = self.highlights.request.take();
         match change {
             // What was asked goes with the old text thread.
             Change::LaidOut => Some(looking.is_some_and(|request| request.relocate)),
-            Change::Edited => {
+            Change::Edited(_) => {
                 self.quote_at_hand();
                 self.highlights.contents_changed();
                 self.highlights.searched = None;
@@ -229,6 +233,7 @@ impl Session {
         let relocate = relocate || highlights.request.as_ref().is_some_and(|r| r.relocate);
         if highlights.to_find().is_empty() && !(relocate && highlights.list.has_steps()) {
             self.highlights.searched = Some(Searched::NothingToFind);
+            self.note_searched();
             return;
         }
         self.quote_at_hand();
@@ -308,7 +313,7 @@ impl Session {
     /// made, after [`replace`](Self::replace): only then is there text to look
     /// in. To be called also with none, as [`take_searched`](Self::take_searched)
     /// tells then that there are none to look for.
-    pub fn restore(&mut self, saved: Saved) {
+    pub(crate) fn restore(&mut self, saved: Saved) {
         debug_assert!(self.highlights.draft.is_none(), "its note is replaced");
         debug_assert!(!self.is_looking(), "the answer is for other highlights");
         let Saved {
@@ -581,26 +586,27 @@ impl Session {
         // each opening until they are found.
         if relocate && !unsettled {
             self.highlights.searched = Some(Searched::Read { unread });
+            self.note_searched();
         }
         Found { changed, relocated }
     }
 
     /// How far the text was searched for the highlights, once for each time
-    /// that is new. For an app that saves it with them.
+    /// that is new, to save it with them.
     ///
     /// It says what [`Saved`] is to have the next time. After an edit that is
     /// `edited`, until this gives something: with
     /// [`NothingToFind`](Searched::NothingToFind) no longer, and with
     /// [`Read`](Searched::Read) only if there are `unread` pages, which are
     /// saved too.
-    pub fn take_searched(&mut self) -> Option<Searched> {
+    pub(crate) fn take_searched(&mut self) -> Option<Searched> {
         self.highlights.searched.take()
     }
 
     /// Gives the highlights without a quote one from the pages' text, where it
     /// is at hand. For before they are saved, if the text thread may not get
     /// to them in time.
-    pub fn quote_at_hand(&mut self) {
+    pub(crate) fn quote_at_hand(&mut self) {
         let pages = AtHand {
             texts: &self.texts,
             locations: &self.locations,
@@ -618,7 +624,7 @@ impl Session {
     /// The highlights and notes with the one being written among them, so that
     /// quitting doesn't lose it. Call [`quote_at_hand`](Self::quote_at_hand)
     /// first.
-    pub fn to_save(&self) -> Vec<Annotation> {
+    pub(crate) fn to_save(&self) -> Vec<Annotation> {
         let Some(draft) = &self.highlights.draft else {
             return self.annotations().items().to_vec();
         };
@@ -630,11 +636,16 @@ impl Session {
 
     /// Takes in all that has come: [`receive`](Self::receive),
     /// [`apply_found`](Self::apply_found), and
-    /// [`step_waiting`](Self::step_waiting) until none is left.
+    /// [`step_waiting`](Self::step_waiting) until none is left. Then it saves
+    /// what is due: see [`save_settled`](Self::save_settled), also for `now`.
+    ///
+    /// Call it after a wake, when [`Updated::save_in`] is over, and after each
+    /// change: the time until a save counts from the call that first sees the
+    /// change.
     ///
     /// A note being written whose text is gone stays, as the reader may still
     /// be typing: see [`draft_is_hidden`](Self::draft_is_hidden).
-    pub fn update(&mut self) -> Updated {
+    pub fn update(&mut self, now: f64) -> Updated {
         let received = self.receive();
         let found = self.apply_found();
         let mut stepped = Vec::new();
@@ -647,6 +658,7 @@ impl Session {
             received,
             found,
             stepped,
+            save_in: self.save_settled(now),
         }
     }
 }
@@ -680,7 +692,7 @@ mod tests {
     use noido_text::{PageText, testing};
 
     use super::*;
-    use crate::testing::{Closed, HANG, Lines, Open, reading, session, source, until};
+    use crate::testing::{Closed, HANG, Lines, Open, an_edit, reading, session, source, until};
     use HighlightColour::{Blue, Green, Yellow};
 
     /// Where `word` is on the pages.
@@ -762,7 +774,7 @@ mod tests {
     fn edit_held(s: &mut Open, pages: &[&str]) -> Lines {
         let engine = Lines::new(pages);
         engine.hold(true);
-        s.change_to(&engine, Change::Edited);
+        s.change_to(&engine, an_edit());
         engine
     }
 
@@ -803,10 +815,7 @@ mod tests {
         let mut s = session(&["a cat sat"]);
         let id = mark(&mut s, "cat");
         settle(&mut s);
-        s.change_to(
-            &Lines::new(&["a new page", "then a cat sat"]),
-            Change::Edited,
-        );
+        s.change_to(&Lines::new(&["a new page", "then a cat sat"]), an_edit());
         let found = settle(&mut s);
         assert_eq!(words(&s, id).unwrap(), "cat");
         assert!(found.changed && found.relocated);
@@ -823,10 +832,7 @@ mod tests {
         let sat = place(&s, "sat");
         s.begin_note_at(sat);
         s.put_text(0, page_text("a cat sat"));
-        s.change_to(
-            &Lines::new(&["a new page", "then a cat sat"]),
-            Change::Edited,
-        );
+        s.change_to(&Lines::new(&["a new page", "then a cat sat"]), an_edit());
         engine.hold(false);
         settle(&mut s);
         assert_eq!(words(&s, id).unwrap(), "cat");
@@ -840,7 +846,7 @@ mod tests {
         engine.hold(true);
         let mut s = reading(&engine);
         let id = mark(&mut s, "cat");
-        s.change_to(&Lines::new(&["a dog sat"]), Change::Edited);
+        s.change_to(&Lines::new(&["a dog sat"]), an_edit());
         engine.hold(false);
         settle(&mut s);
         assert_eq!(s.annotations().get(id).unwrap().quote, None);
@@ -851,10 +857,10 @@ mod tests {
         let mut s = session(&["a cat sat"]);
         let id = mark(&mut s, "cat");
         settle(&mut s);
-        s.change_to(&Lines::new(&["a dog ran"]), Change::Edited);
+        s.change_to(&Lines::new(&["a dog ran"]), an_edit());
         assert!(settle(&mut s).relocated);
         assert_eq!(words(&s, id), None);
-        s.change_to(&Lines::new(&["here", "a cat sat"]), Change::Edited);
+        s.change_to(&Lines::new(&["here", "a cat sat"]), an_edit());
         assert!(settle(&mut s).relocated);
         assert_eq!(words(&s, id).unwrap(), "cat");
     }
@@ -875,7 +881,7 @@ mod tests {
         ];
         let held = Lines::flowing(&edited, 2);
         held.hold(true);
-        s.change_to(&held, Change::Edited);
+        s.change_to(&held, an_edit());
         s.change_to(&Lines::flowing(&edited, 1), Change::LaidOut);
         held.hold(false);
         settle(&mut s);
@@ -933,10 +939,7 @@ mod tests {
         let mut s = session(&["a cat sat"]);
         let id = mark(&mut s, "cat");
         settle(&mut s);
-        s.change_to(
-            &Lines::new(&["a new page", "then a cat sat"]),
-            Change::Edited,
-        );
+        s.change_to(&Lines::new(&["a new page", "then a cat sat"]), an_edit());
         until(&mut s, Session::has_found);
         s.set_colour(id, Green);
         assert_eq!(s.apply_found(), Found::default());
@@ -973,10 +976,7 @@ mod tests {
         let mut s = session(&["a cat sat"]);
         let id = mark(&mut s, "cat");
         settle(&mut s);
-        s.change_to(
-            &Lines::new(&["a new page", "then a cat sat"]),
-            Change::Edited,
-        );
+        s.change_to(&Lines::new(&["a new page", "then a cat sat"]), an_edit());
         until(&mut s, Session::has_found);
         let other = mark(&mut s, "new");
         assert!(!s.has_found());
@@ -992,10 +992,7 @@ mod tests {
         s.begin_note_at(spot);
         s.write_text("half a");
         settle(&mut s);
-        s.change_to(
-            &Lines::new(&["a new page", "then a cat sat"]),
-            Change::Edited,
-        );
+        s.change_to(&Lines::new(&["a new page", "then a cat sat"]), an_edit());
         s.write_text("half a note");
         settle(&mut s);
         assert!(!s.draft_is_hidden());
@@ -1012,7 +1009,7 @@ mod tests {
         s.begin_note_at(spot);
         s.write_text("half");
         settle(&mut s);
-        s.change_to(&Lines::new(&["something else"]), Change::Edited);
+        s.change_to(&Lines::new(&["something else"]), an_edit());
         settle(&mut s);
         assert!(s.draft_is_hidden());
         let id = s.finish_note().added.unwrap();
@@ -1023,7 +1020,7 @@ mod tests {
         settle(&mut s);
         s.begin_note(id);
         assert!(!s.draft_is_hidden());
-        s.change_to(&Lines::new(&["a third text"]), Change::Edited);
+        s.change_to(&Lines::new(&["a third text"]), an_edit());
         settle(&mut s);
         assert!(s.draft_is_hidden());
     }
@@ -1036,7 +1033,7 @@ mod tests {
         let mut s = reading(&engine);
         let spot = place(&s, "cat");
         s.begin_note_at(spot);
-        s.change_to(&Lines::new(&["a dog ran"]), Change::Edited);
+        s.change_to(&Lines::new(&["a dog ran"]), an_edit());
         engine.hold(false);
         settle(&mut s);
         s.put_text(0, page_text("a dog ran"));
@@ -1285,7 +1282,7 @@ mod tests {
             engine: Arc::new(Closed),
             ..source(&s.lines, &transforms)
         };
-        s.replace(closed, Change::Edited);
+        s.replace(closed, an_edit());
         until(&mut s, Session::is_gone);
         assert_eq!(s.undo(), Stepped::Changed(id));
     }
@@ -1298,7 +1295,7 @@ mod tests {
         assert_eq!(s.take_searched(), None, "only a quote was asked for");
         let mut broken = Lines::new(&["a dog ran", "y"]);
         broken.unreadable = Some(1);
-        s.change_to(&broken, Change::Edited);
+        s.change_to(&broken, an_edit());
         assert_eq!(s.take_searched(), None);
         settle(&mut s);
         let read = Searched::Read { unread: vec![1] };
@@ -1332,9 +1329,9 @@ mod tests {
     fn a_text_that_is_searched_no_more_says_nothing_of_the_next() {
         let mut s = session(&["a cat sat"]);
         mark(&mut s, "cat");
-        s.change_to(&Lines::new(&["a dog ran"]), Change::Edited);
+        s.change_to(&Lines::new(&["a dog ran"]), an_edit());
         settle(&mut s);
-        s.change_to(&Lines::new(&["a cow ran"]), Change::Edited);
+        s.change_to(&Lines::new(&["a cow ran"]), an_edit());
         assert_eq!(s.take_searched(), None);
         settle(&mut s);
         s.change_to(&Lines::new(&["a pig ran"]), Change::Other);
@@ -1349,7 +1346,7 @@ mod tests {
         settle(&mut s);
         let mut broken = Lines::flowing(&["a dog ran", "over the hill", "all night"], 1);
         broken.unreadable = Some(1);
-        s.change_to(&broken, Change::Edited);
+        s.change_to(&broken, an_edit());
         settle(&mut s);
         assert_eq!(s.take_searched(), None);
     }
@@ -1373,10 +1370,7 @@ mod tests {
         let id = mark(&mut s, "cat");
         settle(&mut s);
         s.remove(id);
-        s.change_to(
-            &Lines::new(&["a new page", "then a cat sat"]),
-            Change::Edited,
-        );
+        s.change_to(&Lines::new(&["a new page", "then a cat sat"]), an_edit());
         assert!(s.is_looking());
         settle(&mut s);
         assert_eq!(s.undo(), Stepped::Changed(id));
@@ -1479,7 +1473,7 @@ mod tests {
         // Nothing that the reader can see is left to undo.
         s.begin_note(id);
         s.write_text("z");
-        s.change_to(&Lines::new(&["something else"]), Change::Edited);
+        s.change_to(&Lines::new(&["something else"]), an_edit());
         settle(&mut s);
         assert_eq!(offered(&s), (false, false));
         assert_eq!(s.undo(), Stepped::Nothing);
@@ -1497,12 +1491,12 @@ mod tests {
         s.undo();
         s.undo();
         s.want_text(0);
-        assert_eq!(s.update(), Updated::default());
+        assert_eq!(s.update(0.0), Updated::default());
         engine.hold(false);
         let mut all = Updated::default();
         while all.stepped.is_empty() || all.received.pages.is_empty() {
             s.wakes.recv_timeout(HANG).expect("not woken");
-            let new = s.update();
+            let new = s.update(0.0);
             all.received.pages.extend(new.received.pages);
             all.found.relocated |= new.found.relocated;
             all.stepped.extend(new.stepped);
@@ -1565,7 +1559,7 @@ mod tests {
         let mat = mark(&mut s, "mat");
         let cat = mark(&mut s, "cat");
         settle(&mut s);
-        s.change_to(&Lines::new(&["a dog ran", night]), Change::Edited);
+        s.change_to(&Lines::new(&["a dog ran", night]), an_edit());
         settle(&mut s);
         let listed: Vec<_> = s.list().iter().map(|l| (l.id, l.page)).collect();
         assert_eq!(listed, [(cat, None), (mat, Some(1))]);
@@ -1666,7 +1660,7 @@ mod tests {
             let lines: Vec<_> = self.lines.iter().map(|&n| line(n)).collect();
             let lines: Vec<_> = lines.iter().map(String::as_str).collect();
             // Only a text that flows has other pages in another layout.
-            if self.flows || change != Change::LaidOut {
+            if self.flows || !matches!(change, Change::LaidOut) {
                 self.on_page = 1 + self.dice.below(3);
             }
             let on_page = self.on_page;
@@ -1879,7 +1873,7 @@ mod tests {
                     }
                 }
             }
-            self.lay_out(Change::Edited);
+            self.lay_out(an_edit());
         }
 
         /// Puts in all answers, and carries out what waited for them.
@@ -1940,7 +1934,7 @@ mod tests {
             self.steps.push("undo and redo all".into());
             // With all of the text there, all can be seen.
             self.lines = (0..self.made).collect();
-            self.lay_out(Change::Edited);
+            self.lay_out(an_edit());
             self.take_in();
             self.s.finish_note();
             self.know_new();

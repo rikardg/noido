@@ -5,10 +5,12 @@ use std::sync::Arc;
 
 use noido_engine::{LocationMap, PdfBytes, PdfEngine};
 use noido_render::{Counted, SearchUpdate, TextSearcher, Transforms};
+use noido_state::{DocKey, DocState};
 #[cfg(any(test, feature = "test-util"))]
 use noido_text::PageText;
 
 use crate::highlights::Highlights;
+use crate::saving::Saving;
 use crate::search::{Arrived, First, Search};
 use crate::texts::Texts;
 
@@ -28,14 +30,17 @@ pub struct Source {
 }
 
 /// Why a session reads something else.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum Change {
     /// The same text on other pages. Highlights keep their places in it.
     LaidOut,
-    /// Other text: the file was edited. The highlights are looked for in it.
-    Edited,
-    /// Another document. The highlights, Undo and the note being written go;
-    /// [`Session::restore`] takes those of the new one.
+    /// Other text: the file was edited, and is known by this key now. The
+    /// highlights are looked for in it.
+    Edited(DocKey),
+    /// Another document. The highlights, Undo and the note being written go:
+    /// what isn't saved of them is lost, so call [`Session::save_and_wait`]
+    /// first. Nothing is saved until [`Session::keep_in`] or
+    /// [`Session::restore_moved`] takes those of the new one.
     Other,
 }
 
@@ -50,6 +55,9 @@ pub struct Received {
     pub pages: Vec<usize>,
     /// The counts of words and characters came.
     pub counts: bool,
+    /// The document couldn't be written to the disk. That is tried again, but
+    /// not told again before a save has landed.
+    pub save_failed: bool,
 }
 
 /// The thread that reads the document's text, and the turns it reads by.
@@ -62,17 +70,31 @@ pub(crate) struct Reader {
 ///
 /// It does nothing by itself: the reading is done on the text thread, and
 /// there is no timer. Any thread may call it, one at a time. No call waits
-/// for the disk or for the text of a page: what isn't there yet is asked for,
-/// the app is woken when it may have come, and [`receive`](Self::receive)
-/// takes it in.
+/// for the text of a page: what isn't there yet is asked for, the app is woken
+/// when it may have come, and [`receive`](Self::receive) takes it in. Only
+/// [`save_and_wait`](Self::save_and_wait) and [`wait_saved`](Self::wait_saved)
+/// wait for the disk.
+///
+/// Dropping it closes the document and saves nothing: call
+/// [`save`](Self::save) or [`save_and_wait`](Self::save_and_wait) first. What
+/// they have queued still reaches the disk. The app keeps a clone of the
+/// [`Store`](noido_state::Store) for as long as it runs: dropping the last one
+/// waits for all that is queued.
+///
+/// There is to be only one session at a time for a path that is saved: each
+/// would write over what the other has saved.
 pub struct Session {
-    wake: Wake,
+    pub(crate) wake: Wake,
     /// `None` until there is something to read.
     pub(crate) reader: Option<Reader>,
     search: Search,
     pub(crate) texts: Texts,
     pub(crate) locations: Arc<LocationMap>,
     pub(crate) highlights: Highlights,
+    /// What the app has saved beside the highlights.
+    pub(crate) state: Option<DocState>,
+    /// `None` for a document that isn't saved.
+    pub(crate) saving: Option<Saving>,
     /// Whether the counts were asked for, so that they are in a new version
     /// too.
     counting: bool,
@@ -82,7 +104,7 @@ pub struct Session {
 impl Session {
     /// A document of `page_count` pages, without anything to read. Call
     /// [`replace`](Self::replace) with [`Change::Other`] next, and then
-    /// [`restore`](Self::restore).
+    /// [`keep_in`](Self::keep_in) if it is to be saved.
     pub fn new(page_count: usize, locations: Arc<LocationMap>, wake: Wake) -> Session {
         Session {
             wake,
@@ -91,6 +113,8 @@ impl Session {
             texts: Texts::new(page_count),
             locations,
             highlights: Highlights::default(),
+            state: None,
+            saving: None,
             counting: false,
             counts: None,
         }
@@ -99,11 +123,11 @@ impl Session {
     /// Reads `source` from now on. Page text, counts and answers of the old
     /// one go. Hits stay until [`rerun_search`](Self::rerun_search), which has
     /// to follow: a search under way ends here. What becomes of the highlights
-    /// depends on `change`; after [`Change::Other`] call
-    /// [`restore`](Self::restore).
+    /// depends on [`change`](Change).
     pub fn replace(&mut self, source: Source, change: Change) {
         // While the old text is still at hand.
-        let relocate = self.before_text(change);
+        let relocate = self.before_text(&change);
+        self.before_saves(change);
         let Source {
             engine,
             bytes,
@@ -128,9 +152,12 @@ impl Session {
         }
     }
 
-    /// Takes in what the text thread has answered.
+    /// Takes in what the text thread has answered, and whether a save failed.
     pub fn receive(&mut self) -> Received {
-        let mut received = Received::default();
+        let mut received = Received {
+            save_failed: self.take_save_failure(),
+            ..Received::default()
+        };
         let Some(Reader { thread, transforms }) = &self.reader else {
             return received;
         };
@@ -350,7 +377,7 @@ mod tests {
 
     use super::*;
     use crate::Progress;
-    use crate::testing::{Closed, HANG, Lines, reading, session, source, until};
+    use crate::testing::{Closed, HANG, Lines, an_edit, reading, session, source, until};
 
     fn finished(s: &Session) -> bool {
         s.search().progress().is_some_and(|p| p.finished)
@@ -493,7 +520,7 @@ mod tests {
     #[test]
     fn a_new_version_may_have_more_pages() {
         let mut s = session(&["a cat"]);
-        s.change_to(&Lines::new(&["a cat", "a dog"]), Change::Edited);
+        s.change_to(&Lines::new(&["a cat", "a dog"]), an_edit());
         s.want_text(1);
         until(&mut s, |s| text_of(s, 1).is_some());
     }
@@ -504,7 +531,7 @@ mod tests {
         search(&mut s, "cat");
         until(&mut s, finished);
         assert!(s.search().no_text());
-        s.change_to(&Lines::new(&["a cat"]), Change::Edited);
+        s.change_to(&Lines::new(&["a cat"]), an_edit());
         assert!(!s.search().no_text());
     }
 
@@ -516,7 +543,7 @@ mod tests {
         until(&mut s, |s| s.counts().is_some());
         assert_eq!(s.counts().unwrap().total.words, 2);
 
-        s.change_to(&Lines::new(&["not a dog"]), Change::Edited);
+        s.change_to(&Lines::new(&["not a dog"]), an_edit());
         assert_eq!(s.counts(), None);
         loop {
             let seen = s.receive();
@@ -541,7 +568,7 @@ mod tests {
                 page_count: 1,
                 locations: Arc::default(),
             },
-            Change::Edited,
+            an_edit(),
         );
         s.want_text(0);
         assert!(!s.is_gone());
