@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+cssparser.workspace = true
 pulldown-cmark.workspace = true
 roxmltree.workspace = true
 unicode-normalization.workspace = true
