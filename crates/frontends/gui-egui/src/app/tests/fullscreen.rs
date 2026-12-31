@@ -307,7 +307,7 @@ fn esc_while_the_button_is_down_stays_in_fullscreen() {
 #[test]
 fn esc_stops_editing_a_highlight_before_it_leaves_fullscreen() {
     let mut h = fullscreen_harness();
-    h.app.select.editing = h.app.annotations.add(Annotation::new(
+    h.app.select.editing = h.app.session.annotations_mut().add(Annotation::new(
         Caret { page: 0, char: 0 },
         Caret { page: 0, char: 3 },
         HighlightColour::Yellow,

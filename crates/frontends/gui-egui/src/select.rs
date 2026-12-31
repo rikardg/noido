@@ -857,7 +857,8 @@ mod tests {
             editing: id,
             ..State::default()
         };
-        let session = noido_session::Session::new(3, std::sync::Arc::new(|| {}));
+        let session =
+            noido_session::Session::new(3, Default::default(), std::sync::Arc::new(|| {}));
         state.settle(session.texts(), &map, &highlights);
         assert_eq!(
             state.selection.and_then(|s| s.carets()),

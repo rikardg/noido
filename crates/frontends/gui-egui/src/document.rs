@@ -6,7 +6,7 @@ use std::sync::Arc;
 use eframe::egui;
 use noido_core::{Target, TextKind, preset_of};
 use noido_engine::PdfBytes;
-use noido_session::{AnyEngine, Session, Source};
+use noido_session::{AnyEngine, Change, Session, Source};
 use noido_settings::{PresetsFile, SettingsFile};
 use noido_state::{DocKey, DocState, Slot, Store};
 
@@ -144,13 +144,20 @@ pub fn open(
         bytes,
     } = Version::start(&engine, &transforms, bytes, &shared_waker(ctx, viewport))
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut session = Session::new(info.engine_sizes.len(), shared_waker(ctx, viewport));
-    session.replace(Source {
+    let page_count = info.engine_sizes.len();
+    let mut session = Session::new(
+        page_count,
+        info.locations.clone(),
+        shared_waker(ctx, viewport),
+    );
+    let text = Source {
         engine: engine.clone(),
         bytes: bytes.clone(),
         transforms: transforms.clone(),
-        page_count: info.engine_sizes.len(),
-    });
+        page_count,
+        locations: info.locations.clone(),
+    };
+    session.replace(text, Change::Other);
     let source = info::Source {
         engine: engine.clone(),
         bytes: bytes.clone(),

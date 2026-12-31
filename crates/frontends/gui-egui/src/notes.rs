@@ -3,8 +3,8 @@
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 use noido_core::note_layout::{Area, MARGIN_MIN, Margins};
 use noido_core::note_place::Hung;
-use noido_core::{Annotation, AnnotationId, Annotations, Location, LocationMap, Note};
-use noido_session::{Draft, DraftTarget};
+use noido_core::{Annotation, AnnotationId, Location, LocationMap};
+use noido_session::{DraftTarget, Finished, Session};
 use noido_text::PageText;
 
 /// A note icon's side, in points: the same at every zoom.
@@ -110,6 +110,19 @@ impl CardId {
     }
 }
 
+/// Whether the note being written is what `id`'s card writes.
+pub fn draft_is(session: &Session, id: CardId) -> bool {
+    draft_card(session) == Some(id)
+}
+
+/// The card that the note being written is written in.
+pub fn draft_card(session: &Session) -> Option<CardId> {
+    session.draft().map(|draft| match draft.target {
+        DraftTarget::Note(id) => CardId::Note(id),
+        DraftTarget::NewSpot(_) => CardId::New,
+    })
+}
+
 /// The id of the text field of `id`'s card.
 pub fn field_id(id: CardId) -> egui::Id {
     egui::Id::unique("note-text").with(id)
@@ -131,8 +144,8 @@ pub const PEEK_GRACE: f64 = 0.3;
 /// the most it grows to before its text scrolls.
 pub const CARD_SIZE: Vec2 = vec2(330.0, 200.0);
 
-/// The note cards on screen: the one peeked at, those opened, and the
-/// text being written in one.
+/// The note cards on screen: the one peeked at and those opened. The text
+/// being written in one is in the session.
 #[derive(Debug, Default)]
 pub struct Cards {
     /// The note whose card shows while the pointer is near.
@@ -146,8 +159,6 @@ pub struct Cards {
     pub closed_at: Option<Vec<AnnotationId>>,
     /// The notes whose cards stay until closed, in the order opened.
     pub open: Vec<AnnotationId>,
-    /// The text being written, not yet in the document.
-    pub draft: Option<Draft>,
     /// The note whose icon the primary button went down on.
     pub pressed: Option<CardId>,
     /// Each card's parts as last drawn.
@@ -164,9 +175,6 @@ pub struct Cards {
     pub resize_from: Vec2,
     /// The card whose field takes focus once it is drawn.
     pub focus: Option<CardId>,
-    /// A new note was begun, or made by a commit: it is to be anchored. Once
-    /// for each, as text that can't be read would be asked for forever.
-    pub added: bool,
     /// The draft's field let go: written once every card is drawn, so all
     /// of them are drawn with the notes there were.
     pub commit_later: bool,
@@ -317,33 +325,14 @@ impl Cards {
             .map(|(id, _)| *id)
     }
 
-    /// What a save keeps of `annotations`: with the draft written in, so
-    /// text being written isn't lost to a quit.
-    pub fn written(&self, annotations: &Annotations) -> Vec<Annotation> {
-        if self.draft.is_none() {
-            return annotations.items().to_vec();
-        }
-        let mut list = annotations.without_steps();
-        let mut cards = Cards {
-            draft: self.draft.clone(),
-            ..Cards::default()
-        };
-        cards.commit(&mut list);
-        list.items().to_vec()
-    }
-
     /// The cards to draw: those open, the peeked one, and a note being
     /// made.
-    pub fn shown(&self) -> Vec<CardId> {
+    pub fn shown(&self, session: &Session) -> Vec<CardId> {
         let mut shown: Vec<_> = self.open.iter().copied().map(CardId::Note).collect();
         if let Some(peek) = self.peek.filter(|p| !self.open.contains(p)) {
             shown.push(CardId::Note(peek));
         }
-        if self
-            .draft
-            .as_ref()
-            .is_some_and(|d| matches!(d.target, DraftTarget::NewSpot(_)))
-        {
+        if draft_is(session, CardId::New) {
             shown.push(CardId::New);
         }
         // One card each: two would both take the field's keys.
@@ -354,19 +343,6 @@ impl Cards {
             first
         });
         shown
-    }
-
-    /// Whether the draft is what `id`'s card writes.
-    pub fn draft_is(&self, id: CardId) -> bool {
-        self.draft_card() == Some(id)
-    }
-
-    /// The card that the draft is written in.
-    pub fn draft_card(&self) -> Option<CardId> {
-        self.draft.as_ref().map(|draft| match draft.target {
-            DraftTarget::Note(id) => CardId::Note(id),
-            DraftTarget::NewSpot(_) => CardId::New,
-        })
     }
 
     /// Has the layout keep `id`'s card where it was drawn, if it placed it.
@@ -418,21 +394,19 @@ impl Cards {
     }
 
     /// Where the card being written is held, if it is.
-    pub fn held(&self) -> Option<(CardId, Stand)> {
-        self.held.filter(|(id, _)| self.draft_is(*id))
+    pub fn held(&self, session: &Session) -> Option<(CardId, Stand)> {
+        self.held.filter(|(id, _)| draft_is(session, *id))
     }
 
     /// Starts writing annotation `id`'s note, its card open: the draft
     /// starts from the note's text. A draft on another note is written
     /// first. `false`, and no draft, if there is no such annotation.
-    pub fn write(&mut self, id: AnnotationId, annotations: &mut Annotations) -> bool {
-        if self.draft_on() != Some(id) {
-            self.commit(annotations);
-            let Some(annotation) = annotations.get(id) else {
-                return false;
-            };
-            let text = (annotation.note.as_ref()).map_or_else(String::new, |n| n.text.clone());
-            self.draft = Some(Draft::new(DraftTarget::Note(id), text));
+    pub fn write(&mut self, id: AnnotationId, session: &mut Session) -> bool {
+        if !draft_is(session, id.into()) {
+            self.commit(session);
+        }
+        if !session.begin_note(id) {
+            return false;
         }
         if !self.open.contains(&id) {
             self.open.push(id);
@@ -444,19 +418,18 @@ impl Cards {
     }
 
     /// Starts a new note at `at`, its card open and its field to take
-    /// focus; a draft on another note is written first. Its quote is asked for
-    /// now: the text can change while it is written.
-    pub fn write_new(&mut self, at: Location, annotations: &mut Annotations) {
-        self.commit(annotations);
-        self.added = true;
-        self.draft = Some(Draft::new(DraftTarget::NewSpot(at), String::new()));
+    /// focus; a draft on another note is written first.
+    pub fn write_new(&mut self, at: Location, session: &mut Session) {
+        // This finishes the other, and asks the text thread once for both.
+        session.begin_note_at(at);
+        self.forget_gone(session);
         self.focus = Some(CardId::New);
     }
 
     /// Opens `id`'s card, or closes it when open.
-    pub fn toggle(&mut self, id: AnnotationId, annotations: &mut Annotations) {
+    pub fn toggle(&mut self, id: AnnotationId, session: &mut Session) {
         if self.open.contains(&id) {
-            self.close(id, annotations);
+            self.close(id, session);
         } else {
             self.closed_at = None;
             self.open.push(id);
@@ -486,10 +459,10 @@ impl Cards {
     /// Opens the first of `spot`, the notes under one icon; or, with one of
     /// them open, closes that and opens the one after it, if there is one. If
     /// not, none is peeked at until the pointer has left the icon.
-    pub fn step(&mut self, spot: &[AnnotationId], annotations: &mut Annotations) {
+    pub fn step(&mut self, spot: &[AnnotationId], session: &mut Session) {
         let Some(at) = spot.iter().position(|i| self.open.contains(i)) else {
             if let Some(&first) = spot.first() {
-                self.toggle(first, annotations);
+                self.toggle(first, session);
             }
             return;
         };
@@ -497,19 +470,19 @@ impl Cards {
             // Before closing, which may take the note away.
             self.closed_at = Some(spot.to_vec());
         }
-        self.close(spot[at], annotations);
+        self.close(spot[at], session);
         let Some(&next) = spot.get(at + 1) else {
             return;
         };
         if !self.open.contains(&next) {
-            self.toggle(next, annotations);
+            self.toggle(next, session);
         }
     }
 
     /// Closes `id`'s card, writing its draft first.
-    pub fn close(&mut self, id: AnnotationId, annotations: &mut Annotations) {
-        if self.draft_on() == Some(id) {
-            self.commit(annotations);
+    pub fn close(&mut self, id: AnnotationId, session: &mut Session) {
+        if draft_is(session, id.into()) {
+            self.commit(session);
         }
         self.open.retain(|&i| i != id);
         if self.peek == Some(id) {
@@ -517,53 +490,21 @@ impl Cards {
         }
     }
 
-    /// The annotation the draft is on, if it is on one.
-    pub fn draft_on(&self) -> Option<AnnotationId> {
-        match self.draft.as_ref()?.target {
-            DraftTarget::Note(id) => Some(id),
-            DraftTarget::NewSpot(_) => None,
-        }
+    /// Finishes the note being written, and forgets the cards of one that it
+    /// took away.
+    pub fn commit(&mut self, session: &mut Session) -> Finished {
+        let finished = session.finish_note();
+        self.forget_gone(session);
+        finished
     }
 
-    /// Writes the draft into `annotations` as one change, and drops it:
-    /// a note's new text (an empty one takes the note away), or a new
-    /// spot with its text (an empty one leaves nothing). Whether the
-    /// document changed.
-    pub fn commit(&mut self, annotations: &mut Annotations) -> bool {
-        let Some(draft) = self.draft.take() else {
-            return false;
-        };
-        let spot = draft.spot();
-        match draft.target {
-            DraftTarget::Note(id) => {
-                let changed = annotations.set_note_text(id, &draft.text);
-                self.forget_gone(annotations);
-                changed
-            }
-            DraftTarget::NewSpot(_) => {
-                let Some(spot) = spot.filter(|_| !draft.text.is_empty()) else {
-                    return false;
-                };
-                let added = annotations.add(Annotation {
-                    colour: draft.colour,
-                    note: Some(Note::new(draft.text)),
-                    ..spot
-                });
-                self.added |= added.is_some();
-                added.is_some()
-            }
-        }
-    }
-
-    /// Forgets the notes that are no longer in `annotations`. One that comes
+    /// Forgets the notes that are no longer in the document. One that comes
     /// back has its card closed.
-    pub fn forget_gone(&mut self, annotations: &Annotations) {
-        self.draft
-            .take_if(|draft| matches!(draft.target, DraftTarget::Note(id) if !annotations.has(id)));
-        let written = self.draft_on();
+    pub fn forget_gone(&mut self, session: &Session) {
+        let written = draft_card(session);
         let is_there = |id: AnnotationId| {
-            let item = annotations.get(id);
-            item.is_some_and(|item| item.note.is_some() || written == Some(id))
+            let item = session.annotations().get(id);
+            item.is_some_and(|item| item.note.is_some() || written == Some(id.into()))
         };
         let stays = |card: CardId| card.note().is_none_or(is_there);
         self.peek = self.peek.filter(|&id| is_there(id));
@@ -731,6 +672,8 @@ pub fn rect(area: Area) -> Rect {
 
 #[cfg(test)]
 mod tests {
+    use noido_core::Note;
+
     use super::*;
 
     /// A context whose buttons use `size`-point text: 11 is what the
@@ -792,19 +735,22 @@ mod tests {
         assert_eq!(card_min(&button_text(11.0)), CARD_MIN);
     }
 
-    fn list_of(n: usize) -> Annotations {
-        let mut list = Annotations::default();
+    /// A document with `n` notes, and their ids.
+    fn session_of(n: usize) -> (Session, Vec<AnnotationId>) {
+        let mut session = Session::new(1, Default::default(), std::sync::Arc::new(|| {}));
+        let list = session.annotations_mut();
         for i in 0..n {
             let at = Location { part: 0, char: i };
             list.add(Annotation::spot(at, Note::new(format!("{i}"))));
         }
-        list
+        let ids = list.ids().to_vec();
+        (session, ids)
     }
 
     #[test]
     fn the_cards_of_a_note_that_is_gone_are_forgotten_and_no_others() {
-        let mut list = list_of(4);
-        let [first, _, third, last] = list.ids()[..] else {
+        let (mut session, ids) = session_of(4);
+        let [first, _, third, last] = ids[..] else {
             panic!("not four");
         };
         let mut cards = Cards {
@@ -813,34 +759,35 @@ mod tests {
             pressed: Some(CardId::New),
             focus: Some(third.into()),
             dragging: Some((third.into(), Drag::Move, vec2(5.0, 0.0))),
-            draft: Some(Draft::new(DraftTarget::Note(last), "x".into())),
             ..Cards::default()
         };
-        list.remove(third);
-        cards.forget_gone(&list);
+        session.begin_note(last);
+        session.remove(third);
+        cards.forget_gone(&session);
         assert_eq!(cards.open, [first, last]);
         assert_eq!(cards.peek, Some(last));
-        assert_eq!(cards.draft_on(), Some(last));
+        assert!(draft_is(&session, last.into()));
         assert_eq!(cards.pressed, Some(CardId::New));
         assert_eq!((cards.focus, cards.dragging), (None, None));
-        list.remove(last);
-        cards.forget_gone(&list);
+        session.remove(last);
+        cards.forget_gone(&session);
         assert_eq!(cards.open, [first]);
         assert_eq!(cards.peek, None);
-        assert_eq!(cards.draft, None);
+        assert_eq!(session.draft(), None);
     }
 
     #[test]
     fn committing_an_emptied_spot_forgets_its_card() {
-        let mut list = list_of(3);
-        let (second, third) = (list.ids()[1], list.ids()[2]);
+        let (mut session, ids) = session_of(3);
+        let (second, third) = (ids[1], ids[2]);
         let mut cards = Cards {
             open: vec![second, third],
-            draft: Some(Draft::new(DraftTarget::Note(second), String::new())),
             ..Cards::default()
         };
-        assert!(cards.commit(&mut list));
-        assert_eq!(list.items().len(), 2);
+        session.begin_note(second);
+        session.write_text("");
+        assert!(cards.commit(&mut session).changed);
+        assert_eq!(session.annotations().items().len(), 2);
         assert_eq!(cards.open, [third]);
     }
 
@@ -857,50 +804,18 @@ mod tests {
             ([3, 1], ""),
             ([3, 1], "more"),
         ] {
-            let mut list = list_of(5);
-            let [open, next] = spot.map(|place| list.ids()[place]);
+            let (mut session, ids) = session_of(5);
+            let [open, next] = spot.map(|place| ids[place]);
             let mut cards = Cards {
                 open: vec![open],
-                draft: Some(Draft::new(DraftTarget::Note(open), written.into())),
                 ..Cards::default()
             };
-            cards.step(&[open, next], &mut list);
-            assert_eq!(list.has(open), !written.is_empty());
+            session.begin_note(open);
+            session.write_text(written);
+            cards.step(&[open, next], &mut session);
+            assert_eq!(session.annotations().has(open), !written.is_empty());
             assert_eq!(cards.open, [next], "{spot:?}, {written:?}");
         }
-    }
-
-    #[test]
-    fn an_empty_new_spot_leaves_nothing() {
-        let mut list = list_of(0);
-        let mut cards = Cards {
-            draft: Some(Draft::new(
-                DraftTarget::NewSpot(Location { part: 0, char: 3 }),
-                String::new(),
-            )),
-            ..Cards::default()
-        };
-        assert!(!cards.commit(&mut list));
-        assert!(list.items().is_empty());
-        assert!(!list.undo(), "nothing to undo");
-    }
-
-    #[test]
-    fn what_a_save_keeps_has_the_draft_written_in() {
-        let list = list_of(2);
-        let cards = Cards {
-            draft: Some(Draft::new(
-                DraftTarget::Note(list.ids()[1]),
-                "being written".into(),
-            )),
-            ..Cards::default()
-        };
-        // From the items alone: the undo history isn't copied for a save.
-        let kept = cards.written(&list);
-        assert_eq!(kept.len(), 2);
-        assert_eq!(kept[0].note.as_ref().unwrap().text, "0");
-        assert_eq!(kept[1].note.as_ref().unwrap().text, "being written");
-        assert_eq!(list.items()[1].note.as_ref().unwrap().text, "1");
     }
 
     /// Fitted, a page has its scale, and the bars that it needs, frames after

@@ -273,7 +273,7 @@ fn a_reload_to_larger_pages_fits_them() {
 #[test]
 fn a_highlight_follows_its_text_when_scaled() {
     let mut h = fitting(&mixed_engine());
-    h.app.annotations.add(Annotation::new(
+    h.app.session.annotations_mut().add(Annotation::new(
         Caret { page: 4, char: 0 },
         Caret { page: 4, char: 7 },
         HighlightColour::Yellow,

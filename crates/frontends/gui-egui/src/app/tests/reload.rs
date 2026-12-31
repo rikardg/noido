@@ -5,10 +5,10 @@ fn a_highlight_on_a_page_that_cannot_be_read_stays_shown_in_text_that_reflows() 
     let bytes = markdown_bytes(PARAGRAPHS);
     let dir = tempfile::TempDir::new().unwrap();
     let mut h = quoted_in(&bytes, &["lazy dog"], dir.path());
-    let before = h.app.annotations.items().to_vec();
+    let before = h.app.session.annotations().items().to_vec();
     h.reload(Arc::new(UnreadableEngine), recompiled_key());
-    h.until(|h| h.app.anchoring.sent.is_none());
-    assert_eq!(h.app.annotations.items(), before);
+    h.until(|h| !h.app.session.is_looking());
+    assert_eq!(h.app.session.annotations().items(), before);
     assert!(edited_on_disk(&mut h, &dir), "taken for checked");
 }
 
@@ -170,7 +170,7 @@ fn a_reload_in_a_window_with_a_size_keeps_the_centre_not_the_anchor() {
 #[test]
 fn the_window_keeps_the_documents_location_map() {
     let h = Harness::build_with(Arc::new(FlowEngine), |app| app);
-    assert_eq!(h.app.locations, FlowDocument.locations());
+    assert_eq!(*h.app.locations, FlowDocument.locations());
     let pdf = Harness::new();
     assert!(!pdf.app.locations.reflows());
 }
@@ -768,13 +768,13 @@ fn a_reload_closes_the_page_menu() {
     h.until(|h| matches!(h.app.session.texts().get(0), PageTextState::Known(_)));
     h.click(entry.center());
     h.frames(1, vec![]);
-    assert_eq!(h.app.cards.draft, None);
+    assert_eq!(h.app.session.draft(), None);
     assert!(h.text_rect("Add note here").is_none(), "still open");
     // It opens again on the new pages.
     h.right_click(screen_pos(&h, 0, 112.0, 95.0));
     h.click_text("Add note here");
     h.frames(1, vec![]);
-    assert!(h.app.cards.draft.is_some());
+    assert!(h.app.session.draft().is_some());
 }
 
 #[test]
@@ -790,7 +790,7 @@ fn a_new_layout_closes_the_page_menu() {
     h.until(|h| matches!(h.app.session.texts().get(page), PageTextState::Known(_)));
     h.click(entry.center());
     h.frames(1, vec![]);
-    assert_eq!(h.app.cards.draft, None);
+    assert_eq!(h.app.session.draft(), None);
     assert!(h.text_rect("Add note here").is_none(), "still open");
 }
 
@@ -801,7 +801,7 @@ fn a_new_layout_closes_the_page_menu() {
 fn a_highlight_follows_its_text_through_two_changes_in_a_row() {
     let (mut h, _) = selecting();
     highlight_the_cat(&mut h);
-    h.until(|h| h.app.annotations.items()[0].quote.is_some());
+    h.until(|h| h.app.session.annotations().items()[0].quote.is_some());
     change_twice(&mut h, |_| {});
     assert_eq!(places(&h), [((0, 7), false)]);
     assert_eq!(quotes(&h), [Some("the cat".to_owned())]);
@@ -844,8 +844,8 @@ fn a_menu_opened_between_two_changes_closes() {
 fn a_card_stays_open_on_its_note_through_two_changes_in_a_row() {
     let (mut h, _) = selecting();
     let index = add_spot(&mut h, 0, 7, "old");
-    h.app.anchor(false);
-    h.until(|h| h.app.annotations.items()[0].quote.is_some());
+    h.app.session.look_again(false);
+    h.until(|h| h.app.session.annotations().items()[0].quote.is_some());
     open_card(&mut h, index);
     type_in(&mut h, index, "one");
     change_twice(&mut h, |_| {});
@@ -868,9 +868,9 @@ fn a_new_note_being_written_is_kept_through_two_changes_in_a_row() {
     begin_note_at_the_cat(&mut h, "one");
     let from = drafted_at(&h);
     change_twice(&mut h, |_| {});
-    let draft = h.app.cards.draft.as_ref().unwrap();
+    let draft = h.app.session.draft().unwrap();
     assert_eq!(draft.text, "one");
-    assert!(h.app.annotations.items().is_empty());
+    assert!(h.app.session.annotations().items().is_empty());
     assert_eq!(drafted_at(&h).char, from.char + 7);
 }
 
@@ -936,7 +936,7 @@ fn add_note_here_follows_a_page_that_is_scaled() {
     h.frames(1, vec![]);
     h.click_text("Add note here");
     h.frames(1, vec![]);
-    let draft = h.app.cards.draft.clone().expect("a draft");
+    let draft = h.app.session.draft().cloned().expect("a draft");
     let cat = noido_core::Location { part: 2, char: 7 };
     assert_eq!(draft.target, noido_session::DraftTarget::NewSpot(cat));
 }
@@ -949,7 +949,7 @@ fn add_note_here_is_disabled_on_a_page_without_text() {
     let entry = h.text_rect("Add note here").expect("the menu offers it");
     h.click(entry.center());
     h.frames(1, vec![]);
-    assert_eq!(h.app.cards.draft, None);
+    assert_eq!(h.app.session.draft(), None);
     assert!(!h.app.placing_note);
 }
 
@@ -962,19 +962,16 @@ fn writing_in_a_card_after_a_spot_was_emptied_edits_that_card() {
     let b = add_spot(&mut h, 0, 15, "B");
     let c = add_spot(&mut h, 0, 18, "C");
     // Apart, so each field can be clicked.
-    h.app.annotations.set_card(b, None, Some([360.0, 20.0]));
-    h.app.annotations.set_card(c, None, Some([0.0, 260.0]));
-    h.app.annotations.set_card(a, None, Some([0.0, 20.0]));
+    h.app.session.set_card(b, None, Some([360.0, 20.0]));
+    h.app.session.set_card(c, None, Some([0.0, 260.0]));
+    h.app.session.set_card(a, None, Some([0.0, 20.0]));
     // Opened as clicks would, without clicking past the cards.
     h.app.cards.open = vec![a, b, c];
     h.frames(1, vec![]);
     let at = away(&h);
     hover(&mut h, at);
     backspace_in(&mut h, a);
-    assert_eq!(
-        h.app.cards.draft.as_ref().map(|d| d.text.as_str()),
-        Some("")
-    );
+    assert_eq!(h.app.session.draft().map(|d| d.text.as_str()), Some(""));
     let field = controls_of(&h, b).text;
     h.click(field.center());
     h.frames(2, vec![]);
@@ -983,7 +980,7 @@ fn writing_in_a_card_after_a_spot_was_emptied_edits_that_card() {
     let at = away(&h);
     h.click(at);
     h.frames(2, vec![]);
-    let texts: Vec<String> = (0..h.app.annotations.items().len())
+    let texts: Vec<String> = (0..h.app.session.annotations().items().len())
         .filter_map(|i| note_text(&h, i))
         .collect();
     assert_eq!(texts.len(), 2, "{texts:?}");
@@ -1006,7 +1003,7 @@ fn typing_in_a_new_note_with_the_pointer_on_its_icon_types_once() {
     h.frames(1, vec![]);
     h.typed("ab");
     h.frames(1, vec![]);
-    assert_eq!(h.app.cards.draft.as_ref().unwrap().text, "ab");
+    assert_eq!(h.app.session.draft().unwrap().text, "ab");
 }
 
 #[test]
@@ -1020,7 +1017,7 @@ fn a_spot_emptied_in_its_card_leaves_the_bar_on_the_highlight_clicked() {
     backspace_in(&mut h, spot);
     click_the_highlight(&mut h);
     h.frames(1, vec![]);
-    assert_eq!(h.app.annotations.items().len(), 1);
+    assert_eq!(h.app.session.annotations().items().len(), 1);
     assert_eq!(h.app.select.editing, Some(h.id(0)));
 }
 
@@ -1067,6 +1064,6 @@ fn a_new_note_gets_its_quote() {
     h.click(at);
     h.frames(1, vec![]);
     write_and_leave(&mut h, "x");
-    assert_eq!(h.app.annotations.items().len(), 1);
-    h.until(|h| h.app.annotations.items()[0].quote.is_some());
+    assert_eq!(h.app.session.annotations().items().len(), 1);
+    h.until(|h| h.app.session.annotations().items()[0].quote.is_some());
 }

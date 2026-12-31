@@ -3,13 +3,17 @@
 
 mod draft;
 mod engine;
+mod highlights;
 mod search;
 mod session;
+#[cfg(test)]
+mod testing;
 mod texts;
 
 pub use draft::{Draft, DraftTarget};
 pub use engine::AnyEngine;
+pub use highlights::{Finished, Found, Saved, Searched, Stepped, Updated};
 pub use noido_render::Transforms;
 pub use search::{Arrived, First, NO_TEXT, Progress, Search};
-pub use session::{Received, Session, Source, Wake};
+pub use session::{Change, Received, Session, Source, Wake};
 pub use texts::{AtHand, TEXT_BUDGET, Texts};

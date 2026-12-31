@@ -3,12 +3,12 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use noido_core::{Anchored, Annotation};
-use noido_engine::{PdfBytes, PdfEngine};
+use noido_engine::{LocationMap, PdfBytes, PdfEngine};
 use noido_render::{Counted, SearchUpdate, TextSearcher, Transforms};
 #[cfg(any(test, feature = "test-util"))]
 use noido_text::PageText;
 
+use crate::highlights::Highlights;
 use crate::search::{Arrived, First, Search};
 use crate::texts::Texts;
 
@@ -23,6 +23,20 @@ pub struct Source {
     pub bytes: PdfBytes,
     pub transforms: Transforms,
     pub page_count: usize,
+    /// Where the pages' characters sit in the document's parts.
+    pub locations: Arc<LocationMap>,
+}
+
+/// Why a session reads something else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// The same text on other pages. Highlights keep their places in it.
+    LaidOut,
+    /// Other text: the file was edited. The highlights are looked for in it.
+    Edited,
+    /// Another document. The highlights, Undo and the note being written go;
+    /// [`Session::restore`] takes those of the new one.
+    Other,
 }
 
 /// What [`Session::receive`] took in.
@@ -39,8 +53,8 @@ pub struct Received {
 }
 
 /// The thread that reads the document's text, and the turns it reads by.
-struct Reader {
-    thread: TextSearcher,
+pub(crate) struct Reader {
+    pub(crate) thread: TextSearcher,
     transforms: Transforms,
 }
 
@@ -54,41 +68,48 @@ struct Reader {
 pub struct Session {
     wake: Wake,
     /// `None` until there is something to read.
-    reader: Option<Reader>,
+    pub(crate) reader: Option<Reader>,
     search: Search,
-    texts: Texts,
+    pub(crate) texts: Texts,
+    pub(crate) locations: Arc<LocationMap>,
+    pub(crate) highlights: Highlights,
     /// Whether the counts were asked for, so that they are in a new version
     /// too.
     counting: bool,
     counts: Option<Counted>,
-    /// Answers for [`take_anchored`](Self::take_anchored).
-    anchored: Vec<(Vec<Annotation>, Anchored)>,
 }
 
 impl Session {
-    /// A document of `page_count` pages, without anything to read until
-    /// [`replace`](Self::replace).
-    pub fn new(page_count: usize, wake: Wake) -> Session {
+    /// A document of `page_count` pages, without anything to read. Call
+    /// [`replace`](Self::replace) with [`Change::Other`] next, and then
+    /// [`restore`](Self::restore).
+    pub fn new(page_count: usize, locations: Arc<LocationMap>, wake: Wake) -> Session {
         Session {
             wake,
             reader: None,
             search: Search::new(),
             texts: Texts::new(page_count),
+            locations,
+            highlights: Highlights::default(),
             counting: false,
             counts: None,
-            anchored: Vec::new(),
         }
     }
 
     /// Reads `source` from now on. Page text, counts and answers of the old
     /// one go. Hits stay until [`rerun_search`](Self::rerun_search), which has
-    /// to follow: a search under way ends here.
-    pub fn replace(&mut self, source: Source) {
+    /// to follow: a search under way ends here. What becomes of the highlights
+    /// depends on `change`; after [`Change::Other`] call
+    /// [`restore`](Self::restore).
+    pub fn replace(&mut self, source: Source, change: Change) {
+        // While the old text is still at hand.
+        let relocate = self.before_text(change);
         let Source {
             engine,
             bytes,
             transforms,
             page_count,
+            locations,
         } = source;
         let wake = self.wake.clone();
         let waker = Box::new(move || wake());
@@ -97,11 +118,14 @@ impl Session {
             thread.count();
         }
         self.counts = None;
-        self.anchored.clear();
         self.texts.reset(page_count);
         self.search.document_changed();
         // With the old thread go its answers still on their way.
         self.reader = Some(Reader { thread, transforms });
+        self.locations = locations;
+        if let Some(relocate) = relocate {
+            self.look(relocate, Vec::new());
+        }
     }
 
     /// Takes in what the text thread has answered.
@@ -148,7 +172,9 @@ impl Session {
                     self.counts = Some(counted);
                     received.counts = true;
                 }
-                SearchUpdate::Anchored { asked, answer } => self.anchored.push((asked, answer)),
+                SearchUpdate::Anchored { asked, answer } => {
+                    self.highlights.answered(&asked, answer)
+                }
             }
         }
         received
@@ -266,43 +292,16 @@ impl Session {
         }
     }
 
-    /// Asks the text thread to give a quote to those of `highlights` that may
-    /// take one; the answer comes through
-    /// [`take_anchored`](Self::take_anchored). `false` without anything to
-    /// read.
-    pub fn quote(&self, highlights: Vec<Annotation>) -> bool {
-        let Some(reader) = &self.reader else {
-            return false;
-        };
-        reader.thread.anchor(highlights, true, false);
-        true
-    }
-
-    /// See [`TextSearcher::find_again`].
-    pub fn find_again(
-        &self,
-        highlights: Vec<Annotation>,
-        steps: Vec<Annotation>,
-        unread: Vec<usize>,
-    ) -> bool {
-        let Some(reader) = &self.reader else {
-            return false;
-        };
-        reader.thread.find_again(highlights, steps, unread);
-        true
-    }
-
-    /// The answers about highlights that came since last asked, each with the
-    /// list that was asked about.
-    pub fn take_anchored(&mut self) -> Vec<(Vec<Annotation>, Anchored)> {
-        std::mem::take(&mut self.anchored)
-    }
-
     /// Whether no answer comes, as the last [`receive`](Self::receive) found
     /// out: the document couldn't be opened, or there is nothing to read. Ask
     /// after each `receive`, also one that took in nothing.
     pub fn is_gone(&self) -> bool {
         (self.reader.as_ref()).is_none_or(|reader| reader.thread.is_gone())
+    }
+
+    /// Where the pages' characters sit in the document's parts.
+    pub fn locations(&self) -> &Arc<LocationMap> {
+        &self.locations
     }
 
     /// Has the text thread read `page`'s text again when next asked.
@@ -341,161 +340,17 @@ fn thread_of(reader: &mut Option<Reader>) -> Option<&mut TextSearcher> {
 
 #[cfg(test)]
 mod tests {
-    use std::ops::{Deref, DerefMut};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc::{self, Receiver};
-    use std::sync::{Condvar, Mutex};
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
     use std::thread;
-    use std::time::Duration;
 
     use noido_core::{Caret, HighlightColour, PageTextState, PageTransform};
-    use noido_engine::{Document, EngineError, Glyph, PixelRect, Rgba8Image, Rotation, Size};
-    use noido_text::testing;
+    use noido_engine::Rotation;
 
     use super::*;
     use crate::Progress;
-
-    /// A passing test never waits for it: it only stops a hang.
-    const HANG: Duration = Duration::from_secs(30);
-
-    /// A document of lines of text. While it is held, no text is read.
-    #[derive(Clone, Default)]
-    struct Lines {
-        pages: Vec<Vec<String>>,
-        unreadable: Option<usize>,
-        held: Arc<(Mutex<bool>, Condvar)>,
-        /// How many times a page's text was asked for.
-        reads: Arc<AtomicUsize>,
-    }
-
-    impl Lines {
-        fn new(pages: &[&str]) -> Self {
-            let lines = |page: &&str| page.lines().map(str::to_owned).collect();
-            Self {
-                pages: pages.iter().map(lines).collect(),
-                ..Self::default()
-            }
-        }
-
-        fn hold(&self, held: bool) {
-            *self.held.0.lock().unwrap() = held;
-            self.held.1.notify_all();
-        }
-
-        /// Waits until the text thread is at a page's text.
-        fn until_reading(&self) {
-            let start = std::time::Instant::now();
-            while self.reads.load(Ordering::SeqCst) == 0 {
-                assert!(start.elapsed() < HANG, "nothing was read");
-                thread::sleep(Duration::from_millis(1));
-            }
-        }
-    }
-
-    impl PdfEngine for Lines {
-        fn open(&self, _: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
-            Ok(Box::new(self.clone()))
-        }
-    }
-
-    impl Document for Lines {
-        fn page_count(&self) -> usize {
-            self.pages.len()
-        }
-
-        fn page_size(&self, _: usize) -> Result<Size, EngineError> {
-            Ok(Size {
-                width: 612.0,
-                height: 792.0,
-            })
-        }
-
-        fn render_tile(&self, _: usize, _: f32, _: PixelRect) -> Result<Rgba8Image, EngineError> {
-            Err(EngineError::Render("no pixels here".into()))
-        }
-
-        fn text(&self, page: usize) -> Result<Vec<Glyph>, EngineError> {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            let (held, changed) = &*self.held;
-            drop(changed.wait_while(held.lock().unwrap(), |held| *held));
-            if self.unreadable == Some(page) {
-                return Err(EngineError::Render("broken text".into()));
-            }
-            let lines: Vec<_> = self.pages[page].iter().map(String::as_str).collect();
-            Ok(testing::page(&lines))
-        }
-    }
-
-    /// A session with what wakes its app.
-    struct Open {
-        session: Session,
-        transforms: Transforms,
-        wakes: Receiver<()>,
-    }
-
-    impl Open {
-        fn change_to(&mut self, engine: &Lines) {
-            self.session.replace(source(engine, &self.transforms));
-        }
-    }
-
-    impl Deref for Open {
-        type Target = Session;
-        fn deref(&self) -> &Session {
-            &self.session
-        }
-    }
-
-    impl DerefMut for Open {
-        fn deref_mut(&mut self) -> &mut Session {
-            &mut self.session
-        }
-    }
-
-    fn source(engine: &Lines, transforms: &Transforms) -> Source {
-        Source {
-            engine: Arc::new(engine.clone()),
-            bytes: PdfBytes::default(),
-            transforms: transforms.clone(),
-            page_count: engine.pages.len(),
-        }
-    }
-
-    fn reading(engine: &Lines) -> Open {
-        let (woke, wakes) = mpsc::channel();
-        let wake = move || {
-            // The test may be over.
-            let _ = woke.send(());
-        };
-        let mut session = Session::new(engine.pages.len(), Arc::new(wake));
-        let transforms = Transforms::default();
-        session.replace(source(engine, &transforms));
-        Open {
-            session,
-            transforms,
-            wakes,
-        }
-    }
-
-    fn session(pages: &[&str]) -> Open {
-        reading(&Lines::new(pages))
-    }
-
-    /// Takes in answers until `done`, and returns all there was to say.
-    fn until(s: &mut Open, done: impl Fn(&Session) -> bool) -> Received {
-        let mut all = Received::default();
-        loop {
-            let new = s.receive();
-            all.arrived = new.arrived.or(all.arrived);
-            all.search |= new.search;
-            all.pages.extend(new.pages);
-            all.counts |= new.counts;
-            if done(s) {
-                return all;
-            }
-            s.wakes.recv_timeout(HANG).expect("not woken");
-        }
-    }
+    use crate::testing::{Closed, HANG, Lines, reading, session, source, until};
 
     fn finished(s: &Session) -> bool {
         s.search().progress().is_some_and(|p| p.finished)
@@ -613,36 +468,32 @@ mod tests {
     fn nothing_of_the_old_version_turns_up_in_the_new_one() {
         let engine = Lines::new(&["a cat"]);
         let mut s = reading(&engine);
-        let cat = Annotation::new(
-            Caret { page: 0, char: 2 },
-            Caret { page: 0, char: 5 },
-            HighlightColour::Yellow,
-        );
+        let at = |char| Caret { page: 0, char };
+        s.add_highlight(at(2), at(5), HighlightColour::Yellow);
         // An answer that the app hasn't taken yet.
-        assert!(s.quote(vec![cat]));
-        until(&mut s, |s| !s.anchored.is_empty());
+        until(&mut s, Session::has_found);
         // And others on their way.
         engine.reads.store(0, Ordering::SeqCst);
         engine.hold(true);
         search(&mut s, "cat");
         s.want_text(0);
         engine.until_reading();
-        s.change_to(&Lines::new(&["a dog"]));
+        s.change_to(&Lines::new(&["a dog"]), Change::Other);
         engine.hold(false);
 
-        assert!(s.take_anchored().is_empty());
+        assert!(!s.has_found());
         s.want_text(0);
         assert!(!s.rerun_search(0));
         until(&mut s, |s| finished(s) && text_of(s, 0).is_some());
         assert_eq!(text_of(&s, 0).unwrap(), "a dog");
         assert!(s.search().hits().is_empty());
-        assert!(s.take_anchored().is_empty());
+        assert!(!s.has_found());
     }
 
     #[test]
     fn a_new_version_may_have_more_pages() {
         let mut s = session(&["a cat"]);
-        s.change_to(&Lines::new(&["a cat", "a dog"]));
+        s.change_to(&Lines::new(&["a cat", "a dog"]), Change::Edited);
         s.want_text(1);
         until(&mut s, |s| text_of(s, 1).is_some());
     }
@@ -653,7 +504,7 @@ mod tests {
         search(&mut s, "cat");
         until(&mut s, finished);
         assert!(s.search().no_text());
-        s.change_to(&Lines::new(&["a cat"]));
+        s.change_to(&Lines::new(&["a cat"]), Change::Edited);
         assert!(!s.search().no_text());
     }
 
@@ -665,7 +516,7 @@ mod tests {
         until(&mut s, |s| s.counts().is_some());
         assert_eq!(s.counts().unwrap().total.words, 2);
 
-        s.change_to(&Lines::new(&["not a dog"]));
+        s.change_to(&Lines::new(&["not a dog"]), Change::Edited);
         assert_eq!(s.counts(), None);
         loop {
             let seen = s.receive();
@@ -679,23 +530,19 @@ mod tests {
         assert!(!s.receive().counts);
     }
 
-    struct Closed;
-
-    impl PdfEngine for Closed {
-        fn open(&self, _: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
-            Err(EngineError::Open("no".into()))
-        }
-    }
-
     #[test]
     fn a_document_that_cannot_be_opened_is_gone_after_a_wake() {
         let mut s = session(&["a cat"]);
-        s.replace(Source {
-            engine: Arc::new(Closed),
-            bytes: PdfBytes::default(),
-            transforms: Transforms::default(),
-            page_count: 1,
-        });
+        s.replace(
+            Source {
+                engine: Arc::new(Closed),
+                bytes: PdfBytes::default(),
+                transforms: Transforms::default(),
+                page_count: 1,
+                locations: Arc::default(),
+            },
+            Change::Edited,
+        );
         s.want_text(0);
         assert!(!s.is_gone());
         until(&mut s, Session::is_gone);
@@ -703,7 +550,7 @@ mod tests {
 
     #[test]
     fn a_session_without_anything_to_read_answers_nothing() {
-        let mut s = Session::new(2, Arc::new(|| panic!("woke")));
+        let mut s = Session::new(2, Arc::default(), Arc::new(|| panic!("woke")));
         s.want_text(0);
         s.want_text(9);
         search(&mut s, "cat");
@@ -727,9 +574,9 @@ mod tests {
             let _ = woke.send(thread::current().id());
         };
         let engine = Lines::new(&["a cat"]);
-        let session = Mutex::new(Session::new(1, Arc::new(wake)));
+        let session = Mutex::new(Session::new(1, Arc::default(), Arc::new(wake)));
         let mut locked = session.lock().unwrap();
-        locked.replace(source(&engine, &Transforms::default()));
+        locked.replace(source(&engine, &Transforms::default()), Change::Other);
         locked.want_text(0);
         let by = wakes.recv_timeout(HANG).expect("not woken");
         assert_ne!(by, thread::current().id());
