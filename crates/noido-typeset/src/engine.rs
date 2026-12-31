@@ -470,7 +470,7 @@ mod tests {
         assert_eq!(
             document.layout_key().as_deref(),
             Some(
-                "b-format 11/14 images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs note-numbers quotes"
+                "b-format 11/14 images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs note-numbers quotes css-emphasis"
             )
         );
     }
@@ -512,7 +512,7 @@ mod tests {
         // changes them all.
         assert!(
             keys.iter()
-                .all(|k| k.ends_with(" headings-split jpegs note-numbers quotes"))
+                .all(|k| k.ends_with(" headings-split jpegs note-numbers quotes css-emphasis"))
         );
     }
 

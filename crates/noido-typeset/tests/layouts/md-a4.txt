@@ -1,4 +1,4 @@
-key: 595.2756x841.8898 113.385826+368.50394 85.03937+43 12/15 50.12143 Libron LibertinusSans images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs note-numbers quotes source-order code-breaks
+key: 595.2756x841.8898 113.385826+368.50394 85.03937+43 12/15 50.12143 Libron LibertinusSans images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs note-numbers quotes css-emphasis source-order code-breaks
 sample: 51fe6ce2cadf31cd
 
 page 1

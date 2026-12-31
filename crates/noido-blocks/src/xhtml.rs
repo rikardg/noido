@@ -4,10 +4,12 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::ops::Range;
+use std::sync::Arc;
 
 use roxmltree::{Document, Node, ParsingOptions};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::css::{Declared, MOST_WORK, Rules, Script, Sheet};
 use crate::entities::lookup;
 use crate::{Align, Block, BlockKind, Cell, Item, Style, Styled, Text, Tree};
 
@@ -32,12 +34,44 @@ pub struct Xhtml {
 }
 
 /// A chapter file's bytes; `Err(())` when it isn't UTF-8 (a leading
-/// BOM skipped) or isn't well-formed after entity replacement.
+/// BOM skipped) or isn't well-formed after entity replacement. Of its CSS
+/// only what is in the file itself is read.
 #[allow(clippy::result_unit_err)] // the only failure is "unreadable"
 pub fn parse(bytes: &[u8]) -> Result<Xhtml, ()> {
+    struct Own;
+    impl Sheets for Own {
+        fn linked(&mut self, _: &str) -> Option<Arc<Sheet>> {
+            None
+        }
+        fn embedded(&mut self, css: &str) -> Option<Arc<Sheet>> {
+            Some(Arc::new(Sheet::parse(css)))
+        }
+    }
+    parse_styled(bytes, &mut Own)
+}
+
+/// Where a chapter's stylesheets come from.
+pub trait Sheets {
+    /// The sheet a chapter links to, by its href as written; None when
+    /// there is none to be had.
+    fn linked(&mut self, href: &str) -> Option<Arc<Sheet>>;
+    /// The sheet of a `<style>` with the text `css`; None when the book has
+    /// too much CSS already.
+    fn embedded(&mut self, css: &str) -> Option<Arc<Sheet>>;
+    /// What is left of the work that finding the rules of the book may take
+    /// (see [`MOST_WORK`]), for the chapter to take from; None for a chapter
+    /// by itself.
+    fn work_left(&mut self) -> Option<&mut usize> {
+        None
+    }
+}
+
+/// [`parse`], with the sheets the chapter names.
+#[allow(clippy::result_unit_err)] // the only failure is "unreadable"
+pub fn parse_styled(bytes: &[u8], sheets: &mut dyn Sheets) -> Result<Xhtml, ()> {
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let source = std::str::from_utf8(bytes).map_err(|_| ())?;
-    read_leniently(replace_entities(source), |doc| read(&doc)).ok_or(())
+    read_leniently(replace_entities(source), |doc| read(&doc, sheets)).ok_or(())
 }
 
 /// Parses `source`, as XML, and hands the document to `f`. A source that
@@ -202,9 +236,72 @@ fn starts_reference(rest: &str) -> bool {
     }
 }
 
+/// The sheets a chapter names, in its order: those it links to, unless as
+/// an alternate or for something else than a screen, and its own.
+fn sheets_of(doc: &Document, sheets: &mut dyn Sheets) -> Vec<Arc<Sheet>> {
+    let words = |node: Node, name: &str, between: fn(char) -> bool| -> Vec<String> {
+        node.attribute(name)
+            .unwrap_or_default()
+            .split(between)
+            .map(|w| w.trim().to_ascii_lowercase())
+            .filter(|w| !w.is_empty())
+            .collect()
+    };
+    let mut found = Vec::new();
+    for node in doc.descendants().filter(Node::is_element) {
+        let name = node.tag_name().name();
+        if !matches!(name, "link" | "style") {
+            continue;
+        }
+        let media = words(node, "media", |c| c == ',');
+        if !(media.is_empty() || media.iter().any(|m| m == "all" || m == "screen")) {
+            continue;
+        }
+        if name == "style" {
+            let css: String = (node.children()).filter_map(|c| c.text()).collect();
+            found.extend(sheets.embedded(&css));
+            continue;
+        }
+        let rel = words(node, "rel", is_space);
+        let has = |word: &str| rel.iter().any(|w| w == word);
+        if has("stylesheet")
+            && !has("alternate")
+            && let Some(href) = node.attribute("href")
+        {
+            found.extend(sheets.linked(href));
+        }
+    }
+    found
+}
+
+/// Whether `node` is a note, or a list of them: some books hide theirs, for
+/// the app to show when asked, and noido has them in the text.
+fn is_note(node: Node) -> bool {
+    let names = |value: Option<&str>, notes: &[&str]| {
+        value.is_some_and(|v| v.split_ascii_whitespace().any(|w| notes.contains(&w)))
+    };
+    names(
+        node.attribute((EPUB_NS, "type")),
+        &[
+            "footnote",
+            "footnotes",
+            "endnote",
+            "endnotes",
+            "rearnote",
+            "rearnotes",
+        ],
+    ) || names(
+        node.attribute("role"),
+        &["doc-footnote", "doc-endnote", "doc-endnotes"],
+    )
+}
+
 /// A parsed chapter's blocks.
-fn read(doc: &Document) -> Xhtml {
+fn read(doc: &Document, sheets: &mut dyn Sheets) -> Xhtml {
+    let work = sheets.work_left().map_or(MOST_WORK, |left| *left);
     let mut reader = Reader {
+        rules: Rules::with_work(sheets_of(doc, sheets), work),
+        marks: Marks::default(),
         depth: 0,
         pos: 0,
         ids: Vec::new(),
@@ -225,7 +322,14 @@ fn read(doc: &Document) -> Xhtml {
                 .any(|c| c.is_element() && c.tag_name().name() == "section" && is_cover(c));
         first_image = body.descendants().find_map(image_src).map(str::to_string);
         reader.note_id(body);
+        if let Some(html) = body.parent().filter(Node::is_element) {
+            reader.enter(html);
+        }
+        reader.enter(body);
         reader.container(body, &mut blocks);
+    }
+    if let Some(left) = sheets.work_left() {
+        *left = reader.rules.work_left();
     }
     drop_empty(&mut blocks);
     Xhtml {
@@ -485,9 +589,95 @@ struct Run {
     raw: bool,
     /// The part characters the run covers.
     span: Option<Range<usize>>,
+    /// The stretches that are upright, and not bold, inside what is not, in
+    /// order: the emphasis around them leaves them out.
+    upright: Vec<Stretch>,
+    light: Vec<Stretch>,
+}
+
+/// A part of a run: the bytes drawn and the part characters.
+struct Stretch {
+    drawn: Range<usize>,
+    span: Range<usize>,
+}
+
+/// How the text being read is set, by the elements it is in and the CSS.
+#[derive(Clone, Copy, Debug, Default)]
+struct Marks {
+    italic: bool,
+    bold: bool,
+    /// Drawn in capitals.
+    capitals: bool,
+    /// Counted, not drawn.
+    hidden: bool,
+}
+
+impl Marks {
+    /// Inside `node`, of which the CSS says `said`; `italic` and `bold`: its
+    /// tag makes it so.
+    fn inside(self, node: Node, said: &Declared, italic: bool, bold: bool) -> Marks {
+        Marks {
+            italic: said.italic.unwrap_or(self.italic || italic),
+            bold: said.bold.unwrap_or(self.bold || bold),
+            capitals: said.uppercase.unwrap_or(self.capitals),
+            hidden: (self.hidden || said.hidden == Some(true)) && !is_note(node),
+        }
+    }
+
+    /// Of a block that has its look from the house.
+    fn house(self) -> Marks {
+        Marks {
+            hidden: self.hidden,
+            ..Marks::default()
+        }
+    }
 }
 
 impl Run {
+    /// Gives `style` to `at`, but for the stretches in it that take the
+    /// style back.
+    fn mark(&mut self, style: Style, at: Stretch) {
+        let holes = match style {
+            Style::Emphasis => &mut self.upright,
+            Style::Strong => &mut self.light,
+            _ => &mut Vec::new(),
+        };
+        // They come in order, and those in `at` last.
+        let from = holes.partition_point(|h| h.drawn.start < at.drawn.start);
+        let holes = holes.split_off(from);
+        let end = Stretch {
+            drawn: at.drawn.end..at.drawn.end,
+            span: at.span.end..at.span.end,
+        };
+        let (mut drawn, mut span) = (at.drawn.start, at.span.start);
+        for hole in holes.into_iter().chain([end]) {
+            if hole.drawn.start > drawn {
+                self.text.styles.push(Styled {
+                    style: style.clone(),
+                    drawn: drawn..hole.drawn.start,
+                    span: span..hole.span.start,
+                });
+            }
+            (drawn, span) = (hole.drawn.end, hole.span.end);
+        }
+    }
+
+    /// Adds `s`, drawn in capitals if the run is so, from part characters
+    /// `source`.
+    fn draw(&mut self, s: &str, source: Range<usize>, capitals: bool) {
+        if !capitals {
+            self.text.push(s, source);
+            return;
+        }
+        // Each letter by itself: some become two.
+        let mut capital = String::new();
+        for (c, at) in s.chars().zip(source) {
+            capital.clear();
+            capital.extend(c.to_uppercase());
+            self.text.push(&capital, at..at + 1);
+        }
+    }
+
     fn raw() -> Self {
         Self {
             raw: true,
@@ -504,7 +694,7 @@ impl Run {
     }
 
     /// Adds a text node's NFC text, which starts at part character `at`.
-    fn add(&mut self, s: &str, at: usize) {
+    fn add(&mut self, s: &str, at: usize, capitals: bool) {
         let total = s.chars().count();
         match &mut self.span {
             Some(span) => span.end = at + total,
@@ -519,7 +709,7 @@ impl Run {
         for (i, (byte, c)) in s.char_indices().enumerate() {
             if is_space(c) {
                 if let Some((b, from)) = piece.take() {
-                    self.text.push(&s[b..byte], at + from..at + i);
+                    self.draw(&s[b..byte], at + from..at + i, capitals);
                 }
                 if !self.text.string.is_empty()
                     && !self.text.string.ends_with('\n')
@@ -535,7 +725,7 @@ impl Run {
             }
         }
         if let Some((b, from)) = piece {
-            self.text.push(&s[b..], at + from..at + total);
+            self.draw(&s[b..], at + from..at + total, capitals);
         }
     }
 }
@@ -551,6 +741,10 @@ thread_local! {
 }
 
 struct Reader {
+    /// The chapter's CSS.
+    rules: Rules,
+    /// Of the element being read.
+    marks: Marks,
     /// How many elements deep `flow`, `inline` and `rows` are.
     depth: usize,
     /// The part characters read so far.
@@ -566,6 +760,29 @@ struct Reader {
 }
 
 impl Reader {
+    /// Goes into the block element `node`, as the CSS has it; the marks to
+    /// go back to after it.
+    fn enter(&mut self, node: Node) -> Marks {
+        let said = self.rules.of(node);
+        let inside = self.marks.inside(node, &said, false, false);
+        std::mem::replace(&mut self.marks, inside)
+    }
+
+    /// Gives a block's text the marks of the block.
+    fn dress(&self, run: &mut Run) {
+        let whole = || Stretch {
+            drawn: 0..run.text.string.len(),
+            span: run.span.clone().unwrap_or(self.pos..self.pos),
+        };
+        let (italic, bold) = (whole(), whole());
+        if self.marks.italic {
+            run.mark(Style::Emphasis, italic);
+        }
+        if self.marks.bold {
+            run.mark(Style::Strong, bold);
+        }
+    }
+
     /// The blocks of `node`'s children.
     fn container(&mut self, node: Node, out: &mut Vec<Block>) {
         let mut run = Run::default();
@@ -615,8 +832,12 @@ impl Reader {
             self.note_id(child);
             if flattens(name) {
                 self.flush(run, out);
+                let marks = self.enter(child);
                 let outer = self.caption;
                 self.caption |= name == "figcaption" || names_caption(child);
+                if self.caption {
+                    self.marks = self.marks.house();
+                }
                 let from = out.len();
                 self.flow(child, run, out);
                 self.flush(run, out);
@@ -624,8 +845,10 @@ impl Reader {
                     own_captions(&mut out[from..]);
                 }
                 self.caption = outer;
+                self.marks = marks;
             } else if name == "table" {
                 self.flush(run, out);
+                let marks = self.enter(child);
                 let skip = self.leading_captions(child, out);
                 let start = self.pos;
                 let mut late = Vec::new();
@@ -639,11 +862,15 @@ impl Reader {
                 for caption in late {
                     self.caption_block(caption, BlockKind::Caption, out);
                 }
+                self.marks = marks;
             } else if name == "ul" || name == "ol" {
                 self.flush(run, out);
+                let marks = self.enter(child);
                 self.list(child, name == "ol", out);
+                self.marks = marks;
             } else if let Some(kind) = self.block_name(name) {
                 self.flush(run, out);
+                let marks = self.enter(child);
                 let start = self.pos;
                 if let Some(kind) = self.block(child, kind) {
                     out.push(Block {
@@ -651,6 +878,7 @@ impl Reader {
                         span: start..self.pos,
                     });
                 }
+                self.marks = marks;
             } else {
                 // An unknown element: its children, in the same flow.
                 self.flow(child, run, out);
@@ -670,21 +898,27 @@ impl Reader {
     fn block(&mut self, node: Node, name: &str) -> Option<BlockKind> {
         match name {
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                self.marks = self.marks.house();
                 let text = self.leaf(node, Run::default())?;
                 let level = name.as_bytes()[1] - b'0';
                 Some(BlockKind::Heading { level, text })
             }
             "p" => {
                 let caption = self.caption || names_caption(node);
+                if caption {
+                    self.marks = self.marks.house();
+                }
                 self.leaf(node, Run::default()).map(if caption {
                     BlockKind::Caption
                 } else {
                     BlockKind::Paragraph
                 })
             }
-            "pre" => self
-                .leaf(node, Run::raw())
-                .map(|text| BlockKind::Code { info: None, text }),
+            "pre" => {
+                self.marks = self.marks.house();
+                self.leaf(node, Run::raw())
+                    .map(|text| BlockKind::Code { info: None, text })
+            }
             "blockquote" => {
                 let mut blocks = Vec::new();
                 self.container(node, &mut blocks);
@@ -693,7 +927,7 @@ impl Reader {
             // "hr": nothing in it, but its (empty) text, if any, counts.
             _ => {
                 self.count(node);
-                Some(BlockKind::Rule)
+                (!self.marks.hidden).then_some(BlockKind::Rule)
             }
         }
     }
@@ -701,6 +935,7 @@ impl Reader {
     /// A block's text; `None` when nothing is drawn.
     fn leaf(&mut self, node: Node, mut run: Run) -> Option<Text> {
         self.inline(node, &mut run);
+        self.dress(&mut run);
         (!run.text.string.is_empty()).then_some(run.text)
     }
 
@@ -740,12 +975,16 @@ impl Reader {
                 let from = self.pos;
                 first.get_or_insert(from);
                 let mut blocks = Vec::new();
+                let marks = self.enter(child);
                 self.container(child, &mut blocks);
-                items.push(Item {
-                    span: from..self.pos,
-                    task: None,
-                    blocks,
-                });
+                let hidden = std::mem::replace(&mut self.marks, marks).hidden;
+                if !(hidden && blocks.is_empty()) {
+                    items.push(Item {
+                        span: from..self.pos,
+                        task: None,
+                        blocks,
+                    });
+                }
                 continue;
             }
             let starts = child.is_element()
@@ -806,12 +1045,15 @@ impl Reader {
     fn caption_block(&mut self, caption: Node, kind: fn(Text) -> BlockKind, out: &mut Vec<Block>) {
         self.note_id(caption);
         let start = self.pos;
+        let marks = self.enter(caption);
+        self.marks = self.marks.house();
         if let Some(text) = self.leaf(caption, Run::default()) {
             out.push(Block {
                 kind: kind(text),
                 span: start..self.pos,
             });
         }
+        self.marks = marks;
     }
 
     /// A table, its first `skip` children already read; the `caption`s
@@ -874,6 +1116,7 @@ impl Reader {
                 continue;
             }
             self.note_id(child);
+            let marks = self.enter(child);
             match child.tag_name().name() {
                 "tr" => {
                     let mut cells = Vec::new();
@@ -885,30 +1128,39 @@ impl Reader {
                             self.note_id(cell);
                             let from = self.pos;
                             let mut run = Run::default();
+                            let row = self.enter(cell);
+                            self.marks = self.marks.house();
                             self.inline(cell, &mut run);
-                            cells.push(Cell {
-                                span: from..self.pos,
-                                text: run.text,
-                            });
+                            let hidden = std::mem::replace(&mut self.marks, row).hidden;
+                            if !(hidden && run.text.string.is_empty()) {
+                                cells.push(Cell {
+                                    span: from..self.pos,
+                                    text: run.text,
+                                });
+                            }
                         } else {
                             self.count_child(cell);
                         }
                     }
-                    rows.push((cells, has_th));
+                    if !(self.marks.hidden && cells.is_empty()) {
+                        rows.push((cells, has_th));
+                    }
                 }
                 "thead" | "tbody" | "tfoot" => self.rows(child, rows, 0, late),
                 _ => self.count_child(child),
             }
+            self.marks = marks;
         }
     }
 
     /// Closes the run of loose inline content: a paragraph if it draws
     /// anything.
     fn flush(&mut self, run: &mut Run, out: &mut Vec<Block>) {
-        let run = std::mem::take(run);
+        let mut run = std::mem::take(run);
         if run.text.string.is_empty() {
             return;
         }
+        self.dress(&mut run);
         out.push(Block {
             kind: if self.caption {
                 BlockKind::Caption(run.text)
@@ -921,8 +1173,10 @@ impl Reader {
 
     fn add_text(&mut self, run: &mut Run, s: &str) {
         let s: String = s.nfc().collect();
-        self.has_text |= s.chars().any(|c| !c.is_whitespace());
-        run.add(&s, self.pos);
+        if !self.marks.hidden {
+            self.has_text |= s.chars().any(|c| !c.is_whitespace());
+            run.add(&s, self.pos, self.marks.capitals && !run.raw);
+        }
         self.pos += s.chars().count();
     }
 
@@ -977,30 +1231,23 @@ impl Reader {
         self.note_id(node);
         let at = self.pos;
         let name = node.tag_name().name();
+        let said = self.rules.of(node);
+        let outer = self.marks;
+        self.marks = outer.inside(
+            node,
+            &said,
+            matches!(name, "i" | "em" | "cite" | "dfn" | "var"),
+            matches!(name, "b" | "strong"),
+        );
         let style = match name {
-            "br" => {
-                run.pending = None;
-                run.touch(at);
-                run.text.push("\n", at..at);
+            "br" | "img" => {
+                if !self.marks.hidden {
+                    Self::draw_empty(run, at, node);
+                }
                 self.inline(node, run);
+                self.marks = outer;
                 return;
             }
-            "img" => {
-                Self::draw_image(
-                    run,
-                    at,
-                    Style::Image {
-                        src: node.attribute("src").unwrap_or_default().to_string(),
-                        alt: node.attribute("alt").unwrap_or_default().to_string(),
-                        width: plain_number(node.attribute("width")),
-                        height: plain_number(node.attribute("height")),
-                    },
-                );
-                self.inline(node, run);
-                return;
-            }
-            "i" | "em" | "cite" | "dfn" | "var" => Some(Style::Emphasis),
-            "b" | "strong" => Some(Style::Strong),
             "s" | "strike" | "del" => Some(Style::Strikethrough),
             "code" | "kbd" | "samp" | "tt" => Some(Style::Code),
             "sup" => Some(Style::Superscript),
@@ -1010,26 +1257,62 @@ impl Reader {
             }),
             _ => None,
         };
-        let Some(style) = style else {
-            self.inline(node, run);
-            return;
-        };
         let had_pending = run.pending.is_some();
         let mut start = run.text.string.len();
         self.inline(node, run);
+        let inside = std::mem::replace(&mut self.marks, outer);
         // A space owed from before the element is drawn inside it, but
         // is not part of it.
         if had_pending && run.text.string.len() > start && run.pending.is_none() {
             start += 1;
         }
         let end = run.text.string.len();
-        if end > start {
-            run.text.styles.push(Styled {
-                style,
-                drawn: start..end,
-                span: at..self.pos,
-            });
+        if end <= start {
+            return;
         }
+        let whole = || Stretch {
+            drawn: start..end,
+            span: at..self.pos,
+        };
+        match (outer.italic, inside.italic) {
+            (false, true) => run.mark(Style::Emphasis, whole()),
+            (true, false) => run.upright.push(whole()),
+            _ => {}
+        }
+        match (outer.bold, inside.bold) {
+            (false, true) => run.mark(Style::Strong, whole()),
+            (true, false) => run.light.push(whole()),
+            _ => {}
+        }
+        let script = said.script.map(|script| match script {
+            Script::Super => Style::Superscript,
+            Script::Sub => Style::Subscript,
+        });
+        // A tag and its class often say the same.
+        let script = script.filter(|s| style.as_ref() != Some(s));
+        for style in script.into_iter().chain(style) {
+            run.mark(style, whole());
+        }
+    }
+
+    /// A `br` or an `img`, at part character `at`.
+    fn draw_empty(run: &mut Run, at: usize, node: Node) {
+        if node.tag_name().name() == "br" {
+            run.pending = None;
+            run.touch(at);
+            run.text.push("\n", at..at);
+            return;
+        }
+        Self::draw_image(
+            run,
+            at,
+            Style::Image {
+                src: node.attribute("src").unwrap_or_default().to_string(),
+                alt: node.attribute("alt").unwrap_or_default().to_string(),
+                width: plain_number(node.attribute("width")),
+                height: plain_number(node.attribute("height")),
+            },
+        );
     }
 
     /// An image drawn as one object character at part character `at`,
@@ -1052,7 +1335,7 @@ impl Reader {
     /// text counted and not drawn.
     fn draw_svg(&mut self, node: Node, run: &mut Run) {
         let at = self.pos;
-        if let Some(src) = svg_image(node) {
+        if let Some(src) = svg_image(node).filter(|_| !self.marks.hidden) {
             let style = Style::Image {
                 src: src.to_string(),
                 alt: String::new(),
@@ -1089,7 +1372,7 @@ impl Reader {
     /// Counts `node`'s text, if it is text, or the text under it, noting
     /// the ids on the way.
     fn count_child(&mut self, node: Node) {
-        self.count_under(node, false);
+        self.count_under(node, self.marks.hidden);
     }
 
     /// [`Self::count_child`], with the text `hidden` from the start. A
@@ -1160,6 +1443,310 @@ mod tests {
         assert_eq!(b[0].span, 0..5);
         assert_eq!(b[1].span, 5..9);
         assert_eq!(x.chars, 13);
+    }
+
+    /// `body` with `css` in a `<style>`.
+    fn styled(css: &str, body: &str) -> Xhtml {
+        let page = format!(
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"{EPUB_NS}\">\
+             <head><title>t</title><style>{css}</style></head><body>{body}</body></html>"
+        );
+        let x = parse(page.as_bytes()).expect("parses");
+        // Whatever the CSS says, places in the text stay.
+        let plain = read(&body.replace("epub:", ""));
+        assert_eq!(x.chars, plain.chars, "{css}");
+        assert_eq!(x.ids, plain.ids, "{css}");
+        x
+    }
+
+    /// The drawn text of each style in the block, with its source's length.
+    fn dressed(block: &Block) -> Vec<(Style, &str)> {
+        let text = text(block);
+        (text.styles.iter())
+            .map(|s| (s.style.clone(), &text.string[s.drawn.clone()]))
+            .collect()
+    }
+
+    const LOOKS: &str = ".i {font-style:italic} .b {font-weight:bold} .n {font-style:normal; \
+        font-weight:normal} .up {vertical-align:super} .down {vertical-align:sub} \
+        .caps {text-transform:uppercase} .gone {display:none}";
+
+    #[test]
+    fn a_class_gives_a_span_its_emphasis() {
+        let x = styled(
+            LOOKS,
+            "<p>a <span class='i'>b</span> <span class='b'>c</span> \
+             <span class='i b'>d</span> <span class='up'>e</span><span class='down'>f</span></p>",
+        );
+        let b = &x.tree.blocks[0];
+        assert_eq!(text(b).string, "a b c d ef");
+        assert_eq!(
+            dressed(b),
+            [
+                (Style::Emphasis, "b"),
+                (Style::Strong, "c"),
+                (Style::Emphasis, "d"),
+                (Style::Strong, "d"),
+                (Style::Superscript, "e"),
+                (Style::Subscript, "f"),
+            ]
+        );
+        assert_eq!(text(b).styles[0].span, 2..3);
+    }
+
+    #[test]
+    fn emphasis_on_a_block_or_around_it_covers_its_text() {
+        for body in [
+            "<p class='i'>a <b>b</b></p>",
+            "<div class='i'><p>a <b>b</b></p></div>",
+            "<div class='i'>a <b>b</b></div>",
+            "<ul class='i'><li>a <b>b</b></li></ul>",
+            "<blockquote class='i'>a <b>b</b></blockquote>",
+        ] {
+            let x = styled(LOOKS, body);
+            let mut block = &x.tree.blocks[0];
+            while let BlockKind::List { items, .. } = &block.kind {
+                block = &items[0].blocks[0];
+            }
+            if let BlockKind::Quote(blocks) = &block.kind {
+                block = &blocks[0];
+            }
+            assert_eq!(
+                dressed(block),
+                [(Style::Strong, "b"), (Style::Emphasis, "a b")],
+                "{body}"
+            );
+        }
+        let x = styled("body {font-style:italic}", "<p>a</p>");
+        assert_eq!(dressed(&x.tree.blocks[0]), [(Style::Emphasis, "a")]);
+        // Loose text before a block in it isn't in the block's.
+        let x = styled(LOOKS, "<div>a<p class='i'>b</p>c</div>");
+        let all: Vec<_> = x.tree.blocks.iter().map(dressed).collect();
+        assert_eq!(all, [vec![], vec![(Style::Emphasis, "b")], vec![]]);
+    }
+
+    #[test]
+    fn normal_leaves_a_hole_in_the_emphasis_around_it() {
+        let x = styled(
+            LOOKS,
+            "<p><i>a <span class='n'>b <em>c</em> d</span> e</i></p>",
+        );
+        let b = &x.tree.blocks[0];
+        assert_eq!(
+            dressed(b),
+            [
+                (Style::Emphasis, "c"),
+                (Style::Emphasis, "a "),
+                (Style::Emphasis, " e"),
+            ]
+        );
+        assert_eq!(text(b).styles[1].span, 0..2);
+        assert_eq!(text(b).styles[2].span, 7..9);
+        let x = styled(LOOKS, "<p class='i'>a <span class='n'>b</span></p>");
+        assert_eq!(dressed(&x.tree.blocks[0]), [(Style::Emphasis, "a ")]);
+    }
+
+    #[test]
+    fn normal_takes_a_tags_own_emphasis_back() {
+        let x = styled(
+            LOOKS,
+            "<p><i class='n'>a <em>b</em></i> <b class='n'>c</b></p>",
+        );
+        assert_eq!(dressed(&x.tree.blocks[0]), [(Style::Emphasis, "b")]);
+    }
+
+    #[test]
+    fn headings_captions_and_cells_keep_the_house_style_but_for_what_is_in_them() {
+        let css =
+            format!("{LOOKS} h1, .caption, td {{font-style:italic; text-transform:uppercase}}");
+        let x = styled(
+            &css,
+            "<h1>a <span class='b'>b</span></h1><p class='caption'>c <span class='b'>d</span></p>\
+             <table><tr><td>e <span class='b'>f</span></td></tr></table>",
+        );
+        assert_eq!(dressed(&x.tree.blocks[0]), [(Style::Strong, "b")]);
+        assert_eq!(dressed(&x.tree.blocks[1]), [(Style::Strong, "d")]);
+        let BlockKind::Table { rows, .. } = &x.tree.blocks[2].kind else {
+            panic!()
+        };
+        assert_eq!(rows[0][0].text.string, "e f");
+        assert_eq!(rows[0][0].text.styles.len(), 1);
+    }
+
+    #[test]
+    fn capitals_come_from_the_letters_they_were() {
+        let x = styled(
+            LOOKS,
+            "<p>a <span class='caps'>stra\u{df}e \u{e5}</span> b</p>",
+        );
+        let t = text(&x.tree.blocks[0]);
+        assert_eq!(t.string, "a STRASSE \u{c5} b");
+        let sources: Vec<_> = (t.string.char_indices())
+            .map(|(i, _)| t.source_of(i))
+            .collect();
+        assert_eq!(sources, [0, 1, 2, 3, 4, 5, 6, 6, 7, 8, 9, 10, 11]);
+        // Code is as written.
+        let x = styled(LOOKS, "<pre class='caps i'>let x</pre>");
+        assert_eq!(text(&x.tree.blocks[0]).string, "let x");
+        assert_eq!(dressed(&x.tree.blocks[0]), []);
+    }
+
+    #[test]
+    fn hidden_text_is_counted_and_not_drawn() {
+        let x = styled(
+            LOOKS,
+            "<p>a <span class='gone' id='s'>b<br/><img src='i.png'/></span> c</p>\
+             <div class='gone' id='d'><h1>t</h1><p id='p'>x</p><hr/><pre>y</pre>\
+             <table><tr><td>z</td></tr></table><ul><li>v</li></ul></div>\
+             <ul><li class='gone'>1</li><li>2</li></ul><p>end</p>",
+        );
+        let b = &x.tree.blocks;
+        assert_eq!(b.len(), 3, "{b:#?}");
+        assert_eq!(text(&b[0]).string, "a c");
+        assert_eq!(text(&b[0]).source_of(2), 4);
+        let BlockKind::List { items, .. } = &b[1].kind else {
+            panic!()
+        };
+        assert_eq!(items.len(), 1);
+        // "a b c" + "txyzv" + "12".
+        assert_eq!(text(&b[2]).source_of(0), 12);
+        assert!(x.has_text);
+    }
+
+    #[test]
+    fn a_chapter_that_is_all_hidden_has_no_text() {
+        let x = styled("body {display:none}", "<p id='a'>a</p>");
+        assert!(x.tree.blocks.is_empty() && !x.has_text);
+        assert_eq!(x.chars, 1);
+    }
+
+    #[test]
+    fn a_hidden_note_is_drawn() {
+        for mark in [
+            "epub:type='x footnote'",
+            "epub:type='endnote'",
+            "epub:type='rearnote'",
+            "epub:type='footnotes'",
+            "epub:type='endnotes'",
+            "epub:type='rearnotes'",
+            "role='doc-footnote'",
+            "role='doc-endnote'",
+            "role='doc-endnotes'",
+        ] {
+            for body in [
+                format!("<div class='gone'>a<aside {mark}><p>note</p></aside></div>"),
+                format!("<aside class='gone' {mark}>note</aside>"),
+            ] {
+                let x = styled(LOOKS, &body);
+                assert_eq!(x.tree.blocks.len(), 1, "{body}");
+                assert_eq!(text(&x.tree.blocks[0]).string, "note");
+            }
+        }
+        // A mark that refers to one is not one.
+        let x = styled(LOOKS, "<a class='gone' epub:type='noteref'>1</a>");
+        assert!(x.tree.blocks.is_empty());
+    }
+
+    #[test]
+    fn emphasis_in_an_italic_caption_is_kept() {
+        let x = styled(
+            "figcaption, .caption {font-style:italic}",
+            "<figure><figcaption>a <i>b</i></figcaption></figure>\
+             <div class='caption'>a <i>b</i></div>",
+        );
+        for block in &x.tree.blocks {
+            assert_eq!(dressed(block), [(Style::Emphasis, "b")]);
+        }
+    }
+
+    #[test]
+    fn hidden_text_out_of_place_is_not_text_the_chapter_has() {
+        let x = styled(
+            "table {display:none}",
+            "<table>a<tr>b<td>c</td></tr></table>",
+        );
+        assert!(!x.has_text);
+    }
+
+    #[test]
+    fn a_sheet_for_something_else_than_a_screen_does_not_apply() {
+        for (media, applies) in [
+            ("print", false),
+            ("amzn-mobi", false),
+            ("all", true),
+            ("print, screen", true),
+            ("not screen", false),
+            ("only screen and (max-width: 400px)", false),
+            ("", true),
+        ] {
+            let page = format!(
+                "<html><head><style media='{media}'>p {{font-weight: bold}}</style></head>\
+                 <body><p>a</p></body></html>"
+            );
+            let x = parse(page.as_bytes()).unwrap();
+            let styles = &text(&x.tree.blocks[0]).styles;
+            assert_eq!(!styles.is_empty(), applies, "{media}");
+        }
+    }
+
+    #[test]
+    fn hidden_rows_and_cells_are_left_out_of_a_table() {
+        let x = styled(
+            LOOKS,
+            "<table><tr class='gone'><td>a</td></tr><tr><td class='gone'>b</td><td>c</td>\
+             <td></td></tr></table>",
+        );
+        let BlockKind::Table { rows, .. } = &x.tree.blocks[0].kind else {
+            panic!()
+        };
+        let texts: Vec<Vec<&str>> = (rows.iter())
+            .map(|r| r.iter().map(|c| c.text.string.as_str()).collect())
+            .collect();
+        assert_eq!(texts, [["c", ""]]);
+    }
+
+    #[test]
+    fn code_is_not_in_capitals_nor_hidden_images_drawn() {
+        let x = styled(
+            LOOKS,
+            "<pre>a <span class='caps'>let</span></pre>\
+             <div class='gone'><svg><image href='i.png'/></svg></div>",
+        );
+        assert_eq!(x.tree.blocks.len(), 1);
+        assert_eq!(text(&x.tree.blocks[0]).string, "a let");
+    }
+
+    #[test]
+    fn a_style_attribute_is_read_without_a_sheet() {
+        let x = read("<p><span style='font-style: italic'>a</span></p>");
+        assert_eq!(dressed(&x.tree.blocks[0]), [(Style::Emphasis, "a")]);
+    }
+
+    #[test]
+    fn linked_and_embedded_sheets_apply_in_their_order() {
+        struct Two;
+        impl Sheets for Two {
+            fn linked(&mut self, href: &str) -> Option<Arc<Sheet>> {
+                (href == "a.css").then(|| Arc::new(Sheet::parse("p {font-style: italic}")))
+            }
+            fn embedded(&mut self, css: &str) -> Option<Arc<Sheet>> {
+                Some(Arc::new(Sheet::parse(css)))
+            }
+        }
+        let link = "<link rel='stylesheet' href='a.css'/>";
+        let own = "<style>p {font-style: normal}</style>";
+        for (head, italic) in [
+            (format!("{own}{link}"), true),
+            (format!("{link}{own}"), false),
+            (link.replace("stylesheet", "alternate stylesheet"), false),
+            (link.replace("stylesheet", "StyleSheet"), true),
+            (link.replace("a.css", "b.css"), false),
+        ] {
+            let page = format!("<html><head>{head}</head><body><p>a</p></body></html>");
+            let x = parse_styled(page.as_bytes(), &mut Two).unwrap();
+            let styles = &text(&x.tree.blocks[0]).styles;
+            assert_eq!(!styles.is_empty(), italic, "{head}");
+        }
     }
 
     #[test]

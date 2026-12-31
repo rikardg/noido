@@ -3,14 +3,17 @@
 //!
 //! A part is a spine item and its number is its place in the spine
 //! (`linear="no"` is ignored), so every itemref yields exactly one part.
-//! Fonts are never read; an image is read on request, by `image_size`
+//! Its stylesheets are read with the parts that name them, up to
+//! [`MAX_CSS`]. Fonts are never read; an image is read on request, by `image_size`
 //! and `image_data`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Cursor, Read};
+use std::sync::Arc;
 
-use noido_blocks::xhtml::{self, Xhtml};
+use noido_blocks::css::{MOST_WORK, Sheet};
+use noido_blocks::xhtml::{self, Sheets, Xhtml};
 use noido_image::MAX_ENTRY_BYTES;
 use percent_encoding::percent_decode_str;
 use roxmltree::{Document, Node, ParsingOptions};
@@ -21,6 +24,10 @@ mod toc;
 /// The container, package and encryption files are small; this bounds
 /// their reads whatever a header says.
 const MAX_XML: u64 = 4 * 1024 * 1024;
+
+/// The most CSS read of a book, in bytes; a sheet that would pass it is
+/// skipped. Real books have a tenth of it.
+const MAX_CSS: usize = 1024 * 1024;
 
 pub struct Epub {
     pub meta: Meta,
@@ -205,6 +212,12 @@ fn read_package(
         })
         .map(|i| i.path.clone());
 
+    let mut sheets = BookSheets {
+        read: HashMap::new(),
+        embedded: HashMap::new(),
+        left: MAX_CSS,
+        work: MOST_WORK,
+    };
     let mut parts = Vec::with_capacity(spine.len());
     let mut read = 0usize;
     for (place, item) in spine.iter().enumerate() {
@@ -239,7 +252,13 @@ fn read_package(
                     if read > limit {
                         return Err(EpubError::TooLarge(read));
                     }
-                    match xhtml::parse(&data) {
+                    let mut sheets = PartSheets {
+                        path: &item.path,
+                        zip: &mut *zip,
+                        encrypted: &encrypted,
+                        book: &mut sheets,
+                    };
+                    match xhtml::parse_styled(&data, &mut sheets) {
                         Ok(x) => {
                             let marked = x.cover || guide_cover.as_deref() == Some(&item.path);
                             if first && !x.has_text && (marked || x.first_image.is_some()) {
@@ -294,6 +313,73 @@ fn read_package(
         parts,
         toc,
     })
+}
+
+/// The stylesheets of a book.
+struct BookSheets {
+    /// By container path; None for one that can't be read.
+    read: HashMap<String, Option<Arc<Sheet>>>,
+    /// Those of `<style>`s, by their text: many books repeat one in every
+    /// chapter.
+    embedded: HashMap<String, Arc<Sheet>>,
+    /// The bytes left of [`MAX_CSS`].
+    left: usize,
+    /// What is left of [`MOST_WORK`].
+    work: usize,
+}
+
+impl BookSheets {
+    fn parse(&mut self, css: &[u8]) -> Option<Arc<Sheet>> {
+        self.left = self.left.checked_sub(css.len())?;
+        // What noido reads of a sheet is ASCII in any encoding books use,
+        // so a letter lost in a comment or a font's name does no harm.
+        let css = css.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(css);
+        Some(Arc::new(Sheet::parse(&String::from_utf8_lossy(css))))
+    }
+}
+
+/// The stylesheets of the part at `path`.
+struct PartSheets<'a, 'z> {
+    path: &'a str,
+    zip: &'a mut ZipArchive<Cursor<&'z [u8]>>,
+    encrypted: &'a HashSet<String>,
+    book: &'a mut BookSheets,
+}
+
+impl Sheets for PartSheets<'_, '_> {
+    fn linked(&mut self, href: &str) -> Option<Arc<Sheet>> {
+        // On the web, not in the book.
+        if href.contains("://") || href.starts_with("//") {
+            return None;
+        }
+        let path = resolve(self.path, href);
+        let path = path.split('#').next().unwrap_or_default();
+        if let Some(sheet) = self.book.read.get(path) {
+            return sheet.clone();
+        }
+        let left = self.book.left as u64;
+        let css = (!self.encrypted.contains(path))
+            .then(|| self.zip.by_name(path).ok())
+            .flatten()
+            .filter(|entry| entry.size() <= left)
+            .and_then(|mut entry| read_capped(&mut entry, left + 1));
+        let sheet = css.and_then(|css| self.book.parse(&css));
+        self.book.read.insert(path.to_string(), sheet.clone());
+        sheet
+    }
+
+    fn embedded(&mut self, css: &str) -> Option<Arc<Sheet>> {
+        if let Some(sheet) = self.book.embedded.get(css) {
+            return Some(sheet.clone());
+        }
+        let sheet = self.book.parse(css.as_bytes())?;
+        (self.book.embedded).insert(css.to_string(), sheet.clone());
+        Some(sheet)
+    }
+
+    fn work_left(&mut self) -> Option<&mut usize> {
+        Some(&mut self.book.work)
+    }
 }
 
 struct Item<'a> {
