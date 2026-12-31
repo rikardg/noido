@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 use hypher::Lang;
-use noido_blocks::Align;
+use noido_blocks::{Align, Side};
 
 use crate::house::Style;
 use crate::lines::{SetLine, Shaper, shift};
@@ -372,6 +372,9 @@ pub(crate) fn cell_para(table: &Para, range: Range<usize>, header: bool, size: f
         inset_right: 0.0,
         new_page: false,
         quote_edge: false,
+        gap: false,
+        align: Side::Start,
+        hang: 0.0,
         note: None,
         heading: None,
         images: Vec::new(),
