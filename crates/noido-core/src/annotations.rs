@@ -326,6 +326,21 @@ fn end_before<'a>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AnnotationId(u64);
 
+impl AnnotationId {
+    /// The id as a number, for an app that can only keep those. It is only
+    /// good while the document is open: the next time it is opened, the same
+    /// number may be another highlight.
+    pub fn to_u64(self) -> u64 {
+        self.0
+    }
+
+    /// The id that [`to_u64`](Self::to_u64) gave. With one that isn't in the
+    /// list, no change does anything.
+    pub fn from_u64(id: u64) -> Self {
+        Self(id)
+    }
+}
+
 /// A document's highlights, with the steps that undo and redo its changes.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Annotations {
@@ -631,13 +646,20 @@ impl Annotations {
         self.waiting.pop_front()
     }
 
-    /// Undoes the last change that the reader can see, or redoes one if not
-    /// `back`.
-    fn step(&mut self, back: bool) -> bool {
+    /// Which highlight [`undo`](Self::undo) would change now, or
+    /// [`redo`](Self::redo) if not `back`; `None` if it would do nothing.
+    pub fn next_step(&self, back: bool) -> Option<AnnotationId> {
+        let steps = if back { &self.undo } else { &self.redo };
+        self.next_index(back).map(|index| steps[index].id)
+    }
+
+    /// Where the last change that the reader can see is in the steps to undo,
+    /// or in those to redo if not `back`.
+    fn next_index(&self, back: bool) -> Option<usize> {
         let steps = if back { &self.undo } else { &self.redo };
         // A highlight's own changes are only undone in turn.
         let mut passed = HashSet::new();
-        let next = steps.iter().rposition(|step| {
+        steps.iter().rposition(|step| {
             let there = self.get(step.id);
             let is_hidden = |a: Option<&Annotation>| a.is_some_and(|a| a.orphaned);
             let hidden = is_hidden(there) || is_hidden(step.other.as_ref());
@@ -645,8 +667,13 @@ impl Annotations {
                 passed.insert(step.id);
             }
             !passed.contains(&step.id)
-        });
-        let Some(from) = next else {
+        })
+    }
+
+    /// Undoes the last change that the reader can see, or redoes one if not
+    /// `back`.
+    fn step(&mut self, back: bool) -> bool {
+        let Some(from) = self.next_index(back) else {
             return false;
         };
         let (steps, others) = if back {
@@ -1323,6 +1350,53 @@ mod tests {
         assert!(list.undo() && list.undo());
         assert!(!list.undo());
         assert_eq!(colours(&list), [Yellow, Green]);
+    }
+
+    #[test]
+    fn the_next_step_is_the_one_that_undo_takes() {
+        use HighlightColour::{Blue, Green, Yellow};
+        let mut list = Annotations::from_items(vec![
+            highlight((0, 0), (0, 3), Yellow),
+            highlight((1, 0), (1, 3), Yellow),
+        ]);
+        let [first, second] = list.ids()[..] else {
+            panic!("not two");
+        };
+        let next = |list: &Annotations| (list.next_step(true), list.next_step(false));
+        assert_eq!(next(&list), (None, None));
+        list.set_colour(first, Blue);
+        list.set_colour(second, Green);
+        assert_eq!(next(&list), (Some(second), None));
+        hide(&mut list, |a| a.span().0.part == 1);
+        assert_eq!(next(&list), (Some(first), None), "one that is hidden");
+        assert!(list.undo());
+        assert_eq!(
+            next(&list),
+            (None, Some(first)),
+            "only a hidden one is left"
+        );
+        hide(&mut list, |_| false);
+        assert_eq!(next(&list), (Some(second), Some(first)));
+        assert!(list.undo());
+        hide(&mut list, |_| true);
+        assert_eq!(next(&list), (None, None));
+    }
+
+    /// An app that keeps numbers may ask about one that is gone.
+    #[test]
+    fn an_id_that_is_not_in_the_list_changes_nothing() {
+        let mut list =
+            Annotations::from_items(vec![highlight((0, 0), (0, 3), HighlightColour::Yellow)]);
+        let id = list.ids()[0];
+        assert_eq!(AnnotationId::from_u64(id.to_u64()), id);
+        let before = list.clone();
+        let other = AnnotationId::from_u64(id.to_u64() + 7);
+        assert!(!list.has(other));
+        assert!(!list.set_colour(other, HighlightColour::Blue));
+        assert!(!list.set_note_text(other, "x"));
+        assert!(!list.set_card(other, Some([1.0, 1.0]), None));
+        assert_eq!(list.remove(other), None);
+        assert_eq!(list, before);
     }
 
     /// It goes back among those there are, not to its old number.
