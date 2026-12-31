@@ -1199,3 +1199,85 @@ fn a_chapter_that_is_all_hidden_is_an_empty_page() {
     assert_eq!(page_text(&book, 2), "three");
     assert_eq!(internal(&book.links(0)[0]).page, 1);
 }
+
+/// `styled.epub`, with or without its stylesheet.
+fn styled_book(with_sheet: bool) -> Book {
+    use std::io::{Cursor, Read, Write};
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/styled.epub");
+    let mut from = zip::ZipArchive::new(Cursor::new(std::fs::read(path).unwrap())).unwrap();
+    let mut to = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for n in 0..from.len() {
+        let mut entry = from.by_index(n).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        if !with_sheet && name.ends_with(".css") {
+            continue;
+        }
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        to.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        to.write_all(&data).unwrap();
+    }
+    let bytes = to.finish().unwrap().into_inner();
+    let epub = noido_epub::open(&bytes, 8 << 20).unwrap();
+    typeset_epub(&epub, PdfBytes::from(bytes))
+}
+
+/// The left end of the line that starts with `text`.
+fn start_of(book: &Book, text: &str) -> f32 {
+    for page in 0..book.page_count() {
+        let glyphs = book.glyphs(page);
+        for line in glyphs.chunk_by(|a, b| a.origin.y == b.origin.y) {
+            let string: String = line.iter().map(|g| g.text.as_str()).collect();
+            if string.starts_with(text) {
+                return line[0].origin.x;
+            }
+        }
+    }
+    panic!("no line starts with {text:?}")
+}
+
+#[test]
+fn a_styled_book_is_set_as_its_sheet_says() {
+    let book = styled_book(true);
+    let x = |text| start_of(&book, text) - LEFT;
+    assert!(x("Flush.").abs() < 2.0);
+    assert!((x("Indented.") - 11.0).abs() < 2.0);
+    assert!(x("Centred line") > 80.0);
+    assert!(x("Hanging entry").abs() < 2.0);
+    assert!((x("Quoted.") - 16.5).abs() < 2.0);
+    assert!(x("Unmarked").abs() < 2.0);
+    let all: String = (0..book.page_count())
+        .map(|p| page_text(&book, p))
+        .collect();
+    assert!(!all.contains("Hidden paragraph."));
+    assert!(all.contains("Hidden note."));
+    assert!(!all.contains('•'));
+    let last = book.page_count() - 1;
+    assert_eq!(page_text(&book, last), "Overleaf.");
+}
+
+#[test]
+fn a_sheet_moves_no_place_in_the_text() {
+    let (with, without) = (styled_book(true), styled_book(false));
+    let place = |book: &Book, text: &str| {
+        for page in 0..book.page_count() {
+            if let Some(byte) = page_text(book, page).find(text) {
+                let at = page_text(book, page)[..byte].chars().count();
+                return book.locations().location(page, at).unwrap();
+            }
+        }
+        panic!("{text:?} is on no page")
+    };
+    for text in [
+        "Flush.",
+        "Slanted",
+        "Centred",
+        "Scene.",
+        "Hidden note.",
+        "Unmarked",
+        "Overleaf.",
+    ] {
+        assert_eq!(place(&with, text), place(&without, text), "{text}");
+    }
+}

@@ -1148,6 +1148,60 @@ def epub_images() -> bytes:
     )
 
 
+STYLED_CSS = """\
+/* What a book says with its stylesheet alone. */
+@page { margin: 5% }
+body { margin: 0 5%; font: 1em/1.4 "Some Serif", serif; }
+p { margin: 0; text-indent: 1.5em; text-align: justify; }
+p.first { text-indent: 0; }
+.it { font-style: italic; }
+.sc { font-variant: small-caps; }
+.plate { margin: 2em 0; }
+.plate > p { text-align: center; text-indent: 0; }
+p.entry { margin-left: 2em; text-indent: -2em; }
+p.scene { margin-top: 1.5em; text-indent: 0; }
+.gone { display: none; }
+ul.plain { list-style-type: none; }
+div.part { page-break-before: always; }
+"""
+
+
+def epub_styled() -> bytes:
+    """A book whose looks are all in a stylesheet."""
+    long = "The usual paragraph has an indent and no space above it, and is longer. "
+    body = (
+        f'<p class="first">Flush. {long}</p>\n'
+        f'<p>Indented. {long}<span class="it">Slanted</span> and '
+        '<span class="sc">Small</span>.</p>\n'
+        '<div class="plate"><p>Centred line</p></div>\n'
+        '<p class="entry">Hanging entry, which goes on for so long that it needs '
+        "a second line, and this is it.</p>\n"
+        '<p class="gone" id="gone">Hidden paragraph.</p>\n'
+        f'<p class="scene">Scene. {long}</p>\n'
+        '<div class="gone"><aside epub:type="footnote" id="note">'
+        "<p>Hidden note.</p></aside></div>\n"
+        "<blockquote><p>Quoted.</p></blockquote>\n"
+        '<ul class="plain"><li>Unmarked</li></ul>\n'
+        '<div class="part"></div>\n'
+        "<p>Overleaf.</p>"
+    )
+    chapter = epub_xhtml(body).replace(
+        "</head>", '<link rel="stylesheet" type="text/css" href="../style.css"/></head>'
+    )
+    items = (
+        '<item id="c" href="text/c.xhtml" media-type="application/xhtml+xml"/>'
+        '<item id="css" href="style.css" media-type="text/css"/>'
+    )
+    return epub_zip(
+        [
+            ("OEBPS/content.opf", epub2_opf(items, '<itemref idref="c"/>', "Styled Book")),
+            ("OEBPS/style.css", STYLED_CSS),
+            ("OEBPS/text/c.xhtml", chapter),
+        ],
+        "OEBPS/content.opf",
+    )
+
+
 def epub2_opf(items: str, spine: str, title: str = "Second Book") -> str:
     # The DOCTYPE older package files carry.
     return (
@@ -1410,6 +1464,7 @@ if __name__ == "__main__":
     (here / "comic-bad-info.cbz").write_bytes(comic_bad_info())
     (here / "book.epub").write_bytes(epub_book())
     (here / "images.epub").write_bytes(epub_images())
+    (here / "styled.epub").write_bytes(epub_styled())
     (here / "book2.epub").write_bytes(epub_book2())
     (here / "drm.epub").write_bytes(epub_encrypted("c.xhtml", False))
     (here / "obfuscated.epub").write_bytes(epub_encrypted("fonts/f.otf", True))
