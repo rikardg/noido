@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use noido_blocks::{Style, Styled, Text};
-use parley::{FontContext, FontFamily, FontStyle, FontWeight, LayoutContext, StyleProperty};
+use parley::{
+    FontContext, FontFamily, FontFeatures, FontStyle, FontWeight, LayoutContext, StyleProperty,
+};
 use percent_encoding::percent_decode_str;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider};
@@ -494,6 +496,10 @@ impl Shaper {
                 Style::FootnoteRef { .. } | Style::Superscript | Style::Subscript => {
                     b.push(StyleProperty::FontSize(size * NOTE_SCALE), range)
                 }
+                Style::SmallCaps => b.push(
+                    StyleProperty::FontFeatures(FontFeatures::from("\"smcp\"")),
+                    range,
+                ),
                 Style::Strikethrough | Style::Link { .. } | Style::TaskBox { .. } => {}
             }
         }
@@ -2596,6 +2602,37 @@ mod tests {
         let lines = Shaper::new().set_at(&para, &notes, Lang::English, 100.0);
         assert!(lines.len() > 2, "{lines:#?}");
         lines
+    }
+
+    #[test]
+    fn small_caps_change_the_small_letters_alone() {
+        let glyphs = |styles: &[Style]| {
+            let mut text = noido_blocks::Text::default();
+            text.push("Abc", 0..3);
+            text.styles = (styles.iter())
+                .map(|style| Styled {
+                    style: style.clone(),
+                    drawn: 0..3,
+                    span: 0..3,
+                })
+                .collect();
+            let (paras, notes) = paragraphs(&parse("x\n"), &mut no_images, &mut Shaper::new());
+            let para = Para {
+                text,
+                ..paras[0].clone()
+            };
+            let lines = Shaper::new().set(&para, &notes, Lang::English);
+            lines[0].glyphs.iter().map(|g| g.id).collect::<Vec<_>>()
+        };
+        let (plain, caps) = (glyphs(&[]), glyphs(&[Style::SmallCaps]));
+        assert_eq!(plain.len(), 3);
+        assert_eq!(plain[0], caps[0]);
+        assert!(plain[1] != caps[1] && plain[2] != caps[2], "{caps:?}");
+        // The code font has none.
+        assert_eq!(
+            glyphs(&[Style::Code]),
+            glyphs(&[Style::Code, Style::SmallCaps])
+        );
     }
 
     #[test]
