@@ -95,7 +95,7 @@ pub fn open(
     // Before the read: see `FileStamp`.
     let stamp = watch::FileStamp::of(path);
     let bytes = load_document(path)?;
-    let key = crate::load::doc_key(&bytes, real);
+    let key = DocKey::of(&bytes, real);
     // Read before the app is built: `with_persistence` takes the state.
     let saved = shared
         .store
@@ -273,7 +273,7 @@ mod tests {
         let path = fixture(name);
         let bytes = PdfBytes::from(std::fs::read(&path).unwrap());
         let store = shared.store.as_ref().unwrap();
-        let (slot, _) = store.load(crate::load::doc_key(&bytes, &path));
+        let (slot, _) = store.load(DocKey::of(&bytes, &path));
         store.save(&slot, state).unwrap();
         store.flush();
     }

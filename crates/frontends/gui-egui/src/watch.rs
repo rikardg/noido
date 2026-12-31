@@ -14,7 +14,7 @@ use noido_state::{DocKey, Finder, Moved};
 use notify::event::{AccessKind, AccessMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode};
 
-use crate::load::{doc_key, load_document};
+use crate::load::load_document;
 
 /// How long the file must stay unchanged before it is read: LaTeX tools
 /// write the file in several steps.
@@ -170,7 +170,7 @@ fn open_new(
     waker: &Waker,
 ) -> Result<Reload, NoReload> {
     let bytes = load_document(path).map_err(|_| NoReload::Unread)?;
-    let key = doc_key(&bytes, path);
+    let key = DocKey::of(&bytes, path);
     if !force && key.hex() == current.hex() {
         return Err(NoReload::Same);
     }
