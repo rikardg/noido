@@ -1186,3 +1186,16 @@ fn a_check_mark_button_is_drawn() {
     let dark = darkness(&book, *page, sign);
     assert!((0.4..0.9).contains(&dark), "{dark}");
 }
+
+#[test]
+fn a_chapter_that_is_all_hidden_is_an_empty_page() {
+    let book = book_of(&[
+        "<p>one <a href=\"p1.xhtml#x\">go</a></p>",
+        "<div style=\"display: none\"><p>gone</p><p id=\"x\">too</p></div>",
+        "<p>three</p>",
+    ]);
+    assert_eq!(book.page_count(), 3);
+    assert_eq!(page_text(&book, 1), "");
+    assert_eq!(page_text(&book, 2), "three");
+    assert_eq!(internal(&book.links(0)[0]).page, 1);
+}

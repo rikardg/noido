@@ -752,3 +752,152 @@ fn a_package_past_putting_right_is_refused() {
         );
     }
 }
+
+/// A book of `chapters`, each a head and a body, with the other `files`.
+fn styled_book(chapters: &[(&str, &str)], files: &[(&str, &[u8])]) -> Vec<u8> {
+    let (mut items, mut spine) = (String::new(), String::new());
+    let mut pages = Vec::new();
+    for (n, (head, body)) in chapters.iter().enumerate() {
+        items += &format!(
+            r#"<item id="c{n}" href="text/c{n}.xhtml" media-type="application/xhtml+xml"/>"#
+        );
+        spine += &format!(r#"<itemref idref="c{n}"/>"#);
+        pages.push((
+            format!("text/c{n}.xhtml"),
+            format!("<html><head>{head}</head><body>{body}</body></html>"),
+        ));
+    }
+    let opf = format!(
+        r#"<package xmlns="http://www.idpf.org/2007/opf"><manifest>{items}</manifest><spine>{spine}</spine></package>"#
+    );
+    let mut all: Vec<(&str, &[u8])> = vec![
+        ("META-INF/container.xml", CONTAINER.as_bytes()),
+        ("p.opf", opf.as_bytes()),
+    ];
+    all.extend(pages.iter().map(|(n, d)| (n.as_str(), d.as_bytes())));
+    all.extend(files);
+    zip_of_bytes(&all)
+}
+
+/// Which of the chapters begin with a paragraph in italics.
+fn italic_chapters(book: &[u8]) -> Vec<bool> {
+    use noido_blocks::{BlockKind, Style};
+    let book = open(book, 8 << 20).ok().unwrap();
+    (book.parts.iter())
+        .map(|part| {
+            let PartKind::Text(x) = &part.kind else {
+                panic!("{} is not text", part.path)
+            };
+            let BlockKind::Paragraph(text) = &x.tree.blocks[0].kind else {
+                panic!("no paragraph")
+            };
+            text.styles.iter().any(|s| s.style == Style::Emphasis)
+        })
+        .collect()
+}
+
+const ITALIC: &[u8] = b"p { font-style: italic }";
+
+#[test]
+fn a_linked_sheet_applies() {
+    let link = |href: &str| format!(r#"<link rel="stylesheet" type="text/css" href="{href}"/>"#);
+    for (href, applies) in [
+        ("../css/a%20b.css", true),
+        ("../css/a b.css", true),
+        ("/css/a b.css", true),
+        ("../css/none.css", false),
+        ("https://example.com/css/a b.css", false),
+        ("//css/a b.css", false),
+    ] {
+        let book = styled_book(&[(&link(href), "<p>a</p>")], &[("css/a b.css", ITALIC)]);
+        assert_eq!(italic_chapters(&book), [applies], "{href}");
+    }
+}
+
+#[test]
+fn a_sheet_in_any_encoding_applies() {
+    let link = r#"<link rel="stylesheet" href="../a.css"/>"#;
+    let marked = [b"\xEF\xBB\xBF".as_slice(), ITALIC].concat();
+    let latin = [
+        b"@charset \"iso-8859-1\"; /* caf\xE9 */ ".as_slice(),
+        ITALIC,
+    ]
+    .concat();
+    for sheet in [marked, latin] {
+        let book = styled_book(&[(link, "<p>a</p>")], &[("a.css", &sheet)]);
+        assert_eq!(italic_chapters(&book), [true]);
+    }
+}
+
+#[test]
+fn an_encrypted_sheet_is_skipped() {
+    let link = r#"<link rel="stylesheet" href="../a.css"/>"#;
+    let encryption = br#"<encryption><CipherReference URI="a.css"/></encryption>"#;
+    let book = styled_book(
+        &[(link, "<p>a</p>")],
+        &[("a.css", ITALIC), ("META-INF/encryption.xml", encryption)],
+    );
+    assert_eq!(italic_chapters(&book), [false]);
+}
+
+/// A sheet `size` bytes long, that makes paragraphs italic.
+fn padded(size: usize) -> Vec<u8> {
+    let mut sheet = ITALIC.to_vec();
+    sheet.resize(size, b' ');
+    sheet
+}
+
+#[test]
+fn a_sheet_that_chapters_share_is_read_once() {
+    // Read again, it would be past what a book may have.
+    let chapter = (r#"<link rel="stylesheet" href="../a.css"/>"#, "<p>a</p>");
+    let book = styled_book(&[chapter; 3], &[("a.css", &padded(700_000))]);
+    assert_eq!(italic_chapters(&book), [true; 3]);
+}
+
+#[test]
+fn css_past_a_megabyte_is_skipped() {
+    let link = |name: &str| format!(r#"<link rel="stylesheet" href="../{name}"/>"#);
+    let (big, small) = (link("big.css"), link("small.css"));
+    let own = |n: usize| {
+        let sheet = padded(400_000 + n);
+        format!("<style>{}</style>", String::from_utf8_lossy(&sheet))
+    };
+    let own = [own(0), own(1), own(2)];
+    let files: &[(&str, &[u8])] = &[("big.css", &padded(1 << 20)), ("small.css", ITALIC)];
+    let p = "<p>a</p>";
+    let book = styled_book(&[(&big, p), (&small, p), (&big, p)], files);
+    assert_eq!(italic_chapters(&book), [true, false, true]);
+    let book = styled_book(
+        &[(&own[0], p), (&own[1], p), (&own[2], p), (&small, p)],
+        files,
+    );
+    assert_eq!(italic_chapters(&book), [true, true, false, true]);
+    let over: &[(&str, &[u8])] = &[("big.css", &padded((1 << 20) + 1)), ("small.css", ITALIC)];
+    let book = styled_book(&[(&big, p), (&small, p)], over);
+    assert_eq!(italic_chapters(&book), [false, true]);
+}
+
+#[test]
+fn hidden_text_moves_no_place_after_it() {
+    let body = "<p>One.</p><p class='h'>Hidden.</p><p id='two'>Two.</p>";
+    let head = "<style>.h {display: none}</style>";
+    let both = open(&styled_book(&[("", body), (head, body)], &[]), 8 << 20);
+    let both = both.ok().unwrap();
+    let [PartKind::Text(plain), PartKind::Text(styled)] =
+        [&both.parts[0].kind, &both.parts[1].kind]
+    else {
+        panic!()
+    };
+    assert_eq!((plain.chars, &plain.ids), (styled.chars, &styled.ids));
+    assert_eq!((plain.tree.blocks.len(), styled.tree.blocks.len()), (3, 2));
+    assert_eq!(plain.tree.blocks[2], styled.tree.blocks[1]);
+}
+
+#[test]
+fn a_style_that_chapters_repeat_is_read_once() {
+    let own = String::from_utf8(padded(700_000)).unwrap();
+    let own = format!("<style>{own}</style>");
+    let book = styled_book(&[(own.as_str(), "<p>a</p>"); 3], &[]);
+    assert_eq!(italic_chapters(&book), [true; 3]);
+}
