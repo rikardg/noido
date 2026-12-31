@@ -63,6 +63,17 @@ pub enum Searched {
     Read { unread: Vec<usize> },
 }
 
+/// A highlight or note in the list of all.
+#[derive(Clone, Copy, Debug)]
+pub struct Listed<'a> {
+    pub id: AnnotationId,
+    /// Its colour, note, quote and place, and whether its text is gone.
+    pub annotation: &'a Annotation,
+    /// The page it starts on; `None` if its text is gone, or if its place is
+    /// on no page of the text as it is now.
+    pub page: Option<usize>,
+}
+
 /// What [`Session::update`] did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Updated {
@@ -318,6 +329,24 @@ impl Session {
     /// [`draft`](Self::draft).
     pub fn annotations(&self) -> &Annotations {
         &self.highlights.list
+    }
+
+    /// All highlights and notes in the order of the text, those at the same
+    /// place in the order they were made. One whose text is gone is where its
+    /// text was. A note being written comes in once it is finished.
+    pub fn list(&self) -> Vec<Listed<'_>> {
+        let mut all: Vec<_> = (self.highlights.list.iter())
+            .map(|(id, annotation)| Listed {
+                id,
+                annotation,
+                page: annotation
+                    .pages(self.locations())
+                    .next()
+                    .filter(|_| !annotation.orphaned),
+            })
+            .collect();
+        all.sort_by_key(|listed| (listed.annotation.span(), listed.id));
+        all
     }
 
     /// Highlights the text between two carets, in either order; `None`
@@ -1497,5 +1526,48 @@ mod tests {
         assert_eq!(size, Some([1.0, 2.0]));
         s.undo();
         assert_eq!(note(&s, id), None);
+    }
+
+    #[test]
+    fn the_list_is_in_the_order_of_the_text() {
+        let mut s = session(&["a cat sat", "on the mat"]);
+        let mat = mark(&mut s, "mat");
+        let sat = mark(&mut s, "sat");
+        let cat = mark(&mut s, "cat");
+        let at = place(&s, "sat");
+        s.begin_note_at(at);
+        s.write_text("where it sat");
+        let listed = |s: &Open| -> Vec<_> { s.list().iter().map(|l| (l.id, l.page)).collect() };
+        let marked = [(cat, Some(0)), (sat, Some(0)), (mat, Some(1))];
+        assert_eq!(listed(&s), marked, "the note isn't finished");
+        let note = s.finish_note().added.unwrap();
+        // It starts where the highlight does, but ends there too.
+        let [cat, sat, mat] = marked;
+        assert_eq!(listed(&s), [cat, (note, Some(0)), sat, mat]);
+        // Another at the very same place comes after it.
+        s.begin_note_at(at);
+        s.write_text("again");
+        let again = s.finish_note().added.unwrap();
+        let all = [cat, (note, Some(0)), (again, Some(0)), sat, mat];
+        assert_eq!(listed(&s), all);
+        assert_eq!(
+            s.list()[1].annotation.note.as_ref().unwrap().text,
+            "where it sat"
+        );
+    }
+
+    #[test]
+    fn a_highlight_whose_text_is_gone_is_listed_where_it_was_without_a_page() {
+        // Long enough to know the mat by when the cat is gone.
+        let night = "on the mat all night long, until the morning came";
+        let mut s = session(&["a cat sat", night]);
+        let mat = mark(&mut s, "mat");
+        let cat = mark(&mut s, "cat");
+        settle(&mut s);
+        s.change_to(&Lines::new(&["a dog ran", night]), Change::Edited);
+        settle(&mut s);
+        let listed: Vec<_> = s.list().iter().map(|l| (l.id, l.page)).collect();
+        assert_eq!(listed, [(cat, None), (mat, Some(1))]);
+        assert!(s.list()[0].annotation.orphaned);
     }
 }
