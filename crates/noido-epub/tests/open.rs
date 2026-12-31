@@ -895,6 +895,22 @@ fn hidden_text_moves_no_place_after_it() {
 }
 
 #[test]
+fn the_usual_paragraph_is_that_of_the_whole_book() {
+    use noido_blocks::First;
+    let head = "<style>p {margin: 0; text-indent: 0} .i {text-indent: 1.5em}</style>";
+    let long = "<p class='i'>Longer than what is in the first chapter.</p>";
+    let book = styled_book(&[(head, "<p>Flush.</p>"), (head, long)], &[]);
+    let book = open(&book, 8 << 20).ok().unwrap();
+    let firsts: Vec<First> = (book.parts.iter())
+        .map(|part| match &part.kind {
+            PartKind::Text(x) => x.tree.blocks[0].look.first,
+            _ => panic!(),
+        })
+        .collect();
+    assert_eq!(firsts, [First::Flush, First::House]);
+}
+
+#[test]
 fn a_style_that_chapters_repeat_is_read_once() {
     let own = String::from_utf8(padded(700_000)).unwrap();
     let own = format!("<style>{own}</style>");

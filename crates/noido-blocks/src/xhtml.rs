@@ -11,7 +11,9 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::css::{Declared, MOST_WORK, Rules, Script, Sheet};
 use crate::entities::lookup;
-use crate::{Align, Block, BlockKind, Cell, Item, Style, Styled, Text, Tree};
+use crate::{
+    Align, Block, BlockKind, Cell, Item, Look, Measured, Side, Style, Styled, Text, Tree, settle,
+};
 
 /// A chapter read into the block tree.
 pub struct Xhtml {
@@ -47,7 +49,9 @@ pub fn parse(bytes: &[u8]) -> Result<Xhtml, ()> {
             Some(Arc::new(Sheet::parse(css)))
         }
     }
-    parse_styled(bytes, &mut Own)
+    let mut read = parse_styled(bytes, &mut Own)?;
+    settle(&mut [&mut read.tree]);
+    Ok(read)
 }
 
 /// Where a chapter's stylesheets come from.
@@ -66,7 +70,9 @@ pub trait Sheets {
     }
 }
 
-/// [`parse`], with the sheets the chapter names.
+/// [`parse`], with the sheets the chapter names. The looks of its blocks are
+/// still to be settled, with those of the other chapters of the book: see
+/// [`settle`].
 #[allow(clippy::result_unit_err)] // the only failure is "unreadable"
 pub fn parse_styled(bytes: &[u8], sheets: &mut dyn Sheets) -> Result<Xhtml, ()> {
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
@@ -302,6 +308,8 @@ fn read(doc: &Document, sheets: &mut dyn Sheets) -> Xhtml {
     let mut reader = Reader {
         rules: Rules::with_work(sheets_of(doc, sheets), work),
         marks: Marks::default(),
+        above: 0.0,
+        new_page: false,
         depth: 0,
         pos: 0,
         ids: Vec::new(),
@@ -612,6 +620,15 @@ struct Marks {
     capitals: bool,
     /// Counted, not drawn.
     hidden: bool,
+    align: Side,
+    /// In ems: of a first line, and from the edge of the page, or of the
+    /// quote or list it is in.
+    indent: f32,
+    left: f32,
+    /// What of `left` is the element's own.
+    own_left: f32,
+    /// A list item has no marker.
+    unmarked: bool,
 }
 
 impl Marks {
@@ -624,16 +641,62 @@ impl Marks {
             small_caps: said.small_caps.unwrap_or(self.small_caps),
             capitals: said.uppercase.unwrap_or(self.capitals),
             hidden: (self.hidden || said.hidden == Some(true)) && !is_note(node),
+            ..self
         }
     }
 
-    /// Of a block that has its look from the house.
-    fn house(self) -> Marks {
+    /// Inside the block element `node`, of which the CSS says `said`.
+    fn inside_block(self, node: Node, said: &Declared) -> Marks {
+        let name = node.tag_name().name();
+        // Lists and quotes are indented by the house.
+        let own_left = if matches!(name, "ul" | "ol" | "li" | "blockquote") {
+            0.0
+        } else {
+            said.margin[2].unwrap_or(0.0) + said.padding_left.unwrap_or(0.0)
+        };
+        let hint = match name {
+            "center" => Some(Side::Center),
+            _ => node.attribute("align").and_then(side_named),
+        };
+        // Browsers give every list its markers again.
+        let unmarked = self.unmarked && !matches!(name, "ul" | "ol");
         Marks {
-            hidden: self.hidden,
-            ..Marks::default()
+            align: said.align.or(hint).unwrap_or(self.align),
+            indent: said.indent.unwrap_or(self.indent),
+            left: self.left + own_left,
+            own_left,
+            unmarked: said.markers.map_or(unmarked, |markers| !markers),
+            ..self.inside(node, said, false, false)
         }
     }
+
+    /// Of a block whose text is set as the house has it.
+    fn house(self) -> Marks {
+        Marks {
+            italic: false,
+            bold: false,
+            small_caps: false,
+            capitals: false,
+            ..self
+        }
+    }
+}
+
+/// The side an `align` attribute names.
+fn side_named(align: &str) -> Option<Side> {
+    match align.trim().to_ascii_lowercase().as_str() {
+        "left" | "justify" => Some(Side::Start),
+        "center" | "middle" => Some(Side::Center),
+        "right" => Some(Side::Right),
+        _ => None,
+    }
+}
+
+/// What to go back to after a block element, and what comes after it.
+struct Entered {
+    marks: Marks,
+    below: f32,
+    break_after: bool,
 }
 
 impl Run {
@@ -749,6 +812,10 @@ struct Reader {
     rules: Rules,
     /// Of the element being read.
     marks: Marks,
+    /// The largest margin since the last block, in ems.
+    above: f32,
+    /// The next block starts a page.
+    new_page: bool,
     /// How many elements deep `flow`, `inline` and `rows` are.
     depth: usize,
     /// The part characters read so far.
@@ -764,12 +831,85 @@ struct Reader {
 }
 
 impl Reader {
-    /// Goes into the block element `node`, as the CSS has it; the marks to
-    /// go back to after it.
-    fn enter(&mut self, node: Node) -> Marks {
+    /// Goes into the block element `node`, as the CSS has it. To be paired
+    /// with [`Self::leave`].
+    fn enter(&mut self, node: Node) -> Entered {
+        let said = self.rules.of(node);
+        let inside = self.marks.inside_block(node, &said);
+        let marks = std::mem::replace(&mut self.marks, inside);
+        if inside.hidden {
+            return Entered {
+                marks,
+                below: 0.0,
+                break_after: false,
+            };
+        }
+        // A paragraph has browsers' space around it.
+        let own = if node.tag_name().name() == "p" {
+            1.0
+        } else {
+            0.0
+        };
+        let [above, below, _] = said.margin;
+        self.above = self.above.max(above.unwrap_or(own));
+        self.new_page |= said.break_before == Some(true);
+        Entered {
+            marks,
+            below: below.unwrap_or(own),
+            break_after: said.break_after == Some(true),
+        }
+    }
+
+    fn leave(&mut self, entered: Entered) {
+        self.marks = entered.marks;
+        self.above = self.above.max(entered.below);
+        self.new_page |= entered.break_after;
+    }
+
+    /// Goes into a part of a table, whose look is the house's; the marks to
+    /// go back to.
+    fn enter_table_part(&mut self, node: Node) -> Marks {
         let said = self.rules.of(node);
         let inside = self.marks.inside(node, &said, false, false);
         std::mem::replace(&mut self.marks, inside)
+    }
+
+    /// Adds a block other than a quote or a list. What is owed from before
+    /// it, a page break and space, goes to it if it draws anything.
+    fn push(&mut self, mut kind: BlockKind, span: Range<usize>, out: &mut Vec<Block>) {
+        let mut look = Look::default();
+        if draws(&mut kind) {
+            look.new_page = std::mem::take(&mut self.new_page);
+            let above = std::mem::take(&mut self.above);
+            let house = matches!(
+                kind,
+                BlockKind::Heading { .. } | BlockKind::Caption(_) | BlockKind::CaptionOver(_)
+            );
+            if !house {
+                look.align = self.marks.align;
+                look.measured = Some(Measured {
+                    indent: self.marks.indent,
+                    above,
+                    left: self.marks.left,
+                    own_left: self.marks.own_left,
+                });
+            }
+        }
+        out.push(Block { kind, span, look });
+    }
+
+    /// Adds a quote or a list, which stands `left` ems in; the rest of its
+    /// look is that of the blocks in it.
+    fn push_around(kind: BlockKind, span: Range<usize>, left: f32, out: &mut Vec<Block>) {
+        let measured = Measured {
+            left,
+            ..Measured::default()
+        };
+        let look = Look {
+            measured: Some(measured),
+            ..Look::default()
+        };
+        out.push(Block { kind, span, look });
     }
 
     /// Gives a block's text the marks of the block.
@@ -839,7 +979,7 @@ impl Reader {
             self.note_id(child);
             if flattens(name) {
                 self.flush(run, out);
-                let marks = self.enter(child);
+                let entered = self.enter(child);
                 let outer = self.caption;
                 self.caption |= name == "figcaption" || names_caption(child);
                 if self.caption {
@@ -852,40 +992,40 @@ impl Reader {
                     own_captions(&mut out[from..]);
                 }
                 self.caption = outer;
-                self.marks = marks;
+                self.leave(entered);
             } else if name == "table" {
                 self.flush(run, out);
-                let marks = self.enter(child);
+                let entered = self.enter(child);
                 let skip = self.leading_captions(child, out);
                 let start = self.pos;
                 let mut late = Vec::new();
                 let kind = self.table(child, skip, &mut late);
-                out.push(Block {
-                    kind,
-                    span: start..self.pos,
-                });
+                self.push(kind, start..self.pos, out);
                 // A caption out of place, after the rows: drawn after the
                 // table, its text counted there.
                 for caption in late {
                     self.caption_block(caption, BlockKind::Caption, out);
                 }
-                self.marks = marks;
+                self.leave(entered);
             } else if name == "ul" || name == "ol" {
                 self.flush(run, out);
-                let marks = self.enter(child);
+                let entered = self.enter(child);
                 self.list(child, name == "ol", out);
-                self.marks = marks;
+                self.leave(entered);
             } else if let Some(kind) = self.block_name(name) {
                 self.flush(run, out);
-                let marks = self.enter(child);
+                let entered = self.enter(child);
                 let start = self.pos;
-                if let Some(kind) = self.block(child, kind) {
-                    out.push(Block {
-                        kind,
-                        span: start..self.pos,
-                    });
+                if kind == "blockquote" {
+                    let left = std::mem::take(&mut self.marks.left);
+                    let mut blocks = Vec::new();
+                    self.container(child, &mut blocks);
+                    let quote = BlockKind::Quote(blocks);
+                    Self::push_around(quote, start..self.pos, left, out);
+                } else if let Some(kind) = self.block(child, kind) {
+                    self.push(kind, start..self.pos, out);
                 }
-                self.marks = marks;
+                self.leave(entered);
             } else {
                 // An unknown element: its children, in the same flow.
                 self.flow(child, run, out);
@@ -901,7 +1041,7 @@ impl Reader {
         .then_some(name)
     }
 
-    /// The block of a block element, its text counted.
+    /// The block of a block element but a quote, its text counted.
     fn block(&mut self, node: Node, name: &str) -> Option<BlockKind> {
         match name {
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
@@ -926,11 +1066,6 @@ impl Reader {
                 self.leaf(node, Run::raw())
                     .map(|text| BlockKind::Code { info: None, text })
             }
-            "blockquote" => {
-                let mut blocks = Vec::new();
-                self.container(node, &mut blocks);
-                Some(BlockKind::Quote(blocks))
-            }
             // "hr": nothing in it, but its (empty) text, if any, counts.
             _ => {
                 self.count(node);
@@ -953,22 +1088,34 @@ impl Reader {
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(1)
         });
+        let left = std::mem::take(&mut self.marks.left);
         let (mut lead, mut items) = (Vec::new(), Vec::new());
+        let mut markers = false;
         let mut from = self.pos;
         // Past the limit, its text is counted: an empty list.
         if self.descend(node) {
-            from = self.items(node, &mut items, &mut lead);
+            from = self.items(node, &mut items, &mut lead, &mut markers);
             self.depth -= 1;
         }
-        out.push(Block {
-            kind: BlockKind::List { start, lead, items },
-            span: from..self.pos,
-        });
+        let kind = BlockKind::List {
+            start,
+            markers: markers || items.is_empty(),
+            lead,
+            items,
+        };
+        Self::push_around(kind, from..self.pos, left, out);
     }
 
     /// A list's items; what comes before the first goes into `lead`, as
     /// browsers show it: unmarked and unnumbered. Where either starts.
-    fn items(&mut self, node: Node, items: &mut Vec<Item>, lead: &mut Vec<Block>) -> usize {
+    /// `markers` becomes true if one of them has a marker.
+    fn items(
+        &mut self,
+        node: Node,
+        items: &mut Vec<Item>,
+        lead: &mut Vec<Block>,
+        markers: &mut bool,
+    ) -> usize {
         let mut first = None;
         // What sits in the list between its items, read as one flow, once
         // it has started.
@@ -982,10 +1129,12 @@ impl Reader {
                 let from = self.pos;
                 first.get_or_insert(from);
                 let mut blocks = Vec::new();
-                let marks = self.enter(child);
+                let entered = self.enter(child);
+                let (hidden, unmarked) = (self.marks.hidden, self.marks.unmarked);
                 self.container(child, &mut blocks);
-                let hidden = std::mem::replace(&mut self.marks, marks).hidden;
+                self.leave(entered);
                 if !(hidden && blocks.is_empty()) {
+                    *markers |= !unmarked;
                     items.push(Item {
                         span: from..self.pos,
                         task: None,
@@ -1052,15 +1201,12 @@ impl Reader {
     fn caption_block(&mut self, caption: Node, kind: fn(Text) -> BlockKind, out: &mut Vec<Block>) {
         self.note_id(caption);
         let start = self.pos;
-        let marks = self.enter(caption);
+        let entered = self.enter(caption);
         self.marks = self.marks.house();
         if let Some(text) = self.leaf(caption, Run::default()) {
-            out.push(Block {
-                kind: kind(text),
-                span: start..self.pos,
-            });
+            self.push(kind(text), start..self.pos, out);
         }
-        self.marks = marks;
+        self.leave(entered);
     }
 
     /// A table, its first `skip` children already read; the `caption`s
@@ -1123,7 +1269,7 @@ impl Reader {
                 continue;
             }
             self.note_id(child);
-            let marks = self.enter(child);
+            let marks = self.enter_table_part(child);
             match child.tag_name().name() {
                 "tr" => {
                     let mut cells = Vec::new();
@@ -1135,7 +1281,7 @@ impl Reader {
                             self.note_id(cell);
                             let from = self.pos;
                             let mut run = Run::default();
-                            let row = self.enter(cell);
+                            let row = self.enter_table_part(cell);
                             self.marks = self.marks.house();
                             self.inline(cell, &mut run);
                             let hidden = std::mem::replace(&mut self.marks, row).hidden;
@@ -1168,14 +1314,13 @@ impl Reader {
             return;
         }
         self.dress(&mut run);
-        out.push(Block {
-            kind: if self.caption {
-                BlockKind::Caption(run.text)
-            } else {
-                BlockKind::Paragraph(run.text)
-            },
-            span: run.span.unwrap_or(self.pos..self.pos),
-        });
+        let kind = if self.caption {
+            BlockKind::Caption(run.text)
+        } else {
+            BlockKind::Paragraph(run.text)
+        };
+        let span = run.span.unwrap_or(self.pos..self.pos);
+        self.push(kind, span, out);
     }
 
     fn add_text(&mut self, run: &mut Run, s: &str) {
@@ -1734,6 +1879,179 @@ mod tests {
             .map(|r| r.iter().map(|c| c.text.string.as_str()).collect())
             .collect();
         assert_eq!(texts, [["c", ""]]);
+    }
+
+    /// The blocks of `body`, their looks as they are before they are settled.
+    fn measured(css: &str, body: &str) -> Vec<Block> {
+        struct Own;
+        impl Sheets for Own {
+            fn linked(&mut self, _: &str) -> Option<Arc<Sheet>> {
+                None
+            }
+            fn embedded(&mut self, css: &str) -> Option<Arc<Sheet>> {
+                Some(Arc::new(Sheet::parse(css)))
+            }
+        }
+        let page = format!("<html><head><style>{css}</style></head><body>{body}</body></html>");
+        parse_styled(page.as_bytes(), &mut Own).unwrap().tree.blocks
+    }
+
+    #[test]
+    fn blocks_have_the_alignment_of_the_css_or_the_tag() {
+        use crate::Side::{Center, Right, Start};
+        let css = ".c {text-align:center} .l {text-align:left} .r {text-align:right}";
+        for (body, side) in [
+            ("<p class='c'>a</p>", Center),
+            ("<div class='c'><p>a</p></div>", Center),
+            ("<div class='c'>a</div>", Center),
+            ("<div class='c'><p class='l'>a</p></div>", Start),
+            ("<p class='r'>a</p>", Right),
+            ("<center><p>a</p></center>", Center),
+            ("<p align='right'>a</p>", Right),
+            ("<div align='CENTER'><p>a</p></div>", Center),
+            ("<center><p align='left'>a</p></center>", Start),
+            ("<p align='right' class='c'>a</p>", Center),
+            ("<h1 class='c'>a</h1>", Start),
+            ("<p class='caption c'>a</p>", Start),
+            ("<p>a</p>", Start),
+        ] {
+            assert_eq!(measured(css, body)[0].look.align, side, "{body}");
+        }
+    }
+
+    #[test]
+    fn blocks_are_measured_with_what_is_around_them() {
+        let of = |css: &str, body: &str| {
+            let blocks = measured(css, body);
+            let last = blocks.last().unwrap();
+            last.look.measured.map(|m| (m.indent, m.above, m.left))
+        };
+        assert_eq!(of("", "<p>a</p><p>b</p>"), Some((0.0, 1.0, 0.0)));
+        assert_eq!(of("", "<div>a</div><div>b</div>"), Some((0.0, 0.0, 0.0)));
+        assert_eq!(
+            of(
+                "div {margin-left:1em; padding-left:.5em} p {margin:0 0 0 2em; text-indent:1em}",
+                "<div><div><p>a</p></div></div>"
+            ),
+            Some((1.0, 0.0, 5.0))
+        );
+        // Inherited, but for the margins.
+        assert_eq!(
+            of("body {text-indent:2em; margin:0} p {margin:0}", "<p>a</p>"),
+            Some((2.0, 0.0, 0.0))
+        );
+        // The largest of the margins that touch, through what is empty.
+        let css = "div {margin:2em 0 3em} p {margin:1em 0}";
+        assert_eq!(
+            of(css, "<p>a</p><div><p>b</p></div>"),
+            Some((0.0, 2.0, 0.0))
+        );
+        assert_eq!(
+            of(css, "<div><p>a</p></div><p>b</p>"),
+            Some((0.0, 3.0, 0.0))
+        );
+        assert_eq!(
+            of(css, "<p>a</p><div></div><p>b</p>"),
+            Some((0.0, 3.0, 0.0))
+        );
+        // Those have the look of the house.
+        for body in ["<h1>a</h1>", "<p class='caption'>a</p>"] {
+            assert_eq!(of("", body), None, "{body}");
+        }
+    }
+
+    /// The texts of the blocks that start a page.
+    fn starting_pages(body: &str) -> Vec<String> {
+        fn walk(blocks: &[Block], out: &mut Vec<String>) {
+            for block in blocks {
+                let starts = block.look.new_page;
+                match &block.kind {
+                    BlockKind::Quote(blocks) => {
+                        assert!(!starts);
+                        walk(blocks, out);
+                    }
+                    BlockKind::List { items, .. } => {
+                        assert!(!starts);
+                        items.iter().for_each(|i| walk(&i.blocks, out));
+                    }
+                    BlockKind::Table { rows, .. } if starts => {
+                        out.push(rows[0][0].text.string.clone());
+                    }
+                    BlockKind::Rule if starts => out.push("rule".into()),
+                    BlockKind::Table { .. } | BlockKind::Rule => {}
+                    _ if starts => out.push(text(block).string.clone()),
+                    _ => {}
+                }
+            }
+        }
+        let css = ".b {page-break-before:always} .a {break-after:page} .gone {display:none}";
+        let mut out = Vec::new();
+        walk(&measured(css, body), &mut out);
+        out
+    }
+
+    #[test]
+    fn a_page_break_goes_to_the_next_block_drawn() {
+        for (body, starts) in [
+            ("<p>x</p><p class='b'>a</p><p>b</p>", vec!["a"]),
+            ("<p>x</p><p class='b'></p><div></div><p>a</p>", vec!["a"]),
+            ("<p>x</p><div class='a'/><h1>a</h1><p>b</p>", vec!["a"]),
+            ("<p>x</p><p class='a'>y</p>loose<p>b</p>", vec!["loose"]),
+            ("<p>x</p><div class='b'>loose<p>b</p></div>", vec!["loose"]),
+            (
+                "<p>x</p><div class='b'><div><p>a</p><p>b</p></div></div>",
+                vec!["a"],
+            ),
+            ("<div class='a'><p>x</p><p>y</p></div><p>a</p>", vec!["a"]),
+            ("<p>x</p><ul class='b'><li>a</li><li>b</li></ul>", vec!["a"]),
+            ("<ul><li>x</li><li class='b'>a</li></ul>", vec!["a"]),
+            (
+                "<p>x</p><blockquote class='b'><p>a</p></blockquote>",
+                vec!["a"],
+            ),
+            (
+                "<p>x</p><table class='b'><tr><td>a</td></tr></table>",
+                vec!["a"],
+            ),
+            ("<p>x</p><table class='b'></table><p>a</p>", vec!["a"]),
+            ("<p>x</p><hr class='b'/><p>b</p>", vec!["rule"]),
+            (
+                "<p>x</p><table><tr class='b'><td class='b'>a</td></tr></table><p>b</p>",
+                vec![],
+            ),
+            (
+                "<p>x</p><div class='gone'><p class='b a'>a</p></div><p>b</p>",
+                vec![],
+            ),
+            ("<p>x</p><p class='a'>y</p>", vec![]),
+        ] {
+            assert_eq!(starting_pages(body), starts, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_list_can_be_without_markers() {
+        let markers = |css: &str, body: &str| {
+            let blocks = measured(css, body);
+            let BlockKind::List { markers, items, .. } = &blocks[0].kind else {
+                panic!()
+            };
+            let inner = items[0].blocks.iter().find_map(|b| match b.kind {
+                BlockKind::List { markers, .. } => Some(markers),
+                _ => None,
+            });
+            (*markers, inner)
+        };
+        let list = "<ul class='n'><li>a<ul><li>b</li></ul></li></ul>";
+        assert_eq!(markers("", list), (true, Some(true)));
+        assert_eq!(
+            markers(".n {list-style-type:none}", list),
+            (false, Some(true))
+        );
+        assert_eq!(markers("li {list-style:none}", list), (false, Some(false)));
+        // One of them has a marker.
+        let some = "<ol><li class='n'>a</li><li>b</li></ol>";
+        assert_eq!(markers(".n {list-style:none}", some), (true, None));
     }
 
     #[test]
