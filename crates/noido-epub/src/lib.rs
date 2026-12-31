@@ -292,6 +292,15 @@ fn read_package(
         });
     }
 
+    // How a paragraph is set is told against the rest of the book.
+    let mut trees: Vec<_> = (parts.iter_mut())
+        .filter_map(|part| match &mut part.kind {
+            PartKind::Text(x) => Some(&mut x.tree),
+            _ => None,
+        })
+        .collect();
+    noido_blocks::settle(&mut trees);
+
     let ncx = descendants(root, "spine")
         .next()
         .and_then(|s| s.attribute("toc"))

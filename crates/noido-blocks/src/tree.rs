@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use crate::Text;
+use crate::{Look, Text};
 
 /// One part's blocks: for markdown, the whole file.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -17,6 +17,7 @@ pub struct Block {
     /// The whole construct in the source, markers included
     /// (`## Title\n`, `> quoted\n> lines`), in characters of the part.
     pub span: Range<usize>,
+    pub look: Look,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,6 +43,8 @@ pub enum BlockKind {
     List {
         /// The first number of an ordered list; `None` for bullets.
         start: Option<u64>,
+        /// Whether its items have markers; an EPUB's CSS can take them away.
+        markers: bool,
         /// What comes before its first item, inside it as the items are
         /// but without a marker (XHTML only).
         lead: Vec<Block>,

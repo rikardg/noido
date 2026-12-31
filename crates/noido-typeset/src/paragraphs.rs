@@ -559,7 +559,9 @@ impl Out<'_> {
                 }
                 self.indent = false;
             }
-            BlockKind::List { start, lead, items } => {
+            BlockKind::List {
+                start, lead, items, ..
+            } => {
                 // One with a lead alone is inset as if it had an item.
                 let markers: Vec<String> = (0..items.len().max(1) as u64)
                     .map(|i| match start {

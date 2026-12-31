@@ -7,7 +7,7 @@ use pulldown_cmark::{
     Alignment, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
 };
 
-use crate::{Align, Block, BlockKind, Cell, Item, Style, Styled, Text, Tree};
+use crate::{Align, Block, BlockKind, Cell, Item, Look, Style, Styled, Text, Tree};
 
 /// The tree of a markdown file.
 pub fn parse(source: &str) -> Tree {
@@ -327,7 +327,16 @@ impl<'a> Builder<'a> {
             Frame::Quote { span, blocks } => self.block(BlockKind::Quote(blocks), span),
             Frame::List { span, start, items } => {
                 let lead = Vec::new();
-                self.block(BlockKind::List { start, lead, items }, span)
+                let markers = true;
+                self.block(
+                    BlockKind::List {
+                        start,
+                        markers,
+                        lead,
+                        items,
+                    },
+                    span,
+                )
             }
             Frame::Footnote {
                 span,
@@ -347,7 +356,11 @@ impl<'a> Builder<'a> {
     /// Adds a finished block to the innermost open container.
     fn block(&mut self, kind: BlockKind, span: Range<usize>) {
         self.close_leaf();
-        let block = Block { kind, span };
+        let block = Block {
+            kind,
+            span,
+            look: Look::default(),
+        };
         for frame in self.frames.iter_mut().rev() {
             match frame {
                 Frame::Quote { blocks, .. }
@@ -557,6 +570,7 @@ mod tests {
         let Block {
             kind: BlockKind::Heading { level, text },
             span,
+            ..
         } = &tree.blocks[0]
         else {
             panic!("{tree:?}")

@@ -7,6 +7,7 @@
 
 pub mod css;
 mod entities;
+mod look;
 pub mod markdown;
 mod text;
 mod tree;
@@ -19,5 +20,6 @@ pub mod xhtml;
 /// blocks, out of stack.
 pub(crate) const MAX_DEPTH: usize = 256;
 
+pub use look::*;
 pub use text::*;
 pub use tree::*;
