@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use noido_blocks::{Style, Styled, Text};
+use noido_blocks::{Side, Style, Styled, Text};
 use parley::{
     FontContext, FontFamily, FontFeatures, FontStyle, FontWeight, LayoutContext, StyleProperty,
 };
@@ -318,6 +318,9 @@ impl Shaper {
             inset_right: 0.0,
             new_page: false,
             quote_edge: false,
+            gap: false,
+            align: Side::Start,
+            hang: 0.0,
             note: None,
             heading: None,
             images: Vec::new(),
@@ -410,6 +413,7 @@ impl Shaper {
             lowered: Spans::covering(scripts(Style::Subscript)),
             soft: match para.role {
                 Role::Heading(_) | Role::Code => HashSet::new(),
+                _ if para.align != Side::Start => HashSet::new(),
                 _ => soft_points(&shape, lang),
             },
             broken_again: Cell::new(false),
@@ -419,13 +423,20 @@ impl Shaper {
             let atoms = &atoms[segment];
             match para.role {
                 Role::Code => ctx.set_code(atoms, &mut lines),
-                Role::Heading(_) => ctx.set_text(atoms, false, true, &mut lines),
-                Role::Body { indent } => ctx.set_text(atoms, indent && n == 0, false, &mut lines),
-                Role::Caption { .. } | Role::Table(_) => {
-                    ctx.set_text(atoms, false, false, &mut lines)
+                Role::Heading(_) => ctx.set_text(atoms, 0.0, true, &mut lines),
+                Role::Body { indent } => {
+                    let lead = match indent {
+                        _ if n > 0 => 0.0,
+                        true => INDENT_EM * size,
+                        false => -para.hang,
+                    };
+                    ctx.set_text(atoms, lead, para.align != Side::Start, &mut lines);
                 }
-                Role::Cell { .. } => ctx.set_text(atoms, false, true, &mut lines),
-                Role::Folio => ctx.set_text(atoms, false, false, &mut lines),
+                Role::Caption { .. } | Role::Table(_) => {
+                    ctx.set_text(atoms, 0.0, false, &mut lines)
+                }
+                Role::Cell { .. } => ctx.set_text(atoms, 0.0, true, &mut lines),
+                Role::Folio => ctx.set_text(atoms, 0.0, false, &mut lines),
                 Role::Figure { .. } => {} // set above
             }
         }
@@ -1671,7 +1682,8 @@ impl Ctx<'_> {
     /// but isn't shaped as one), a raised or lowered mark (a note
     /// reference, superscript or subscript, which LaTeX sets in a box), a
     /// page number (centred, with no margin to hang into) and a table cell
-    /// (its column's edge is no margin) don't hang.
+    /// (its column's edge is no margin) don't hang; nor does anything in
+    /// lines that are centred or to the right.
     fn hang_of(&self, atom: &Atom) -> (f32, f32) {
         if atom.image.is_some()
             || is_emoji(atom.face)
@@ -1679,6 +1691,7 @@ impl Ctx<'_> {
             || self.raised.at(atom.range.start).is_some()
             || self.lowered.at(atom.range.start).is_some()
             || matches!(self.para.role, Role::Folio | Role::Cell { .. })
+            || self.para.align != Side::Start
         {
             return (0.0, 0.0);
         }
@@ -1838,7 +1851,7 @@ impl Ctx<'_> {
             items.push(item);
             ends.push(end);
         };
-        if lead > 0.0 {
+        if lead != 0.0 {
             push(
                 Item::Box {
                     width: lead,
@@ -2054,15 +2067,15 @@ impl Ctx<'_> {
         broken
     }
 
-    /// Justified (or ragged) Knuth–Plass lines of one run of atoms.
-    fn set_text(&self, atoms: &[Atom], indent: bool, ragged: bool, lines: &mut Vec<SetLine>) {
+    /// Justified (or ragged) Knuth–Plass lines of one run of atoms, the
+    /// first `lead` further in than the others.
+    fn set_text(&self, atoms: &[Atom], lead: f32, ragged: bool, lines: &mut Vec<SetLine>) {
         // Trailing spaces hang: they are set, with no width, after the
         // last word.
         let end = atoms
             .iter()
             .rposition(|a| a.kind != Kind::Space)
             .map_or(0, |i| i + 1);
-        let lead = if indent { INDENT_EM * self.size } else { 0.0 };
         let first = lines.is_empty();
         let broken = self.broken(&atoms[..end], lead, ragged, first);
         let Broken {
@@ -2153,10 +2166,17 @@ impl Ctx<'_> {
                     self.emit(atom, x, Some(0.0), &mut glyphs);
                 }
             }
-            lines.push(SetLine {
+            let mut line = SetLine {
                 glyphs,
                 ..SetLine::default()
-            });
+            };
+            let over = (self.width - x).max(0.0);
+            match self.para.align {
+                Side::Start => {}
+                Side::Center => shift(&mut line, over / 2.0),
+                Side::Right => shift(&mut line, over),
+            }
+            lines.push(line);
         }
     }
 
@@ -2594,6 +2614,9 @@ mod tests {
             inset_right: 0.0,
             new_page: false,
             quote_edge: false,
+            gap: false,
+            align: Side::Start,
+            hang: 0.0,
             note: None,
             heading: None,
             images: Vec::new(),
@@ -2602,6 +2625,104 @@ mod tests {
         let lines = Shaper::new().set_at(&para, &notes, Lang::English, 100.0);
         assert!(lines.len() > 2, "{lines:#?}");
         lines
+    }
+
+    const SENTENCE: &str = "\u{201c}Internationalization, representation; extraordinarily good \
+        documentation, typographers wonderfully making many lines of this.\u{201d}";
+
+    /// The lines of a body paragraph, `inset` in from both sides.
+    fn aligned(text: &str, align: Side, hang: f32, inset: f32) -> Vec<SetLine> {
+        let mut t = noido_blocks::Text::default();
+        for (n, line) in text.split_inclusive('\n').enumerate() {
+            // A line break has no character in the source.
+            let from = n * 1000;
+            t.push(
+                line.trim_end(),
+                from..from + line.trim_end().chars().count(),
+            );
+            if line.ends_with('\n') {
+                let end = from + line.trim_end().chars().count();
+                t.push("\n", end..end);
+            }
+        }
+        let (paras, notes) = paragraphs(&parse("x\n"), &mut no_images, &mut Shaper::new());
+        let para = Para {
+            text: t,
+            align,
+            hang,
+            inset,
+            inset_right: inset,
+            ..paras[0].clone()
+        };
+        Shaper::new().set_at(&para, &notes, Lang::English, 200.0)
+    }
+
+    /// Where a line's drawn glyphs start and end.
+    fn extent(line: &SetLine) -> (f32, f32) {
+        let ink = ink(line);
+        let last = ink[ink.len() - 1];
+        (ink[0].x, last.x + last.advance)
+    }
+
+    #[test]
+    fn centred_lines_have_the_same_space_on_both_sides() {
+        for text in [SENTENCE, "One\ntwo, longer\nthree"] {
+            for inset in [0.0, 16.5] {
+                let lines = aligned(text, Side::Center, 0.0, inset);
+                assert!(lines.len() > 2, "{lines:#?}");
+                for line in &lines {
+                    let (left, right) = extent(line);
+                    assert!((left - (200.0 - right)).abs() < 0.1, "{left} {right}");
+                    assert!(left >= inset - 0.1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn right_aligned_lines_end_at_the_measure() {
+        let lines = aligned(SENTENCE, Side::Right, 0.0, 10.0);
+        assert!(lines.len() > 2);
+        for line in &lines {
+            assert!((extent(line).1 - 190.0).abs() < 0.1, "{}", text_of(line));
+        }
+    }
+
+    #[test]
+    fn aligned_lines_are_not_hyphenated_or_stretched() {
+        let space = |lines: &[SetLine]| -> Vec<f32> {
+            let spaces = lines.iter().flat_map(|l| &l.glyphs);
+            spaces
+                .filter(|g| g.text == " " && g.advance > 0.0)
+                .map(|g| g.advance)
+                .collect()
+        };
+        let natural = space(&aligned("a b", Side::Start, 0.0, 0.0))[0];
+        for align in [Side::Center, Side::Right] {
+            let lines = aligned(SENTENCE, align, 0.0, 0.0);
+            assert!(space(&lines).iter().all(|s| *s <= natural + 1e-3));
+            assert!(
+                !lines
+                    .iter()
+                    .any(|l| l.glyphs.iter().any(|g| g.text == "\u{ad}"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_hanging_first_line_starts_left_of_the_others() {
+        let text = SENTENCE.trim_start_matches('\u{201c}');
+        let lines = aligned(text, Side::Start, 16.5, 16.5);
+        assert!(lines.len() > 2);
+        assert!(near(extent(&lines[0]).0, 0.0), "{}", extent(&lines[0]).0);
+        for line in &lines[1..] {
+            // But for what a sign hangs.
+            assert!((extent(line).0 - 16.5).abs() < 1.0, "{}", text_of(line));
+        }
+        for line in &lines[..lines.len() - 1] {
+            let right = extent(line).1;
+            assert!((right - 183.5).abs() < 4.0, "{}: {right}", text_of(line));
+        }
     }
 
     #[test]
@@ -3460,6 +3581,9 @@ mod tests {
             inset_right: 0.0,
             new_page: false,
             quote_edge: false,
+            gap: false,
+            align: Side::Start,
+            hang: 0.0,
             note: None,
             heading: None,
             images: Vec::new(),
@@ -3492,6 +3616,9 @@ mod tests {
             inset_right: 0.0,
             new_page: false,
             quote_edge: false,
+            gap: false,
+            align: Side::Start,
+            hang: 0.0,
             note: None,
             heading: None,
             images: Vec::new(),
@@ -3764,6 +3891,9 @@ mod tests {
             inset_right: 0.0,
             new_page: false,
             quote_edge: false,
+            gap: false,
+            align: Side::Start,
+            hang: 0.0,
             note: None,
             heading: None,
             images: Vec::new(),

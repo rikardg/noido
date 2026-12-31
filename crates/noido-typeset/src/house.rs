@@ -153,7 +153,7 @@ pub(crate) const INDENT_EM: f32 = 1.0;
 /// typesetter.
 const POCKETBOOK_VALUES: &str = "b-format 11/14";
 pub(crate) const LAYOUT_KEY: &str = "b-format 11/14 images lists tables ragged headers signs emoji captions leads \
-     table-markers figcaptions headings-split jpegs note-numbers quotes css-emphasis";
+     table-markers figcaptions headings-split jpegs note-numbers quotes css-emphasis css-blocks";
 
 /// Pocketbook's, for the tests.
 #[cfg(test)]

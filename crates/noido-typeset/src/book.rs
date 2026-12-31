@@ -6,7 +6,7 @@ use std::path::Path;
 
 use hypher::Lang;
 use noido_blocks::markdown::parse;
-use noido_blocks::{Text, Tree};
+use noido_blocks::{Side, Text, Tree};
 use noido_core::Typography;
 use noido_engine::{Glyph, Location, LocationMap, PdfBytes, Run};
 use noido_epub::{Epub, PartKind};
@@ -330,6 +330,9 @@ pub(crate) fn drawn(role: Role, string: &str) -> Para {
         inset_right: 0.0,
         new_page: false,
         quote_edge: false,
+        gap: false,
+        align: Side::Start,
+        hang: 0.0,
         note: None,
         heading: None,
         images: Vec::new(),
@@ -1238,7 +1241,11 @@ fn flow(style: &Style, para: &Para, lines: &[SetLine], tie: Tie, table: Option<&
         }
         Role::Body { .. } | Role::Code | Role::Caption { .. } => Flow {
             lines: vec![style.leading; lines.len()],
-            before: if tie.opens { style.leading / 2.0 } else { 0.0 },
+            before: match para.gap {
+                true => style.leading,
+                false if tie.opens => style.leading / 2.0,
+                false => 0.0,
+            },
             after: 0.0,
             split: !tie.whole,
             keep: tie.keep,
@@ -1249,7 +1256,11 @@ fn flow(style: &Style, para: &Para, lines: &[SetLine], tie: Tie, table: Option<&
             height, heading, ..
         } => Flow {
             lines: vec![height],
-            before: style.leading / 2.0,
+            before: if para.gap {
+                style.leading
+            } else {
+                style.leading / 2.0
+            },
             after: style.leading / 2.0,
             split: false,
             keep: heading.is_some() || tie.keep,
@@ -3233,6 +3244,41 @@ mod tests {
         }
     }
 
+    const USUAL: &str = "<p>The usual paragraph, the longest.</p>";
+
+    #[test]
+    fn a_gap_is_a_blank_line_but_not_at_the_top_of_a_page() {
+        let set = set_html(&format!(
+            "<div>{USUAL}<p style='margin-top:3em'>gap</p><p>on</p>\
+             <p style='margin-top:3em; page-break-before:always'>top</p></div>"
+        ));
+        let y = |text| place_of(&set, text);
+        let usual = y("The usual paragraph, the longest.");
+        assert!((y("gap").2 - usual.2 - 2.0 * LEADING).abs() < 1e-3);
+        assert!((y("on").2 - y("gap").2 - LEADING).abs() < 1e-3);
+        assert_eq!((y("top").0, y("top").2), (usual.0 + 1, usual.2));
+    }
+
+    #[test]
+    fn a_page_break_starts_a_page_whatever_comes_after_it() {
+        let brk = "style='page-break-before:always'";
+        for next in [
+            format!("<p {brk}>next</p>"),
+            format!("<h2 {brk}>next</h2>"),
+            format!("<h3>head</h3><p {brk}>next</p>"),
+            format!("<ul {brk}><li>next</li></ul>"),
+            format!("<table {brk}><tr><td>next</td></tr></table>"),
+            format!("<pre {brk}>next</pre>"),
+        ] {
+            let set = set_html(&format!("<p>a</p>{next}"));
+            assert_eq!(set.pages.len(), 2, "{next}");
+            // One at the start of a chapter leaves no blank page.
+            let set = set_html(&next);
+            let pages = if next.contains("h3") { 2 } else { 1 };
+            assert_eq!(set.pages.len(), pages, "{next}");
+        }
+    }
+
     #[test]
     fn a_marker_beside_a_table_is_read_as_one_beside_text() {
         // The characters of the page, each with its source, up to the end
@@ -3373,6 +3419,9 @@ mod tests {
             inset_right: 0.0,
             new_page: false,
             quote_edge: false,
+            gap: false,
+            align: Side::Start,
+            hang: 0.0,
             note: None,
             heading: None,
             images: Vec::new(),

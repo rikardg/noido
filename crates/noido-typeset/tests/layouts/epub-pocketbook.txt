@@ -1,4 +1,4 @@
-key: b-format 11/14 images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs note-numbers quotes css-emphasis source-order code-size
+key: b-format 11/14 images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs note-numbers quotes css-emphasis css-blocks source-order code-size
 sample: 39307028c6ea4a7d
 
 page 1

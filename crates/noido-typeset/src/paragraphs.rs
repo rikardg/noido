@@ -6,7 +6,9 @@ use std::collections::HashMap;
 
 use std::ops::Range;
 
-use noido_blocks::{Align, Block, BlockKind, Cell, Segment, Style, Styled, Text, Tree};
+use noido_blocks::{
+    Align, Block, BlockKind, Cell, First, Look, Segment, Side, Style, Styled, Text, Tree,
+};
 
 use crate::images::{ImageId, fit};
 use crate::lines::{BULLET, Shaper, readable_alt};
@@ -79,10 +81,19 @@ pub(crate) struct Para {
     pub inset: f32,
     /// Points from the right of the measure: a quote's.
     pub inset_right: f32,
-    /// A level-1 heading starts a page.
+    /// A level-1 heading starts a page, and what the CSS of an EPUB says
+    /// does.
     pub new_page: bool,
     /// A quote starts or ends between it and the paragraph before.
     pub quote_edge: bool,
+    /// A blank line goes before it.
+    pub gap: bool,
+    /// A body paragraph's lines: justified, or each by itself in the middle
+    /// or to the right.
+    pub align: Side,
+    /// How far left of the others a body paragraph's first line starts, in
+    /// points.
+    pub hang: f32,
     /// The label of the footnote this paragraph begins.
     pub note: Option<String>,
     /// The heading this paragraph begins.
@@ -284,6 +295,8 @@ pub(crate) fn paragraphs(
         inset: 0.0,
         inset_right: 0.0,
         edges: Vec::new(),
+        in_list: false,
+        marked: false,
     };
     out.blocks(&tree.blocks);
     for at in out.edges {
@@ -311,6 +324,10 @@ struct Out<'a> {
     inset_right: f32,
     /// The edges of the quotes: the number of the paragraph after each.
     edges: Vec<usize>,
+    /// Whether they are in a list.
+    in_list: bool,
+    /// Whether the innermost of their lists has markers.
+    marked: bool,
 }
 
 impl Out<'_> {
@@ -347,6 +364,9 @@ impl Out<'_> {
                 inset_right: self.inset_right,
                 new_page,
                 quote_edge: false,
+                gap: false,
+                align: Side::Start,
+                hang: 0.0,
                 note: None,
                 heading: None,
                 images: inline,
@@ -404,6 +424,9 @@ impl Out<'_> {
                 inset_right: self.inset_right,
                 new_page: new_page && self.paras.len() == first,
                 quote_edge: false,
+                gap: false,
+                align: Side::Start,
+                hang: 0.0,
                 note: None,
                 heading: None,
                 images,
@@ -509,8 +532,57 @@ impl Out<'_> {
         }
     }
 
+    /// Insets what comes next by as many house steps, as far as they leave
+    /// half the measure for the text; how far that is.
+    fn step_in(&mut self, steps: f32) -> f32 {
+        let style = self.shaper.style();
+        let room = style.measure / 2.0 - self.inset - self.inset_right;
+        let more = (steps * style.step()).min(room).max(0.0);
+        self.inset += more;
+        more
+    }
+
+    /// A block, as its look has it.
     fn block(&mut self, block: &Block) {
-        match &block.kind {
+        let Look {
+            align,
+            first,
+            steps,
+            gap,
+            new_page,
+            ..
+        } = block.look;
+        let (outer, from) = (self.inset, self.paras.len());
+        self.step_in(f32::from(steps));
+        let mut hang = 0.0;
+        if matches!(block.kind, BlockKind::Paragraph(_)) {
+            // Beside a marker, all lines are to the right of it already.
+            if first == First::Hanging && align == Side::Start && !self.marked {
+                hang = self.step_in(1.0);
+            }
+            if first != First::House || align != Side::Start {
+                self.indent = false;
+            }
+        }
+        self.block_kind(&block.kind);
+        self.inset = outer;
+        // A figure or a table has space of its own after it.
+        let spaced = (self.paras[..from].last())
+            .is_some_and(|p| matches!(p.role, Role::Figure { .. } | Role::Table(_)));
+        for (n, para) in self.paras[from..].iter_mut().enumerate() {
+            if n == 0 {
+                para.new_page |= new_page;
+                para.gap |= gap && !spaced;
+            }
+            if let (Role::Body { .. }, BlockKind::Paragraph(_)) = (&para.role, &block.kind) {
+                para.align = align;
+                para.hang = if n == 0 { hang } else { 0.0 };
+            }
+        }
+    }
+
+    fn block_kind(&mut self, kind: &BlockKind) {
+        match kind {
             BlockKind::Heading { level, text } => {
                 let from = self.paras.len();
                 self.text_blocks(Role::Heading(*level), text, *level == 1);
@@ -535,6 +607,9 @@ impl Out<'_> {
                     inset_right: self.inset_right,
                     new_page: false,
                     quote_edge: false,
+                    gap: false,
+                    align: Side::Start,
+                    hang: 0.0,
                     note: None,
                     heading: None,
                     images: Vec::new(),
@@ -560,8 +635,35 @@ impl Out<'_> {
                 self.indent = false;
             }
             BlockKind::List {
+                markers: false,
+                lead,
+                items,
+                ..
+            } => {
+                let outer = (self.inset, self.in_list, self.marked);
+                if self.in_list {
+                    self.step_in(1.0);
+                }
+                self.in_list = true;
+                self.marked = false;
+                let from = self.paras.len();
+                self.blocks(lead);
+                for item in items {
+                    let from = self.paras.len();
+                    self.blocks(&item.blocks);
+                    if self.paras.len() == from {
+                        self.body(&place(item.span.end));
+                    }
+                }
+                self.unindent(from);
+                (self.inset, self.in_list, self.marked) = outer;
+                self.indent = false;
+            }
+            BlockKind::List {
                 start, lead, items, ..
             } => {
+                let in_list = std::mem::replace(&mut self.in_list, true);
+                let marked = std::mem::replace(&mut self.marked, true);
                 // One with a lead alone is inset as if it had an item.
                 let markers: Vec<String> = (0..items.len().max(1) as u64)
                     .map(|i| match start {
@@ -601,6 +703,8 @@ impl Out<'_> {
                     self.unindent(from);
                 }
                 (self.inset, self.inset_right) = (outer, right);
+                self.in_list = in_list;
+                self.marked = marked;
                 self.indent = false;
             }
             BlockKind::Table { align, head, rows } => {
@@ -689,6 +793,9 @@ fn table(align: &[Align], head: &[Cell], rows: &[Vec<Cell>], inset: f32) -> Para
         inset_right: 0.0,
         new_page: false,
         quote_edge: false,
+        gap: false,
+        align: Side::Start,
+        hang: 0.0,
         note: None,
         heading: None,
         images: Vec::new(),
@@ -1171,6 +1278,144 @@ pub(crate) mod tests {
                 assert!(taken <= MEASURE / 2.0 + 1e-3, "{taken}: {}", p.text.string);
             }
         }
+    }
+
+    /// The paragraphs of an EPUB's chapter.
+    fn html(css: &str, body: &str) -> Vec<Para> {
+        let page = format!("<html><head><style>{css}</style></head><body>{body}</body></html>");
+        let x = noido_blocks::xhtml::parse(page.as_bytes()).unwrap();
+        paragraphs(&x.tree, &mut no_images, &mut Shaper::new()).0
+    }
+
+    const USUAL: &str = "<p>The usual paragraph, the longest.</p>";
+
+    #[test]
+    fn a_flush_or_aligned_paragraph_is_not_indented() {
+        let p = html(
+            "p {margin:0; text-indent:1em} .f {text-indent:0} .c {text-align:center}",
+            &format!("{USUAL}{USUAL}<p class='f'>f</p><p class='c'>c</p><p>d</p>"),
+        );
+        let got: Vec<_> = p.iter().map(|p| (p.role.clone(), p.align)).collect();
+        let body = |indent| Role::Body { indent };
+        assert_eq!(
+            got,
+            [
+                (body(false), Side::Start),
+                (body(true), Side::Start),
+                (body(false), Side::Start),
+                (body(false), Side::Center),
+                (body(true), Side::Start),
+            ]
+        );
+    }
+
+    #[test]
+    fn steps_move_whatever_a_block_is() {
+        let css = ".in {margin-left:3em}";
+        let p = html(
+            css,
+            &format!(
+                "{USUAL}<div class='in'><p>a</p><pre>b</pre><ul><li>c</li></ul>\
+                 <table><tr><td>d</td></tr></table></div><p>e</p>"
+            ),
+        );
+        let step = crate::house::Style::pocketbook().step();
+        let insets: Vec<f32> = p.iter().map(|p| p.inset).collect();
+        let list = 2.0 * step + self::step("•");
+        assert_eq!(insets, [0.0, 2.0 * step, 2.0 * step, list, 2.0 * step, 0.0]);
+    }
+
+    #[test]
+    fn steps_and_a_hanging_line_leave_half_the_measure() {
+        let css = ".in {margin-left:20em} .h {text-indent:-2em; margin-left:22em}";
+        let quote = "<blockquote><p class='in'>a</p><p class='h'>b</p></blockquote>";
+        let body = format!("{USUAL}<blockquote>{quote}</blockquote>");
+        let page = format!("<html><head><style>{css}</style></head><body>{body}</body></html>");
+        let x = noido_blocks::xhtml::parse(page.as_bytes()).unwrap();
+        for size in [11.0, 24.0] {
+            let mut shaper = Shaper::with_style(narrow(size));
+            let half = shaper.style().measure / 2.0;
+            let (p, _) = paragraphs(&x.tree, &mut no_images, &mut shaper);
+            for p in &p {
+                assert!(p.inset + p.inset_right <= half + 1e-3, "{size}: {p:?}");
+                assert!(p.hang <= p.inset + 1e-3, "{size}: {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hanging_paragraph_is_a_step_in_with_its_first_line_a_step_back() {
+        let css = ".h {margin-left:2em; text-indent:-2em}";
+        let p = html(css, &format!("{USUAL}<p class='h'>h</p>"));
+        let step = crate::house::Style::pocketbook().step();
+        assert_eq!((p[1].inset, p[1].hang), (step, step));
+        assert_eq!(p[1].role, Role::Body { indent: false });
+    }
+
+    #[test]
+    fn an_item_with_a_marker_has_no_hanging_line_of_its_own() {
+        let css = "li {margin-left:1em; text-indent:-1em} .n {list-style:none}";
+        let p = html(
+            css,
+            "<ul><li><p>a</p><p>b</p><ul class='n'><li>c</li></ul></li><li>d</li></ul>\
+             <ul class='n'><li>e</li></ul>",
+        );
+        let step = crate::house::Style::pocketbook().step();
+        let bullet = self::step("•");
+        let got: Vec<_> = (p.iter())
+            .map(|p| (p.text.string.as_str(), p.inset, p.hang))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a", bullet, 0.0),
+                ("b", bullet, 0.0),
+                ("c", bullet + 2.0 * step, step),
+                ("d", bullet, 0.0),
+                ("e", step, step),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_list_without_markers_is_inset_only_in_another() {
+        let css = ".n {list-style:none}";
+        let p = html(
+            css,
+            "<ul class='n'><li>a<ul class='n'><li>b</li></ul></li><li></li></ul>\
+             <ul><li>c<ul class='n'><li>d</li></ul></li></ul>",
+        );
+        let step = crate::house::Style::pocketbook().step();
+        let got: Vec<_> = (p.iter())
+            .map(|p| (p.text.string.as_str(), p.inset, p.markers.len()))
+            .collect();
+        let bullet = self::step("•");
+        assert_eq!(
+            got,
+            [
+                ("a", 0.0, 0),
+                ("b", step, 0),
+                ("", 0.0, 0),
+                ("c", bullet, 1),
+                ("d", bullet + step, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_gap_is_not_added_to_the_space_after_a_figure() {
+        let css = "p {margin:0} .g {margin-top:2em}";
+        let body = format!(
+            "{USUAL}<p class='g'>a</p><p><img src='i.png'/></p><p class='g'>b</p>\
+             <p class='g'><img src='i.png'/></p>"
+        );
+        let page = format!("<html><head><style>{css}</style></head><body>{body}</body></html>");
+        let x = noido_blocks::xhtml::parse(page.as_bytes()).unwrap();
+        let mut image =
+            |_: &str, _: Option<u32>, _: Option<u32>| Some((ImageId::test(1), (50.0, 50.0)));
+        let (p, _) = paragraphs(&x.tree, &mut image, &mut Shaper::new());
+        let gaps: Vec<bool> = p.iter().map(|p| p.gap).collect();
+        assert_eq!(gaps, [false, true, false, false, true]);
     }
 
     /// Paper 113 points wide between its margins, text of `size`.
