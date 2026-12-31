@@ -938,7 +938,7 @@ fn add_note_here_follows_a_page_that_is_scaled() {
     h.frames(1, vec![]);
     let draft = h.app.cards.draft.clone().expect("a draft");
     let cat = noido_core::Location { part: 2, char: 7 };
-    assert_eq!(draft.target, crate::notes::DraftTarget::NewSpot(cat));
+    assert_eq!(draft.target, noido_session::DraftTarget::NewSpot(cat));
 }
 
 #[test]

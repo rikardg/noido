@@ -3,9 +3,8 @@
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 use noido_core::note_layout::{Area, MARGIN_MIN, Margins};
 use noido_core::note_place::Hung;
-use noido_core::{
-    Annotation, AnnotationId, Annotations, HighlightColour, Location, LocationMap, Note, Quote,
-};
+use noido_core::{Annotation, AnnotationId, Annotations, Location, LocationMap, Note};
+use noido_session::{Draft, DraftTarget};
 use noido_text::PageText;
 
 /// A note icon's side, in points: the same at every zoom.
@@ -306,64 +305,6 @@ pub struct Controls {
     pub auto: Option<(Rect, bool)>,
     /// Whether its field had the focus once it was drawn.
     pub focused: bool,
-}
-
-/// Text being written in a card: what the document gets when writing ends.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Draft {
-    pub target: DraftTarget,
-    pub text: String,
-    pub colour: Option<HighlightColour>,
-    /// A new spot's quote, and what is known of its place, as the annotation
-    /// made of it gets them.
-    quote: Option<Quote>,
-    orphaned: bool,
-    old_place: bool,
-}
-
-impl Draft {
-    pub fn new(target: DraftTarget, text: String) -> Self {
-        Self {
-            target,
-            text,
-            colour: None,
-            quote: None,
-            orphaned: false,
-            old_place: false,
-        }
-    }
-
-    /// The new spot this is for, to be looked for in the document's text with
-    /// the annotations there are. Without the text and the colour, which can
-    /// change while the answer is on its way.
-    pub fn spot(&self) -> Option<Annotation> {
-        let DraftTarget::NewSpot(at) = self.target else {
-            return None;
-        };
-        Some(Annotation {
-            quote: self.quote.clone(),
-            orphaned: self.orphaned,
-            old_place: self.old_place,
-            ..Annotation::spot(at, Note::new(""))
-        })
-    }
-
-    /// Takes in where [`spot`](Self::spot) was found.
-    pub fn found(&mut self, spot: Annotation) {
-        self.target = DraftTarget::NewSpot(spot.span().0);
-        self.quote = spot.quote;
-        self.orphaned = spot.orphaned;
-        self.old_place = spot.old_place;
-    }
-}
-
-/// Where a draft goes.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum DraftTarget {
-    /// The note of this annotation, made if it has none.
-    Note(AnnotationId),
-    /// A new note at a spot, made when its text isn't empty.
-    NewSpot(Location),
 }
 
 impl Cards {
@@ -933,13 +874,10 @@ mod tests {
     fn an_empty_new_spot_leaves_nothing() {
         let mut list = list_of(0);
         let mut cards = Cards {
-            draft: Some(Draft {
-                colour: None,
-                ..Draft::new(
-                    DraftTarget::NewSpot(Location { part: 0, char: 3 }),
-                    String::new(),
-                )
-            }),
+            draft: Some(Draft::new(
+                DraftTarget::NewSpot(Location { part: 0, char: 3 }),
+                String::new(),
+            )),
             ..Cards::default()
         };
         assert!(!cards.commit(&mut list));
@@ -951,10 +889,10 @@ mod tests {
     fn what_a_save_keeps_has_the_draft_written_in() {
         let list = list_of(2);
         let cards = Cards {
-            draft: Some(Draft {
-                colour: None,
-                ..Draft::new(DraftTarget::Note(list.ids()[1]), "being written".into())
-            }),
+            draft: Some(Draft::new(
+                DraftTarget::Note(list.ids()[1]),
+                "being written".into(),
+            )),
             ..Cards::default()
         };
         // From the items alone: the undo history isn't copied for a save.
