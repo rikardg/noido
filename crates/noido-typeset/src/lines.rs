@@ -175,8 +175,8 @@ impl Shaper {
         self.set_inset(para, notes, lang, self.style.measure)
     }
 
-    /// The lines of a paragraph in a measure `width` wide: at its inset,
-    /// a list item's marker hung before the first.
+    /// The lines of a paragraph in a measure `width` wide: within its
+    /// insets, a list item's marker hung before the first.
     fn set_inset(
         &mut self,
         para: &Para,
@@ -184,7 +184,7 @@ impl Shaper {
         lang: hypher::Lang,
         width: f32,
     ) -> Vec<SetLine> {
-        let mut lines = self.set_width(para, notes, lang, width - para.inset);
+        let mut lines = self.set_width(para, notes, lang, para.room(width));
         for line in &mut lines {
             shift(line, para.inset);
         }
@@ -313,7 +313,9 @@ impl Shaper {
             prefix: Some(marker.to_string()),
             markers: Vec::new(),
             inset: 0.0,
+            inset_right: 0.0,
             new_page: false,
+            quote_edge: false,
             note: None,
             heading: None,
             images: Vec::new(),
@@ -2583,7 +2585,9 @@ mod tests {
             prefix: None,
             markers: Vec::new(),
             inset: 0.0,
+            inset_right: 0.0,
             new_page: false,
+            quote_edge: false,
             note: None,
             heading: None,
             images: Vec::new(),
@@ -3416,7 +3420,9 @@ mod tests {
             prefix: None,
             markers: Vec::new(),
             inset: 0.0,
+            inset_right: 0.0,
             new_page: false,
+            quote_edge: false,
             note: None,
             heading: None,
             images: Vec::new(),
@@ -3446,7 +3452,9 @@ mod tests {
             prefix: None,
             markers: Vec::new(),
             inset: 0.0,
+            inset_right: 0.0,
             new_page: false,
+            quote_edge: false,
             note: None,
             heading: None,
             images: Vec::new(),
@@ -3586,6 +3594,25 @@ mod tests {
     }
 
     #[test]
+    fn a_quote_is_set_between_its_insets() {
+        let md = format!("> {LONG}\n");
+        let (paras, notes) = paragraphs(&parse(&md), &mut no_images, &mut Shaper::new());
+        let step = 1.5 * BODY;
+        let lines = Shaper::new().set(&paras[0], &notes, Lang::English);
+        assert!(lines.len() > 3);
+        for (n, line) in lines.iter().enumerate() {
+            let ink = ink(line);
+            let (first, last) = (ink[0], *ink.last().unwrap());
+            assert!(near(first.x + start_hang(first), step), "line {n}");
+            let end = last.x + last.advance - end_hang(last);
+            assert!(end <= MEASURE - step + 1e-3, "line {n}: {end}");
+            if n + 1 < lines.len() {
+                assert!((end - (MEASURE - step)).abs() < 0.05, "line {n}: {end}");
+            }
+        }
+    }
+
+    #[test]
     fn the_widest_number_is_flush_left_and_the_others_right_aligned() {
         let (paras, notes) =
             paragraphs(&parse("9. a\n10. b\n"), &mut no_images, &mut Shaper::new());
@@ -3697,7 +3724,9 @@ mod tests {
             prefix: None,
             markers: Vec::new(),
             inset: 0.0,
+            inset_right: 0.0,
             new_page: false,
+            quote_edge: false,
             note: None,
             heading: None,
             images: Vec::new(),

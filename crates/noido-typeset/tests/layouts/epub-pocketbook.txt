@@ -1,4 +1,4 @@
-key: b-format 11/14 images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs note-numbers source-order code-size
+key: b-format 11/14 images lists tables ragged headers signs emoji captions leads table-markers figcaptions headings-split jpegs note-numbers quotes source-order code-size
 sample: 39307028c6ea4a7d
 
 page 1
@@ -62,18 +62,21 @@ page 6
 page 7
   75.8 18.0  47.8-106.1 Quotes
         (22 lines of filler)
- 409.3 11.0  47.5-319.9 The compositor set each line by hand, letter by let¬
- 423.3 11.0  47.8-317.8 ter, and justified it with thin spaces until it was tight
- 437.3 11.0  47.8-317.8 in the stick. Hyphenation was a last resort, although
- 451.3 11.0  47.8-319.9 extraordinarily long words such as internationali¬
- 465.3 11.0  47.8-299.8 sation or counterrevolutionary left little choice.
+ 416.3 11.0  64.0-301.6 The compositor set each line by hand, letter
+ 430.3 11.0  64.3-303.4 by letter, and justified it with thin spaces un¬
+ 444.3 11.0  64.3-301.3 til it was tight in the stick. Hyphenation was
+ 458.3 11.0  64.3-301.3 a last resort, although extraordinarily long
+ 472.3 11.0  63.9-303.4 words such as internationalisation or coun¬
+ 486.3 11.0  64.3-240.8 terrevolutionary left little choice.
 
 page 8
-  66.3 11.0  47.4-318.8 A page was made up from the galleys afterwards;
-  80.3 11.0  47.8-317.8 the maker-up kept the first and the last line of a
-  94.3 11.0  47.8-317.8 paragraph from standing alone. Where that could
- 108.3 11.0  47.8-319.9 not be done, a word was added or taken out some¬
- 122.3 11.0  47.4-239.1 where above, which nobody noticed.
+  66.3 11.0  80.4-284.8 A page was made up from the galleys
+  80.3 11.0  80.8-284.8 afterwards; the maker-up kept the first
+  94.3 11.0  80.8-284.8 and the last line of a paragraph from
+ 108.3 11.0  80.8-284.8 standing alone. Where that could not
+ 122.3 11.0  80.8-284.8 be done, a word was added or taken out
+ 136.3 11.0  80.8-286.9 somewhere above, which nobody no¬
+ 150.3 11.0  80.8-110.0 ticed.
 
 page 9
   75.8 18.0  47.8-90.6 Code

@@ -74,11 +74,15 @@ pub(crate) struct Para {
     /// item opens with a list of its own. The number of a note that opens
     /// with a figure or a table too.
     pub markers: Vec<(String, f32)>,
-    /// Points from the left of the measure: a list item's, or a figure's
-    /// or table's beside its note's number.
+    /// Points from the left of the measure: a quote's, a list item's, or a
+    /// figure's or table's beside its note's number.
     pub inset: f32,
+    /// Points from the right of the measure: a quote's.
+    pub inset_right: f32,
     /// A level-1 heading starts a page.
     pub new_page: bool,
+    /// A quote starts or ends between it and the paragraph before.
+    pub quote_edge: bool,
     /// The label of the footnote this paragraph begins.
     pub note: Option<String>,
     /// The heading this paragraph begins.
@@ -86,6 +90,13 @@ pub(crate) struct Para {
     /// The images drawn in its lines: the range of the drawn text, the
     /// image and its natural size in points.
     pub images: Vec<(Range<usize>, ImageId, (f32, f32))>,
+}
+
+impl Para {
+    /// What its insets leave of a measure `width` wide.
+    pub(crate) fn room(&self, width: f32) -> f32 {
+        width - self.inset - self.inset_right
+    }
 }
 
 /// A heading as the outline and the links have it. One with images may be
@@ -271,8 +282,16 @@ pub(crate) fn paragraphs(
         shaper,
         indent: false,
         inset: 0.0,
+        inset_right: 0.0,
+        edges: Vec::new(),
     };
     out.blocks(&tree.blocks);
+    for at in out.edges {
+        // None after a quote at the end.
+        if let Some(para) = out.paras.get_mut(at) {
+            para.quote_edge = true;
+        }
+    }
     (out.paras, notes)
 }
 
@@ -284,9 +303,14 @@ struct Out<'a> {
     /// Whether the next body paragraph is indented: not the first, nor
     /// the first after a heading.
     indent: bool,
-    /// Of the paragraphs being added: a list item's, its markers' width
-    /// from where its list starts, up to half the measure.
+    /// Of the paragraphs being added: a quote's, and a list item's, its
+    /// markers' width from where its list starts. With `inset_right` up to
+    /// half the measure.
     inset: f32,
+    /// Of the paragraphs being added, from the right: a quote's.
+    inset_right: f32,
+    /// The edges of the quotes: the number of the paragraph after each.
+    edges: Vec<usize>,
 }
 
 impl Out<'_> {
@@ -320,7 +344,9 @@ impl Out<'_> {
                 prefix: None,
                 markers: Vec::new(),
                 inset: self.inset,
+                inset_right: self.inset_right,
                 new_page,
+                quote_edge: false,
                 note: None,
                 heading: None,
                 images: inline,
@@ -375,7 +401,9 @@ impl Out<'_> {
                 prefix: None,
                 markers: Vec::new(),
                 inset: self.inset,
+                inset_right: self.inset_right,
                 new_page: new_page && self.paras.len() == first,
+                quote_edge: false,
                 note: None,
                 heading: None,
                 images,
@@ -419,7 +447,14 @@ impl Out<'_> {
             .map(|(at, image, natural)| Figure {
                 at,
                 image,
-                size: fit(natural, (style.measure - self.inset, style.column()), false),
+                size: fit(
+                    natural,
+                    (
+                        style.measure - self.inset - self.inset_right,
+                        style.column(),
+                    ),
+                    false,
+                ),
                 alone,
             })
             .collect();
@@ -458,9 +493,9 @@ impl Out<'_> {
         let gap = self.shaper.style().marker_gap();
         first.inset += self.shaper.marker_width(&number) + gap;
         first.markers.push((number, first.inset));
+        let style = self.shaper.style();
+        let room = (first.room(style.measure), style.column());
         if let Role::Figure { width, height, .. } = &mut first.role {
-            let style = self.shaper.style();
-            let room = (style.measure - first.inset, style.column());
             (*width, *height) = fit((*width, *height), room, false);
         }
     }
@@ -497,7 +532,9 @@ impl Out<'_> {
                     prefix: None,
                     markers: Vec::new(),
                     inset: self.inset,
+                    inset_right: self.inset_right,
                     new_page: false,
+                    quote_edge: false,
                     note: None,
                     heading: None,
                     images: Vec::new(),
@@ -506,7 +543,20 @@ impl Out<'_> {
             }
             BlockKind::Quote(blocks) => {
                 self.indent = false;
+                let style = self.shaper.style();
+                let outer = (self.inset, self.inset_right);
+                // Half the measure is left for the text, however deep.
+                let left = style.measure / 2.0 - outer.0 - outer.1;
+                let step = style.step().min(left / 2.0).max(0.0);
+                self.inset += step;
+                self.inset_right += step;
+                let from = self.paras.len();
                 self.blocks(blocks);
+                (self.inset, self.inset_right) = outer;
+                let to = self.paras.len();
+                if to > from {
+                    self.edges.extend([from, to]);
+                }
                 self.indent = false;
             }
             BlockKind::List { start, lead, items } => {
@@ -522,7 +572,12 @@ impl Out<'_> {
                 let outer = self.inset;
                 let widest = self.widest(&markers);
                 let style = self.shaper.style();
-                self.inset = (outer + widest + style.marker_gap()).min(style.measure / 2.0);
+                let want = outer + widest + style.marker_gap();
+                // Room for the markers goes before a quote's right side.
+                let right = self.inset_right;
+                let half = style.measure / 2.0;
+                self.inset_right = right.min(half - want).max(0.0);
+                self.inset = want.min(half - self.inset_right).max(outer);
                 let from = self.paras.len();
                 self.blocks(lead);
                 self.unindent(from);
@@ -543,11 +598,14 @@ impl Out<'_> {
                     // The marker marks an item: none of it is indented.
                     self.unindent(from);
                 }
-                self.inset = outer;
+                (self.inset, self.inset_right) = (outer, right);
                 self.indent = false;
             }
             BlockKind::Table { align, head, rows } => {
-                self.paras.push(table(align, head, rows, self.inset));
+                self.paras.push(Para {
+                    inset_right: self.inset_right,
+                    ..table(align, head, rows, self.inset)
+                });
                 self.indent = false;
             }
             BlockKind::Rule => {
@@ -626,7 +684,9 @@ fn table(align: &[Align], head: &[Cell], rows: &[Vec<Cell>], inset: f32) -> Para
         prefix: None,
         markers: Vec::new(),
         inset,
+        inset_right: 0.0,
         new_page: false,
+        quote_edge: false,
         note: None,
         heading: None,
         images: Vec::new(),
@@ -1055,6 +1115,134 @@ pub(crate) mod tests {
         );
         // The steps it does take are kept.
         assert!((p[2].inset - 3.0 * step("•")).abs() < 1e-3);
+    }
+
+    /// Each paragraph's text and insets, left and right.
+    fn sides(p: &[Para]) -> Vec<(&str, f32, f32)> {
+        p.iter()
+            .map(|p| (p.text.string.as_str(), p.inset, p.inset_right))
+            .collect()
+    }
+
+    #[test]
+    fn a_quote_is_inset_one_step_on_both_sides() {
+        let s = 1.5 * BODY;
+        let p = paras("Before.\n\n> a\n>\n> > b\n>\n> c\n\nAfter.\n");
+        assert_eq!(
+            sides(&p),
+            [
+                ("Before.", 0.0, 0.0),
+                ("a", s, s),
+                ("b", 2.0 * s, 2.0 * s),
+                ("c", s, s),
+                ("After.", 0.0, 0.0),
+            ]
+        );
+        let p = xhtml_paras("<blockquote><p>a</p></blockquote><p>b</p>", 10.0);
+        assert_eq!(sides(&p), [("a", s, s), ("b", 0.0, 0.0)]);
+    }
+
+    #[test]
+    fn a_list_in_a_quote_adds_its_marker_on_the_left() {
+        let s = 1.5 * BODY;
+        let p = paras("> - a\n>\n> b\n");
+        let list = s + step("•");
+        assert_eq!(sides(&p), [("a", list, s), ("b", s, s)]);
+        assert_eq!(p[0].markers, [("•".to_string(), list)]);
+    }
+
+    #[test]
+    fn code_and_tables_in_a_quote_are_inset_too() {
+        let s = 1.5 * BODY;
+        let p = paras("> ```\n> x\n> ```\n>\n> | a |\n> |---|\n> | b |\n");
+        assert_eq!(p.len(), 2, "{p:#?}");
+        assert!(p.iter().all(|p| (p.inset, p.inset_right) == (s, s)));
+    }
+
+    #[test]
+    fn nested_quotes_and_lists_leave_half_the_measure() {
+        let quotes = format!("{}a\n", "> ".repeat(20));
+        let quoted_list: String = nested(40).lines().map(|l| format!("> > {l}\n")).collect();
+        for md in [quotes, quoted_list] {
+            for p in paras(&md) {
+                let taken = p.inset + p.inset_right;
+                assert!(taken <= MEASURE / 2.0 + 1e-3, "{taken}: {}", p.text.string);
+            }
+        }
+    }
+
+    /// Paper 113 points wide between its margins, text of `size`.
+    fn narrow(size: f64) -> crate::house::Style {
+        crate::house::Style::from(&noido_core::Typography {
+            width: 70.0,
+            left: 15.0,
+            right: 15.0,
+            size,
+            leading: size * 1.25,
+            ..noido_core::Typography::pocketbook()
+        })
+    }
+
+    #[test]
+    fn a_list_in_a_quote_keeps_its_markers_apart_on_narrow_paper() {
+        for (md, size) in [
+            ("> 10. a\n", 26.0),
+            ("> 1. - a\n", 14.0),
+            ("> > 1. - a\n", 11.0),
+            ("> > > > 1. - a\n", 11.0),
+        ] {
+            let mut shaper = Shaper::with_style(narrow(size));
+            let (p, _) = paragraphs(&parse(md), &mut no_images, &mut shaper);
+            let gap = shaper.style().marker_gap();
+            let half = shaper.style().measure / 2.0;
+            let mut from = 0.0;
+            for (marker, inset) in &p[0].markers {
+                let left = inset - gap - shaper.marker_width(marker);
+                assert!(
+                    left >= from - 1e-3,
+                    "{md:?}: {marker} at {left}, not {from}"
+                );
+                from = *inset;
+            }
+            assert!(p[0].inset + p[0].inset_right <= half + 1e-3, "{md:?}");
+        }
+    }
+
+    #[test]
+    fn what_a_list_takes_of_a_quotes_right_side_is_given_back() {
+        let mut shaper = Shaper::with_style(narrow(24.0));
+        let md = "> a\n>\n> 1. - b\n>\n> c\n";
+        let (p, _) = paragraphs(&parse(md), &mut no_images, &mut shaper);
+        let sides = sides(&p);
+        assert!(sides[1].2 < sides[0].2, "{sides:?}");
+        assert_eq!((sides[0].1, sides[0].2), (sides[2].1, sides[2].2));
+    }
+
+    #[test]
+    fn a_note_in_a_quote_that_opens_with_a_figure_fits_between_the_insets() {
+        let mut resolve =
+            |_: &str, _: Option<u32>, _: Option<u32>| Some((ImageId::test(1), (1000.0, 100.0)));
+        let tree = parse("a[^n]\n\n> [^n]: ![x](a.png)\n");
+        let (p, _) = paragraphs(&tree, &mut resolve, &mut Shaper::new());
+        let figure = p.iter().find(|p| matches!(p.role, Role::Figure { .. }));
+        let figure = figure.unwrap_or_else(|| panic!("{p:#?}"));
+        let Role::Figure { width, .. } = figure.role else {
+            unreachable!()
+        };
+        assert!(figure.inset_right > 0.0, "{p:#?}");
+        assert!(width <= MEASURE - figure.inset - figure.inset_right + 1e-3);
+    }
+
+    #[test]
+    fn a_figure_in_a_quote_fits_between_its_insets() {
+        let p = xhtml_paras(
+            "<blockquote><img src=\"a.png\" alt=\"a\"/></blockquote>",
+            1000.0,
+        );
+        let Role::Figure { width, .. } = p[0].role else {
+            panic!("{p:#?}")
+        };
+        assert!(width <= MEASURE - 3.0 * BODY + 1e-3, "{width}");
     }
 
     #[test]

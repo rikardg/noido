@@ -105,6 +105,11 @@ impl Style {
         (self.left + y, self.top + self.column() - (x - self.left))
     }
 
+    /// How far a block quote is indented, on each side.
+    pub(crate) fn step(&self) -> f32 {
+        1.5 * self.body
+    }
+
     /// Between a list item's hung marker and its text.
     pub(crate) fn marker_gap(&self) -> f32 {
         0.5 * self.body
@@ -148,7 +153,7 @@ pub(crate) const INDENT_EM: f32 = 1.0;
 /// typesetter.
 const POCKETBOOK_VALUES: &str = "b-format 11/14";
 pub(crate) const LAYOUT_KEY: &str = "b-format 11/14 images lists tables ragged headers signs emoji captions leads \
-     table-markers figcaptions headings-split jpegs note-numbers";
+     table-markers figcaptions headings-split jpegs note-numbers quotes";
 
 /// Pocketbook's, for the tests.
 #[cfg(test)]
