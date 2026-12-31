@@ -12,7 +12,7 @@ mod texts;
 
 pub use draft::{Draft, DraftTarget};
 pub use engine::AnyEngine;
-pub use highlights::{Finished, Found, Saved, Searched, Stepped, Updated};
+pub use highlights::{Finished, Found, Listed, Saved, Searched, Stepped, Updated};
 pub use noido_render::Transforms;
 pub use search::{Arrived, First, NO_TEXT, Progress, Search};
 pub use session::{Change, Received, Session, Source, Wake};
