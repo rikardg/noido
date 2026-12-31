@@ -205,7 +205,7 @@ struct Queue {
     /// another document's may be the same.
     failed: HashSet<DocId>,
     /// Why the last write of each of these documents failed.
-    errors: HashMap<DocId, String>,
+    errors: HashMap<DocId, (String, io::ErrorKind)>,
     /// What of the reader's is on disk for each document: what its last
     /// write to land had, or what was read. Nothing for one without a file.
     landed: HashMap<DocId, Arc<Work>>,
@@ -227,10 +227,10 @@ struct Queue {
     closing: bool,
     /// Nobody waits any more for the jobs that aren't done.
     given_up: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     held: bool,
     /// How many more changes of files are done before all fail.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     fails_after: Option<usize>,
     #[cfg(test)]
     finished: usize,
@@ -248,6 +248,14 @@ struct Shared {
 impl Queue {
     fn busy(&self) -> bool {
         !self.jobs.is_empty() || self.current.is_some()
+    }
+
+    /// Whether a job that touches the file of `id` is queued or under way.
+    fn touches(&self, id: &StateId) -> bool {
+        self.jobs
+            .iter()
+            .chain(&self.current)
+            .any(|job| job.touches(id))
     }
 
     /// Makes `owner` the last one of the file of `id`, in place of what it
@@ -397,7 +405,7 @@ impl Shared {
     /// Comes before each change of a file: a test may have the disk fail, or
     /// noido crash, from there on.
     fn step(&self) -> io::Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         if let Some(steps) = &mut self.lock().fails_after {
             *steps = (steps.checked_sub(1)).ok_or_else(|| io::Error::other("a full disk"))?;
         }
@@ -449,6 +457,16 @@ impl Shared {
         let (_queue, waited) = self
             .changed
             .wait_timeout_while(self.lock(), limit, |queue| queue.busy())
+            .unwrap_or_else(|e| e.into_inner());
+        !waited.timed_out()
+    }
+
+    /// Waits until no job touches the file of `id`, but for no longer than
+    /// `limit`; whether none does.
+    fn wait_for(&self, id: &StateId, limit: Duration) -> bool {
+        let (_queue, waited) = self
+            .changed
+            .wait_timeout_while(self.lock(), limit, |queue| queue.touches(id))
             .unwrap_or_else(|e| e.into_inner());
         !waited.timed_out()
     }
@@ -552,6 +570,12 @@ impl Writer {
         self.shared.flush_within(limit)
     }
 
+    /// Waits until no job touches the file of `id`, but for no longer than
+    /// `limit`; whether none does.
+    pub(crate) fn wait_for(&self, id: &StateId, limit: Duration) -> bool {
+        self.shared.wait_for(id, limit)
+    }
+
     /// To wait for the jobs by, on another thread: whoever has it doesn't
     /// keep the writer from being dropped, and its queue finished then.
     pub(crate) fn waits(&self) -> Waits {
@@ -565,7 +589,7 @@ impl Writer {
     }
 
     /// Why the last write by `document` failed, until one lands.
-    pub(crate) fn error(&self, document: DocId) -> Option<String> {
+    pub(crate) fn error(&self, document: DocId) -> Option<(String, io::ErrorKind)> {
         self.shared.lock().errors.get(&document).cloned()
     }
 
@@ -628,12 +652,7 @@ impl Writer {
 
     /// Whether a job that touches the file of `id` is queued or under way.
     pub(crate) fn pending(&self, id: &StateId) -> bool {
-        let queue = self.shared.lock();
-        queue
-            .jobs
-            .iter()
-            .chain(queue.current.iter())
-            .any(|job| job.touches(id))
+        self.shared.lock().touches(id)
     }
 
     /// Makes `document` an owner of the file of `id`, for as long as that
@@ -667,13 +686,13 @@ impl Writer {
         queue.wakers.insert(document, Arc::downgrade(wake));
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn hold(&self, held: bool) {
         self.shared.lock().held = held;
         self.shared.changed.notify_all();
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn fail_after(&self, steps: Option<usize>) {
         self.shared.lock().fails_after = steps;
     }
@@ -726,7 +745,7 @@ impl Drop for Writer {
         let left = {
             let mut queue = self.shared.lock();
             queue.closing = true;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             {
                 queue.held = false;
             }
@@ -748,7 +767,7 @@ fn work(shared: &Shared) {
         let job = {
             let mut queue = shared.lock();
             loop {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-util"))]
                 if queue.held {
                     queue = shared.wait(queue);
                     continue;
@@ -805,7 +824,7 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Option<blake3::Hash>>
             }
             let document = document.as_ref()?.document;
             queue.failed.insert(document);
-            queue.errors.insert(document, reason(&e, named));
+            queue.errors.insert(document, (reason(&e, named), e.kind()));
             Some(document)
         }
     }

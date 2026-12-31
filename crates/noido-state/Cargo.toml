@@ -20,5 +20,9 @@ unicode-normalization.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 
+[features]
+# What the tests of other crates have the disk do.
+test-util = []
+
 [lints]
 workspace = true

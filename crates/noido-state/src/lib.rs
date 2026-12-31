@@ -366,6 +366,55 @@ pub struct DocState {
     pub preset: Option<PresetId>,
 }
 
+/// Of a new document: nothing on it, and its first page as wide as the window.
+impl Default for DocState {
+    fn default() -> Self {
+        Self {
+            view: ViewState {
+                zoom: ZoomMode::FitWidth,
+                scale: 1.0,
+                continuous: true,
+                dual: false,
+                odd_left: true,
+                gapless: false,
+                centre: DocPoint {
+                    page: 0,
+                    x: 0.0,
+                    y: 0.0,
+                },
+            },
+            sidebar: SidebarState::default(),
+            history: History::default(),
+            annotations: Vec::new(),
+            pins: Pins::default(),
+            pagelet: None,
+            anchor: None,
+            transforms: PageTransforms::default(),
+            frame: None,
+            preset: None,
+        }
+    }
+}
+
+/// Why something isn't on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unwritten {
+    /// `why` is in words for the reader, without a full stop. `kind` is for an
+    /// app that has its own words.
+    Failed { why: String, kind: io::ErrorKind },
+    /// It took longer than the limit. It goes on.
+    NoAnswer,
+}
+
+impl std::fmt::Display for Unwritten {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed { why, .. } => f.write_str(why),
+            Self::NoAnswer => f.write_str("the disk does not answer"),
+        }
+    }
+}
+
 /// What the reader put on a document: what they would miss if it were lost,
 /// unlike the place they were at.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -478,6 +527,19 @@ impl Store {
         self.writer.flush_within(limit)
     }
 
+    /// Waits until the last save of `slot`'s document is on disk, but for no
+    /// longer than `limit`; not for those of other documents. Why it isn't
+    /// on disk, if so.
+    pub fn wait_written(&self, slot: &Slot, limit: Duration) -> Result<(), Unwritten> {
+        if !self.writer.wait_for(&self.id(&slot.key.path), limit) {
+            return Err(Unwritten::NoAnswer);
+        }
+        match self.writer.error(*slot.id) {
+            Some((why, kind)) => Err(Unwritten::Failed { why, kind }),
+            None => Ok(()),
+        }
+    }
+
     /// Waits no more for writes that aren't done, neither in
     /// [`flush`](Self::flush) nor when the last store goes: one that hangs
     /// would keep noido from ending.
@@ -488,7 +550,7 @@ impl Store {
     /// Why `slot`'s last write failed, for the reader; `None` once one has
     /// landed. Unlike [`take_failure`](Self::take_failure) it stays.
     pub fn save_error(&self, slot: &Slot) -> Option<String> {
-        self.writer.error(*slot.id)
+        self.writer.error(*slot.id).map(|(why, _)| why)
     }
 
     /// Whether ending now would lose the reader's work: whether the notes,
@@ -520,8 +582,8 @@ impl Store {
 
     /// Has all but the next `steps` changes of the state files fail, as when
     /// the disk is full, or noido crashes and does no more.
-    #[cfg(test)]
-    fn fail_after(&self, steps: Option<usize>) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn fail_after(&self, steps: Option<usize>) {
         self.writer.fail_after(steps);
     }
 
@@ -532,13 +594,13 @@ impl Store {
     }
 
     /// Keeps the writer from taking jobs until [`release`](Self::release).
-    #[cfg(test)]
-    fn hold(&self) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn hold(&self) {
         self.writer.hold(true);
     }
 
-    #[cfg(test)]
-    fn release(&self) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn release(&self) {
         self.writer.hold(false);
     }
 
@@ -2296,7 +2358,7 @@ mod writer_tests {
     use noido_core::{DocPoint, History, PageTransforms, Pins, SidebarState, ViewState, ZoomMode};
     use tempfile::TempDir;
 
-    use super::{DocKey, DocState, Entry, Frame, Slot, Store, at_risk};
+    use super::{DocKey, DocState, Entry, Frame, Slot, Store, Unwritten, at_risk};
 
     thread_local! {
         /// What the next load on this thread is to do between reading its
@@ -3098,6 +3160,50 @@ mod writer_tests {
         // Only a guard against a hang.
         assert!(store.flush_within(Duration::from_secs(30)));
         assert!(store.state_path(&slot).exists());
+    }
+
+    #[test]
+    fn a_document_does_not_wait_for_the_writes_of_another() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let open = |name: &str| store.load(DocKey::new(b"a", &Path::new("/papers").join(name)));
+        let [(slot, _), (other, _)] = ["a.pdf", "b.pdf"].map(open);
+        store.hold();
+        store.save(&slot, &state(1)).unwrap();
+        let answer = store.wait_written(&slot, Duration::ZERO);
+        assert_eq!(answer, Err(Unwritten::NoAnswer));
+        assert_eq!(store.wait_written(&other, Duration::ZERO), Ok(()));
+        store.release();
+        // Only a guard against a hang.
+        assert_eq!(store.wait_written(&slot, Duration::from_secs(30)), Ok(()));
+        assert!(store.state_path(&slot).exists());
+    }
+
+    #[test]
+    fn a_wait_says_why_the_write_failed() {
+        let dir = TempDir::new().unwrap();
+        let docs = dir.path().join("docs");
+        fs::write(&docs, "not a directory").unwrap();
+        let store = Store::at(dir.path());
+        let (slot, _) = store.load(key("a"));
+        store.save(&slot, &state(1)).unwrap();
+        let limit = Duration::from_secs(30);
+        let Err(Unwritten::Failed { why, kind }) = store.wait_written(&slot, limit) else {
+            panic!("not said to have failed");
+        };
+        assert_eq!(Some(why), store.save_error(&slot));
+        assert_eq!(kind, fs::create_dir_all(&docs).unwrap_err().kind());
+        fs::remove_file(&docs).unwrap();
+        store.save(&slot, &state(1)).unwrap();
+        assert_eq!(store.wait_written(&slot, limit), Ok(()));
+    }
+
+    #[test]
+    fn a_document_that_was_never_saved_has_nothing_to_wait_for() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (slot, _) = store.load(key("a"));
+        assert_eq!(store.wait_written(&slot, Duration::ZERO), Ok(()));
     }
 
     /// Lets go of whoever reads the pipe at `path`, or is about to, and takes
