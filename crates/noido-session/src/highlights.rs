@@ -573,11 +573,13 @@ impl Session {
             relocated,
             unread,
             unsettled,
-            steps,
+            mut steps,
         } = answer;
         let changed = items != asked;
         self.highlights.with_new_spot(|spot| {
             if let Some(found) = items.pop() {
+                // A step of Undo at the same place was not looked for apart.
+                steps.push((spot.clone(), found.clone()));
                 *spot = found;
             }
         });
@@ -1336,6 +1338,26 @@ mod tests {
         settle(&mut s);
         s.change_to(&Lines::new(&["a pig ran"]), Change::Other);
         assert_eq!(s.take_searched(), None);
+    }
+
+    /// The two are looked for as one.
+    #[test]
+    fn a_removed_note_comes_back_on_its_words_with_a_new_one_begun_there() {
+        let mut s = session(&["a cat sat"]);
+        let at = Location { part: 0, char: 2 };
+        s.begin_note_at(at);
+        s.write_text("old");
+        s.finish_note();
+        settle(&mut s);
+        let old = s.annotations().ids()[0];
+        s.remove(old);
+        s.begin_note_at(at);
+        settle(&mut s);
+        s.change_to(&Lines::new(&["a cow", "a cat sat"]), an_edit());
+        settle(&mut s);
+        s.drop_note();
+        assert_eq!(s.undo(), Stepped::Changed(old));
+        assert_eq!(s.list()[0].page, Some(1));
     }
 
     /// In text that flows, where pages have no numbers to come back to.
