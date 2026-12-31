@@ -1933,7 +1933,7 @@ fn n_then_a_click_on_text_starts_a_note_there() {
     assert!(!h.app.placing_note);
     let draft = h.app.cards.draft.clone().expect("a draft");
     let cat = noido_core::Location { part: 0, char: 7 };
-    assert_eq!(draft.target, crate::notes::DraftTarget::NewSpot(cat));
+    assert_eq!(draft.target, noido_session::DraftTarget::NewSpot(cat));
     assert!(
         focused_on(&h, CardId::New),
         "the new note's field has no focus"
@@ -3099,6 +3099,6 @@ fn add_note_here_places_at_the_right_click() {
     h.frames(1, vec![]);
     let draft = h.app.cards.draft.clone().expect("a draft");
     let cat = noido_core::Location { part: 0, char: 7 };
-    assert_eq!(draft.target, crate::notes::DraftTarget::NewSpot(cat));
+    assert_eq!(draft.target, noido_session::DraftTarget::NewSpot(cat));
     assert!(focused_on(&h, CardId::New));
 }

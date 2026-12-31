@@ -145,8 +145,8 @@ fn unpin_page(h: &mut Harness, page: usize) {
 fn a_note_being_written_is_kept_when_another_document_is_moved_there() {
     let mut d = Draft::new();
     let spot = noido_core::Location { part: 1, char: 3 };
-    let target = crate::notes::DraftTarget::NewSpot(spot);
-    d.h.app.cards.draft = Some(crate::notes::Draft::new(target, "half a".into()));
+    let target = noido_session::DraftTarget::NewSpot(spot);
+    d.h.app.cards.draft = Some(noido_session::Draft::new(target, "half a".into()));
     let moved = d.find();
     d.arrive(moved);
     assert_eq!(d.h.app.cards.draft, None);

@@ -3522,7 +3522,7 @@ fn begin_note_unread(h: &mut Harness, text: &str) {
 
 fn drafted_at(h: &Harness) -> noido_core::Location {
     let draft = h.app.cards.draft.as_ref().expect("no draft");
-    let crate::notes::DraftTarget::NewSpot(at) = draft.target else {
+    let noido_session::DraftTarget::NewSpot(at) = draft.target else {
         panic!("{:?}", draft.target);
     };
     at

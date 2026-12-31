@@ -16,7 +16,7 @@ use noido_core::{
     render_side_limit, window_keep, window_order,
 };
 use noido_render::{DocumentInfo, RenderRequest, Renderer, Thumbnailer};
-use noido_session::{Arrived, AtHand, First, Session, Source};
+use noido_session::{Arrived, AtHand, Draft, DraftTarget, First, Session, Source};
 use noido_settings::Settings;
 use noido_state::{DocState, Frame, Moved, Pagelet, Slot, Store};
 
@@ -1260,7 +1260,7 @@ impl NoidoApp {
     /// the window has it: they are found by it should the document change
     /// before the text thread gets to them.
     fn quote_at_hand(&mut self) {
-        let mut new_spot = self.cards.draft.as_ref().and_then(notes::Draft::spot);
+        let mut new_spot = self.cards.draft.as_ref().and_then(Draft::spot);
         let pages = AtHand {
             texts: self.session.texts(),
             locations: &self.locations,
@@ -1282,7 +1282,7 @@ impl NoidoApp {
     /// What is looked for in the text: the annotations, and after them the
     /// new note being written, which isn't one yet.
     fn to_anchor(&self) -> Vec<Annotation> {
-        let new_spot = self.cards.draft.as_ref().and_then(notes::Draft::spot);
+        let new_spot = self.cards.draft.as_ref().and_then(Draft::spot);
         let items = self.annotations.items().iter().cloned();
         items.chain(new_spot).collect()
     }
@@ -1371,8 +1371,8 @@ impl NoidoApp {
             return false;
         };
         match draft.target {
-            notes::DraftTarget::Note(id) => self.annotations.get(id).is_some_and(|a| a.orphaned),
-            notes::DraftTarget::NewSpot(_) => draft.spot().is_some_and(|spot| spot.orphaned),
+            DraftTarget::Note(id) => self.annotations.get(id).is_some_and(|a| a.orphaned),
+            DraftTarget::NewSpot(_) => draft.spot().is_some_and(|spot| spot.orphaned),
         }
     }
 
@@ -4159,12 +4159,12 @@ impl NoidoApp {
     fn drafted(&self) -> Option<(CardId, Annotation)> {
         let draft = self.cards.draft.as_ref()?;
         match draft.target {
-            notes::DraftTarget::Note(id) => self
+            DraftTarget::Note(id) => self
                 .annotations
                 .get(id)
                 .filter(|a| a.note.is_none() && !a.orphaned)
                 .map(|a| (CardId::Note(id), a.clone())),
-            notes::DraftTarget::NewSpot(_) => {
+            DraftTarget::NewSpot(_) => {
                 let spot = draft.spot().filter(|spot| !spot.orphaned)?;
                 let colour = draft.colour;
                 Some((CardId::New, Annotation { colour, ..spot }))
@@ -4850,7 +4850,7 @@ impl NoidoApp {
             .cards
             .draft
             .as_ref()
-            .is_some_and(|d| matches!(d.target, notes::DraftTarget::NewSpot(_)));
+            .is_some_and(|d| matches!(d.target, DraftTarget::NewSpot(_)));
         // The layout goes by numbers, in the order the notes were made.
         let mut ids: Vec<CardId> = self.note_icons.iter().map(|(id, _)| *id).collect();
         ids.sort_unstable();
