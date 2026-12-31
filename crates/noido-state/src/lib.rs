@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use directories::ProjectDirs;
@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 use unknown::{Unknown, Unread};
 use writer::{DocId, Follower, ForDocument, Given, Job, Leave, Waits, Writer};
 
+#[cfg(test)]
+mod forget_tests;
 mod lookup;
 mod names;
 #[cfg(test)]
@@ -636,6 +638,8 @@ impl Store {
     /// or before. A document whose entry was found elsewhere, or doesn't say
     /// what it contains now, is saved at once. Missing, unreadable or unknown
     /// entries give no state.
+    ///
+    /// It waits for all writes that are queued, however long they take.
     pub fn load(&self, key: DocKey) -> (Slot, Option<DocState>) {
         self.flush();
         self.writer.unfollow(&self.id(&key.path));
@@ -1005,6 +1009,35 @@ impl Store {
         (taken, state.expect("an entry gives a state"))
     }
 
+    /// Removes what is saved for the document at `path`, for one that the
+    /// reader has removed: its entry, those that were put aside for the path,
+    /// and copies that were kept because they were damaged. The path is taken
+    /// as it is: its file may be gone.
+    ///
+    /// It is done after the saves that are queued. This waits until the
+    /// removal is on disk, but for no longer than `limit`; it goes on after
+    /// that. The document must not be open, or its next save would bring the
+    /// entry back.
+    ///
+    /// The entry of another path, which the document was moved from, stays. So
+    /// does a damaged copy from an older noido that named its files by what the
+    /// document contained; nothing reads it.
+    /// Temporary files of a noido that ended during a write may have its notes
+    /// too: [`prune`](Self::prune) removes those.
+    ///
+    /// If the disk can't read the file of any entry, also one of another
+    /// document, this fails and removes nothing: the entry may be one that was
+    /// put aside for `path`.
+    pub fn forget(&self, path: &Path, limit: Duration) -> Result<(), Unwritten> {
+        let (answer, answered) = mpsc::channel();
+        self.writer.push(Job::Forget {
+            id: self.id(path),
+            path: path.to_path_buf(),
+            answer,
+        });
+        (answered.recv_timeout(limit)).unwrap_or(Err(Unwritten::NoAnswer))
+    }
+
     /// Deletes all but the `keep` most recently written documents' files,
     /// along with the temp files a failed or interrupted save left behind
     /// and the window and frame files an older noido wrote, once they are
@@ -1013,6 +1046,8 @@ impl Store {
     /// a value of a newer noido's, which may be some: the annotations
     /// cannot be recovered from the document, so age never drops them. Nor
     /// are the copies of damaged files removed.
+    ///
+    /// It waits for all writes that are queued, however long they take.
     pub fn prune(&self, keep: usize) {
         self.flush();
         for found in names::all(&self.docs).iter().skip(keep) {
@@ -1870,6 +1905,12 @@ impl Entry {
         !self.is_replaced()
             && names::is_path(&self.path, path)
             && (self.contents().is_none() || told_apart())
+    }
+
+    /// Whether it is one for `path`, put aside or not. The path of a file whose
+    /// name is no Unicode isn't told apart by what is in an entry.
+    fn is_of(&self, path: &Path) -> bool {
+        !self.path.contains(char::REPLACEMENT_CHARACTER) && names::is_path(&self.path, path)
     }
 
     /// The hash of the contents that its annotations' places are for, where

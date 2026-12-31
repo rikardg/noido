@@ -18,6 +18,8 @@ use crate::STATE_SUFFIX;
 
 /// How much of the hash's hex is in the name: 64 bits.
 pub(crate) const ID_LEN: usize = 16;
+/// What the name of a state file that is kept as it was goes on with.
+pub(crate) const DAMAGED: &str = ".damaged";
 /// How many characters of the document's name are.
 const NAME_LEN: usize = 40;
 
@@ -129,6 +131,28 @@ pub(crate) fn all(docs: &Path) -> Vec<Found> {
     let mut files = list(docs, |_| true).unwrap_or_default();
     files.sort_by_key(|found| Reverse(found.modified));
     files
+}
+
+/// [`all`] in no order, or why they can't be listed.
+pub(crate) fn listed(docs: &Path) -> io::Result<Vec<Found>> {
+    list(docs, |_| true)
+}
+
+/// The copies of the file of `id` that were kept because it was damaged:
+/// `<file>.damaged`, `<file>.damaged.2` and on.
+pub(crate) fn damaged(id: &StateId) -> io::Result<Vec<PathBuf>> {
+    let mut copies = vec![];
+    for entry in fs::read_dir(id.docs())? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let of = (name.to_str())
+            .and_then(|name| name.split_once(DAMAGED))
+            .and_then(|(file, _)| parse(file));
+        if of.is_some_and(|hash| StateId::named(id.docs(), &hash[..ID_LEN]) == *id) {
+            copies.push(entry.path());
+        }
+    }
+    Ok(copies)
 }
 
 /// The file of the document that `id` stands for: the newest, should

@@ -6,13 +6,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::Work;
 use crate::lookup::Replaced;
 use crate::names::{self, StateId};
+use crate::{Unwritten, Work};
 
 /// An open document: a number of its own for each time one is opened.
 pub(crate) type DocId = u64;
@@ -117,6 +118,13 @@ pub(crate) enum Job {
         text: String,
         document: Option<ForDocument>,
     },
+    /// Removes all that is kept for the document at `path`, whose file has
+    /// the `id`, and says how that went.
+    Forget {
+        id: StateId,
+        path: PathBuf,
+        answer: Sender<Result<(), Unwritten>>,
+    },
     /// Panics: for the tests of a job that goes wrong.
     #[cfg(test)]
     Panic,
@@ -126,6 +134,7 @@ impl Job {
     fn touches(&self, touched: &StateId) -> bool {
         match self {
             Job::Write { document, .. } => (document.as_ref()).is_some_and(|d| d.id == *touched),
+            Job::Forget { id, .. } => id == touched,
             #[cfg(test)]
             Job::Panic => false,
         }
@@ -135,6 +144,7 @@ impl Job {
     fn document(&self) -> Option<DocId> {
         match self {
             Job::Write { document, .. } => document.as_ref().map(|d| d.document),
+            Job::Forget { .. } => None,
             #[cfg(test)]
             Job::Panic => None,
         }
@@ -157,7 +167,6 @@ impl Job {
                 Target::of(named, document.as_ref()) == Target::of(old_named, old.as_ref())
                     && self.document() == other.document()
             }
-            #[cfg(test)]
             _ => false,
         }
     }
@@ -190,6 +199,7 @@ impl Job {
                     blake3::hash(text.as_bytes())
                 }))
             }
+            Job::Forget { id, path, .. } => shared.forget(id, path).map(|()| None),
             #[cfg(test)]
             Job::Panic => panic!("a job that goes wrong"),
         }
@@ -402,6 +412,36 @@ impl Shared {
         Ok(())
     }
 
+    /// Removes all files with an entry for `path`, whose own has the `id`. That
+    /// one goes last: until then the path is known.
+    fn forget(&self, id: &StateId, path: &Path) -> io::Result<()> {
+        let (own, others): (Vec<_>, Vec<_>) = (names::listed(id.docs())?.into_iter())
+            .map(|found| (found.id == *id, found.file))
+            .partition(|(is_own, _)| *is_own);
+        let mut files = vec![];
+        for (_, file) in others {
+            let text = read_if_there(&file)?.and_then(|bytes| String::from_utf8(bytes).ok());
+            let entry = text.and_then(|text| crate::read_text(&text));
+            if entry.is_some_and(|entry| entry.is_of(path)) {
+                files.push(file);
+            }
+        }
+        match names::damaged(id) {
+            // No document was ever saved.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            copies => files.extend(copies?),
+        }
+        files.extend(own.into_iter().map(|(_, file)| file));
+        for file in files {
+            self.step()?;
+            match fs::remove_file(file) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                removed => removed?,
+            }
+        }
+        sync_folder(id.docs())
+    }
+
     /// Comes before each change of a file: a test may have the disk fail, or
     /// noido crash, from there on.
     fn step(&self) -> io::Result<()> {
@@ -480,6 +520,26 @@ fn lock_given(given: &Mutex<Given>) -> MutexGuard<'_, Given> {
     given.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Waits until the names in `folder` are on disk: a file that was removed may
+/// be back after a crash otherwise. Windows has no way to ask for that.
+fn sync_folder(folder: &Path) -> io::Result<()> {
+    if !cfg!(unix) {
+        return Ok(());
+    }
+    match fs::File::open(folder)?.sync_all() {
+        // A file system that can't do it for a folder.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        synced => synced,
+    }
+}
+
 /// What is in `file`; `None` if there is none.
 fn read_if_there(file: &Path) -> io::Result<Option<Vec<u8>>> {
     match fs::read(file) {
@@ -507,8 +567,7 @@ impl Waits {
                 Job::Write { text, document, .. } => {
                     Some((text.clone(), document.as_ref()?.given.clone()))
                 }
-                #[cfg(test)]
-                Job::Panic => None,
+                _ => None,
             })
             .collect()
         };
@@ -802,6 +861,18 @@ fn finish(queue: &mut Queue, job: &Job, result: io::Result<Option<blake3::Hash>>
         Job::Write {
             named, document, ..
         } => (named, document),
+        Job::Forget { id, path, answer } => {
+            let forgotten = result.map(|_| {
+                queue.owners.remove(id);
+                queue.followed.remove(id);
+            });
+            // Whoever asked may have stopped waiting.
+            let _ = answer.send(forgotten.map_err(|e| Unwritten::Failed {
+                why: reason(&e, &id.docs().join(names::file_name(path))),
+                kind: e.kind(),
+            }));
+            return None;
+        }
         #[cfg(test)]
         Job::Panic => return None,
     };
@@ -932,7 +1003,7 @@ fn not_kept(e: &io::Error) -> io::Error {
 /// The `number`th name for what is kept of `file`, from 1.
 fn kept_name(file: &Path, number: u32) -> PathBuf {
     let mut name = file.as_os_str().to_owned();
-    name.push(".damaged");
+    name.push(names::DAMAGED);
     if number > 1 {
         name.push(format!(".{number}"));
     }
