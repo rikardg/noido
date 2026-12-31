@@ -673,6 +673,7 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
@@ -1569,5 +1570,423 @@ mod tests {
         let listed: Vec<_> = s.list().iter().map(|l| (l.id, l.page)).collect();
         assert_eq!(listed, [(cat, None), (mat, Some(1))]);
         assert!(s.list()[0].annotation.orphaned);
+    }
+
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, n: usize) -> usize {
+            // SplitMix64.
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ (z >> 31)) % n as u64) as usize
+        }
+
+        fn pick<T: Copy>(&mut self, all: &[T]) -> Option<T> {
+            (!all.is_empty()).then(|| all[self.below(all.len())])
+        }
+    }
+
+    /// The letters of a word and the space after it.
+    const WORD: usize = 8;
+
+    /// How many words a line has: as many as fit on the page.
+    const WORDS: usize = 13;
+
+    /// Line `n`: words that are in no other line.
+    fn line(n: usize) -> String {
+        let letter = |n: usize| char::from(b'a' + (n % 26) as u8);
+        let word = |w: usize| {
+            let end = (0..4).map(|i| letter(n * 7 + w * 5 + i * 11));
+            let start = [letter(n / 26), letter(n), letter(w)];
+            start.into_iter().chain(end).collect::<String>()
+        };
+        (0..WORDS).map(word).collect::<Vec<_>>().join(" ")
+    }
+
+    /// Where a highlight or note is in the lines: which line, and from which
+    /// character to which.
+    type InLine = (usize, usize, usize);
+
+    /// Highlights and notes, and what they are to be on.
+    struct Random {
+        s: Open,
+        dice: Dice,
+        /// Whether the lines are one text, or each page its own.
+        flows: bool,
+        on_page: usize,
+        /// The lines there are now, and how many there ever were.
+        lines: Vec<usize>,
+        made: usize,
+        /// Where each was put, one after another: always in the same line.
+        put: HashMap<AnnotationId, Vec<InLine>>,
+        /// Where the new note being written was begun.
+        begun: Option<InLine>,
+        seed: u64,
+        steps: Vec<String>,
+        hidden: usize,
+        lost: usize,
+        waited: usize,
+    }
+
+    impl Drop for Random {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!("seed {}: {:#?}", self.seed, self.steps);
+            }
+        }
+    }
+
+    impl Random {
+        fn new(seed: u64) -> Self {
+            let mut dice = Dice(seed);
+            let flows = dice.below(2) == 0;
+            let mut random = Self {
+                s: session(&[""]),
+                dice,
+                flows,
+                on_page: 1,
+                lines: (0..6).collect(),
+                made: 6,
+                put: HashMap::new(),
+                begun: None,
+                seed,
+                steps: Vec::new(),
+                hidden: 0,
+                lost: 0,
+                waited: 0,
+            };
+            random.lay_out(Change::Other);
+            random
+        }
+
+        fn lay_out(&mut self, change: Change) {
+            let lines: Vec<_> = self.lines.iter().map(|&n| line(n)).collect();
+            let lines: Vec<_> = lines.iter().map(String::as_str).collect();
+            // Only a text that flows has other pages in another layout.
+            if self.flows || change != Change::LaidOut {
+                self.on_page = 1 + self.dice.below(3);
+            }
+            let on_page = self.on_page;
+            let engine = if self.flows {
+                Lines::flowing(&lines, on_page)
+            } else {
+                let pages: Vec<_> = lines.chunks(on_page).map(|p| p.join("\n")).collect();
+                Lines::new(&pages.iter().map(String::as_str).collect::<Vec<_>>())
+            };
+            self.s.change_to(&engine, change);
+            // The app shows these pages, or doesn't have their text yet. What
+            // is made then has no quote before the text thread gets to it.
+            let at_hand = self.dice.below(4) > 0;
+            for (page, lines) in engine.pages.iter().enumerate().filter(|_| at_hand) {
+                self.s.put_text(page, page_text(&lines.join("\n")));
+            }
+        }
+
+        fn caret(&self, line: usize, char: usize) -> Caret {
+            let mut at = self.lines.iter().position(|&n| n == line).unwrap();
+            for (page, lines) in self.s.lines.pages.iter().enumerate() {
+                if at < lines.len() {
+                    let before = lines[..at].iter().map(|l| l.chars().count() + 1);
+                    let char = before.sum::<usize>() + char;
+                    return Caret { page, char };
+                }
+                at -= lines.len();
+            }
+            unreachable!("the line is on a page");
+        }
+
+        /// Where `annotation` is; `None` if its text is gone. It has to have a
+        /// place in this text.
+        fn in_line(&self, annotation: &Annotation) -> Option<InLine> {
+            if annotation.orphaned {
+                return None;
+            }
+            let (a, b) = (annotation.carets(self.s.locations())).expect("it is on a page");
+            let found = self.lines.iter().find_map(|&n| {
+                let start = self.caret(n, 0);
+                let within = a.page == start.page && b.page == start.page;
+                let from = a.char.checked_sub(start.char)?;
+                let to = b.char.checked_sub(start.char)?;
+                (within && to < WORDS * WORD).then_some((n, from, to))
+            });
+            Some(found.expect("it is in one line"))
+        }
+
+        /// Words with others on both sides, enough to find them by.
+        fn words(&mut self, line: usize) -> InLine {
+            let end = WORDS - 4;
+            let from = 4 + self.dice.below(end - 4);
+            let to = from + 1 + self.dice.below(end - from);
+            (line, from * WORD, to * WORD - 1)
+        }
+
+        /// Words for the highlight `id`, or for a new one. No other was ever
+        /// around them or inside them: a highlight that is found again
+        /// doesn't go inside one that is there already.
+        fn free_words(&mut self, line: usize, id: Option<AnnotationId>) -> Option<InLine> {
+            let at = self.words(line);
+            let others = self.put.iter().filter(|(other, _)| Some(**other) != id);
+            let nested = others.flat_map(|(_, put)| put).any(|other| {
+                let inside = |a: &InLine, b: &InLine| b.1 <= a.1 && a.2 <= b.2;
+                // A note at a place has no words.
+                let is_note = other.1 == other.2;
+                other.0 == line && !is_note && (inside(&at, other) || inside(other, &at))
+            });
+            (!nested).then_some(at)
+        }
+
+        fn some_id(&mut self) -> Option<AnnotationId> {
+            let shown = (self.s.annotations().iter()).filter(|(_, a)| !a.orphaned && !a.old_place);
+            let ids: Vec<_> = shown.map(|(id, _)| id).collect();
+            self.dice.pick(&ids)
+        }
+
+        /// Whether highlights are known to be on their words.
+        fn settled(&self) -> bool {
+            !self.s.is_looking()
+        }
+
+        fn step(&mut self) {
+            let what = self.dice.below(16);
+            // A reader sees what they mark, and a highlight that is looked for
+            // may still be on other words.
+            let id = self.settled().then(|| self.some_id()).flatten();
+            let line = self.dice.pick(&self.lines).unwrap();
+            let step = match (what, id) {
+                (0..=2, _) => {
+                    let Some(at) = self.free_words(line, None) else {
+                        return;
+                    };
+                    let (a, b) = (self.caret(line, at.1), self.caret(line, at.2));
+                    let id = self.s.add_highlight(a, b, Yellow).unwrap();
+                    self.put.insert(id, vec![at]);
+                    format!("{id:?} on {at:?}")
+                }
+                (3, Some(id)) if self.s.annotations().get(id).unwrap().colour.is_some() => {
+                    let Some(at) = self.free_words(self.put[&id][0].0, Some(id)) else {
+                        return;
+                    };
+                    let (a, b) = (self.caret(at.0, at.1), self.caret(at.0, at.2));
+                    self.s.resize(id, a, b);
+                    self.put.get_mut(&id).unwrap().push(at);
+                    format!("resize {id:?} to {at:?}")
+                }
+                (4, Some(id)) => {
+                    let colour = self.dice.pick(&[Yellow, Green, Blue]).unwrap();
+                    self.s.set_colour(id, colour);
+                    format!("{id:?} in {colour:?}")
+                }
+                (5, Some(id)) => {
+                    self.s.remove(id);
+                    format!("remove {id:?}")
+                }
+                (6, Some(id)) => {
+                    self.s.begin_note(id);
+                    self.begin(None);
+                    format!("begin the note of {id:?}")
+                }
+                (7, _) => {
+                    let at = self.words(line);
+                    let caret = self.caret(line, at.1);
+                    let place = self.s.locations().location(caret.page, caret.char);
+                    self.s.begin_note_at(place.unwrap());
+                    self.begin(Some((line, at.1, at.1)));
+                    format!("begin a note at {:?}", (line, at.1))
+                }
+                (8, _) => {
+                    let text = ["", "one", "two", "three"][self.dice.below(4)];
+                    self.s.write_text(text);
+                    format!("write {text:?}")
+                }
+                (9, _) => {
+                    self.s.finish_note();
+                    "finish the note".into()
+                }
+                (10 | 11, _) => {
+                    let back = self.dice.below(3) > 0;
+                    let stepped = if back { self.s.undo() } else { self.s.redo() };
+                    self.waited += usize::from(stepped == Stepped::Waits);
+                    if let Stepped::Changed(id) = stepped {
+                        // It may be the note that this has just finished.
+                        self.know(id);
+                    }
+                    format!("{}: {stepped:?}", if back { "undo" } else { "redo" })
+                }
+                (12 | 13, _) => {
+                    self.edit();
+                    format!("edit to {:?}", self.lines)
+                }
+                (14, _) => {
+                    self.lay_out(Change::LaidOut);
+                    "lay out".into()
+                }
+                (_, _) if self.dice.below(3) > 0 => {
+                    self.steps.push("take in all answers".into());
+                    self.take_in();
+                    return self.check();
+                }
+                // One that came, but isn't put in yet.
+                _ if self.s.is_looking() => {
+                    until(&mut self.s, Session::has_found);
+                    "receive an answer".into()
+                }
+                _ => return,
+            };
+            self.steps.push(step);
+            self.know_new();
+        }
+
+        /// Notes where `id` is, if it is the note that was begun.
+        fn know(&mut self, id: AnnotationId) {
+            let begun = || vec![self.begun.expect("a note was begun")];
+            self.put.entry(id).or_insert_with(begun);
+        }
+
+        /// Notes the place of one that finishing a note has added.
+        fn know_new(&mut self) {
+            for id in self.s.annotations().ids().to_vec() {
+                self.know(id);
+            }
+        }
+
+        /// The note begun is at `at`, if it is new.
+        fn begin(&mut self, at: Option<InLine>) {
+            // Beginning it has finished the one before.
+            self.know_new();
+            self.begun = at;
+        }
+
+        fn edit(&mut self) {
+            let at = self.dice.below(self.lines.len());
+            match self.dice.below(3) {
+                0 if self.lines.len() > 2 => {
+                    self.lines.remove(at);
+                }
+                1 => {
+                    let line = self.lines.remove(at);
+                    let to = self.dice.below(self.lines.len() + 1);
+                    self.lines.insert(to, line);
+                }
+                _ => {
+                    // One that was there before, or a new one.
+                    let line = self.dice.below(self.made + 1);
+                    if !self.lines.contains(&line) {
+                        self.made = self.made.max(line + 1);
+                        self.lines.insert(at, line);
+                    }
+                }
+            }
+            self.lay_out(Change::Edited);
+        }
+
+        /// Puts in all answers, and carries out what waited for them.
+        fn take_in(&mut self) {
+            while self.s.is_looking() {
+                settle(&mut self.s);
+                while self.s.step_waiting().is_some() {}
+            }
+        }
+
+        /// That each is on the words it was put on, if those are there.
+        fn check(&mut self) {
+            for (id, annotation) in self.s.annotations().iter() {
+                if annotation.old_place {
+                    // Nothing says where its text is now.
+                    assert_eq!(annotation.quote, None, "{id:?} is on other words");
+                    self.lost += 1;
+                    continue;
+                }
+                let put = &self.put[&id];
+                match self.in_line(annotation) {
+                    Some(at) => assert!(put.contains(&at), "{id:?} is on {at:?}, not {put:?}"),
+                    None => {
+                        assert!(!self.lines.contains(&put[0].0), "{id:?} is hidden: {put:?}");
+                        self.hidden += 1;
+                    }
+                }
+            }
+            let new = self.s.draft().and_then(Draft::spot);
+            if let Some(spot) = new.filter(|spot| !spot.old_place) {
+                let begun = self.begun.expect("a note was begun");
+                match self.in_line(&spot) {
+                    Some(at) => assert_eq!(at, begun, "the new note"),
+                    None => assert!(!self.lines.contains(&begun.0), "the new note is hidden"),
+                }
+            }
+        }
+
+        /// All there are, with all that the reader sees of them.
+        fn list(
+            &self,
+        ) -> Vec<(
+            AnnotationId,
+            Option<InLine>,
+            Option<HighlightColour>,
+            String,
+        )> {
+            let list = self.s.annotations().iter().map(|(id, a)| {
+                let note = a.note.as_ref().map_or("", |note| &note.text);
+                let at = (!a.old_place).then(|| self.in_line(a).expect("the text is there"));
+                (id, at, a.colour, note.to_owned())
+            });
+            list.collect()
+        }
+
+        /// Undoes all, and redoes it.
+        fn there_and_back(&mut self) {
+            self.steps.push("undo and redo all".into());
+            // With all of the text there, all can be seen.
+            self.lines = (0..self.made).collect();
+            self.lay_out(Change::Edited);
+            self.take_in();
+            self.s.finish_note();
+            self.know_new();
+            self.take_in();
+            while self.s.can_redo() {
+                self.s.redo();
+                self.take_in();
+            }
+            self.check();
+            let mut lists = vec![self.list()];
+            while self.s.can_undo() {
+                assert!(matches!(self.s.undo(), Stepped::Changed(_)));
+                self.take_in();
+                self.check();
+                lists.push(self.list());
+            }
+            assert_eq!(self.list(), [], "all of it was made here");
+            while let Some(list) = lists.pop() {
+                assert_eq!(self.list(), list);
+                assert_eq!(self.s.can_redo(), !lists.is_empty());
+                self.s.redo();
+                self.take_in();
+                self.check();
+            }
+        }
+    }
+
+    /// `NOIDO_SEEDS=0..5000` runs those instead, by hand.
+    #[test]
+    fn highlights_stay_on_their_words_at_random() {
+        let seeds = std::env::var("NOIDO_SEEDS").ok().map(|seeds| {
+            let (from, to) = seeds.split_once("..").expect("a range, as 0..5000");
+            from.parse().unwrap()..to.parse().unwrap()
+        });
+        let (mut hidden, mut lost, mut waited) = (0, 0, 0);
+        for seed in seeds.unwrap_or(0..60) {
+            let mut random = Random::new(seed);
+            for _ in 0..40 {
+                random.step();
+            }
+            random.there_and_back();
+            hidden += random.hidden;
+            lost += random.lost;
+            waited += random.waited;
+        }
+        let all = [hidden, lost, waited];
+        assert!(!all.contains(&0), "the steps no longer lead there: {all:?}");
     }
 }
