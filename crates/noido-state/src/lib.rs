@@ -60,6 +60,21 @@ pub struct DocKey {
 }
 
 impl DocKey {
+    /// The key a document's state is kept under. A ZIP or a PDF is sampled at
+    /// its ends: a ZIP's central directory names every entry, and nearly every
+    /// edit of a PDF appends to it or rewrites its cross-reference table there.
+    /// Hashing a large file whole would read all of it before the first page
+    /// appears. Anything else is hashed whole: text, which is read whole anyway
+    /// and keeps its length when a typo is fixed, and a PDF with junk before its
+    /// header.
+    pub fn of(bytes: &[u8], path: &Path) -> Self {
+        if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"%PDF-") {
+            Self::sampled(bytes, path)
+        } else {
+            Self::new(bytes, path)
+        }
+    }
+
     /// A key from all of the bytes. From a mebibyte up they are hashed on
     /// every core, to the same hash: opening waits on this, and one core
     /// takes 300 ms and more to read and hash 140 MB. The mebibyte is a
@@ -3370,6 +3385,24 @@ mod key_tests {
     use std::path::Path;
 
     use super::DocKey;
+
+    #[test]
+    fn a_zip_or_pdf_key_sees_the_tail_and_a_text_key_sees_the_middle() {
+        let path = Path::new("/papers/a");
+        let key = |header: &[u8], at: usize, byte: u8| {
+            let mut bytes = vec![b'a'; 8 * 1024 * 1024];
+            bytes[..header.len()].copy_from_slice(header);
+            bytes[at] = byte;
+            DocKey::of(&bytes, path).hex()
+        };
+        // 5 MiB is outside the sampled ends; the last byte is inside.
+        let last = (8 << 20) - 1;
+        for header in [&b"PK\x03\x04"[..], b"%PDF-"] {
+            assert_eq!(key(header, 5 << 20, 0), key(header, 5 << 20, 1));
+            assert_ne!(key(header, last, 0), key(header, last, 1));
+        }
+        assert_ne!(key(b"# A book", 5 << 20, 0), key(b"# A book", 5 << 20, 1));
+    }
 
     #[test]
     fn a_large_document_keeps_its_plain_hash() {
