@@ -1298,12 +1298,8 @@ impl NoidoApp {
         }
     }
 
-    /// Asks for anchoring after a highlight was resized, and takes in the
-    /// answers.
+    /// Takes in the answers about where the highlights are.
     fn update_anchoring(&mut self, ctx: &egui::Context) {
-        if self.select.take_resized() {
-            self.anchor(false);
-        }
         for (asked, answer) in self.session.take_anchored() {
             if self.anchoring.sent.as_ref() != Some(&asked) {
                 // A newer answer is coming.
@@ -3591,8 +3587,14 @@ impl NoidoApp {
             select::Glide::None
         };
         self.select
-            .update(&shown, ui, &mut self.annotations, on_link, glide);
+            .update(&shown, ui, &self.annotations, on_link, glide);
         self.select.place(&shown);
+        let resized = self.select.take_resized().is_some_and(|(id, start, end)| {
+            let texts = self.session.texts();
+            let text = |page| texts.get(page);
+            self.annotations
+                .set_range(id, start, end, &self.locations, text)
+        });
         let visible_pages = visible.clone();
         // Not over a scroll bar, the sidebar or a popup: the response
         // isn't hovered there. Nor while a menu is open, or during the
@@ -3826,6 +3828,9 @@ impl NoidoApp {
                 }
                 ui.ctx().request_repaint();
             }
+        }
+        if resized {
+            self.anchor(false);
         }
         if let Some(mode) = view_mode {
             self.pending_view_mode = Some(mode);

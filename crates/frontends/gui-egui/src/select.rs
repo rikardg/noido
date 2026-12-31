@@ -243,8 +243,9 @@ pub struct Pages<'a> {
 
 #[derive(Default)]
 pub struct State {
-    /// A highlight was resized since last [`State::take_resized`].
-    resized: bool,
+    /// The highlight resized since last [`State::take_resized`], and its new
+    /// ends.
+    resized: Option<(AnnotationId, Caret, Caret)>,
     /// With the select tool on, a plain drag selects.
     pub tool: bool,
     pub selection: Option<Selection>,
@@ -306,9 +307,10 @@ pub enum Glide {
 }
 
 impl State {
-    /// Whether a highlight was resized since last asked.
-    pub fn take_resized(&mut self) -> bool {
-        std::mem::take(&mut self.resized)
+    /// The highlight that was resized since last asked, and its new ends,
+    /// which may be those it had.
+    pub fn take_resized(&mut self) -> Option<(AnnotationId, Caret, Caret)> {
+        self.resized.take()
     }
 
     /// Moves what waits for `page`'s text from where it was on the page
@@ -362,7 +364,7 @@ impl State {
         &mut self,
         texts: &Texts,
         locations: &noido_engine::LocationMap,
-        highlights: &mut Annotations,
+        highlights: &Annotations,
     ) {
         if self.selection.is_some_and(|s| s.carets().is_none()) {
             self.pending = self.editing;
@@ -379,7 +381,7 @@ impl State {
         &mut self,
         texts: &Texts,
         locations: &noido_engine::LocationMap,
-        highlights: &mut Annotations,
+        highlights: &Annotations,
     ) {
         let Some(id) = self.editing else {
             return;
@@ -399,9 +401,7 @@ impl State {
             });
         match selected {
             Some((start, end)) => {
-                if highlights.set_range(id, start, end, locations, |page| texts.get(page)) {
-                    self.resized = true;
-                }
+                self.resized = Some((id, start, end));
                 self.selection = Some(Selection {
                     anchor: Spot::At(start),
                     focus: Spot::At(end),
@@ -491,7 +491,7 @@ impl State {
         &mut self,
         pages: &Pages,
         ui: &egui::Ui,
-        highlights: &mut Annotations,
+        highlights: &Annotations,
         on_link: bool,
         glide: Glide,
     ) {
@@ -858,11 +858,21 @@ mod tests {
             ..State::default()
         };
         let session = noido_session::Session::new(3, std::sync::Arc::new(|| {}));
-        state.settle(session.texts(), &map, &mut highlights);
+        state.settle(session.texts(), &map, &highlights);
         assert_eq!(
             state.selection.and_then(|s| s.carets()),
             Some((Caret { page: 1, char: 5 }, Caret { page: 1, char: 10 }))
         );
+        assert_eq!(state.take_resized(), None, "it is as it was");
+
+        let (start, end) = (Caret { page: 1, char: 5 }, Caret { page: 2, char: 20 });
+        state.selection = Some(Selection {
+            anchor: Spot::At(end),
+            focus: Spot::At(start),
+        });
+        state.settle(session.texts(), &map, &highlights);
+        assert_eq!(state.take_resized(), id.map(|id| (id, start, end)));
+        assert_eq!(state.take_resized(), None, "said once");
     }
 
     #[test]
