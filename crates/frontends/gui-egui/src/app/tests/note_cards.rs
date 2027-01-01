@@ -353,7 +353,7 @@ fn a_new_note_scrolls_out_of_view_with_its_page() {
 /// The place of a card written in is kept by the layout.
 #[test]
 fn the_line_written_low_in_the_view_shows_with_every_card_shown() {
-    let ctx = selecting().0.ctx;
+    let ctx = selecting().0.ctx.clone();
     let least = crate::notes::card_least_height(&ctx, crate::notes::card_width(&ctx), true);
     // Below its icon the card has room for two lines, just, or for more.
     let just = 22.0 + noido_core::note_layout::GAP + least.ceil();

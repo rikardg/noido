@@ -648,14 +648,14 @@ fn linked_text(bytes: &PdfBytes, preset: PresetId, dir: &std::path::Path) -> Har
 /// What copying gives for `page`: the link and the Markdown link.
 fn copied_from(h: &mut Harness, page: usize) -> [String; 2] {
     h.copied.clear();
-    let app = &mut h.app;
-    let _ = h.ctx.run_ui(RawInput::default(), |ui| {
+    let (app, screen) = (&mut h.app, &mut h.screen);
+    let _ = screen.ctx.run_ui(RawInput::default(), |ui| {
         app.copy_page_link(ui.ctx(), page, false);
         app.copy_page_link(ui.ctx(), page, true);
         ui.ctx().output(|o| {
             for command in &o.commands {
                 if let egui::OutputCommand::CopyText(text) = command {
-                    h.copied.push(text.clone());
+                    screen.copied.push(text.clone());
                 }
             }
         });

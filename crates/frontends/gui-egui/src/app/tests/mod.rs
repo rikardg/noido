@@ -18,6 +18,7 @@ mod painted;
 mod reload;
 mod saving;
 mod scale_to_fit;
+mod screen;
 mod selection;
 mod settings_page;
 mod sidebar_lists;
@@ -55,6 +56,7 @@ use crate::settings::SettingsFeed;
 use crate::titlebar::TITLE_BAR_HEIGHT;
 use noido_core::MAX_RENDER_SIDE;
 use painted::*;
+use screen::*;
 
 impl NoidoApp {
     /// Has the session read the text of `bytes`, opened with `engine`.
@@ -432,52 +434,46 @@ pub(crate) fn recent_of(app: &NoidoApp) -> &[PathBuf] {
 
 /// Runs the app headlessly in egui, one frame per call.
 struct Harness {
-    ctx: egui::Context,
     app: NoidoApp,
-    size: Vec2,
-    /// Where the window is, in points.
-    position: egui::Pos2,
-    time: f64,
-    /// What the last frame painted.
-    shapes: Vec<egui::epaint::ClippedShape>,
-    /// Everything the app asked of the window so far.
-    commands: Vec<egui::ViewportCommand>,
-    /// The pointer's cursor after the last frame.
-    cursor: egui::CursorIcon,
-    /// Where text is typed, in the field with the focus.
-    text_cursor: Option<Rect>,
-    /// The URLs the app asked to open.
-    opened: Vec<String>,
-    /// The text the app put on the clipboard.
-    copied: Vec<String>,
-    /// Whether the window is reported as maximised.
-    maximized: bool,
-    /// Whether the window is reported as full screen.
-    fullscreen: bool,
-    /// The size of the screen the window is on, as egui reports it.
-    monitor: Option<Vec2>,
+    /// The window it is in.
+    screen: Screen,
     /// Hands the app new versions of the document, like the watcher.
     reloads: crate::watch::Newest,
     /// What is kept for the document that the next version is of, if that was
     /// moved here.
     moved: Option<noido_state::Moved>,
-    /// When the last frame asked for the next one.
-    repaint_delay: Duration,
-    /// The modifiers held; a change is sent with the next frame.
-    modifiers: Modifiers,
-    /// The modifiers the app was last told of.
-    sent_modifiers: Modifiers,
-    /// The backend's texture limit, in pixels: egui-wgpu asks wgpu
-    /// for 8192 and wgpu reports the limits the device was created
-    /// with, which is what the real window sees today.
-    max_texture_side: usize,
-    /// Whether the window has the desktop's focus.
-    focused: bool,
     /// Whether frames go on without waiting for the feeds.
     unsettled: bool,
-    /// What a screen reader was told in the last frame, once
-    /// [`Harness::nodes`] has turned that on.
-    tree: Option<egui::accesskit::TreeUpdate>,
+}
+
+impl std::ops::Deref for Harness {
+    type Target = Screen;
+
+    fn deref(&self) -> &Screen {
+        &self.screen
+    }
+}
+
+impl std::ops::DerefMut for Harness {
+    fn deref_mut(&mut self) -> &mut Screen {
+        &mut self.screen
+    }
+}
+
+impl Hands for Harness {
+    /// Takes what the feeds have read and written before each frame and
+    /// after the last, but for one on hold.
+    fn frames(&mut self, count: usize, mut events: Vec<Event>) {
+        for _ in 0..count {
+            self.settle();
+            let app = &mut self.app;
+            self.screen.frame(std::mem::take(&mut events), |ui| {
+                app.logic_pass(ui.ctx());
+                app.show(ui, None);
+            });
+        }
+        self.settle();
+    }
 }
 
 impl Harness {
@@ -609,42 +605,17 @@ impl Harness {
         max_texture_side: usize,
         setup: impl FnOnce(NoidoApp) -> NoidoApp,
     ) -> Self {
-        let ctx = egui::Context::default();
-        crate::theme::install_preset(&ctx, preset);
-        ctx.set_theme(egui::ThemePreference::Dark);
-        // As in main: quitting goes through the keymap, and the wheel
-        // zooms with Mod only.
-        ctx.options_mut(|o| o.quit_shortcuts.clear());
-        crate::configure_wheel_zoom(&ctx);
         let (reloads, watcher) = crate::watch::Watcher::fake();
         let mut app = NoidoApp::new(renderer, info).with_transforms(transforms);
         // Cards one at a time, as step 1 of notes left them; a test of
         // Show notes turns it on.
         app.settings.show_notes = false;
         Self {
-            ctx,
             app: setup(app).with_watcher(watcher),
-            size: vec2(900.0, 1000.0),
-            position: pos2(0.0, 0.0),
-            time: 0.0,
-            shapes: vec![],
-            commands: vec![],
-            cursor: egui::CursorIcon::Default,
-            text_cursor: None,
-            opened: vec![],
-            copied: vec![],
-            maximized: false,
-            fullscreen: false,
-            monitor: None,
+            screen: Screen::new(preset, vec2(900.0, 1000.0), max_texture_side),
             reloads,
             moved: None,
-            repaint_delay: Duration::MAX,
-            modifiers: Modifiers::NONE,
-            sent_modifiers: Modifiers::NONE,
-            max_texture_side,
-            focused: true,
             unsettled: false,
-            tree: None,
         }
     }
 
@@ -673,83 +644,6 @@ impl Harness {
         self.frames(1, vec![Event::WindowFocused(focused)]);
         // The one that what was read on coming back wakes the window for.
         self.frames(1, vec![]);
-    }
-
-    /// Takes what the feeds have read and written before each frame and
-    /// after the last, but for one on hold.
-    fn frames(&mut self, count: usize, mut events: Vec<Event>) {
-        for _ in 0..count {
-            self.settle();
-            if self.modifiers != self.sent_modifiers {
-                self.sent_modifiers = self.modifiers;
-                events.insert(0, Event::ModifiersChanged(self.modifiers));
-            }
-            let size = if self.maximized {
-                self.monitor.unwrap_or(self.size)
-            } else {
-                self.size
-            };
-            let rect = Rect::from_min_size(self.position, size);
-            let mut viewports = egui::ViewportIdMap::default();
-            viewports.insert(
-                egui::ViewportId::ROOT,
-                egui::ViewportInfo {
-                    maximized: Some(self.maximized),
-                    fullscreen: Some(self.fullscreen),
-                    monitor_size: self.monitor,
-                    inner_rect: Some(rect),
-                    outer_rect: Some(rect),
-                    ..Default::default()
-                },
-            );
-            let input = RawInput {
-                viewports,
-                max_texture_side: Some(self.max_texture_side),
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), self.size)),
-                time: Some(self.time),
-                predicted_dt: 1.0 / 60.0,
-                events: std::mem::take(&mut events),
-                focused: self.focused,
-                ..Default::default()
-            };
-            self.time += 1.0 / 60.0;
-            let app = &mut self.app;
-            let output = self.ctx.run_ui(input, |ui| {
-                app.logic_pass(ui.ctx());
-                app.show(ui, None)
-            });
-            self.shapes = unpacked(&output.shapes);
-            if let Some(viewport) = output.viewport_output.get(&egui::ViewportId::ROOT) {
-                self.commands.extend(viewport.commands.iter().cloned());
-                self.repaint_delay = viewport.repaint_delay;
-                // What a window does with them, so a resize is measured
-                // by the next frame.
-                for command in &viewport.commands {
-                    match command {
-                        egui::ViewportCommand::InnerSize(size) => self.size = *size,
-                        egui::ViewportCommand::Maximized(maximized) => {
-                            self.maximized = *maximized;
-                        }
-                        egui::ViewportCommand::Fullscreen(fullscreen) => {
-                            self.fullscreen = *fullscreen;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            self.cursor = output.platform_output.cursor_icon;
-            self.text_cursor = output.platform_output.ime.map(|ime| ime.cursor_rect);
-            for command in &output.platform_output.commands {
-                match command {
-                    egui::OutputCommand::OpenUrl(open) => self.opened.push(open.url.clone()),
-                    egui::OutputCommand::CopyText(text) => self.copied.push(text.clone()),
-                    _ => {}
-                }
-            }
-            self.tree = output.platform_output.accesskit_update.clone();
-            output.drop_without_applying_deltas();
-        }
-        self.settle();
     }
 
     /// Waits for the threads that have the settings and the presets.
@@ -872,128 +766,6 @@ impl Harness {
             key,
         );
         self.frames(1, vec![]);
-    }
-
-    /// How long `until` gives a condition: the deadline only guards a
-    /// hang, and running out of it is a failure.
-    const UNTIL: std::time::Duration = std::time::Duration::from_secs(30);
-
-    /// Runs frames until `done`, for at most [`UNTIL`]. Panics when the
-    /// condition never holds: a wait that gave up in silence made nine
-    /// tests spend half a minute each on a predicate that could not come
-    /// true, and a test that waited for what it then asserted looked
-    /// exactly like one whose condition held.
-    #[track_caller]
-    fn until(&mut self, done: impl Fn(&Harness) -> bool) {
-        let deadline = std::time::Instant::now() + Self::UNTIL;
-        while std::time::Instant::now() < deadline {
-            if done(self) {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            self.frames(1, vec![]);
-        }
-        panic!("the condition never held within {:?}", Self::UNTIL);
-    }
-
-    /// Presses `key` and lets go of it, in one frame, as a tap does:
-    /// pressed again with no release between, egui takes it for a
-    /// repeat.
-    fn press(&mut self, key: egui::Key, modifiers: Modifiers) {
-        let event = |pressed| Event::Key {
-            key,
-            physical_key: None,
-            pressed,
-            repeat: false,
-            modifiers,
-        };
-        self.frames(1, vec![event(true), event(false)]);
-    }
-
-    /// Presses the primary button at `at`, moves it by `by`, releases.
-    fn drag(&mut self, at: egui::Pos2, by: Vec2) {
-        self.drag_with(egui::PointerButton::Primary, at, by);
-    }
-
-    /// Drags with `button` held, from `at` by `by`.
-    fn drag_with(&mut self, button: egui::PointerButton, at: egui::Pos2, by: Vec2) {
-        let modifiers = self.modifiers;
-        let button = |pos, pressed| Event::PointerButton {
-            pos,
-            button,
-            pressed,
-            modifiers,
-        };
-        self.frames(1, vec![Event::PointerMoved(at)]);
-        self.frames(1, vec![button(at, true)]);
-        for step in 1..=4 {
-            let pos = at + by * (step as f32 / 4.0);
-            self.frames(1, vec![Event::PointerMoved(pos)]);
-        }
-        self.frames(1, vec![button(at + by, false)]);
-    }
-
-    fn click(&mut self, at: egui::Pos2) {
-        self.drag(at, Vec2::ZERO);
-    }
-
-    /// Presses and releases the primary button at `at` in one frame,
-    /// as a tap on a touchpad does.
-    fn tap(&mut self, at: egui::Pos2) {
-        let modifiers = self.modifiers;
-        let button = |pressed| Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers,
-        };
-        self.frames(1, vec![Event::PointerMoved(at)]);
-        self.frames(1, vec![button(true), button(false)]);
-    }
-
-    fn started_move(&self) -> bool {
-        self.commands.contains(&egui::ViewportCommand::StartDrag)
-    }
-
-    /// The theme installed in the harness.
-    fn theme(&self) -> Arc<crate::theme::Theme> {
-        crate::theme::Theme::current(&self.ctx)
-    }
-
-    /// Where the widget with `id` was drawn last frame.
-    fn widget_rect(&self, id: egui::Id) -> Rect {
-        self.ctx
-            .read_response(id)
-            .unwrap_or_else(|| panic!("{id:?} not drawn"))
-            .rect
-    }
-
-    /// Clicks the widget with `id`, following it while the page settles
-    /// as the properties arrive, so the press lands on it.
-    fn click_id(&mut self, id: egui::Id) {
-        let mut rect = self.widget_rect(id);
-        for _ in 0..10 {
-            self.frames(1, vec![Event::PointerMoved(rect.center())]);
-            let settled = self.widget_rect(id);
-            if settled == rect {
-                break;
-            }
-            rect = settled;
-        }
-        self.click(rect.center());
-    }
-
-    /// Clicks the middle of `text`.
-    fn click_text(&mut self, text: &str) {
-        let rect = self
-            .text_rect(text)
-            .unwrap_or_else(|| panic!("{text:?} not drawn"));
-        self.click(rect.center());
-    }
-
-    /// Types `text` into the focused text field.
-    fn typed(&mut self, text: &str) {
-        self.frames(1, vec![Event::Text(text.into())]);
     }
 
     /// The document point at the viewport centre.
@@ -3173,23 +2945,6 @@ fn opened_from(store: &Store, key: DocKey, pages: usize) -> Harness {
     h
 }
 
-impl Harness {
-    /// Presses and releases the secondary button at `at`.
-    fn right_click(&mut self, at: egui::Pos2) {
-        let modifiers = self.modifiers;
-        let button = |pressed| Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Secondary,
-            pressed,
-            modifiers,
-        };
-        self.frames(1, vec![Event::PointerMoved(at)]);
-        self.frames(1, vec![button(true)]);
-        self.frames(1, vec![button(false)]);
-        self.frames(1, vec![]);
-    }
-}
-
 const ANGLES: [&str; 4] = ["0°", "90°", "180°", "270°"];
 
 /// The label of the page menu's turn entry, if it is open.
@@ -3766,38 +3521,6 @@ fn backspace_in(h: &mut Harness, index: impl Which) {
 }
 
 use egui::accesskit::{Action as Request, Node, NodeId, Toggled};
-
-impl Harness {
-    /// The nodes a screen reader is given, in a frame of their own.
-    fn nodes(&mut self) -> Vec<(NodeId, Node)> {
-        self.ctx.enable_accesskit();
-        self.frames(1, vec![]);
-        self.tree.take().expect("no accessibility tree").nodes
-    }
-
-    /// The one node with `role` that is called `name`.
-    fn node(&mut self, role: egui::Role, name: &str) -> Node {
-        let nodes = self.nodes();
-        let mut found = nodes
-            .iter()
-            .filter(|(_, n)| n.role() == role && spoken(&nodes, n) == name);
-        let Some((_, node)) = found.next() else {
-            let names: Vec<_> = nodes.iter().map(|(_, n)| spoken(&nodes, n)).collect();
-            panic!("no {role:?} {name:?} in {names:?}");
-        };
-        assert!(found.next().is_none(), "more than one {role:?} {name:?}");
-        node.clone()
-    }
-
-    /// Whether the toggle, or one of a set, called `name` is on.
-    fn is_on(&mut self, role: egui::Role, name: &str) -> bool {
-        match self.node(role, name).toggled() {
-            Some(Toggled::True) => true,
-            Some(Toggled::False) => false,
-            other => panic!("{name:?} says neither on nor off: {other:?}"),
-        }
-    }
-}
 
 /// What `node` is called: its own name, or the text of what labels it.
 fn spoken(nodes: &[(NodeId, Node)], node: &Node) -> String {
