@@ -170,6 +170,16 @@ impl Session {
         let annotations = (state.as_mut())
             .map(|state| std::mem::take(&mut state.annotations))
             .unwrap_or_default();
+        if let Some(view) = state.as_mut().map(|state| &mut state.view) {
+            // What isn't a number never equals itself: the document would look
+            // changed at each call, and the timed save would never come.
+            for v in [&mut view.centre.x, &mut view.centre.y] {
+                *v = if v.is_finite() { *v } else { 0.0 };
+            }
+            if !view.scale.is_finite() {
+                view.scale = 1.0;
+            }
+        }
         self.state = state;
         // Older noidos never looked for highlights in text that reflows.
         // First, as it changes what the slot says of the rest.

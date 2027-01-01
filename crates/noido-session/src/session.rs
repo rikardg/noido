@@ -30,6 +30,9 @@ pub struct Source {
     pub page_sizes: Vec<Size>,
     /// Where the pages' characters sit in the document's parts.
     pub locations: Arc<LocationMap>,
+    /// The key of the layout that the pages are in, from
+    /// `Document::layout_key`.
+    pub layout_key: Option<String>,
 }
 
 /// Why a session reads something else.
@@ -95,6 +98,8 @@ pub struct Session {
     search: Search,
     pub(crate) texts: Texts,
     pub(crate) locations: Arc<LocationMap>,
+    /// See [`Source::layout_key`].
+    pub(crate) layout_key: Option<String>,
     pub(crate) highlights: Highlights,
     /// What the app has saved beside the highlights.
     pub(crate) state: Option<DocState>,
@@ -117,6 +122,7 @@ impl Session {
             search: Search::new(),
             texts: Texts::new(page_count),
             locations,
+            layout_key: None,
             highlights: Highlights::default(),
             state: None,
             saving: None,
@@ -139,6 +145,7 @@ impl Session {
             transforms,
             page_sizes,
             locations,
+            layout_key,
         } = source;
         let wake = self.wake.clone();
         let waker = Box::new(move || wake());
@@ -156,6 +163,7 @@ impl Session {
             page_sizes,
         });
         self.locations = locations;
+        self.layout_key = layout_key;
         if let Some(relocate) = relocate {
             self.look(relocate, Vec::new());
         }
@@ -603,6 +611,7 @@ mod tests {
                 transforms: Transforms::default(),
                 page_sizes: vec![PAGE],
                 locations: Arc::default(),
+                layout_key: None,
             },
             an_edit(),
         );

@@ -1977,6 +1977,7 @@ impl NoidoApp {
             transforms: self.transforms.clone(),
             page_sizes: self.engine_sizes(),
             locations: self.locations.clone(),
+            layout_key: self.layout_key.clone(),
         };
         self.session.replace(source, change);
         self.links.set_linker(linker, page_count);

@@ -152,6 +152,7 @@ pub fn open(
         transforms: transforms.clone(),
         page_sizes: info.engine_sizes.clone(),
         locations: info.locations.clone(),
+        layout_key: info.layout_key.clone(),
     };
     session.replace(text, Change::Other);
     let source = info::Source {
