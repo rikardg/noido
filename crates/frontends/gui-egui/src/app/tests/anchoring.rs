@@ -1489,6 +1489,7 @@ fn the_first_opening_of_an_older_noidos_entry_searches_only_what_changed() {
         // Saved, though nothing changes.
         let store = Store::at(dir.path());
         let mut h = text_opened_from(&TextEngine::new(&pages), &store);
+        h.until(|h| !h.app.session.is_looking());
         h.frames(150, vec![]);
         store.flush();
         assert!(!old.exists(), "not renamed");
