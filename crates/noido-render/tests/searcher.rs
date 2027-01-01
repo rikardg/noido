@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,12 @@ struct TextEngine {
     flows: bool,
     /// A page of that whose text isn't in the order of the source.
     disordered: Option<usize>,
+    /// How often it was opened.
+    opens: Arc<AtomicUsize>,
+    /// Shared by this, the thread and each document that is open.
+    alive: Arc<()>,
+    /// Whether it can't be opened now.
+    refuses: Arc<AtomicBool>,
 }
 
 impl TextEngine {
@@ -43,7 +49,19 @@ impl TextEngine {
             gate: None,
             flows: false,
             disordered: None,
+            opens: Arc::default(),
+            alive: Arc::default(),
+            refuses: Arc::default(),
         }
+    }
+
+    /// How many documents a running thread has open.
+    fn open_documents(&self) -> usize {
+        Arc::strong_count(&self.alive) - 2
+    }
+
+    fn opens(&self) -> usize {
+        self.opens.load(Ordering::SeqCst)
     }
 
     fn gated(mut self) -> TextEngine {
@@ -65,6 +83,10 @@ impl TextEngine {
 
 impl PdfEngine for TextEngine {
     fn open(&self, _: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        if self.refuses.load(Ordering::SeqCst) {
+            return Err(EngineError::Open("not now".into()));
+        }
         Ok(Box::new(self.clone()))
     }
 }
@@ -1856,4 +1878,121 @@ fn an_engine_that_panics_on_opening_is_gone_after_a_wake() {
     wakes.recv_timeout(HANG).expect("not woken");
     assert!(searcher.try_recv().is_none());
     assert!(searcher.is_gone());
+}
+
+#[test]
+fn a_released_document_is_closed_and_opened_for_the_next_request() {
+    let engine = TextEngine::new(&["the cat", "a dog"]);
+    let searcher = start(&engine);
+    // There is nothing to close yet.
+    searcher.release();
+    searcher.request_text(0);
+    until_text(&searcher, 0);
+    assert_eq!((engine.opens(), engine.open_documents()), (1, 1));
+    searcher.release();
+    wait_for(|| engine.open_documents() == 0);
+    searcher.request_text(0);
+    let SearchUpdate::Text { text, .. } = until_text(&searcher, 0).pop().unwrap() else {
+        panic!("it ends with the text");
+    };
+    assert_eq!(text.text(), "the cat");
+    assert_eq!((engine.opens(), engine.open_documents()), (2, 1));
+    assert_eq!(engine.calls(), 2, "the thread has let go of the text too");
+}
+
+#[test]
+fn a_search_after_a_release_keeps_no_text() {
+    let engine = TextEngine::new(&["the cat", "a dog"]);
+    let mut searcher = start(&engine);
+    searcher.request_text(0);
+    until_text(&searcher, 0);
+    searcher.release();
+    wait_for(|| engine.open_documents() == 0);
+    let generation = searcher.search("cat", 0);
+    until_done(&searcher, generation);
+    assert_eq!(engine.calls(), 3);
+    // The app has let go of it, so the search does too.
+    searcher.request_text(0);
+    until_text(&searcher, 0);
+    assert_eq!(engine.calls(), 4);
+}
+
+#[test]
+fn what_needs_no_document_does_not_open_a_released_one() {
+    let engine = TextEngine::new(&["the cat", "a dog"]);
+    let mut searcher = start(&engine);
+    searcher.count();
+    until_counted(&searcher);
+    searcher.release();
+    wait_for(|| engine.open_documents() == 0);
+    searcher.release();
+    searcher.forget(0);
+    searcher.search("", 0);
+    // Counted already.
+    searcher.count();
+    until_counted(&searcher);
+    assert_eq!(engine.opens(), 1);
+}
+
+#[test]
+fn a_release_waits_for_the_search_under_way() {
+    let engine = TextEngine::new(&["the cat", "a dog", "the cow"]).gated();
+    let mut searcher = start(&engine);
+    let generation = searcher.search("the", 0);
+    wait_for(|| engine.calls() == 1);
+    searcher.release();
+    searcher.request_text(1);
+    engine.open_gate();
+    let updates = until_done(&searcher, generation);
+    assert_eq!(pages(&updates), [(0, 1), (1, 0), (2, 1)]);
+    let has_text = |u: &SearchUpdate| matches!(u, SearchUpdate::Text { page: 1, .. });
+    assert!(updates.iter().any(has_text));
+    wait_for(|| engine.open_documents() == 0);
+    assert_eq!(engine.opens(), 1);
+}
+
+#[test]
+fn counts_stay_when_memory_is_released() {
+    let mut engine = TextEngine::new(&["the cat", "a dog", "a cow"]);
+    engine.failing = Some(1);
+    let mut searcher = start(&engine);
+    searcher.count();
+    let counted = until_counted(&searcher);
+    assert_eq!(engine.calls(), 3);
+    searcher.release();
+    wait_for(|| engine.open_documents() == 0);
+    searcher.count();
+    assert_eq!(until_counted(&searcher), counted);
+    assert_eq!(engine.calls(), 3);
+    // The page that can't be read isn't tried again either.
+    let generation = searcher.search("cow", 0);
+    let updates = until_done(&searcher, generation);
+    let Some(SearchUpdate::Done { unread: true, .. }) = updates.last() else {
+        panic!("{updates:?}");
+    };
+    assert_eq!(engine.calls(), 5);
+}
+
+#[test]
+fn a_document_that_cannot_be_opened_again_is_gone() {
+    let engine = TextEngine::new(&["the cat"]);
+    let (woke, wakes) = std::sync::mpsc::channel();
+    let searcher = TextSearcher::start(
+        Arc::new(engine.clone()),
+        PdfBytes::default(),
+        noido_render::Transforms::default(),
+        Box::new(move || {
+            let _ = woke.send(());
+        }),
+    );
+    searcher.request_text(0);
+    wakes.recv_timeout(HANG).unwrap();
+    until_text(&searcher, 0);
+    searcher.release();
+    wait_for(|| engine.open_documents() == 0);
+    assert!(searcher.try_recv().is_none() && !searcher.is_gone());
+    engine.refuses.store(true, Ordering::SeqCst);
+    searcher.request_text(0);
+    wakes.recv_timeout(HANG).expect("woken to see it");
+    assert!(searcher.try_recv().is_none() && searcher.is_gone());
 }

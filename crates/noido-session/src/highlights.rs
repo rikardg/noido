@@ -788,6 +788,36 @@ mod tests {
     }
 
     #[test]
+    fn highlights_hits_and_undo_stay_when_memory_is_released() {
+        let mut s = session(&["a cat sat", "a dog sat"]);
+        let id = mark(&mut s, "cat");
+        settle(&mut s);
+        s.set_colour(id, Green);
+        s.edit_query("sat", 0.0);
+        s.start_search(0, crate::First::Jump);
+        until(&mut s, |s| s.search().hits().len() == 2);
+        s.count();
+        until(&mut s, |s| s.counts().is_some());
+        s.release_memory(|_| false);
+        s.receive();
+        assert_eq!(words(&s, id).unwrap(), "cat");
+        assert_eq!(s.search().hits().len(), 2);
+        assert!(s.counts().is_some());
+        assert!(matches!(s.undo(), Stepped::Changed(_)));
+        assert_eq!(s.annotations().get(id).unwrap().colour, Some(Yellow));
+
+        // While they are looked for too.
+        let engine = edit_held(&mut s, &["a new page", "a cat sat", "a dog sat"]);
+        s.release_memory(|_| false);
+        assert!(s.is_looking());
+        engine.hold(false);
+        settle(&mut s);
+        assert_eq!(words(&s, id).unwrap(), "cat");
+        assert!(matches!(s.redo(), Stepped::Changed(_)));
+        assert_eq!(s.annotations().get(id).unwrap().colour, Some(Green));
+    }
+
+    #[test]
     fn a_new_highlight_gets_its_quote_without_being_asked_for() {
         let mut s = session(&["a cat sat"]);
         let id = mark(&mut s, "cat");
@@ -1661,6 +1691,7 @@ mod tests {
         unsaved: usize,
         /// How many highlights were drawn where they should be.
         marked: usize,
+        released: usize,
     }
 
     impl Drop for Random {
@@ -1695,6 +1726,7 @@ mod tests {
                 waited: 0,
                 unsaved: 0,
                 marked: 0,
+                released: 0,
             };
             random.open();
             random
@@ -1866,7 +1898,7 @@ mod tests {
         }
 
         fn step(&mut self) {
-            let what = self.dice.below(20);
+            let what = self.dice.below(21);
             // A reader sees what they mark, and a highlight that is looked for
             // may still be on other words.
             let id = self.settled().then(|| self.some_id()).flatten();
@@ -1954,6 +1986,12 @@ mod tests {
                     let steps = (!self.disk_fails).then(|| self.dice.below(3));
                     self.fail_disk(steps);
                     format!("the disk fails after {steps:?}")
+                }
+                (20, _) => {
+                    let page = self.dice.below(3);
+                    self.s.release_memory(|needed| needed == page);
+                    self.released += 1;
+                    format!("release memory but for page {page}")
                 }
                 (19, _) => {
                     self.steps.push("close it and open it again".into());
@@ -2169,20 +2207,19 @@ mod tests {
             let (from, to) = seeds.split_once("..").expect("a range, as 0..5000");
             from.parse().unwrap()..to.parse().unwrap()
         });
-        let (mut hidden, mut lost, mut waited, mut unsaved, mut marked) = (0, 0, 0, 0, 0);
+        let mut all = [0; 6];
         for seed in seeds.unwrap_or(0..60) {
             let mut random = Random::new(seed);
             for _ in 0..40 {
                 random.step();
             }
             random.there_and_back();
-            hidden += random.hidden;
-            lost += random.lost;
-            waited += random.waited;
-            unsaved += random.unsaved;
-            marked += random.marked;
+            let r = &random;
+            let seen = [r.hidden, r.lost, r.waited, r.unsaved, r.marked, r.released];
+            for (all, seen) in all.iter_mut().zip(seen) {
+                *all += seen;
+            }
         }
-        let all = [hidden, lost, waited, unsaved, marked];
         assert!(!all.contains(&0), "the steps no longer lead there: {all:?}");
     }
 }

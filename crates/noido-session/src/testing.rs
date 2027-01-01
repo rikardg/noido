@@ -34,6 +34,8 @@ pub(crate) struct Lines {
     pub(crate) pages: Vec<Vec<String>>,
     pub(crate) unreadable: Option<usize>,
     pub(crate) held: Arc<(Mutex<bool>, Condvar)>,
+    /// Shared by this, the source and each document that is open.
+    pub(crate) alive: Arc<()>,
     /// How many times it was opened.
     pub(crate) opened: Arc<AtomicUsize>,
     /// How many times a page's text was asked for.

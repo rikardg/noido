@@ -129,6 +129,16 @@ impl Texts {
         }
     }
 
+    /// Lets go of all text but that of the pages `needed`. What is asked for
+    /// still comes.
+    pub(crate) fn keep(&mut self, needed: impl Fn(usize) -> bool) {
+        for (page, slot) in self.pages.iter_mut().enumerate() {
+            if matches!(slot, Slot::Known(_)) && !needed(page) {
+                *slot = Slot::Unasked;
+            }
+        }
+    }
+
     pub(crate) fn insert(&mut self, page: usize, text: Arc<PageText>) {
         if let Some(slot) = self.pages.get_mut(page) {
             *slot = Slot::Known(text);

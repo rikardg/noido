@@ -324,6 +324,21 @@ impl Session {
         self.texts.set_budget(bytes);
     }
 
+    /// Lets go of page text but for the pages that are `needed`, and has the
+    /// text thread close its document until it is needed again. Hits,
+    /// highlights, counts and Undo stay. Call
+    /// [`save_and_wait`](Self::save_and_wait) first: it takes the quotes of new
+    /// highlights from the text at hand.
+    ///
+    /// Text that was asked for still comes. What was let go of comes again with
+    /// [`want_text`](Self::want_text).
+    pub fn release_memory(&mut self, needed: impl Fn(usize) -> bool) {
+        self.texts.keep(needed);
+        if let Some(reader) = &self.reader {
+            reader.thread.release();
+        }
+    }
+
     /// The pages `turned` have other transforms now, already changed in what
     /// [`Source::transforms`] shares: their text is read again
     /// and, if one had hits, so is the search, from `from_page`.
@@ -396,7 +411,9 @@ mod tests {
 
     use super::*;
     use crate::Progress;
-    use crate::testing::{Closed, HANG, Lines, PAGE, an_edit, reading, session, source, until};
+    use crate::testing::{
+        Closed, HANG, Lines, Open, PAGE, an_edit, reading, session, source, until,
+    };
 
     fn finished(s: &Session) -> bool {
         s.search().progress().is_some_and(|p| p.finished)
@@ -620,6 +637,90 @@ mod tests {
         s.replace(other, an_edit());
         assert_eq!(s.page_size(0), size(300.0, 400.0));
         assert_eq!(s.page_size(1), None);
+    }
+
+    fn known(s: &Session) -> Vec<usize> {
+        let is_known = |page: &usize| matches!(s.texts().get(*page), PageTextState::Known(_));
+        (0..s.texts().page_count()).filter(is_known).collect()
+    }
+
+    /// Waits until the text thread has closed its document.
+    fn until_closed(s: &Open) {
+        let start = std::time::Instant::now();
+        // What the test has, the one in `Open` and that of the thread.
+        while Arc::strong_count(&s.lines.alive) > 2 {
+            assert!(start.elapsed() < HANG, "the document is still open");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn shown(pages: &[&str]) -> Open {
+        let mut s = session(pages);
+        for page in 0..pages.len() {
+            s.want_text(page);
+        }
+        until(&mut s, |s| known(s).len() == pages.len());
+        s
+    }
+
+    #[test]
+    fn released_text_is_read_again_when_wanted() {
+        let mut s = shown(&["a cat", "a dog"]);
+        s.release_memory(|_| false);
+        assert!(known(&s).is_empty());
+        until_closed(&s);
+        s.want_text(1);
+        until(&mut s, |s| !known(s).is_empty());
+        assert_eq!(known(&s), [1]);
+        assert_eq!(s.lines.opened.load(Ordering::SeqCst), 2);
+        assert!(!s.is_gone());
+    }
+
+    #[test]
+    fn pages_that_are_needed_keep_their_text() {
+        let mut s = shown(&["a cat", "a dog", "a cow"]);
+        let read = s.lines.reads.load(Ordering::SeqCst);
+        s.release_memory(|page| page == 1);
+        until_closed(&s);
+        assert_eq!(known(&s), [1]);
+        s.want_text(1);
+        s.receive();
+        assert_eq!(known(&s), [1]);
+        assert_eq!(s.lines.reads.load(Ordering::SeqCst), read);
+        assert_eq!(s.lines.opened.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn releasing_twice_is_releasing_once() {
+        let mut s = shown(&["a cat"]);
+        s.release_memory(|_| false);
+        until_closed(&s);
+        s.release_memory(|_| false);
+        s.want_text(0);
+        until(&mut s, |s| known(s) == [0]);
+        assert_eq!(s.lines.opened.load(Ordering::SeqCst), 2);
+        // Without a document there is nothing to let go of.
+        let mut none = Session::new(0, Arc::default(), Arc::new(|| {}));
+        none.release_memory(|_| false);
+    }
+
+    #[test]
+    fn text_on_its_way_at_a_release_still_comes() {
+        let engine = Lines::new(&["a cat", "a dog"]);
+        engine.hold(true);
+        let mut s = reading(&engine);
+        s.want_text(0);
+        engine.until_reading();
+        s.release_memory(|_| false);
+        // It is on its way: this doesn't ask for it again.
+        s.want_text(0);
+        engine.hold(false);
+        until(&mut s, |s| known(s) == [0]);
+        assert_eq!(engine.reads.load(Ordering::SeqCst), 1);
+        s.release_memory(|_| false);
+        assert!(known(&s).is_empty());
+        s.want_text(0);
+        until(&mut s, |s| known(s) == [0]);
     }
 
     #[test]
