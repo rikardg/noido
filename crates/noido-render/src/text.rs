@@ -11,7 +11,7 @@ use noido_core::{
     AnchorCheck, Anchored, Annotation, AnnotationTarget, LocationMap, PageTransform, Pages, Quote,
     Walk, check, is_checked, requote,
 };
-use noido_engine::{Document, PdfBytes, PdfEngine};
+use noido_engine::{Document, EngineError, PdfBytes, PdfEngine};
 
 use crate::{Transformed, Transforms, caught, open_transformed};
 use noido_text::{PageText, Query, TextHit};
@@ -92,6 +92,19 @@ enum Command {
         /// in the same text; none if they weren't, or all were read.
         unread: Vec<usize>,
     },
+    Release,
+}
+
+impl Command {
+    /// Whether the document has to be open for it.
+    fn reads(&self) -> bool {
+        match self {
+            Command::Search { .. } | Command::Text(_) | Command::Count | Command::Anchor { .. } => {
+                true
+            }
+            Command::Cancel | Command::Forget(_) | Command::Release => false,
+        }
+    }
 }
 
 /// Handle to the text thread. Dropping it stops the thread after its
@@ -106,7 +119,7 @@ pub struct TextSearcher {
 
 impl TextSearcher {
     /// Starts the thread; returns at once. It opens the document only when
-    /// first asked for something.
+    /// first asked for something in it.
     pub fn start(
         engine: Arc<dyn PdfEngine>,
         bytes: PdfBytes,
@@ -119,21 +132,21 @@ impl TextSearcher {
         let _ = thread::Builder::new()
             .name("noido-text".into())
             .spawn(move || {
-                // Nothing to do until the first command.
-                let Ok(first) = command_rx.recv() else {
+                // Nothing to do until there is something to read.
+                let Some(first) = command_rx.iter().find(Command::reads) else {
                     return;
                 };
                 // A panic too: without a wake, the app would wait for ever.
-                match caught(|| open_transformed(engine.as_ref(), bytes, &transforms)) {
-                    Ok(document) => {
-                        Worker::new(&document, &result_tx, &*waker).run(first, &command_rx)
-                    }
-                    Err(e) => {
-                        eprintln!("noido: text: {e}");
-                        // Whoever waits for an answer sees that none comes.
-                        drop(result_tx);
-                        waker();
-                    }
+                let open =
+                    || caught(|| open_transformed(engine.as_ref(), bytes.clone(), &transforms));
+                let ended = open().and_then(|document| {
+                    Worker::new(document, &open, &result_tx, &*waker).run(first, &command_rx)
+                });
+                if let Err(e) = ended {
+                    eprintln!("noido: text: {e}");
+                    // Whoever waits for an answer sees that none comes.
+                    drop(result_tx);
+                    waker();
                 }
             });
         TextSearcher {
@@ -219,6 +232,13 @@ impl TextSearcher {
         let _ = self.commands.send(Command::Forget(page));
     }
 
+    /// Closes the document, and lets go of its text, once all that was asked
+    /// for is answered. The next request that needs the document opens it
+    /// again. What was counted stays, and which pages couldn't be read.
+    pub fn release(&self) {
+        let _ = self.commands.send(Command::Release);
+    }
+
     pub fn try_recv(&self) -> Option<SearchUpdate> {
         let update = self.results.try_recv();
         let gone = matches!(update, Err(TryRecvError::Disconnected));
@@ -227,7 +247,8 @@ impl TextSearcher {
     }
 
     /// Whether nothing more is answered, as [`try_recv`](Self::try_recv)
-    /// found out: the document couldn't be opened.
+    /// found out: the document couldn't be opened, at first or after a
+    /// [`release`](Self::release).
     pub fn is_gone(&self) -> bool {
         self.gone.get()
     }
@@ -331,8 +352,14 @@ fn by_place(highlights: &[Annotation]) -> Vec<usize> {
     order
 }
 
+type Open<'a> = &'a dyn Fn() -> Result<Transformed, EngineError>;
+
 struct Worker<'a> {
-    document: &'a Transformed,
+    /// `None` after a release, until something is to be read.
+    document: Option<Transformed>,
+    open: Open<'a>,
+    /// Close the document once there is nothing to do.
+    releasing: bool,
     results: &'a Sender<SearchUpdate>,
     waker: &'a dyn Fn(),
     /// Each page's text that is worth holding: the text of pages the app
@@ -366,12 +393,14 @@ struct Worker<'a> {
 
 impl<'a> Worker<'a> {
     fn new(
-        document: &'a Transformed,
+        document: Transformed,
+        open: Open<'a>,
         results: &'a Sender<SearchUpdate>,
         waker: &'a dyn Fn(),
     ) -> Worker<'a> {
         Worker {
-            document,
+            open,
+            releasing: false,
             results,
             waker,
             texts: (0..document.page_count()).map(|_| None).collect(),
@@ -386,33 +415,56 @@ impl<'a> Worker<'a> {
             job: None,
             anchoring: None,
             nowhere: HashSet::new(),
+            document: Some(document),
         }
     }
 
-    fn run(mut self, first: Command, commands: &Receiver<Command>) {
+    /// Works until nobody listens; an error is that the document couldn't be
+    /// opened again.
+    fn run(mut self, first: Command, commands: &Receiver<Command>) -> Result<(), EngineError> {
         self.apply(first);
         loop {
+            if self.releasing && !self.busy() {
+                self.close();
+            }
             // Commands first: a newer search replaces the one under way.
             let command = if self.busy() {
                 match commands.try_recv() {
                     Ok(command) => Some(command),
                     Err(TryRecvError::Empty) => None,
-                    Err(TryRecvError::Disconnected) => return,
+                    Err(TryRecvError::Disconnected) => return Ok(()),
                 }
             } else {
                 match commands.recv() {
                     Ok(command) => Some(command),
-                    Err(_) => return,
+                    Err(_) => return Ok(()),
                 }
             };
             if let Some(command) = command {
+                let counted = matches!(command, Command::Count) && self.counted();
+                if self.document.is_none() && command.reads() && !counted {
+                    self.document = Some((self.open)()?);
+                }
                 self.apply(command);
                 continue;
             }
             if !self.step() {
-                return;
+                return Ok(());
             }
         }
+    }
+
+    /// Lets go of the document and its text.
+    fn close(&mut self) {
+        self.releasing = false;
+        self.document = None;
+        self.texts.fill(None);
+        self.wanted.fill(false);
+    }
+
+    /// The document, which is open while there is something to read.
+    fn document(&self) -> &Transformed {
+        self.document.as_ref().expect("opened for the command")
     }
 
     /// Whether there is work without a command.
@@ -455,6 +507,7 @@ impl<'a> Worker<'a> {
                 });
             }
             Command::Cancel => self.job = None,
+            Command::Release => self.releasing = true,
             Command::Text(page) => {
                 if page < self.texts.len() {
                     self.wanted[page] = true;
@@ -497,7 +550,7 @@ impl<'a> Worker<'a> {
                     searched: false,
                     unsettled: false,
                     held: Held {
-                        locations: self.document.locations(),
+                        locations: self.document().locations(),
                         count: self.texts.len(),
                         texts: BTreeMap::new(),
                         unread: BTreeSet::new(),
@@ -768,11 +821,11 @@ impl<'a> Worker<'a> {
     fn text(&mut self, page: usize) -> &Arc<PageText> {
         if self.texts[page].is_none() {
             // Read before the text, so a turn under way stamps it old.
-            let transform = self.document.transform(page);
+            let transform = self.document().transform(page);
             let text = if self.failed[page] {
                 PageText::new(Vec::new())
             } else {
-                match crate::glyphs_on_page(self.document, page) {
+                match crate::glyphs_on_page(self.document(), page) {
                     Ok(glyphs) if self.reflows => PageText::with_marked_hyphens(glyphs),
                     Ok(glyphs) => PageText::new(glyphs),
                     Err(e) => {
