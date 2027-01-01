@@ -41,7 +41,7 @@ pub(super) fn text_shape_color(t: &TextShape) -> Color32 {
         .unwrap_or(t.fallback_color)
 }
 
-impl Harness {
+impl Screen {
     /// Every shape painted, the lowest first, with none inside another.
     pub(super) fn painted_shapes(&self) -> impl DoubleEndedIterator<Item = &Shape> {
         self.shapes.iter().map(|clipped| &clipped.shape)
@@ -111,12 +111,12 @@ impl Harness {
 }
 
 /// How often `text` was painted.
-pub(super) fn drawn(h: &Harness, text: &str) -> usize {
+pub(super) fn drawn(h: &Screen, text: &str) -> usize {
     h.texts().iter().filter(|t| *t == text).count()
 }
 
 /// Whether the last frame painted a shape covering `rect` (within 1 point).
-pub(super) fn painted(h: &Harness, rect: Rect) -> bool {
+pub(super) fn painted(h: &Screen, rect: Rect) -> bool {
     h.painted_shapes().any(|shape| {
         let shape = shape.visual_bounding_rect();
         (shape.min - rect.min).length() < 1.0 && (shape.max - rect.max).length() < 1.0
@@ -125,7 +125,7 @@ pub(super) fn painted(h: &Harness, rect: Rect) -> bool {
 
 /// Filled rects the last frame painted with this x range (within half a
 /// point), as (top, bottom).
-pub(super) fn strips(h: &Harness, left: f32, right: f32) -> Vec<(f32, f32)> {
+pub(super) fn strips(h: &Screen, left: f32, right: f32) -> Vec<(f32, f32)> {
     h.painted_rects()
         .filter(|r| r.fill != Color32::TRANSPARENT)
         .map(|r| r.rect)
@@ -135,7 +135,7 @@ pub(super) fn strips(h: &Harness, left: f32, right: f32) -> Vec<(f32, f32)> {
 }
 
 /// The textures the last frame drew, in order, within `area` if given.
-pub(super) fn drawn_textures(h: &Harness, area: Option<Rect>) -> Vec<egui::TextureId> {
+pub(super) fn drawn_textures(h: &Screen, area: Option<Rect>) -> Vec<egui::TextureId> {
     h.painted_images()
         .filter(|(_, rect)| area.is_none_or(|area| area.contains(rect.center())))
         .map(|(mesh, _)| mesh.texture_id)
@@ -143,12 +143,12 @@ pub(super) fn drawn_textures(h: &Harness, area: Option<Rect>) -> Vec<egui::Textu
 }
 
 /// Where the last frame drew page images (not white placeholders).
-pub(super) fn images(h: &Harness) -> Vec<Rect> {
+pub(super) fn images(h: &Screen) -> Vec<Rect> {
     h.painted_images().map(|(_, rect)| rect).collect()
 }
 
 /// The rectangles filled with `colour` last frame.
-pub(super) fn filled_with(h: &Harness, colour: Color32) -> Vec<Rect> {
+pub(super) fn filled_with(h: &Screen, colour: Color32) -> Vec<Rect> {
     h.painted_rects()
         .filter(|r| r.fill == colour)
         .map(|r| r.rect)
@@ -156,14 +156,14 @@ pub(super) fn filled_with(h: &Harness, colour: Color32) -> Vec<Rect> {
 }
 
 /// The rectangles filled with `colour` below the title bar.
-pub(super) fn filled_below_title_bar(h: &Harness, colour: Color32) -> Vec<Rect> {
+pub(super) fn filled_below_title_bar(h: &Screen, colour: Color32) -> Vec<Rect> {
     let mut rects = filled_with(h, colour);
     rects.retain(|rect| rect.min.y >= TITLE_BAR_HEIGHT);
     rects
 }
 
 /// The centre and radius of each circle stroked in `colour` last frame.
-pub(super) fn stroked_circles(h: &Harness, colour: Color32) -> Vec<(egui::Pos2, f32)> {
+pub(super) fn stroked_circles(h: &Screen, colour: Color32) -> Vec<(egui::Pos2, f32)> {
     h.painted_shapes()
         .filter_map(|shape| match shape {
             Shape::Circle(c) if c.stroke.width > 0.0 && c.stroke.color == colour => {
@@ -175,7 +175,7 @@ pub(super) fn stroked_circles(h: &Harness, colour: Color32) -> Vec<(egui::Pos2, 
 }
 
 /// The rectangles stroked in the hyperlink colour last frame.
-pub(super) fn link_outlines(h: &Harness) -> Vec<Rect> {
+pub(super) fn link_outlines(h: &Screen) -> Vec<Rect> {
     let colour = h.ctx.global_style().visuals.hyperlink_color;
     h.painted_rects()
         .filter(|r| r.stroke.width > 0.0 && r.stroke.color == colour)
@@ -184,7 +184,7 @@ pub(super) fn link_outlines(h: &Harness) -> Vec<Rect> {
 }
 
 /// The flash's outlines drawn last frame (wider than the hover outline).
-pub(super) fn flash_outlines(h: &Harness) -> Vec<Rect> {
+pub(super) fn flash_outlines(h: &Screen) -> Vec<Rect> {
     h.painted_rects()
         .filter(|r| r.stroke.width == FLASH_OUTLINE_WIDTH)
         .map(|r| r.rect)
@@ -192,7 +192,7 @@ pub(super) fn flash_outlines(h: &Harness) -> Vec<Rect> {
 }
 
 /// Every check mark drawn, with the rect it was drawn in and its colour.
-pub(super) fn marks(h: &Harness) -> Vec<(Rect, Color32)> {
+pub(super) fn marks(h: &Screen) -> Vec<(Rect, Color32)> {
     h.painted_texts()
         .filter(|t| t.galley.text() == crate::titlebar::MARK)
         .map(|t| (text_shape_rect(t), text_shape_color(t)))
@@ -200,7 +200,7 @@ pub(super) fn marks(h: &Harness) -> Vec<(Rect, Color32)> {
 }
 
 /// What the last frame's rectangles come to at `at`, without shadows.
-pub(super) fn fill_at(h: &Harness, at: egui::Pos2) -> Color32 {
+pub(super) fn fill_at(h: &Screen, at: egui::Pos2) -> Color32 {
     let mut fill = Color32::BLACK;
     for clipped in h.shapes.iter().filter(|c| c.clip_rect.contains(at)) {
         if let Shape::Rect(r) = &clipped.shape
@@ -214,7 +214,7 @@ pub(super) fn fill_at(h: &Harness, at: egui::Pos2) -> Color32 {
 }
 
 /// Whether a line was drawn with an end at `at`.
-pub(super) fn line_from(h: &Harness, at: egui::Pos2) -> bool {
+pub(super) fn line_from(h: &Screen, at: egui::Pos2) -> bool {
     h.painted_lines()
         .any(|(ends, _)| ends.iter().any(|p| p.distance(at) < 1.0))
 }
