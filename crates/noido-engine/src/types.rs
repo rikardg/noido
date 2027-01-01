@@ -112,6 +112,19 @@ pub struct Rect {
     pub height: f32,
 }
 
+impl Rect {
+    /// How far the point (`x`, `y`) is from it; 0 inside it and at its edge,
+    /// and NaN if the point has one.
+    pub fn distance(&self, x: f32, y: f32) -> f32 {
+        // `max` would leave it out, and the point would seem to be inside.
+        if x.is_nan() || y.is_nan() {
+            return f32::NAN;
+        }
+        let gap = |from: f32, size: f32, at: f32| (from - at).max(at - from - size).max(0.0);
+        gap(self.x, self.width, x).hypot(gap(self.y, self.height, y))
+    }
+}
+
 /// A link on a page: where it is and where it goes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Link {
@@ -179,6 +192,21 @@ pub struct Destination {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_point_is_as_far_from_a_rect_as_from_its_nearest_edge() {
+        let rect = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 30.0,
+            height: 5.0,
+        };
+        assert_eq!(rect.distance(40.0, 22.0), 0.0);
+        assert_eq!(rect.distance(6.0, 22.0), 4.0);
+        assert_eq!(rect.distance(43.0, 29.0), 5.0);
+        assert!(rect.distance(f32::NAN, 22.0).is_nan());
+        assert!(rect.distance(12.0, f32::NAN).is_nan());
+    }
 
     #[test]
     fn quad_bounds_hold_every_corner() {

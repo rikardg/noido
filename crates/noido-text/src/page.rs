@@ -426,11 +426,29 @@ impl PageText {
     /// hyphens around the character there, or that character alone.
     pub fn word_at(&self, x: f32, y: f32) -> Option<Range<usize>> {
         let (x, y) = self.upright_point(x, y);
-        let hit = self.char_at(x, y)?;
+        Some(self.word_around(self.char_at(x, y)?))
+    }
+
+    /// The word at (`x`, `y`), or else the nearest one on any line, if it is
+    /// within `reach`. A punctuation mark counts as a word, but unlike in
+    /// [`word_at`](Self::word_at) a space or a soft hyphen doesn't.
+    pub fn word_near(&self, x: f32, y: f32, reach: f32) -> Option<Range<usize>> {
+        let (x, y) = self.upright_point(x, y);
+        let chars: Vec<char> = self.text.chars().collect();
+        let glyphs = (0..self.line_starts.len()).flat_map(|line| self.glyph_chars(line));
+        let (hit, gap) = glyphs
+            .filter(|(i, _)| !chars[*i].is_whitespace() && chars[*i] != '\u{ad}')
+            .map(|(i, b)| (i, b.distance(x, y)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        (gap <= reach).then(|| self.word_around(hit))
+    }
+
+    /// The word that character `hit` is in, or it alone.
+    fn word_around(&self, hit: usize) -> Range<usize> {
         let chars: Vec<char> = self.text.chars().collect();
         let in_word = |c: char| c.is_alphanumeric() || matches!(c, '\'' | '’' | '-');
         if !in_word(chars[hit]) {
-            return Some(hit..hit + 1);
+            return hit..hit + 1;
         }
         let start = (0..hit)
             .rev()
@@ -442,7 +460,7 @@ impl PageText {
             .last()
             .unwrap_or(hit)
             + 1;
-        Some(start..end)
+        start..end
     }
 
     /// The characters of the line nearest (`x`, `y`), without its newline.
@@ -1739,6 +1757,38 @@ mod tests {
         assert_eq!(page.word_at(93.0, 97.0), Some(4..7));
         assert_eq!(page.line_range_at(78.0, 111.0), Some(12..22));
         assert_eq!(PageText::new(Vec::new()).word_at(0.0, 0.0), None);
+    }
+
+    /// The line over it is nearer by height, but ends far to the left.
+    #[test]
+    fn the_nearest_word_can_be_under_a_short_line() {
+        let lines = [
+            "long words in line one",
+            "end",
+            "another long line of words",
+        ];
+        let page = PageText::new(crate::testing::page(&lines));
+        let word = |y| {
+            let range = page.word_near(190.0, y, 20.0)?;
+            let chars = page.text().chars();
+            Some(
+                chars
+                    .skip(range.start)
+                    .take(range.len())
+                    .collect::<String>(),
+            )
+        };
+        for y in 110..125 {
+            assert_eq!(word(y as f32).as_deref(), Some("words"), "{y}");
+        }
+    }
+
+    #[test]
+    fn the_nearest_word_is_never_a_soft_hyphen() {
+        let page = PageText::new(crate::testing::page(&["exam\u{ad}", "ple"]));
+        // The hyphen goes from 92 to 97.
+        assert_eq!(page.word_near(95.0, 97.0, 10.0), Some(0..4));
+        assert_eq!(page.word_near(95.0, 97.0, 1.0), None);
     }
 
     #[test]
