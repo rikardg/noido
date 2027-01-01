@@ -708,3 +708,37 @@ pub fn replace<'local>(
     })
     .resolve::<Throw>()
 }
+
+/// The page, left, top, width and height of each line of `words` in the file
+/// at `path`, for the tests of the app.
+#[cfg(feature = "stories")]
+#[jni_mangle("io.github.rikardg.noido.Words")]
+#[allow(clippy::too_many_arguments)]
+pub fn find<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    path: JString<'local>,
+    width: f64,
+    height: f64,
+    inset_top: f64,
+    inset_bottom: f64,
+    words: JString<'local>,
+) -> JFloatArray<'local> {
+    env.with_env(|env| -> Result<_, Failure> {
+        let (path, words) = (path.try_to_string(env)?, words.try_to_string(env)?);
+        let typography = typography_for(&Screen {
+            width,
+            height,
+            inset_top,
+            inset_bottom,
+        });
+        let book = Book::open(Path::new(&path), &typography)?;
+        let lines: Vec<f32> = (crate::stories::lines_of(&book, &words)?.iter())
+            .flat_map(|(page, at)| [*page as f32, at.x, at.y, at.width, at.height])
+            .collect();
+        let array = JFloatArray::new(env, lines.len())?;
+        array.set_region(env, 0, &lines)?;
+        Ok(array)
+    })
+    .resolve::<Throw>()
+}

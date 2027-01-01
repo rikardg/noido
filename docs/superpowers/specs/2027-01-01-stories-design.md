@@ -118,10 +118,10 @@ Each app has a driver in its own tests, which carries out the steps:
   for what was painted are shared with the other tests. Each story is a test
   of its own in the report.
 - **Android:** in Kotlin, in the tests that run on the desktop with
-  Robolectric. It starts `MainActivity` and goes through its view models,
-  with the real Rust library. Compose only redraws reliably in the first
-  test of a class, so the driver can't press buttons or look at the pages.
-  The tests of each screen cover those.
+  Robolectric. It starts `MainActivity` with the real Rust library, presses
+  the buttons, moves the pages with a finger and looks at what is drawn. The
+  driver finds the words in the file by itself, with a function that only the
+  library for the tests has (the feature `stories` of `noido-android`).
 
 On macOS noido has several windows in one app (`Shell`). That needs more of
 a driver, so the stories don't cover it to begin with.
@@ -132,12 +132,11 @@ to read, so a crate that both share isn't worth its bridge to Kotlin.
 Four rules keep the stories honest:
 
 1. **A driver does what a reader does.** It drags over the words instead of
-   calling the function that adds a highlight. Where it can't, as with
-   touches in Robolectric, it calls what the touch would have called.
-2. **It looks at the result from outside:** on the desktop at what is drawn,
-   compared with what the driver itself reads in the file; on Android at the
-   document after it is opened again. It never asks the app for its list of
-   highlights. What is painted over, or hardly shows, isn't there.
+   calling the function that adds a highlight. Where it can't, it calls what
+   the touch would have called.
+2. **It looks at the result from outside:** at what is drawn, compared with
+   what the driver itself reads in the file. It never asks the app for its
+   list of highlights. What is painted over, or hardly shows, isn't there.
 3. **Opening again shares nothing** with the app before it: a new app, store
    and settings on the same folder. Otherwise the answer could come from
    memory instead of the disk.

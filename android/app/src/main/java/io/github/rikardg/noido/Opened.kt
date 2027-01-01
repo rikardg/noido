@@ -392,16 +392,16 @@ class Opened(
         close()
     }
 
-    private companion object {
-        const val ID = "shown"
-        const val TITLE = "title"
-        const val EXPECTING = "expecting"
-        const val FROM_OTHER_APP = "from other app"
-        const val SCREEN = "screen"
-        const val TAP_AREAS = "tap areas"
+    internal companion object {
+        private const val ID = "shown"
+        private const val TITLE = "title"
+        private const val EXPECTING = "expecting"
+        private const val FROM_OTHER_APP = "from other app"
+        private const val SCREEN = "screen"
+        private const val TAP_AREAS = "tap areas"
 
         /** How long the reader has to rest before the place and the zoom are saved. */
-        const val REST_MS = 1000L
+        private const val REST_MS = 1000L
 
         /** For the whole app: a new screen must not overtake the last one. */
         val oneThread: Executor by lazy { Executors.newSingleThreadExecutor() }

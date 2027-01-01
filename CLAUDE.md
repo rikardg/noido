@@ -65,11 +65,12 @@ is the daily driver; macOS and Windows build but are unchecked.
   presses and window sizes via `RawInput`). GUI behaviour is tested there.
   `feed.rs` owns `settings.toml` and `presets.toml`: windows change them
   through a feed, whose thread alone reads and writes the file.
-- `stories/`: end-to-end tests, one step on each line, to be shared by the
-  desktop and Android apps; so far only the desktop runs them. `steps.txt`
-  lists the steps. `app/tests/stories/` in `gui-egui` carries them out, and
-  a new story also goes in `stories!` there. A new story counts only once
-  you have broken the code on purpose and seen it fail.
+- `stories/`: end-to-end tests, one step on each line, shared by the desktop
+  and Android apps. `steps.txt` lists the steps, and which app has each.
+  `app/tests/stories/` in `gui-egui` carries them out on the desktop, where a
+  new story also goes in `stories!`. `StoryDriver.kt` does for the Android
+  app; its tests find new stories by themselves. A new story counts only
+  once you have broken the code on purpose and seen it fail.
 
 ## Build and check
 

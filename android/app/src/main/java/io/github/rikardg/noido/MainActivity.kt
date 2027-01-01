@@ -154,7 +154,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /** All of the screen, also when the app has a part of it. */
-    private fun screen(): ScreenSize {
+    internal fun screen(): ScreenSize {
         val manager = getSystemService(WindowManager::class.java)
         val (width, height) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             manager.maximumWindowMetrics.bounds.let { it.width() to it.height() }

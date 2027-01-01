@@ -25,7 +25,7 @@ test:
 
 # clippy
 lint:
-    cargo clippy --locked --workspace --all-targets -- -D warnings
+    cargo clippy --locked --workspace --all-targets --features noido-android/stories -- -D warnings
 
 # format in place: the fix for `fmt-check`
 fmt:

@@ -8,6 +8,8 @@ mod handles;
 mod paper;
 mod place;
 mod shelf;
+#[cfg(any(test, feature = "stories"))]
+mod stories;
 mod targets;
 
 pub use book::Book;
