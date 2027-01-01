@@ -22,6 +22,7 @@ mod screen;
 mod selection;
 mod settings_page;
 mod sidebar_lists;
+mod stories;
 mod text_search;
 mod theming;
 mod typeset_presets;
