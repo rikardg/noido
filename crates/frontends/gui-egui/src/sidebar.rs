@@ -10,13 +10,13 @@ use eframe::egui::scroll_area::{DragScroll, ScrollSource};
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{self, Color32, Rect, Role, ScrollArea, Sense, Stroke, WidgetInfo, vec2};
 use noido_core::{
-    Action, Annotation, Column, Eased, Hits, Keep, Keymap, Layout, OutlineRow, OutlineTree, Pace,
-    PageNumber, PageNumbers, PageTextState, Pins, RenderTracker, SIDEBAR_MIN_WIDTH, SidebarState,
-    SidebarTab, ViewMode, max_width, render_scale, render_side_limit, reveal_row,
+    Action, Column, Eased, Hits, Keep, Keymap, Layout, OutlineRow, OutlineTree, Pace, PageNumber,
+    PageNumbers, Pins, RenderTracker, SIDEBAR_MIN_WIDTH, SidebarState, SidebarTab, ViewMode,
+    max_width, render_scale, render_side_limit, reveal_row,
 };
 use noido_engine::{LinkTarget, Size};
 use noido_render::{RenderRequest, Renderer};
-use noido_session::Texts;
+use noido_session::Session;
 
 use crate::image::{Fades, PageImage, paint_page};
 use crate::search_field;
@@ -108,10 +108,9 @@ pub struct Input<'a> {
     /// The pages are moving by wheel, flick or drag: following them, the
     /// thumb catches up gently.
     pub scrolling: bool,
-    /// The document's highlights, drawn on the thumbnails they cover.
-    pub highlights: &'a [Annotation],
-    /// The pages' text layouts, for placing the highlights.
-    pub texts: &'a Texts,
+    /// The document, for its highlights: they are drawn on the thumbnails they
+    /// cover.
+    pub session: &'a Session,
     /// How pages are numbered.
     pub numbers: &'a PageNumbers,
     /// The document's outline; `None` until it is known.
@@ -1098,19 +1097,15 @@ impl SidebarView {
             // The document's highlights, as on the page (the Pages tab's;
             // the Pins tab leaves them out for now).
             if pages.is_none()
-                && let PageTextState::Known(text) = input.texts.get(page)
                 && let Some(size) = input.layout.page_size(page)
                 && size.width > 0.0
             {
-                for highlight in input.highlights {
-                    let (Some(range), Some(colour)) = (
-                        highlight.on_page(page, text.char_count(), input.locations),
-                        highlight.colour,
-                    ) else {
+                for mark in input.session.marks_on(page).unwrap_or_default() {
+                    let Some(colour) = mark.colour else {
                         continue;
                     };
                     let fill = highlight_fill(colour, dark);
-                    for area in text.rects(range) {
+                    for area in mark.areas {
                         painter.rect_filled(mark_rect(rect, size.width, area), 0.0, fill);
                     }
                 }
@@ -2007,8 +2002,8 @@ fn mark_rect(thumb: Rect, page_width: f32, area: noido_text::Rect) -> Rect {
 
 /// Those of `pages` that hold a highlight.
 fn highlighted_pages(input: &Input, pages: Range<usize>) -> Vec<usize> {
-    let holds =
-        |page: &usize| (input.highlights.iter()).any(|h| h.pages(input.locations).contains(page));
+    let items = input.session.annotations().items();
+    let holds = |page: &usize| (items.iter()).any(|h| h.pages(input.locations).contains(page));
     pages.filter(holds).collect()
 }
 

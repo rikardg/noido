@@ -39,7 +39,9 @@ use egui::{Event, Modifiers, RawInput, pos2};
 use noido_engine::{Document, EngineError, PdfBytes, PdfEngine, PixelRect, Rgba8Image, Size};
 
 use crate::notes::CardId;
-use noido_core::{Annotation, AnnotationId, Caret, HighlightColour, SidebarState, ViewState};
+use noido_core::{
+    Annotation, AnnotationId, Caret, HighlightColour, PageTextState, SidebarState, ViewState,
+};
 use noido_render::Thumbnailer;
 use noido_settings::{Settings, SettingsFile};
 use noido_state::{DocKey, DocState, Frame, Store};

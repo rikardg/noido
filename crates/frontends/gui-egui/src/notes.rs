@@ -3,30 +3,14 @@
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 use noido_core::note_layout::{Area, MARGIN_MIN, Margins};
 use noido_core::note_place::Hung;
-use noido_core::{Annotation, AnnotationId, Location, LocationMap};
+use noido_core::{AnnotationId, Location};
 use noido_session::{DraftTarget, Finished, Session};
-use noido_text::PageText;
 
 /// A note icon's side, in points: the same at every zoom.
 pub const ICON_SIZE: f32 = 22.0;
 /// How much of an icon shows while nothing points at it: enough to see,
 /// little enough to read the text it stands over.
 pub const ICON_ALPHA: f32 = 0.55;
-
-/// The caret a note's icon stands on, in page points on `page`: a spot's
-/// gap, or a highlight's end; `None` when it isn't on this page.
-pub fn icon_anchor(
-    annotation: &Annotation,
-    page: usize,
-    text: &PageText,
-    map: &LocationMap,
-) -> Option<noido_text::Rect> {
-    let caret = annotation.caret(map)?;
-    if caret.page != page {
-        return None;
-    }
-    text.caret_rect(caret.char)
-}
 
 /// The icon's rect on screen for a caret at `anchor` on screen: its
 /// bottom-left corner at the caret's top, standing above the line.
@@ -672,7 +656,7 @@ pub fn rect(area: Area) -> Rect {
 
 #[cfg(test)]
 mod tests {
-    use noido_core::Note;
+    use noido_core::{Annotation, Note};
 
     use super::*;
 

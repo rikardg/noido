@@ -1577,3 +1577,47 @@ fn highlights_persist_in_doc_state() {
         h.app.session.annotations().items()
     );
 }
+
+/// The one being edited keeps its place among the others, also on a page that
+/// only the selection reaches: they are see-through, and another order gives
+/// another colour.
+#[test]
+fn a_resized_highlight_stays_under_a_newer_one() {
+    let engine = TextEngine::new(&[&["the cat sat", "on the mat"], &["a dog"]]).with_sizes(vec![
+            Size {
+                width: 612.0,
+                height: 300.0,
+            };
+            2
+        ]);
+    let mut h = searching(&engine);
+    let known = |h: &Harness| matches!(h.app.session.texts().get(1), PageTextState::Known(_));
+    h.until(known);
+    highlight_the_cat(&mut h);
+    let caret = |char| Caret { page: 1, char };
+    h.app
+        .session
+        .add_highlight(caret(0), caret(5), HighlightColour::Green);
+    click_the_highlight(&mut h);
+    let end = h.app.select.handles[1].expect("the end's handle shows");
+    let onto = screen_pos(&h, 1, 110.0, 110.0);
+    let press = Event::PointerButton {
+        pos: end,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    };
+    h.frames(1, vec![Event::PointerMoved(end)]);
+    h.frames(1, vec![press]);
+    h.frames(1, vec![Event::PointerMoved(onto)]);
+    assert_eq!(h.app.session.annotations().items()[0].span().1.part, 0);
+    let dark = h.ctx.global_style().visuals.dark_mode;
+    let fills = [HighlightColour::Yellow, HighlightColour::Green]
+        .map(|colour| select::highlight_fill(colour, dark));
+    let at = screen_pos(&h, 1, 75.0, 95.0);
+    let drawn: Vec<_> = (h.painted_rects())
+        .filter(|r| r.rect.contains(at) && fills.contains(&r.fill))
+        .map(|r| r.fill)
+        .collect();
+    assert_eq!(drawn, fills);
+}
