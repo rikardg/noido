@@ -197,7 +197,7 @@ Points and rectangles are in points of the page as it is shown, turned and
 scaled, from its top left corner with y downwards, as page sizes and links are.
 
 - the range between two points, on one page or several, and the word at a
-  point;
+  point, or near it, as a finger is less exact than a mouse;
 - the text of a range, and its rectangles on a page;
 - the highlights and notes on a page: id, colour, rectangles, and where the
   note icon goes;
@@ -215,16 +215,18 @@ The height of a highlight on its page is known only when the text of that page
 is there, so it is given by the calls for one page and not in the list of all
 highlights.
 
-A call that needs text that isn't there yet says so, and a wake follows. The
-desktop uses the calls for highlights and hits for its own drawing.
+A call that needs text that isn't there yet says which page is missing. The app
+asks for that page, and is woken when its text has come. The calls don't ask by
+themselves: they are also made while drawing, when nothing should change, and
+only the app knows which pages are still on the screen. The desktop uses the
+calls for highlights and hits for its own drawing.
 
 ### Memory
 
-`release_memory` lets go of page text that isn't being used, and starts the
-text thread afresh once its work is done, so that its open document goes too.
-Hits, highlights and Undo stay. The document stays open, and what is needed
-again is read again. The caches of the engine are released by the app, as
-now.
+`release_memory` lets go of page text that the app doesn't need. The text thread
+closes its own document once its work is done, and opens it again when there is
+more to read. Counts, hits, highlights and Undo stay. The document that the app
+draws from stays open. The caches of the engine are released by the app, as now.
 
 ### The reading place
 
