@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use noido_engine::{LocationMap, PdfBytes, PdfEngine};
+use noido_engine::{LocationMap, PdfBytes, PdfEngine, Size};
 use noido_render::{Counted, SearchUpdate, TextSearcher, Transforms};
 use noido_state::{DocKey, DocState};
 #[cfg(any(test, feature = "test-util"))]
@@ -24,7 +24,10 @@ pub struct Source {
     pub engine: Arc<dyn PdfEngine>,
     pub bytes: PdfBytes,
     pub transforms: Transforms,
-    pub page_count: usize,
+    /// The size of each page, neither turned nor scaled. They have to be those
+    /// that the app shows the pages by, also for a page whose own size can't be
+    /// read: points on it would be off otherwise.
+    pub page_sizes: Vec<Size>,
     /// Where the pages' characters sit in the document's parts.
     pub locations: Arc<LocationMap>,
 }
@@ -64,6 +67,8 @@ pub struct Received {
 pub(crate) struct Reader {
     pub(crate) thread: TextSearcher,
     transforms: Transforms,
+    /// See [`Source::page_sizes`].
+    page_sizes: Vec<Size>,
 }
 
 /// One open document, without its pages on the screen.
@@ -132,7 +137,7 @@ impl Session {
             engine,
             bytes,
             transforms,
-            page_count,
+            page_sizes,
             locations,
         } = source;
         let wake = self.wake.clone();
@@ -142,10 +147,14 @@ impl Session {
             thread.count();
         }
         self.counts = None;
-        self.texts.reset(page_count);
+        self.texts.reset(page_sizes.len());
         self.search.document_changed();
         // With the old thread go its answers still on their way.
-        self.reader = Some(Reader { thread, transforms });
+        self.reader = Some(Reader {
+            thread,
+            transforms,
+            page_sizes,
+        });
         self.locations = locations;
         if let Some(relocate) = relocate {
             self.look(relocate, Vec::new());
@@ -158,7 +167,10 @@ impl Session {
             save_failed: self.take_save_failure(),
             ..Received::default()
         };
-        let Some(Reader { thread, transforms }) = &self.reader else {
+        let Some(Reader {
+            thread, transforms, ..
+        }) = &self.reader
+        else {
             return received;
         };
         while let Some(update) = thread.try_recv() {
@@ -277,6 +289,13 @@ impl Session {
         self.counts
     }
 
+    /// The size of `page` as it is shown, turned and scaled.
+    pub fn page_size(&self, page: usize) -> Option<Size> {
+        let reader = self.reader.as_ref()?;
+        let size = *reader.page_sizes.get(page)?;
+        Some(reader.transforms.get(page).size(size))
+    }
+
     /// The text of the pages in use.
     pub fn texts(&self) -> &Texts {
         &self.texts
@@ -377,7 +396,7 @@ mod tests {
 
     use super::*;
     use crate::Progress;
-    use crate::testing::{Closed, HANG, Lines, an_edit, reading, session, source, until};
+    use crate::testing::{Closed, HANG, Lines, PAGE, an_edit, reading, session, source, until};
 
     fn finished(s: &Session) -> bool {
         s.search().progress().is_some_and(|p| p.finished)
@@ -565,7 +584,7 @@ mod tests {
                 engine: Arc::new(Closed),
                 bytes: PdfBytes::default(),
                 transforms: Transforms::default(),
-                page_count: 1,
+                page_sizes: vec![PAGE],
                 locations: Arc::default(),
             },
             an_edit(),
@@ -573,6 +592,34 @@ mod tests {
         s.want_text(0);
         assert!(!s.is_gone());
         until(&mut s, Session::is_gone);
+    }
+
+    #[test]
+    fn a_page_has_the_size_it_is_shown_in() {
+        let size = |width, height| Some(Size { width, height });
+        let mut s = session(&["a cat", "a dog"]);
+        assert_eq!(s.page_size(1), size(612.0, 792.0));
+        assert_eq!(s.page_size(2), None);
+        s.transforms.set(1, turned());
+        assert_eq!(s.page_size(1), size(792.0, 612.0));
+        let half = PageTransform {
+            scale: 0.5,
+            ..PageTransform::default()
+        };
+        s.transforms.set(1, half);
+        assert_eq!(s.page_size(1), size(306.0, 396.0));
+
+        let engine = Lines::new(&["a cat"]);
+        let other = Source {
+            page_sizes: vec![Size {
+                width: 300.0,
+                height: 400.0,
+            }],
+            ..source(&engine, &Transforms::default())
+        };
+        s.replace(other, an_edit());
+        assert_eq!(s.page_size(0), size(300.0, 400.0));
+        assert_eq!(s.page_size(1), None);
     }
 
     #[test]
