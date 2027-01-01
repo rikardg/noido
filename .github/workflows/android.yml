@@ -1,13 +1,17 @@
 name: Android
 
-# Its own workflow, so that a change that doesn't touch the app never waits
-# for it. The shared crates can still break the app, mostly where they
-# compile C or use the platform; the weekly run on main finds that.
+# Its own workflow, so that most changes that don't touch the app never wait
+# for it. It also runs for what the stories need, which both apps carry out.
+# The other shared crates can still break the app, mostly where they compile C
+# or use the platform; the weekly run on main finds that.
 on:
     push:
         paths:
             - android/**
             - crates/frontends/android/**
+            - crates/noido-session/**
+            - fixtures/**
+            - stories/**
             - .github/workflows/android.yml
             - justfile
             - rust-toolchain.toml
@@ -15,6 +19,9 @@ on:
         paths:
             - android/**
             - crates/frontends/android/**
+            - crates/noido-session/**
+            - fixtures/**
+            - stories/**
             - .github/workflows/android.yml
             - justfile
             - rust-toolchain.toml

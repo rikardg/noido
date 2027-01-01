@@ -19,9 +19,16 @@ noido-core.workspace = true
 noido-engine.workspace = true
 noido-session.workspace = true
 noido-state.workspace = true
+noido-text = { workspace = true, optional = true }
 toml.workspace = true
 
+[features]
+# What the stories in `stories/` need in the tests of the app, to find words in
+# a document. The app itself is built without it.
+stories = ["dep:noido-text"]
+
 [dev-dependencies]
+noido-text.workspace = true
 tempfile.workspace = true
 
 [lints.rust]

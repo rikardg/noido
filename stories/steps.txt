@@ -95,8 +95,7 @@ desktop, android | open again
 
 # Waits until the document that is shown is the file as it is now, which has
 # these words, and until the pages in view are drawn from it. Doesn't go to
-# the words. The Android driver can't look at the pages: it waits until the
-# file as it is now is the document that is open.
+# the words.
 desktop, android | see "…"
 
 # Exactly these words are highlighted, in the whole document: each text as one
@@ -116,6 +115,5 @@ desktop | expect question "…"
 desktop | expect closed
 
 # At least one whole line of the words is on the part of the document that is
-# shown. The Android driver can't look at the pages: it works out from the
-# place and the size of the window which lines are in view.
+# shown.
 desktop, android | expect reading at "…"

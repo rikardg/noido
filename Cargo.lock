@@ -2920,6 +2920,7 @@ dependencies = [
  "noido-engine",
  "noido-session",
  "noido-state",
+ "noido-text",
  "tempfile",
  "toml",
 ]

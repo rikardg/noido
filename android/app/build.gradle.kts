@@ -12,7 +12,7 @@ val rustTarget: File =
 /** The Rust library for the desktop, which the unit tests load. */
 val rustForTests = tasks.register<Exec>("rustForTests") {
     workingDir = repo
-    commandLine("cargo", "build", "--locked", "-p", "noido-android")
+    commandLine("cargo", "build", "--locked", "-p", "noido-android", "--features", "stories")
 }
 
 /** The Rust library for the app. Cargo knows what has changed. */
@@ -71,7 +71,9 @@ android {
             // As inputs too, so that the tests run again after a change there.
             it.inputs.file(rustTarget.resolve("debug/" + System.mapLibraryName("noido_android")))
             it.inputs.dir(repo.resolve("fixtures"))
+            it.inputs.dir(repo.resolve("stories"))
             it.systemProperty("noido.fixtures", repo.resolve("fixtures").path)
+            it.systemProperty("noido.stories", repo.resolve("stories").path)
             it.systemProperty("java.library.path", rustTarget.resolve("debug").path)
         }
     }

@@ -161,6 +161,12 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
 
     internal val zoom get() = shown?.column?.zoom ?: 1f
 
+    /** Where the pages are on the screen, for the tests. */
+    internal val layout: PageLayout? get() = shown?.column
+
+    /** Whether the pages in view are there, and not just a small image of one. For the tests. */
+    internal val isDrawn get() = shown?.run { column.visible.all { images.full(it) != null } } == true
+
     /** What is at the top of the screen. */
     val place get() = shown?.column?.place()
 
@@ -714,6 +720,6 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
 
         /** How long the pages have to rest before the sharp parts are drawn. */
         private const val REST_MS = 80L
-        private val twoThreads: Executor by lazy { Executors.newFixedThreadPool(2) }
+        internal val twoThreads: Executor by lazy { Executors.newFixedThreadPool(2) }
     }
 }
