@@ -19,6 +19,8 @@ struct Known {
 }
 
 pub(super) struct Story {
+    /// The file, as errors name it.
+    file: String,
     pub(super) title: String,
     pub(super) apps: Vec<String>,
     pub(super) document: String,
@@ -29,6 +31,7 @@ pub(super) struct Story {
 #[derive(Debug, PartialEq)]
 pub(super) struct Step {
     line: usize,
+    text: String,
     /// The step as it is in the list.
     pub(super) shape: String,
     /// The texts in it.
@@ -101,6 +104,11 @@ fn apps_in(list: &str) -> Result<Vec<String>, String> {
 }
 
 impl Story {
+    /// The file and line of `step`, and what it says.
+    pub(super) fn place(&self, step: &Step) -> String {
+        format!("{}:{}: {}", self.file, step.line, step.text)
+    }
+
     /// The story in the file `stories/<name>.story`.
     pub(super) fn read(name: &str, known: &Steps) -> Result<Story, String> {
         let file = format!("stories/{name}.story");
@@ -108,7 +116,7 @@ impl Story {
         Story::parse(&file, &text.map_err(|e| format!("{file}: {e}"))?, known)
     }
 
-    fn parse(file: &str, text: &str, known: &Steps) -> Result<Story, String> {
+    pub(super) fn parse(file: &str, text: &str, known: &Steps) -> Result<Story, String> {
         let at = |line: usize, why: String| format!("{file}:{line}: {why}");
         let mut lines = numbered(text);
         let title = (lines.next())
@@ -154,6 +162,7 @@ impl Story {
                     }
                     steps.push(Step {
                         line,
+                        text: text.to_owned(),
                         shape: step.shape.clone(),
                         texts,
                     });
@@ -164,6 +173,7 @@ impl Story {
             return Err(at(end, "it expects nothing".to_owned()));
         }
         Ok(Story {
+            file: file.to_owned(),
             title: title.1.to_owned(),
             apps: apps.expect("before the first step"),
             document: document.expect("before the first step"),

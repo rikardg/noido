@@ -29,6 +29,8 @@ pub(super) struct Screen {
     pub(super) maximized: bool,
     /// Whether the window is reported as full screen.
     pub(super) fullscreen: bool,
+    /// Whether the next frame is told that the window is about to close.
+    pub(super) closing: bool,
     /// The size of the screen the window is on, as egui reports it.
     pub(super) monitor: Option<Vec2>,
     /// When the last frame asked for the next one.
@@ -46,6 +48,11 @@ pub(super) struct Screen {
     /// What a screen reader was told in the last frame, once
     /// [`Hands::nodes`] has turned that on.
     tree: Option<egui::accesskit::TreeUpdate>,
+    /// The pictures that can be painted, as the graphics card would have
+    /// them, without the letters. `None` unless a test wants to look at them.
+    pub(super) pictures: Option<HashMap<egui::TextureId, Arc<egui::ColorImage>>>,
+    /// Those the last frame was the last to paint.
+    freed: Vec<egui::TextureId>,
 }
 
 impl Screen {
@@ -71,6 +78,7 @@ impl Screen {
             copied: vec![],
             maximized: false,
             fullscreen: false,
+            closing: false,
             monitor: None,
             repaint_delay: Duration::MAX,
             modifiers: Modifiers::NONE,
@@ -78,6 +86,8 @@ impl Screen {
             max_texture_side,
             focused: true,
             tree: None,
+            pictures: None,
+            freed: vec![],
         }
     }
 
@@ -93,6 +103,7 @@ impl Screen {
             self.size
         };
         let rect = Rect::from_min_size(self.position, size);
+        let closing = std::mem::take(&mut self.closing).then_some(egui::ViewportEvent::Close);
         let mut viewports = egui::ViewportIdMap::default();
         viewports.insert(
             egui::ViewportId::ROOT,
@@ -102,6 +113,7 @@ impl Screen {
                 monitor_size: self.monitor,
                 inner_rect: Some(rect),
                 outer_rect: Some(rect),
+                events: closing.into_iter().collect(),
                 ..Default::default()
             },
         );
@@ -146,6 +158,19 @@ impl Screen {
             }
         }
         self.tree = output.platform_output.accesskit_update.clone();
+        if let Some(pictures) = &mut self.pictures {
+            for id in std::mem::take(&mut self.freed) {
+                pictures.remove(&id);
+            }
+            for (id, deltas) in &output.textures_delta.set {
+                // Only that of the letters is ever changed in part.
+                if let Some(delta) = deltas.iter().rfind(|delta| delta.is_whole()) {
+                    let egui::ImageData::Color(image) = &delta.image;
+                    pictures.insert(*id, image.clone());
+                }
+            }
+            self.freed = output.textures_delta.free.iter().copied().collect();
+        }
         output.drop_without_applying_deltas();
     }
 
@@ -176,22 +201,30 @@ pub(super) trait Hands: DerefMut<Target = Screen> + Sized {
     /// hang, and running out of it is a failure.
     const UNTIL: std::time::Duration = std::time::Duration::from_secs(30);
 
-    /// Runs frames until `done`, for at most [`UNTIL`](Self::UNTIL). Panics when the
-    /// condition never holds: a wait that gave up in silence made nine
-    /// tests spend half a minute each on a predicate that could not come
+    /// Runs frames until `done`, for at most [`UNTIL`](Self::UNTIL). Panics
+    /// when the condition never holds: a wait that gave up in silence made
+    /// nine tests spend half a minute each on a predicate that could not come
     /// true, and a test that waited for what it then asserted looked
     /// exactly like one whose condition held.
     #[track_caller]
     fn until(&mut self, done: impl Fn(&Self) -> bool) {
+        let held = self.comes(done);
+        assert!(held, "the condition never held within {:?}", Self::UNTIL);
+    }
+
+    /// Runs frames until `done`, as [`until`](Self::until) does; whether it
+    /// came to that.
+    #[must_use]
+    fn comes(&mut self, mut done: impl FnMut(&Self) -> bool) -> bool {
         let deadline = std::time::Instant::now() + Self::UNTIL;
         while std::time::Instant::now() < deadline {
             if done(self) {
-                return;
+                return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
             self.frames(1, vec![]);
         }
-        panic!("the condition never held within {:?}", Self::UNTIL);
+        false
     }
 
     /// Presses `key` and lets go of it, in one frame, as a tap does:
