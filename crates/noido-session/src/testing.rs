@@ -42,6 +42,8 @@ pub(crate) struct Lines {
     pub(crate) reads: Arc<AtomicUsize>,
     /// Where its pages are in the text: each its own part, unless it flows.
     pub(crate) locations: Arc<LocationMap>,
+    /// The key of the layout, for text that flows.
+    pub(crate) layout_key: Option<String>,
 }
 
 impl Lines {
@@ -80,6 +82,7 @@ impl Lines {
         Self {
             pages: lines.chunks(on_page).map(to_owned).collect(),
             locations: Arc::new(LocationMap::from_placed(pages)),
+            layout_key: Some(format!("{on_page} on a page")),
             ..Self::default()
         }
     }
@@ -180,6 +183,7 @@ pub(crate) fn source(engine: &Lines, transforms: &Transforms) -> Source {
         transforms: transforms.clone(),
         page_sizes: vec![PAGE; engine.pages.len()],
         locations: engine.locations.clone(),
+        layout_key: engine.layout_key.clone(),
     }
 }
 

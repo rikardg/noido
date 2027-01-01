@@ -85,6 +85,7 @@ impl NoidoApp {
             transforms,
             page_sizes: self.engine_sizes(),
             locations: self.locations.clone(),
+            layout_key: self.layout_key.clone(),
         };
         self.session.replace(source, noido_session::Change::LaidOut);
     }

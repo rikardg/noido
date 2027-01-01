@@ -698,10 +698,10 @@ mod tests {
     use noido_text::{PageText, testing};
 
     use super::*;
-    use crate::Mark;
     use crate::testing::{
         Closed, HANG, Kept, Lines, Open, an_edit, reading, session, source, until,
     };
+    use crate::{Mark, Resume};
     use HighlightColour::{Blue, Green, Yellow};
 
     /// Where `word` is on the pages.
@@ -1683,6 +1683,9 @@ mod tests {
         put: HashMap<AnnotationId, Vec<InLine>>,
         /// Where the new note being written was begun.
         begun: Option<InLine>,
+        /// The place set last, the line that was first in view, and how many
+        /// were on a page then.
+        place: Option<(DocPoint, usize, usize)>,
         seed: u64,
         steps: Vec<String>,
         hidden: usize,
@@ -1692,6 +1695,9 @@ mod tests {
         /// How many highlights were drawn where they should be.
         marked: usize,
         released: usize,
+        /// How often the place was the very point, and how often a line.
+        at_point: usize,
+        at_line: usize,
     }
 
     impl Drop for Random {
@@ -1719,6 +1725,7 @@ mod tests {
                 made: 6,
                 put: HashMap::new(),
                 begun: None,
+                place: None,
                 seed,
                 steps: Vec::new(),
                 hidden: 0,
@@ -1727,6 +1734,8 @@ mod tests {
                 unsaved: 0,
                 marked: 0,
                 released: 0,
+                at_point: 0,
+                at_line: 0,
             };
             random.open();
             random
@@ -1831,6 +1840,7 @@ mod tests {
             let ids = self.s.annotations().ids().to_vec();
             assert_eq!(ids.len(), put.len());
             self.put = ids.into_iter().zip(put).collect();
+            self.check_place();
         }
 
         fn caret(&self, line: usize, char: usize) -> Caret {
@@ -1898,7 +1908,7 @@ mod tests {
         }
 
         fn step(&mut self) {
-            let what = self.dice.below(21);
+            let what = self.dice.below(22);
             // A reader sees what they mark, and a highlight that is looked for
             // may still be on other words.
             let id = self.settled().then(|| self.some_id()).flatten();
@@ -1992,6 +2002,20 @@ mod tests {
                     self.s.release_memory(|needed| needed == page);
                     self.released += 1;
                     format!("release memory but for page {page}")
+                }
+                (21, _) => {
+                    let page = self.dice.below(self.s.lines.pages.len());
+                    let y = self.dice.below(790) as f32 + 0.1;
+                    let p = DocPoint { page, x: 3.3, y };
+                    let first = self.dice.below(self.lines.len());
+                    let at = Location {
+                        part: 0,
+                        char: first * (WORDS * WORD),
+                    };
+                    self.s.set_place(p, self.flows.then_some(at));
+                    self.place = Some((p, first, self.on_page));
+                    self.check_place();
+                    format!("the reader is at {p:?}, line {first}")
                 }
                 (19, _) => {
                     self.steps.push("close it and open it again".into());
@@ -2096,6 +2120,30 @@ mod tests {
                 }
             }
             self.check_marks();
+            self.check_place();
+        }
+
+        /// That the place is where the reader was last.
+        fn check_place(&mut self) {
+            let Some((p, first, on_page)) = self.place else {
+                return;
+            };
+            let pages = self.s.lines.pages.len();
+            let same = !self.flows || on_page == self.on_page;
+            // All lines are of one length, so the character starts the line
+            // with the same number now.
+            let on_line = self.flows && first < self.lines.len();
+            let expected = if on_line && (!same || p.page >= pages) {
+                self.at_line += 1;
+                let y = 92.0 + 14.0 * (first % self.on_page) as f32;
+                let page = first / self.on_page;
+                Resume::Line(DocPoint { page, x: 0.0, y })
+            } else {
+                self.at_point += 1;
+                let page = p.page.min(pages - 1);
+                Resume::Point(DocPoint { page, ..p })
+            };
+            assert_eq!(self.s.place(), Some(expected));
         }
 
         /// That each is drawn on its words, on the pages whose text is there.
@@ -2207,7 +2255,7 @@ mod tests {
             let (from, to) = seeds.split_once("..").expect("a range, as 0..5000");
             from.parse().unwrap()..to.parse().unwrap()
         });
-        let mut all = [0; 6];
+        let mut all = [0; 8];
         for seed in seeds.unwrap_or(0..60) {
             let mut random = Random::new(seed);
             for _ in 0..40 {
@@ -2215,7 +2263,9 @@ mod tests {
             }
             random.there_and_back();
             let r = &random;
-            let seen = [r.hidden, r.lost, r.waited, r.unsaved, r.marked, r.released];
+            let seen = [
+                r.hidden, r.lost, r.waited, r.unsaved, r.marked, r.released, r.at_point, r.at_line,
+            ];
             for (all, seen) in all.iter_mut().zip(seen) {
                 *all += seen;
             }
