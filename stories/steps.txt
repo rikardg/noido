@@ -1,0 +1,121 @@
+# The steps that a story can have, and the apps that have each.
+#
+# A story is a .story file in this folder:
+#
+#     What must be true, in a sentence
+#
+#     apps: desktop
+#     document: garden.md
+#
+#     highlight "young ones alone"
+#     quit at once
+#     open again
+#     expect highlights "young ones alone"
+#
+# The sentence is on the first line. Blank lines are skipped; there are no
+# comments. "apps:" is desktop, android, or both with a comma between.
+# "document:" is a file in fixtures/; each run has a copy of its own, and
+# starts with that open. At least one step is an "expect".
+#
+# Text is named by its words, which may be in the document only once. They are
+# found as by the search in noido: capital and small letters are the same,
+# accents only count if the text has some, and the words can go on over the end
+# of a line, also where one of them is divided. They can't have a " in them. The
+# text of a note, a question or a button is compared letter by letter.
+#
+# When an open file is changed, a "see" comes before the next step that names
+# words of the document. An "expect" can leave the document at another place,
+# so "expect reading at" comes before the others.
+#
+# Below, "…" stands for a text, and "…", … for one or more of them.
+
+# Selects the words and highlights them, in yellow.
+desktop | highlight "…"
+
+# Opens the note of the highlight on the first text, and types the second.
+# The note stays open. If the highlight has a note, the second text is added
+# to its end.
+desktop | write note on "…": "…"
+
+# The same for a new note right before the first text. Always a new one, also
+# if there is a note already.
+desktop | write note before "…": "…"
+
+# Ends the writing with a click beside the text.
+desktop | finish note
+
+# Puts the text and an empty line before all that is in the file. Only for a
+# document that is plain text, such as Markdown. As most editors do it: a new
+# file takes the place of the old. noido can be open or closed.
+desktop, android | add paragraph at top: "…"
+
+# The same, but written into the file there is.
+desktop | add paragraph at top in place: "…"
+
+# Waits until the last change has been saved by itself, then quits. On
+# Android: goes to another app, where noido saves, waits until that is written,
+# and has Android end noido without keeping what was on the screen.
+desktop, android | quit
+
+# Quits without waiting for anything.
+desktop | quit at once
+
+# Presses the button that closes the window.
+desktop | close window
+
+# Presses the button with this text in the question that is shown.
+desktop | answer "…"
+
+# Makes saving fail, and work again.
+desktop | block saving
+desktop | allow saving
+
+# Goes to the place in the document with these words, if they aren't well in
+# view already.
+desktop, android | read on to "…"
+
+# Goes to another app.
+android | leave app
+
+# The app is made again from what Android has kept.
+android | Android closes the app
+android | come back
+
+# From upright to sideways, or back.
+android | turn device
+
+# Accepts the changed file that the app offers.
+android | take new version
+
+# Starts noido anew with the same files, opens the document (on Android from
+# the list of documents), and waits until it is open. Needs noido closed: a
+# "quit", "quit at once" or "close window" comes before it, after the last
+# "open again" if there is one.
+desktop, android | open again
+
+# Waits until the document that is shown is the file as it is now, which has
+# these words, and until the pages in view are drawn from it. Doesn't go to
+# the words. The Android driver can't look at the pages: it waits until the
+# file as it is now is the document that is open.
+desktop, android | see "…"
+
+# Exactly these words are highlighted, in the whole document: each text as one
+# highlight, in yellow, and visible. There are no notes but those that the
+# steps have written.
+desktop | expect highlights "…", …
+
+# The note with all of the first text is on the second: at its end if it was
+# written with "write note on", right before it with "write note before".
+# There are no notes but those that the steps have written, each once.
+desktop | expect note "…" at "…"
+
+# The question with this heading is shown.
+desktop | expect question "…"
+
+# The app has closed.
+desktop | expect closed
+
+# At least one whole line of the words is on the part of the document that is
+# shown. The Android driver can't look at the pages: it works out from the
+# place and the size of the window which lines are in view.
+desktop, android | expect reading at "…"
