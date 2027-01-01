@@ -22,6 +22,12 @@ use crate::{Change, Received, Session, Source};
 /// A passing test never waits for it: it only stops a hang.
 pub(crate) const HANG: Duration = Duration::from_secs(30);
 
+/// The size of every page.
+pub(crate) const PAGE: Size = Size {
+    width: 612.0,
+    height: 792.0,
+};
+
 /// A document of lines of text. While it is held, no text is read.
 #[derive(Clone, Default)]
 pub(crate) struct Lines {
@@ -109,10 +115,7 @@ impl Document for Lines {
     }
 
     fn page_size(&self, _: usize) -> Result<Size, EngineError> {
-        Ok(Size {
-            width: 612.0,
-            height: 792.0,
-        })
+        Ok(PAGE)
     }
 
     fn render_tile(&self, _: usize, _: f32, _: PixelRect) -> Result<Rgba8Image, EngineError> {
@@ -170,7 +173,7 @@ pub(crate) fn source(engine: &Lines, transforms: &Transforms) -> Source {
         engine: Arc::new(engine.clone()),
         bytes: PdfBytes::default(),
         transforms: transforms.clone(),
-        page_count: engine.pages.len(),
+        page_sizes: vec![PAGE; engine.pages.len()],
         locations: engine.locations.clone(),
     }
 }

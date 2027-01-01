@@ -1971,7 +1971,7 @@ impl NoidoApp {
             engine: engine.clone(),
             bytes: bytes.clone(),
             transforms: self.transforms.clone(),
-            page_count,
+            page_sizes: self.engine_sizes(),
             locations: self.locations.clone(),
         };
         self.session.replace(source, change);

@@ -141,9 +141,8 @@ pub fn open(
         bytes,
     } = Version::start(&engine, &transforms, bytes, &shared_waker(ctx, viewport))
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    let page_count = info.engine_sizes.len();
     let mut session = Session::new(
-        page_count,
+        info.engine_sizes.len(),
         info.locations.clone(),
         shared_waker(ctx, viewport),
     );
@@ -151,7 +150,7 @@ pub fn open(
         engine: engine.clone(),
         bytes: bytes.clone(),
         transforms: transforms.clone(),
-        page_count,
+        page_sizes: info.engine_sizes.clone(),
         locations: info.locations.clone(),
     };
     session.replace(text, Change::Other);
