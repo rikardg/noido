@@ -160,6 +160,10 @@ images.md: pictures from pics/: a figure, one in the text, one in a link, one
   by reference, a missing and a web one, and one in a table cell. In pics/,
   "plate one.png" is 40x20 px, blue left and red right; dot.png is 8x8, black.
 
+garden-diary.md: garden.md, which is written by hand, and after it 100 short
+  entries of a diary: long enough that noido still looks for highlights in
+  it when a test quits right after a change.
+
 not-a-pdf.txt: a plain text file with no PDF header anywhere, so opening it
   as a PDF fails the way any other non-PDF does.
 
@@ -1287,6 +1291,17 @@ def epub_encrypted(encrypted: str, font: bool) -> bytes:
     return epub_zip(files, "content.opf")
 
 
+def garden_diary_md(garden: str) -> str:
+    """`garden` with a diary that repeats none of its phrases."""
+    entries = (
+        f"Day {day}. Entry {7 * day + 3} says that it was dry, and that row "
+        f"{3 * day + 1} was hoed twice before noon. The barrow went to the heap "
+        f"{day % 9 + 2} times, and nobody counted the worms."
+        for day in range(1, 101)
+    )
+    return "\n\n".join([garden.rstrip(), "## The diary", *entries]) + "\n"
+
+
 def images_md() -> str:
     """Markdown showing the pictures in pics/ in every way there is."""
     return """# Pictures
@@ -1428,6 +1443,8 @@ if __name__ == "__main__":
     (here / "encrypted.pdf").write_bytes(password_pdf())
     (here / "encrypted-pubkey.pdf").write_bytes(pubkey_pdf())
     (here / "encrypted-damaged.pdf").write_bytes(damaged_encryption_pdf())
+    garden = (here / "garden.md").read_bytes().decode()
+    (here / "garden-diary.md").write_bytes(garden_diary_md(garden).encode())
     (here / "sample.md").write_bytes(sample_md().encode())
     (here / "tables.md").write_bytes(tables_md().encode())
     (here / "images.md").write_bytes(images_md().encode())
