@@ -1,9 +1,10 @@
 //! Where the reader is, or where a jump goes: a point on a fixed page, or
-//! a character in text that reflows.
+//! a character in text that reflows. And where a document opens that was read
+//! before.
 
-use noido_engine::{Location, LocationMap};
+use noido_engine::{Location, LocationMap, Size};
 
-use crate::DocPoint;
+use crate::{DocPoint, ViewAnchor};
 
 /// Where the reader is, or where a jump goes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,6 +52,65 @@ impl Place {
             }
         }
     }
+}
+
+/// Where a document opens that was read before.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Resume {
+    /// The point that was saved, brought onto a page that is there.
+    Point(DocPoint),
+    /// The left edge of the top of the line that has the saved character: the
+    /// pages are laid out in another way now, or the saved page is gone.
+    Line(DocPoint),
+}
+
+/// Where to open a document that was left at `saved`, with `anchor` if its
+/// text reflows. It is laid out as `layout` now, with characters where `map`
+/// says. `size` gives the size of a page. `None` without pages.
+///
+/// That is the point if it was saved in this layout and its page is still
+/// there, or if there is no anchor or its character is gone. Otherwise it is the
+/// line of the character.
+pub fn resume(
+    saved: DocPoint,
+    anchor: Option<&ViewAnchor>,
+    layout: Option<&str>,
+    map: &LocationMap,
+    page_count: usize,
+    size: impl Fn(usize) -> Option<Size>,
+) -> Option<Resume> {
+    let point = clamp_to_page(saved, page_count, size)?;
+    let line = anchor
+        .filter(|anchor| anchor.layout.as_deref() != layout || saved.page >= page_count)
+        .and_then(|anchor| Place::Text(anchor.at).point(map));
+    Some(line.map_or(Resume::Point(point), Resume::Line))
+}
+
+/// `p` brought into a document of `page_count` pages: the page to one that is
+/// there, and x and y onto it. What isn't a finite number is 0. `None` without
+/// pages. A damaged or hand-edited value must not lead off the page.
+pub fn clamp_to_page(
+    p: DocPoint,
+    page_count: usize,
+    size: impl Fn(usize) -> Option<Size>,
+) -> Option<DocPoint> {
+    let page = p.page.min(page_count.checked_sub(1)?);
+    let size = size(page).unwrap_or(Size {
+        width: 0.0,
+        height: 0.0,
+    });
+    let on_page = |v: f32, length: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, length.max(0.0))
+        } else {
+            0.0
+        }
+    };
+    Some(DocPoint {
+        page,
+        x: on_page(p.x, size.width),
+        y: on_page(p.y, size.height),
+    })
 }
 
 #[cfg(test)]
@@ -133,5 +193,71 @@ mod tests {
         let place = Place::Text(at(0, 151));
         assert_eq!(place.page(&two_pages()), None);
         assert_eq!(place.point(&two_pages()), None);
+    }
+
+    const PAGE: Size = Size {
+        width: 400.0,
+        height: 600.0,
+    };
+
+    fn point(page: usize, x: f32, y: f32) -> DocPoint {
+        DocPoint { page, x, y }
+    }
+
+    /// What was saved as `p`, with character `char` first in view in the
+    /// layout "a", in [`two_pages`] laid out as `layout`.
+    fn resumed(p: DocPoint, char: usize, layout: &str) -> Option<Resume> {
+        let anchor = ViewAnchor {
+            at: at(0, char),
+            layout: Some("a".into()),
+        };
+        let size = |page| (page < 2).then_some(PAGE);
+        resume(p, Some(&anchor), Some(layout), &two_pages(), 2, size)
+    }
+
+    #[test]
+    fn the_same_layout_resumes_at_the_very_point() {
+        let p = point(1, 3.25, 123.5);
+        assert_eq!(resumed(p, 5, "a"), Some(Resume::Point(p)));
+    }
+
+    #[test]
+    fn another_layout_resumes_at_the_line_of_the_character() {
+        let line = Resume::Line(point(1, 0.0, 50.0));
+        assert_eq!(resumed(point(0, 3.25, 123.5), 125, "b"), Some(line));
+    }
+
+    #[test]
+    fn a_page_that_is_gone_resumes_at_the_character() {
+        let line = Resume::Line(point(0, 0.0, 36.0));
+        assert_eq!(resumed(point(2, 3.25, 123.5), 5, "a"), Some(line));
+    }
+
+    #[test]
+    fn a_character_that_is_gone_leaves_the_point() {
+        let p = point(1, 3.25, 123.5);
+        assert_eq!(resumed(p, 151, "b"), Some(Resume::Point(p)));
+        let gone = point(7, 3.25, 123.5);
+        assert_eq!(resumed(gone, 151, "a"), Some(Resume::Point(p)));
+    }
+
+    #[test]
+    fn a_damaged_point_is_brought_onto_the_page() {
+        for (damaged, whole) in [
+            (point(0, f32::NAN, f32::INFINITY), point(0, 0.0, 0.0)),
+            (point(0, -1.0, -40.0), point(0, 0.0, 0.0)),
+            (point(0, 9000.0, 9000.0), point(0, 400.0, 600.0)),
+        ] {
+            assert_eq!(resumed(damaged, 5, "a"), Some(Resume::Point(whole)));
+        }
+    }
+
+    #[test]
+    fn a_document_without_pages_resumes_nowhere() {
+        let map = LocationMap::identity();
+        assert_eq!(
+            resume(point(0, 0.0, 0.0), None, None, &map, 0, |_| None),
+            None
+        );
     }
 }

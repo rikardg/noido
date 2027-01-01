@@ -5,8 +5,8 @@ use noido_engine::{Destination, Location, LocationMap, PageStep, Size};
 
 use crate::layout::FIT_NOISE;
 use crate::{
-    Action, Centre, Defaults, DocPoint, Layout, LayoutMode, Place, StartZoom, Stop, scroll_bars,
-    scroll_target,
+    Action, Centre, Defaults, DocPoint, Layout, LayoutMode, Place, Resume, StartZoom, Stop,
+    clamp_to_page, resume, scroll_bars, scroll_target,
 };
 
 /// Smallest and largest zoom, in UI points per PDF point.
@@ -440,10 +440,11 @@ impl View {
         map: &LocationMap,
     ) {
         self.restore(state);
-        if let Some(anchor) = anchor
-            && (anchor.layout.as_deref() != layout || state.centre.page >= self.layout.page_count())
-        {
-            self.go_to_place(&Place::Text(anchor.at), map);
+        let pages = &self.layout;
+        let size = |page| pages.page_size(page);
+        let to = resume(state.centre, anchor, layout, map, pages.page_count(), size);
+        if let Some(Resume::Line(top)) = to {
+            self.wait_for(top, Some(0.0));
         }
         if let Some(pending) = &mut self.pending {
             pending.saved = Some((state.centre, anchor.cloned()));
@@ -732,31 +733,10 @@ impl View {
         }
     }
 
-    /// `point` clamped to this document: the page to the page count, x and y
-    /// to the page, non-finite values to 0. `None` with zero pages. A
-    /// hand-edited or damaged value must not move the view off the page.
+    /// `point` clamped to this document: see [`clamp_to_page`].
     fn clamped_point(&self, point: &DocPoint) -> Option<DocPoint> {
-        let count = self.layout.page_count();
-        if count == 0 {
-            return None;
-        }
-        let page = point.page.min(count - 1);
-        let size = self.layout.page_size(page).unwrap_or(Size {
-            width: 0.0,
-            height: 0.0,
-        });
-        let on_page = |v: f32, length: f32| {
-            if v.is_finite() {
-                v.clamp(0.0, length.max(0.0))
-            } else {
-                0.0
-            }
-        };
-        Some(DocPoint {
-            page,
-            x: on_page(point.x, size.width),
-            y: on_page(point.y, size.height),
-        })
+        let layout = &self.layout;
+        clamp_to_page(*point, layout.page_count(), |page| layout.page_size(page))
     }
 
     /// Fits the view and puts the pending place where it waits to be: a
