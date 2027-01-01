@@ -48,10 +48,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.changedToDown
-import androidx.compose.ui.input.pointer.changedToUp
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -229,22 +225,9 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
         delay(WAY_BACK_MS)
         from = null
     }
-    // Whether the menu came with the bars of Android, and not for the reader.
-    var withBars by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(menu) { if (!menu) withBars = false }
-    // From when a finger comes down until it is lifted. Android can take the
-    // touch for Back, and then it isn't lifted here.
-    var touching by remember { mutableStateOf(false) }
-    // Whether the same swipe has brought the menu, and may still be Back.
-    var sameSwipe by remember { mutableStateOf(false) }
     BackHandler {
-        val first = sameSwipe
-        sameSwipe = false
         when {
             outlineShown -> outlineShown = false
-            withBars && returnFromLink() -> menu = false
-            // The menu is what this Back is for.
-            menu && first -> {}
             menu -> {
                 // Android may save the state before this is off the screen, and
                 // give it back when the document is opened again.
@@ -257,11 +240,7 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
             !returnFromLink() -> menu = true
         }
     }
-    SystemBars(menu, onSwipedIn = {
-        menu = true
-        withBars = true
-        sameSwipe = touching
-    })
+    SystemBars(menu)
     val behind = MaterialTheme.colorScheme.surfaceDim.toArgb()
     val actions = object : MenuActions {
         override fun leave() = reader.leave()
@@ -304,10 +283,7 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
         val density = LocalDensity.current
         maxOf(getLeft(density, LayoutDirection.Ltr), getRight(density, LayoutDirection.Ltr))
     }
-    Box(Modifier.fillMaxSize().onTouch {
-        touching = it
-        sameSwipe = false
-    }) {
+    Box(Modifier.fillMaxSize()) {
         AndroidView(
             factory = { context ->
                 PagesView(context).also {
@@ -365,20 +341,6 @@ private fun Pages(document: Document, title: String, reader: Reader, news: NewVe
     }
 }
 
-/**
- * Tells when a finger comes down or is lifted, whatever is done with it, but
- * not when Android takes the touch.
- */
-private fun Modifier.onTouch(touching: (Boolean) -> Unit) = pointerInput(Unit) {
-    awaitPointerEventScope {
-        while (true) {
-            val event = awaitPointerEvent(PointerEventPass.Initial)
-            if (event.changes.any { it.changedToDown() }) touching(true)
-            if (event.changes.any { it.changedToUp() }) touching(false)
-        }
-    }
-}
-
 private fun Document.headings() = try {
     outline()
 } catch (_: IOException) {
@@ -427,13 +389,16 @@ private fun Context.openAddress(address: String) {
 /** How long the button that goes back is shown. */
 private const val WAY_BACK_MS = 6000L
 
+/** How long the bars of Android stay after a swipe has brought them. */
+private const val BARS_MS = 3000L
+
 /**
- * Shows or hides the bars of Android. They are there again in the list.
- * Tells when the reader has brought them back with a swipe.
+ * Shows or hides the bars of Android. They are there again in the list. When
+ * the reader brings them with a swipe, they are hidden again after a while.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SystemBars(shown: Boolean, onSwipedIn: () -> Unit) {
+private fun SystemBars(shown: Boolean) {
     val window = LocalActivity.current?.window ?: return
     val bars = remember(window) { WindowCompat.getInsetsController(window, window.decorView) }
     LaunchedEffect(bars, shown) {
@@ -443,11 +408,11 @@ private fun SystemBars(shown: Boolean, onSwipedIn: () -> Unit) {
     }
     DisposableEffect(bars) { onDispose { bars.show(Type.systemBars()) } }
     val there = WindowInsets.areStatusBarsVisible || WindowInsets.areNavigationBarsVisible
-    // Another window in front, like a dialog, can have bars of its own.
+    // They stay while something else is in front, like the notifications.
     val inFront = LocalWindowInfo.current.isWindowFocused
-    var hidden by remember { mutableStateOf(false) }
-    LaunchedEffect(there, inFront) {
-        if (there && inFront && hidden && !shown) onSwipedIn()
-        hidden = !there && inFront
+    LaunchedEffect(bars, shown, there, inFront) {
+        if (shown || !there || !inFront) return@LaunchedEffect
+        delay(BARS_MS)
+        bars.hide(Type.systemBars())
     }
 }
