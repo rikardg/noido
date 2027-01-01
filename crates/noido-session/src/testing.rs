@@ -34,10 +34,12 @@ pub(crate) struct Lines {
     pub(crate) pages: Vec<Vec<String>>,
     pub(crate) unreadable: Option<usize>,
     pub(crate) held: Arc<(Mutex<bool>, Condvar)>,
+    /// How many times it was opened.
+    pub(crate) opened: Arc<AtomicUsize>,
     /// How many times a page's text was asked for.
     pub(crate) reads: Arc<AtomicUsize>,
     /// Where its pages are in the text: each its own part, unless it flows.
-    locations: Arc<LocationMap>,
+    pub(crate) locations: Arc<LocationMap>,
 }
 
 impl Lines {
@@ -101,6 +103,7 @@ impl Lines {
 
 impl PdfEngine for Lines {
     fn open(&self, _: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(self.clone()))
     }
 }

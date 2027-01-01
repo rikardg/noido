@@ -1,14 +1,44 @@
-//! Selecting text on a page, for an app that has no page layout from
-//! `noido-core`. It gives a page and a point on it, in points of the page as
-//! it is shown, from its top left corner with y downwards.
+//! What is at a point on a page, for selecting text and placing notes, and
+//! what to draw on a page. No page layout from `noido-core` is needed. A point
+//! is in points of the page as it is shown, from its top left corner with y
+//! downwards.
+//!
+//! Characters are counted as Rust's `char`, not in bytes or UTF-16 units.
 
 use std::ops::Range;
 
-use noido_core::{Caret, DocPoint, PageTextState, Selection, Spot, spot_at};
+use noido_core::{
+    Annotation, AnnotationId, Caret, DocPoint, HighlightColour, PageTextState, Selection, Spot,
+    spot_at,
+};
 use noido_engine::{Location, Rect, Size};
 use noido_text::PageText;
 
-use crate::Session;
+use crate::{Draft, DraftTarget, Session};
+
+/// A highlight or a note, as it is drawn on one page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mark {
+    pub id: AnnotationId,
+    /// `None` for a note without a colour.
+    pub colour: Option<HighlightColour>,
+    /// A rectangle for each highlighted line; none for a note at a spot.
+    pub areas: Vec<Rect>,
+    /// The caret that the icon of its note belongs to, without a width; `None`
+    /// if it has no note, or if the icon is on another page. A note that is
+    /// being written counts.
+    pub icon: Option<Rect>,
+}
+
+/// A line of text on a page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    /// As on the page, but without a soft hyphen at its end.
+    pub text: String,
+    /// Its characters on the page, to make carets of.
+    pub chars: Range<usize>,
+    pub area: Rect,
+}
 
 /// The text of this page isn't at hand. Ask for it with
 /// [`Session::want_text`]; the app is woken when it has come. A page that
@@ -30,7 +60,8 @@ impl Session {
     }
 
     /// The word at `p`, or else the nearest one within `reach` points; `None`
-    /// if there is none, or outside the page.
+    /// if there is none, or outside the page. A punctuation mark counts as a
+    /// word, a space doesn't.
     pub fn word_at(&self, p: DocPoint, reach: f32) -> Result<Option<(Caret, Caret)>, Unread> {
         let word = (self.text_at(p)?).and_then(|text| text.word_near(p.x, p.y, reach));
         let caret = |char| Caret { page: p.page, char };
@@ -45,9 +76,9 @@ impl Session {
         Ok(char.and_then(|char| self.locations.location(p.page, char)))
     }
 
-    /// The text between two carets, in either order, as it is copied. The page
-    /// that it may miss is the first of them: ask for all pages from the one
-    /// caret to the other.
+    /// The text between two carets, in either order, as it is copied.
+    /// [`Unread`] names only the first page that is missing: ask for all pages
+    /// from the one caret to the other.
     pub fn text_between(&self, a: Caret, b: Caret) -> Result<String, Unread> {
         let mut pieces = Vec::new();
         for page in a.page.min(b.page)..=a.page.max(b.page) {
@@ -63,6 +94,98 @@ impl Session {
     pub fn areas_between(&self, a: Caret, b: Caret, page: usize) -> Result<Vec<Rect>, Unread> {
         let piece = self.between(a, b, page)?;
         Ok(piece.map_or_else(Vec::new, |(text, range)| text.rects(range)))
+    }
+
+    /// The highlights and notes on `page`, in the order they are drawn: a
+    /// later one is on top. Those whose text is gone aren't on any page. Where
+    /// there are none, the text of the page isn't needed to say so.
+    pub fn marks_on(&self, page: usize) -> Result<Vec<Mark>, Unread> {
+        let Some(text) = self.marked_text(page)? else {
+            return Ok(Vec::new());
+        };
+        let being_written = self.draft().map(|draft| draft.target);
+        let mark = |(id, item): (_, &Annotation)| {
+            let noted = item.note.is_some() || being_written == Some(DraftTarget::Note(id));
+            let range = item.on_page(page, text.char_count(), &self.locations);
+            let mark = Mark {
+                id,
+                colour: item.colour,
+                areas: range.map_or_else(Vec::new, |range| text.rects(range)),
+                icon: (self.icon_page(item) == Some(page) && noted)
+                    .then(|| self.icon(item, text))
+                    .flatten(),
+            };
+            (!mark.areas.is_empty() || mark.icon.is_some()).then_some(mark)
+        };
+        Ok(self.annotations().iter().filter_map(mark).collect())
+    }
+
+    /// The caret for the icon of the new note being written, if it is on
+    /// `page`. It isn't in the document yet, and has no id. Needs no text if
+    /// it isn't on `page`.
+    pub fn new_note_on(&self, page: usize) -> Result<Option<Rect>, Unread> {
+        let spot = self.draft().and_then(Draft::spot);
+        let Some(spot) = spot.filter(|spot| self.icon_page(spot) == Some(page)) else {
+            return Ok(None);
+        };
+        Ok(self.text_of(page)?.and_then(|text| self.icon(&spot, text)))
+    }
+
+    /// The highlight under `p`: of several the shortest, and of those the
+    /// newest. If there is none, the nearest within `reach` points; only among
+    /// equally near ones does the shortest win. Where the page has no
+    /// highlights or notes, its text isn't needed.
+    ///
+    /// An app finds the icon of a note by itself, as it knows how large that
+    /// is: see [`Mark::icon`].
+    pub fn mark_at(&self, p: DocPoint, reach: f32) -> Result<Option<AnnotationId>, Unread> {
+        let text = self.marked_text(p.page)?;
+        let at = |text| (self.annotations()).at_point(p, reach, text, &self.locations);
+        Ok(text.and_then(at))
+    }
+
+    /// The lines of `page` in the order they are read and selected, for
+    /// screen readers.
+    pub fn lines_on(&self, page: usize) -> Result<Vec<Line>, Unread> {
+        let Some(text) = self.text_of(page)? else {
+            return Ok(Vec::new());
+        };
+        let all: Vec<char> = text.text().chars().collect();
+        let line = |chars: Range<usize>| {
+            let shown: String = all[chars.clone()].iter().collect();
+            Some(Line {
+                text: shown.trim_end_matches('\u{ad}').to_owned(),
+                area: *text.rects(chars.clone()).first()?,
+                chars,
+            })
+        };
+        Ok(text.line_ranges().filter_map(line).collect())
+    }
+
+    /// The text of `page`, if a highlight or a note is on it.
+    fn marked_text(&self, page: usize) -> Result<Option<&PageText>, Unread> {
+        // The start of a highlight can be off the text when its end isn't.
+        let on_page = |item: &Annotation| {
+            item.pages(&self.locations).contains(&page) || self.icon_page(item) == Some(page)
+        };
+        let mut shown = self.annotations().iter().filter(|(_, a)| !a.orphaned);
+        if shown.any(|(_, item)| on_page(item)) {
+            self.text_of(page)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// The page that the icon of the note of `item` is on; `None` if its text
+    /// is gone.
+    fn icon_page(&self, item: &Annotation) -> Option<usize> {
+        let caret = item.caret(&self.locations).filter(|_| !item.orphaned)?;
+        Some(caret.page)
+    }
+
+    /// The caret that the icon belongs to, on its page, which has this `text`.
+    fn icon(&self, item: &Annotation, text: &PageText) -> Option<Rect> {
+        text.caret_rect(item.caret(&self.locations)?.char)
     }
 
     /// The characters on `page` between two carets, in either order. Its text
@@ -110,8 +233,12 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use noido_core::PageTransform;
-    use noido_engine::Rotation;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use noido_core::HighlightColour::{Blue, Green, Yellow};
+    use noido_core::{AnnotationTarget, Note, PageTransform};
+    use noido_engine::{LocationMap, Rotation, Run};
 
     use super::*;
     use crate::testing::{Lines, Open, reading, session, until};
@@ -317,5 +444,214 @@ mod tests {
             assert_eq!(note.caret(s.locations()), Some(caret(1, 2)));
             assert_eq!(s.caret_at(p), Ok(caret(1, 2)));
         }
+    }
+
+    fn highlight(s: &mut Open, a: Caret, b: Caret) -> AnnotationId {
+        s.add_highlight(a, b, Yellow).unwrap()
+    }
+
+    fn area(x: f32, y: f32, width: f32) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height: 10.0,
+        }
+    }
+
+    #[test]
+    fn a_highlight_over_two_pages_has_areas_on_both() {
+        let mut s = shown(&[CAT, "a dog", "a cow"]);
+        let id = highlight(&mut s, caret(0, 15), caret(1, 1));
+        s.begin_note(id);
+        s.write_text("here");
+        s.finish_note();
+        let mark = |areas, icon| Mark {
+            id,
+            colour: Some(Yellow),
+            areas,
+            icon,
+        };
+        let first = mark(vec![area(87.0, 106.0, 35.0)], None);
+        let last = mark(vec![area(72.0, 92.0, 5.0)], Some(area(77.0, 92.0, 0.0)));
+        assert_eq!(s.marks_on(0), Ok(vec![first]));
+        assert_eq!(s.marks_on(1), Ok(vec![last]));
+        assert_eq!(s.marks_on(2), Ok(vec![]));
+        assert_eq!(s.marks_on(7), Ok(vec![]));
+    }
+
+    #[test]
+    fn marks_come_in_the_order_they_are_drawn() {
+        let mut s = shown(&[CAT]);
+        let on_mat = highlight(&mut s, caret(0, 19), caret(0, 22));
+        let on_cat = highlight(&mut s, caret(0, 4), caret(0, 7));
+        let place = s.note_place_at(point(0, 72.0, 97.0)).unwrap().unwrap();
+        s.begin_note_at(place);
+        s.write_text("here");
+        s.finish_note();
+        s.set_colour(on_cat, Green);
+        let marks = s.marks_on(0).unwrap();
+        let ids: Vec<_> = marks.iter().map(|mark| mark.id).collect();
+        assert_eq!(ids, s.annotations().ids());
+        assert_eq!(ids[..2], [on_mat, on_cat]);
+        let colours: Vec<_> = marks.iter().map(|mark| mark.colour).collect();
+        assert_eq!(colours, [Some(Yellow), Some(Green), None]);
+        assert!(marks[2].areas.is_empty());
+        assert_eq!(marks[2].icon, Some(area(72.0, 92.0, 0.0)));
+    }
+
+    #[test]
+    fn a_highlight_whose_text_is_gone_is_on_no_page() {
+        let mut s = shown(&["the cat sat", "on the mat"]);
+        let id = highlight(&mut s, caret(0, 4), caret(0, 7));
+        s.begin_note(id);
+        s.write_text("here");
+        s.finish_note();
+        until(&mut s, Session::has_found);
+        s.apply_found();
+        s.edit_to(&Lines::new(&["nothing of it", "on the mat"]));
+        // One that is there, so that the page has something to draw.
+        let other = s.add_highlight(caret(0, 11), caret(0, 13), Green).unwrap();
+        until(&mut s, Session::has_found);
+        s.apply_found();
+        read(&mut s);
+        assert!(s.annotations().get(id).unwrap().orphaned);
+        let marks = s.marks_on(0).unwrap();
+        assert_eq!(
+            marks.iter().map(|mark| mark.id).collect::<Vec<_>>(),
+            [other]
+        );
+        assert_eq!(s.mark_at(point(0, 95.0, 97.0), 10.0), Ok(None));
+    }
+
+    /// For a moment after an edit, before it is looked for.
+    #[test]
+    fn a_note_whose_highlight_starts_off_the_text_has_its_icon() {
+        let run = |part, top| Run {
+            start: Location { part, char: 0 },
+            chars: 3,
+            drawn: 3,
+            top,
+            bottom: top + 10.0,
+        };
+        let map = LocationMap::from_placed(vec![vec![(0, run(0, 92.0)), (4, run(1, 106.0))]]);
+        let mut s = reading(&Lines {
+            locations: Arc::new(map),
+            ..Lines::new(&["cat\ndog"])
+        });
+        read(&mut s);
+        let mut item = Annotation::new(caret(0, 0), caret(0, 1), Blue);
+        item.target = AnnotationTarget::Range {
+            start: Location { part: 0, char: 9 },
+            end: Location { part: 1, char: 2 },
+        };
+        item.note = Some(Note::new("here"));
+        s.annotations_mut().add(item);
+        let marks = s.marks_on(0).unwrap();
+        assert_eq!(marks[0].icon, Some(area(82.0, 106.0, 0.0)));
+    }
+
+    #[test]
+    fn a_page_without_highlights_needs_no_text() {
+        let engine = Lines::new(&["a cat", "a dog"]);
+        let mut s = reading(&engine);
+        assert_eq!(s.marks_on(1), Ok(vec![]));
+        let item = Annotation::new(caret(1, 2), caret(1, 5), Blue);
+        s.annotations_mut().add(item);
+        let p = |page| point(page, 83.0, 97.0);
+        assert_eq!(s.marks_on(0), Ok(vec![]));
+        assert_eq!(s.new_note_on(0), Ok(None));
+        assert_eq!(s.mark_at(p(0), 10.0), Ok(None));
+        assert_eq!(s.marks_on(1), Err(Unread(1)));
+        assert_eq!(s.mark_at(p(1), 10.0), Err(Unread(1)));
+        s.begin_note_at(Location { part: 1, char: 0 });
+        assert_eq!(s.new_note_on(0), Ok(None));
+        assert_eq!(s.new_note_on(1), Err(Unread(1)));
+    }
+
+    /// Nothing is read for a reader who only reads.
+    #[test]
+    fn a_document_without_highlights_is_not_read() {
+        let engine = Lines::new(&["a cat", "a dog"]);
+        let s = reading(&engine);
+        for page in 0..2 {
+            assert_eq!(s.marks_on(page), Ok(vec![]));
+            assert_eq!(s.new_note_on(page), Ok(None));
+            assert_eq!(s.mark_at(point(page, 83.0, 97.0), 10.0), Ok(None));
+        }
+        drop(s);
+        assert_eq!(engine.opened.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_first_note_being_written_has_its_icon() {
+        let mut s = shown(&[CAT]);
+        let id = highlight(&mut s, caret(0, 4), caret(0, 7));
+        let other = highlight(&mut s, caret(0, 8), caret(0, 11));
+        let icons = |s: &Open| -> Vec<_> {
+            let marks = s.marks_on(0).unwrap();
+            marks.iter().map(|mark| (mark.id, mark.icon)).collect()
+        };
+        assert_eq!(icons(&s), [(id, None), (other, None)]);
+        s.begin_note(id);
+        let at = Some(area(107.0, 92.0, 0.0));
+        assert_eq!(icons(&s), [(id, at), (other, None)]);
+        s.drop_note();
+        assert_eq!(icons(&s), [(id, None), (other, None)]);
+    }
+
+    #[test]
+    fn a_new_note_has_its_icon_before_it_is_finished() {
+        let mut s = shown(&["a cat", CAT]);
+        assert_eq!(s.new_note_on(1), Ok(None));
+        let place = s.note_place_at(point(1, 93.0, 97.0)).unwrap().unwrap();
+        s.begin_note_at(place);
+        assert_eq!(s.new_note_on(1), Ok(Some(area(92.0, 92.0, 0.0))));
+        assert_eq!(s.new_note_on(0), Ok(None));
+        assert_eq!(s.marks_on(1), Ok(vec![]));
+        s.write_text("here");
+        s.finish_note();
+        assert_eq!(s.new_note_on(1), Ok(None));
+        assert_eq!(s.marks_on(1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_finger_beside_a_highlight_finds_it() {
+        let mut s = shown(&[CAT]);
+        // From 92 to 107, and from 72 to 127.
+        let cat = highlight(&mut s, caret(0, 4), caret(0, 7));
+        let at = |s: &Open, x, y, reach| s.mark_at(point(0, x, y), reach).unwrap();
+        assert_eq!(at(&s, 115.0, 97.0, 10.0), Some(cat));
+        assert_eq!(at(&s, 119.0, 97.0, 10.0), None);
+        assert_eq!(at(&s, 108.0, 97.0, 0.0), None);
+        assert_eq!(at(&s, 100.0, 97.0, 0.0), Some(cat));
+        let line = highlight(&mut s, caret(0, 0), caret(0, 11));
+        assert_eq!(at(&s, 115.0, 97.0, 10.0), Some(line), "it is under it");
+        assert_eq!(at(&s, 100.0, 97.0, 10.0), Some(cat), "the shorter one");
+        // Equally near.
+        assert_eq!(at(&s, 100.0, 90.0, 10.0), Some(cat));
+        let again = highlight(&mut s, caret(0, 4), caret(0, 7));
+        assert_eq!(at(&s, 100.0, 97.0, 10.0), Some(again), "the newer one");
+    }
+
+    #[test]
+    fn the_lines_of_a_page_are_those_shown() {
+        let s = shown(&["the exam\u{ad}\nple sat", ""]);
+        let line = |text: &str, chars, area| Line {
+            text: text.to_owned(),
+            chars,
+            area,
+        };
+        let lines = [
+            line("the exam", 0..9, area(72.0, 92.0, 45.0)),
+            line("ple sat", 10..17, area(72.0, 106.0, 35.0)),
+        ];
+        assert_eq!(s.lines_on(0).unwrap(), lines);
+        let chars = &lines[1].chars;
+        let (a, b) = (caret(0, chars.start), caret(0, chars.end));
+        assert_eq!(s.text_between(a, b).as_deref(), Ok("ple sat"));
+        assert_eq!(s.lines_on(1), Ok(vec![]));
+        assert_eq!(s.lines_on(7), Ok(vec![]));
+        assert_eq!(session(&["a cat"]).lines_on(0), Err(Unread(0)));
     }
 }

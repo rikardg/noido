@@ -635,7 +635,7 @@ impl State {
                 if !(on_link && !drag.shift)
                     && let Some(p) = point
                     && let PageTextState::Known(text) = texts.get(p.page)
-                    && let Some(id) = highlights.at_point(p, text, locations)
+                    && let Some(id) = highlights.at_point(p, 0.0, text, locations)
                     && let Some((start, end)) = highlights.get(id).and_then(|h| h.carets(locations))
                 {
                     self.selection = Some(Selection {

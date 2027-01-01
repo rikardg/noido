@@ -463,18 +463,25 @@ impl PageText {
         start..end
     }
 
+    /// The characters of each line, without its newline.
+    pub fn line_ranges(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        (0..self.line_starts.len()).map(|line| self.line_range(line))
+    }
+
+    fn line_range(&self, line: usize) -> Range<usize> {
+        let start = self.line_starts[line] as usize;
+        // A line that is not the last ends with the newline the next one
+        // starts after; the last has no newline of its own.
+        let end =
+            (self.line_starts.get(line + 1)).map_or(self.sources.len(), |&next| next as usize - 1);
+        start..end
+    }
+
     /// The characters of the line nearest (`x`, `y`), without its newline.
     pub fn line_range_at(&self, x: f32, y: f32) -> Option<Range<usize>> {
         let (x, y) = self.upright_point(x, y);
         let line = self.line_at(x, y)?;
-        let start = self.line_starts[line] as usize;
-        // A line that is not the last ends with the newline the next one
-        // starts after; the last has no newline of its own.
-        let end = self
-            .line_starts
-            .get(line + 1)
-            .map_or(self.sources.len(), |&next| next as usize - 1);
-        Some(start..end)
+        Some(self.line_range(line))
     }
 
     /// One rectangle per line `range` touches: the union of its glyphs
@@ -1789,6 +1796,13 @@ mod tests {
         // The hyphen goes from 92 to 97.
         assert_eq!(page.word_near(95.0, 97.0, 10.0), Some(0..4));
         assert_eq!(page.word_near(95.0, 97.0, 1.0), None);
+    }
+
+    #[test]
+    fn line_ranges_leave_out_the_newlines() {
+        let ranges: Vec<_> = cat_page().line_ranges().collect();
+        assert_eq!(ranges, [0..11, 12..22]);
+        assert_eq!(PageText::new(Vec::new()).line_ranges().count(), 0);
     }
 
     #[test]

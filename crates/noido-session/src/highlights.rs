@@ -692,10 +692,13 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
+    use noido_core::{DocPoint, PageTextState};
+    use noido_engine::Rect;
     use noido_state::{DocKey, Store};
     use noido_text::{PageText, testing};
 
     use super::*;
+    use crate::Mark;
     use crate::testing::{
         Closed, HANG, Kept, Lines, Open, an_edit, reading, session, source, until,
     };
@@ -1656,6 +1659,8 @@ mod tests {
         lost: usize,
         waited: usize,
         unsaved: usize,
+        /// How many highlights were drawn where they should be.
+        marked: usize,
     }
 
     impl Drop for Random {
@@ -1689,6 +1694,7 @@ mod tests {
                 lost: 0,
                 waited: 0,
                 unsaved: 0,
+                marked: 0,
             };
             random.open();
             random
@@ -2051,6 +2057,59 @@ mod tests {
                     None => assert!(!self.lines.contains(&begun.0), "the new note is hidden"),
                 }
             }
+            self.check_marks();
+        }
+
+        /// That each is drawn on its words, on the pages whose text is there.
+        fn check_marks(&mut self) {
+            let written = self.s.draft().map(|draft| draft.target);
+            for page in 0..self.s.lines.pages.len() {
+                if matches!(self.s.texts().get(page), PageTextState::Unknown) {
+                    continue;
+                }
+                let expected = self.s.annotations().iter().filter_map(|(id, a)| {
+                    let (n, from, to) = (!a.old_place).then(|| self.in_line(a)).flatten()?;
+                    let first = self.lines.iter().position(|&line| line == n)?;
+                    if first / self.on_page != page {
+                        return None;
+                    }
+                    let y = 92.0 + 14.0 * (first % self.on_page) as f32;
+                    let area = |from: usize, to: usize| Rect {
+                        x: 72.0 + 5.0 * from as f32,
+                        y,
+                        width: 5.0 * (to - from) as f32,
+                        height: 10.0,
+                    };
+                    let noted = a.note.is_some() || written == Some(DraftTarget::Note(id));
+                    Some(Mark {
+                        id,
+                        colour: a.colour,
+                        areas: a
+                            .is_highlight()
+                            .then(|| area(from, to))
+                            .into_iter()
+                            .collect(),
+                        icon: noted.then(|| area(to, to)),
+                    })
+                });
+                let expected: Vec<_> = expected.collect();
+                let mut marks = self.s.marks_on(page).expect("its text is there");
+                // Nothing says where its text is now.
+                let known = |id| !self.s.annotations().get(id).unwrap().old_place;
+                marks.retain(|mark| known(mark.id));
+                assert_eq!(marks, expected, "page {page}");
+                for area in marks.iter().flat_map(|mark| &mark.areas) {
+                    let (x, y) = (area.x + area.width / 2.0, area.y + 5.0);
+                    let found = self.s.mark_at(DocPoint { page, x, y }, 20.0);
+                    let found = found.unwrap().expect("there is one");
+                    let under = |mark: &Mark| mark.areas.iter().any(|a| a.distance(x, y) == 0.0);
+                    assert!(
+                        marks.iter().any(|mark| mark.id == found && under(mark)) || !known(found),
+                        "{found:?} isn't under the point"
+                    );
+                    self.marked += 1;
+                }
+            }
         }
 
         /// All there are, with all that the reader sees of them.
@@ -2110,7 +2169,7 @@ mod tests {
             let (from, to) = seeds.split_once("..").expect("a range, as 0..5000");
             from.parse().unwrap()..to.parse().unwrap()
         });
-        let (mut hidden, mut lost, mut waited, mut unsaved) = (0, 0, 0, 0);
+        let (mut hidden, mut lost, mut waited, mut unsaved, mut marked) = (0, 0, 0, 0, 0);
         for seed in seeds.unwrap_or(0..60) {
             let mut random = Random::new(seed);
             for _ in 0..40 {
@@ -2121,8 +2180,9 @@ mod tests {
             lost += random.lost;
             waited += random.waited;
             unsaved += random.unsaved;
+            marked += random.marked;
         }
-        let all = [hidden, lost, waited, unsaved];
+        let all = [hidden, lost, waited, unsaved, marked];
         assert!(!all.contains(&0), "the steps no longer lead there: {all:?}");
     }
 }

@@ -745,23 +745,20 @@ impl Annotations {
         !(self.undo.is_empty() && self.redo.is_empty())
     }
 
-    /// The highlight covering the point `p` on its page: of
-    /// those covering it, the one spanning fewest pages and then fewest
-    /// characters, the newest of equals.
+    /// The highlight covering the point `p` on its page, or else the nearest
+    /// within `reach` points. Of several it is the one spanning fewest pages
+    /// and then fewest characters, the newest of equals.
     pub fn at_point(
         &self,
         p: DocPoint,
+        reach: f32,
         text: &PageText,
         map: &LocationMap,
     ) -> Option<AnnotationId> {
-        let covers = |h: &Annotation| {
-            let Some(range) = h.on_page(p.page, text.char_count(), map) else {
-                return false;
-            };
-            let inside = |r: &noido_text::Rect| {
-                r.x <= p.x && p.x <= r.x + r.width && r.y <= p.y && p.y <= r.y + r.height
-            };
-            text.rects(range).iter().any(inside)
+        let distance = |h: &Annotation| {
+            let range = h.on_page(p.page, text.char_count(), map)?;
+            let areas = text.rects(range).into_iter();
+            areas.map(|r| r.distance(p.x, p.y)).min_by(f32::total_cmp)
         };
         // Parts, not pages: the same on fixed pages. In text that reflows,
         // highlights in one part tie and characters decide, and one that
@@ -772,9 +769,14 @@ impl Annotations {
             (end.part - start.part, end.char.saturating_sub(start.char))
         };
         self.iter()
-            .filter(|(_, h)| covers(h))
-            .min_by_key(|&(id, h)| (span(h), Reverse(id)))
-            .map(|(id, _)| id)
+            .filter_map(|(id, h)| Some((id, h, distance(h)?)))
+            .filter(|(.., away)| *away <= reach)
+            .min_by(|(a, h, near), (b, i, far)| {
+                let key = |id, h| (span(h), Reverse(id));
+                near.total_cmp(far)
+                    .then_with(|| key(*a, h).cmp(&key(*b, i)))
+            })
+            .map(|(id, ..)| id)
     }
 
     /// Keeps highlight `index` as it is, for undo of the change to come.
@@ -1212,22 +1214,22 @@ mod tests {
         assert_eq!(highlights.add(word.clone()), Some(AnnotationId(1)));
 
         assert_eq!(
-            highlights.at_point(point(95.0, 95.0), &text, &fixed()),
+            highlights.at_point(point(95.0, 95.0), 0.0, &text, &fixed()),
             Some(AnnotationId(1))
         );
         assert_eq!(
-            highlights.at_point(point(75.0, 95.0), &text, &fixed()),
+            highlights.at_point(point(75.0, 95.0), 0.0, &text, &fixed()),
             Some(AnnotationId(0))
         );
         assert_eq!(
-            highlights.at_point(point(300.0, 400.0), &text, &fixed()),
+            highlights.at_point(point(300.0, 400.0), 0.0, &text, &fixed()),
             None
         );
 
         // Two equal ranges: the newer wins.
         let twins = Annotations::from_items(vec![line.clone(), word.clone(), word.clone()]);
         assert_eq!(
-            twins.at_point(point(95.0, 95.0), &text, &fixed()),
+            twins.at_point(point(95.0, 95.0), 0.0, &text, &fixed()),
             Some(AnnotationId(2))
         );
     }
@@ -1245,7 +1247,7 @@ mod tests {
         let h = orphan(highlight((0, 4), (0, 7), HighlightColour::Green));
         let highlights = Annotations::from_items(vec![h]);
         assert_eq!(
-            highlights.at_point(point(95.0, 95.0), &text, &fixed()),
+            highlights.at_point(point(95.0, 95.0), 0.0, &text, &fixed()),
             None
         );
     }
@@ -2153,7 +2155,7 @@ mod tests {
             list.items()[0].on_page(0, text.char_count(), &fixed()),
             None
         );
-        assert_eq!(list.at_point(point(95.0, 95.0), &text, &fixed()), None);
+        assert_eq!(list.at_point(point(95.0, 95.0), 0.0, &text, &fixed()), None);
         assert_eq!(
             list.items()[0].caret(&fixed()),
             Some(Caret { page: 0, char: 5 })
