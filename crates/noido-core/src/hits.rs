@@ -140,6 +140,12 @@ impl Hits {
             .map(|_| index)
     }
 
+    /// Which of the hits on `page` is the current one, if it is there.
+    pub fn current_on(&self, page: usize) -> Option<usize> {
+        let current = self.current.filter(|&i| self.hits[i].page == page)?;
+        Some(current - self.first_on(page)?)
+    }
+
     /// The hits on `page`.
     pub fn on_page(&self, page: usize) -> &[Hit] {
         let start = self.hits.partition_point(|h| h.page < page);
@@ -250,6 +256,17 @@ mod tests {
         assert_eq!(hits.last_before(at(3, 300.0)), Some(2));
         assert_eq!(hits.last_before(at(3, 200.0)), Some(1));
         assert_eq!(hits.last_before(at(1, 50.0)), Some(3));
+    }
+
+    #[test]
+    fn the_current_hit_is_counted_on_its_page() {
+        let mut hits = sample();
+        assert_eq!(hits.current_on(1), None);
+        hits.set_current(Some(1));
+        let on = [0, 1, 2, 3, 9].map(|page| hits.current_on(page));
+        assert_eq!(on, [None, Some(1), None, None, None]);
+        hits.set_current(Some(2));
+        assert_eq!([1, 3].map(|page| hits.current_on(page)), [None, Some(0)]);
     }
 
     #[test]

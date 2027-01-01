@@ -3,9 +3,10 @@
 
 use std::ops::{Range, RangeInclusive};
 
+use noido_engine::Size;
 use noido_text::PageText;
 
-use crate::{DocPoint, Layout};
+use crate::DocPoint;
 
 /// A caret in document order: before character `char` of `page`. The
 /// boundary between pages k and k+1 is `Caret { page: k + 1, char: 0 }`.
@@ -71,9 +72,10 @@ pub enum PageTextState<'a> {
     Known(&'a PageText),
 }
 
-/// Where `p` lands. Outside its page, the boundary before the page (above
-/// it, or left of it) or after it (below or right of it).
-pub fn spot_at(layout: &Layout, p: DocPoint, text: PageTextState) -> Spot {
+/// Where `p` lands on its page, which has this `size`; `None` if there is no
+/// such page. Outside the page, the boundary before it (above it, or left of
+/// it) or after it (below or right of it).
+pub fn spot_at(size: Option<Size>, p: DocPoint, text: PageTextState) -> Spot {
     let before = Spot::At(Caret {
         page: p.page,
         char: 0,
@@ -82,7 +84,7 @@ pub fn spot_at(layout: &Layout, p: DocPoint, text: PageTextState) -> Spot {
         page: p.page + 1,
         char: 0,
     });
-    let Some(size) = layout.page_size(p.page) else {
+    let Some(size) = size else {
         return before;
     };
     let inside = (0.0..=size.width).contains(&p.x) && (0.0..=size.height).contains(&p.y);
@@ -285,20 +287,12 @@ impl Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use noido_engine::Size;
     use noido_text::testing::page;
 
-    fn layout(pages: usize) -> Layout {
-        let mut layout = Layout::new(vec![
-            Size {
-                width: 600.0,
-                height: 800.0
-            };
-            pages
-        ]);
-        layout.arrange(1.0, 1000.0, 1000.0);
-        layout
-    }
+    const PAGE: Option<Size> = Some(Size {
+        width: 600.0,
+        height: 800.0,
+    });
 
     fn at(page: usize, char: usize) -> Spot {
         Spot::At(Caret { page, char })
@@ -399,56 +393,43 @@ mod tests {
     #[test]
     fn spot_inside_page_with_text() {
         let t = texts();
-        let spot = spot_at(
-            &layout(4),
-            point(0, 93.0, 97.0),
-            PageTextState::Known(&t[0]),
-        );
+        let spot = spot_at(PAGE, point(0, 93.0, 97.0), PageTextState::Known(&t[0]));
         assert_eq!(spot, at(0, 4));
     }
 
     #[test]
     fn spot_on_page_without_text() {
         let empty = PageText::new(Vec::new());
-        let spot = spot_at(
-            &layout(4),
-            point(1, 300.0, 400.0),
-            PageTextState::Known(&empty),
-        );
+        let spot = spot_at(PAGE, point(1, 300.0, 400.0), PageTextState::Known(&empty));
         assert_eq!(spot, at(1, 0));
     }
 
     #[test]
     fn spot_waiting_without_text_known() {
         let p = point(1, 300.0, 400.0);
-        assert_eq!(
-            spot_at(&layout(4), p, PageTextState::Unknown),
-            Spot::Waiting(p)
-        );
+        assert_eq!(spot_at(PAGE, p, PageTextState::Unknown), Spot::Waiting(p));
     }
 
     #[test]
     fn spot_in_gap_is_boundary() {
-        let l = layout(4);
         assert_eq!(
-            spot_at(&l, point(0, 300.0, 805.0), PageTextState::Unknown),
+            spot_at(PAGE, point(0, 300.0, 805.0), PageTextState::Unknown),
             at(1, 0)
         );
         assert_eq!(
-            spot_at(&l, point(1, 300.0, -5.0), PageTextState::Unknown),
+            spot_at(PAGE, point(1, 300.0, -5.0), PageTextState::Unknown),
             at(1, 0)
         );
     }
 
     #[test]
     fn spot_in_dual_gap() {
-        let l = layout(4);
         assert_eq!(
-            spot_at(&l, point(0, 605.0, 100.0), PageTextState::Unknown),
+            spot_at(PAGE, point(0, 605.0, 100.0), PageTextState::Unknown),
             at(1, 0)
         );
         assert_eq!(
-            spot_at(&l, point(1, -5.0, 100.0), PageTextState::Unknown),
+            spot_at(PAGE, point(1, -5.0, 100.0), PageTextState::Unknown),
             at(1, 0)
         );
     }

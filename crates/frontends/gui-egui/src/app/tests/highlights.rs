@@ -1054,9 +1054,11 @@ fn a_highlights_end_let_go_while_its_text_waits_is_kept() {
         )
     });
     h.frames(2, vec![]);
-    let noido_core::Spot::At(caret) =
-        noido_core::spot_at(h.app.view.layout(), point, h.app.session.texts().get(1))
-    else {
+    let noido_core::Spot::At(caret) = noido_core::spot_at(
+        h.app.view.layout().page_size(point.page),
+        point,
+        h.app.session.texts().get(1),
+    ) else {
         panic!("page 1's text came; the end is placed");
     };
     assert_eq!(caret.page, 1);
@@ -1142,7 +1144,7 @@ fn a_waiting_end_moves_with_its_page_turned() {
     });
     h.frames(2, vec![]);
     let placed = |p: noido_core::DocPoint| match noido_core::spot_at(
-        h.app.view.layout(),
+        h.app.view.layout().page_size(p.page),
         p,
         h.app.session.texts().get(1),
     ) {
