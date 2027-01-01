@@ -504,7 +504,7 @@ impl State {
         } = *pages;
         let spot = |pos: egui::Pos2| {
             let p = layout.doc_point(pos.x - content.min.x, pos.y - content.min.y)?;
-            Some(spot_at(layout, p, texts.get(p.page)))
+            Some(spot_at(layout.page_size(p.page), p, texts.get(p.page)))
         };
         let (pointer, released) =
             ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_released()));
