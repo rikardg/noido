@@ -46,8 +46,9 @@ is the daily driver; macOS and Windows build but are unchecked.
 - `noido-session`: what every app does with an open document, without its
   pages on the screen. `Session` is one document: its text thread, the
   search, the text of the pages in use, the highlights and notes with their
-  Undo, and saving. It finds the text at a point, for selecting, and says
-  what to draw on a page. `AnyEngine` chooses the engine for a file.
+  Undo, saving, and where the reader is. It finds the text at a point, for
+  selecting, and says what to draw on a page. `AnyEngine` chooses the engine
+  for a file.
 - `noido-state`: per-document view state, TOML via serde.
 - `noido-settings`: `settings.toml`, and the reader's typeset presets in
   `presets.toml`: a change is made in the file as it is then, and

@@ -235,7 +235,8 @@ in view. The app gives both when the reader has moved, and chooses the point.
 The desktop uses the middle of the view, as now. Android uses the top of the
 screen, or the nearest point on a page if that falls between pages.
 
-When the document is opened, the session gives back one of two things:
+The app can ask for the place at any time: when it has opened the document,
+and after it has laid the text out anew. The session gives one of two things:
 
 - in the same layout, the very point it was given, so that the place doesn't
   creep a little each time;
@@ -244,8 +245,9 @@ When the document is opened, the session gives back one of two things:
 It says which, as the app may put them at different heights on the screen.
 
 Zoom and the choice between turning and scrolling stay in the Android app. A
-place saved by the reading-only app isn't moved along; Android can use its own
-as long as the session has none.
+place saved by the reading-only app isn't moved along. Android hands over its
+own once, right after the saved state is read, whatever the session says. If a
+highlight was saved first, the session gives the top of page 1.
 
 ## Steps
 
