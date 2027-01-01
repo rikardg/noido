@@ -753,3 +753,17 @@ fn shown_end(h: &Harness) -> usize {
     let item = &h.app.session.annotations().items()[0];
     item.carets(&h.app.locations).unwrap().1.char
 }
+
+/// On top of the others, as it is the one that the reader writes.
+#[test]
+fn the_icon_of_a_first_note_is_drawn_last() {
+    let (mut h, _) = selecting();
+    highlight_the_cat(&mut h);
+    h.app.select.clear();
+    add_spot(&mut h, 0, 8, "other");
+    let (cat, other) = (h.id(0), h.id(1));
+    assert!(h.app.session.begin_note(cat));
+    h.frames(2, vec![]);
+    let drawn: Vec<_> = h.app.note_icons.iter().map(|(id, _)| *id).collect();
+    assert_eq!(drawn, [CardId::from(other), CardId::from(cat)]);
+}

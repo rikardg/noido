@@ -10,20 +10,24 @@ use noido_core::note_layout::Margins;
 use noido_core::note_place::{self, Hung, Stand};
 use noido_core::{
     Action, Annotation, AnnotationId, Defaults, Direction, DragKind, HighlightColour, History,
-    Keep, Key, KeyPress, Keymap, LocationMap, OFFSET_EPSILON, PageRect, PageTextState, Pins,
-    PresetId, RenderTracker, SidebarState, Spot, Stop, THUMBNAIL_BUDGET, Target, View, ViewMode,
-    ViewState, drag_kind, fit_page, page_point, render_bytes, render_scale, render_side_limit,
-    window_keep, window_order,
+    Keep, Key, KeyPress, Keymap, LocationMap, OFFSET_EPSILON, PageRect, Pins, PresetId,
+    RenderTracker, SidebarState, Spot, Stop, THUMBNAIL_BUDGET, Target, View, ViewMode, ViewState,
+    drag_kind, fit_page, page_point, render_bytes, render_scale, render_side_limit, window_keep,
+    window_order,
 };
 use noido_render::{DocumentInfo, RenderRequest, Renderer, Thumbnailer};
-use noido_session::{Arrived, Change, DraftTarget, First, NotSaved, Session, Source, Stepped};
+use noido_session::{
+    Arrived, Change, DraftTarget, First, Mark, NotSaved, Session, Source, Stepped,
+};
 use noido_settings::Settings;
 use noido_state::{DocKey, DocState, Frame, Moved, Pagelet, Slot, Store};
 
 use crate::failure::Notice;
 use crate::feed::LastChange;
 use crate::frame;
-use crate::image::{FAILED_PAGE, Fades, PageImage, UNREADABLE_PAGE, paint_failure, paint_page};
+use crate::image::{
+    FAILED_PAGE, Fades, PageImage, UNREADABLE_PAGE, paint_areas, paint_failure, paint_page,
+};
 use crate::info;
 use crate::instance::Activation;
 use crate::leave::{Question, Unsaved};
@@ -2916,7 +2920,7 @@ impl NoidoApp {
             } else if response.clicked() {
                 let at = response.interact_pointer_pos().and_then(|pos| {
                     let p = layout.doc_point(pos.x - content.min.x, pos.y - content.min.y)?;
-                    self.note_location(layout, p)
+                    self.session.note_place_at(p).ok().flatten()
                 });
                 if let Some(at) = at {
                     // Inline: `layout` holds the view.
@@ -2946,8 +2950,7 @@ impl NoidoApp {
                 select_tool: Some(self.select.tool),
                 note_here: Some(
                     self.menu_point
-                        .and_then(|p| self.note_location(layout, p))
-                        .is_some(),
+                        .is_some_and(|p| matches!(self.session.note_place_at(p), Ok(Some(_)))),
                 ),
                 typeset_as: typeset_as.as_ref(),
             };
@@ -2968,7 +2971,9 @@ impl NoidoApp {
                 }
                 Some(Some(crate::rotation_menu::Choice::Preset(id))) => preset = Some(id),
                 Some(Some(crate::rotation_menu::Choice::AddNoteHere)) => {
-                    if let Some(at) = self.menu_point.and_then(|p| self.note_location(layout, p)) {
+                    if let Some(at) =
+                        (self.menu_point).and_then(|p| self.session.note_place_at(p).ok().flatten())
+                    {
                         // Inline: `layout` holds the view.
                         self.placing_note = false;
                         self.select.clear();
@@ -3336,93 +3341,65 @@ impl NoidoApp {
             // matches. The one being edited follows the selection, so a
             // handle resizes it on screen; while an end of the selection
             // waits for its page's text, it shows the range it has.
-            if let PageTextState::Known(text) = self.session.texts().get(page) {
-                for (id, highlight) in self.session.annotations().iter() {
-                    let editing = self.select.editing == Some(id);
-                    let placed = self.select.selection.is_some_and(|s| s.carets().is_some());
-                    let range = if editing && placed {
-                        self.select
-                            .selection
-                            .and_then(|s| s.on_page(page, text.char_count()))
-                    } else {
-                        highlight.on_page(page, text.char_count(), &self.locations)
-                    };
-                    let (Some(range), Some(colour)) = (range, highlight.colour) else {
-                        continue;
-                    };
-                    let fill = select::highlight_fill(colour, dark);
-                    for area in text.rects(range) {
-                        let min = rect.min + vec2(area.x, area.y) * layout.scale();
-                        let size = vec2(area.width, area.height) * layout.scale();
-                        painter.rect_filled(Rect::from_min_size(min, size), 0.0, fill);
-                    }
-                }
+            let marks = self.session.marks_on(page).unwrap_or_default();
+            for (colour, areas) in self.highlight_areas(page, &marks) {
+                let fill = select::highlight_fill(colour, dark);
+                paint_areas(painter, rect.min, layout.scale(), &areas, fill);
             }
-            // Notes' icons, over the highlights they belong to; and the
-            // icon of one being written, not yet in the list.
-            if let PageTextState::Known(text) = self.session.texts().get(page) {
-                for (id, annotation) in self
-                    .session
-                    .annotations()
-                    .notes()
-                    .map(|(id, noted)| (CardId::Note(id), noted))
-                    .chain(drafted.iter().map(|(id, annotation)| (*id, annotation)))
-                {
-                    let Some(at) = notes::icon_anchor(annotation, page, text, &self.locations)
-                    else {
-                        continue;
-                    };
-                    let anchor = Rect::from_min_size(
-                        rect.min + vec2(at.x, at.y) * layout.scale(),
-                        vec2(0.0, at.height * layout.scale()),
-                    );
-                    let icon = notes::icon_rect(anchor);
-                    let colour = annotation
-                        .colour
-                        .map_or(ui.visuals().window_fill, select::swatch_colour);
-                    let ink = ui.visuals().text_color();
-                    let alpha = if self.cards.lit == Some(id) {
-                        1.0
-                    } else {
-                        notes::ICON_ALPHA
-                    };
-                    notes::paint_icon(painter, icon, colour, ink, alpha);
-                    self.note_icons.push((id, icon));
-                    self.note_icon_pages.push(page);
-                }
+            // Notes' icons, over the highlights they belong to. That of a note
+            // being written for the first time is last, on top of the others.
+            let first_note = drafted.as_ref().and_then(|(id, _)| id.note());
+            let (last, others): (Vec<_>, Vec<_>) =
+                (marks.iter()).partition(|mark| Some(mark.id) == first_note);
+            let others = others.into_iter().chain(last);
+            let mut icons: Vec<_> = others
+                .filter_map(|mark| Some((CardId::Note(mark.id), mark.colour, mark.icon?)))
+                .collect();
+            if let Some((CardId::New, spot)) = &drafted
+                && let Ok(Some(at)) = self.session.new_note_on(page)
+            {
+                icons.push((CardId::New, spot.colour, at));
+            }
+            for (id, colour, at) in icons {
+                let anchor = Rect::from_min_size(
+                    rect.min + vec2(at.x, at.y) * layout.scale(),
+                    vec2(0.0, at.height * layout.scale()),
+                );
+                let icon = notes::icon_rect(anchor);
+                let colour = colour.map_or(ui.visuals().window_fill, select::swatch_colour);
+                let ink = ui.visuals().text_color();
+                let alpha = if self.cards.lit == Some(id) {
+                    1.0
+                } else {
+                    notes::ICON_ALPHA
+                };
+                notes::paint_icon(painter, icon, colour, ink, alpha);
+                self.note_icons.push((id, icon));
+                self.note_icon_pages.push(page);
             }
             // The selection, under the matches; a highlight being edited
             // already shows it in its own colour.
             if self.select.editing.is_none()
-                && let Some(selection) = &self.select.selection
-                && let PageTextState::Known(text) = self.session.texts().get(page)
-                && let Some(range) = selection.on_page(page, text.char_count())
+                && let Some((a, b)) = self.select.selection.and_then(|s| s.carets())
+                && let Ok(areas) = self.session.areas_between(a, b, page)
             {
                 let fill = ui
                     .visuals()
                     .selection
                     .bg_fill
                     .gamma_multiply(SELECTION_OPACITY);
-                for area in text.rects(range) {
-                    let min = rect.min + vec2(area.x, area.y) * layout.scale();
-                    let size = vec2(area.width, area.height) * layout.scale();
-                    painter.rect_filled(Rect::from_min_size(min, size), 0.0, fill);
-                }
+                paint_areas(painter, rect.min, layout.scale(), &areas, fill);
             }
             // Matches over the page, the current one stronger.
-            let first = hits.first_on(page).unwrap_or(0);
+            let current = hits.current_on(page);
             let warning = ui.visuals().warn_fg_color;
             for (i, hit) in hits.on_page(page).iter().enumerate() {
-                let fill = if hits.current() == Some(first + i) {
+                let fill = if current == Some(i) {
                     search::current_fill(warning)
                 } else {
                     search::highlight_fill(warning)
                 };
-                for area in &hit.text.rects {
-                    let min = rect.min + vec2(area.x, area.y) * layout.scale();
-                    let size = vec2(area.width, area.height) * layout.scale();
-                    painter.rect_filled(Rect::from_min_size(min, size), 0.0, fill);
-                }
+                paint_areas(painter, rect.min, layout.scale(), &hit.text.rects, fill);
             }
         }
 
@@ -3817,23 +3794,34 @@ impl NoidoApp {
         self.session.add_highlight(start, end, colour)
     }
 
-    /// Where a note placed at `p` goes: the caret there, on a page whose
-    /// text is known and has some; `None` elsewhere.
-    fn note_location(
+    /// The highlights to draw on `page`, which has these `marks`. The one being
+    /// edited is where the selection is.
+    fn highlight_areas(
         &self,
-        layout: &noido_core::Layout,
-        p: noido_core::DocPoint,
-    ) -> Option<noido_core::Location> {
-        let size = layout.page_size(p.page)?;
-        let inside = (0.0..=size.width).contains(&p.x) && (0.0..=size.height).contains(&p.y);
-        let PageTextState::Known(text) = self.session.texts().get(p.page) else {
-            return None;
-        };
-        if !inside || text.char_count() == 0 {
-            return None;
+        page: usize,
+        marks: &[Mark],
+    ) -> Vec<(HighlightColour, Vec<noido_text::Rect>)> {
+        let selected = self.select.selection.and_then(|s| s.carets());
+        let edited = self.select.editing.zip(selected).and_then(|(id, (a, b))| {
+            let colour = self.session.annotations().get(id)?.colour?;
+            let areas = self.session.areas_between(a, b, page).ok()?;
+            Some((id, colour, areas))
+        });
+        let others = marks.iter().filter_map(|mark| {
+            let is_edited = edited.as_ref().is_some_and(|(id, ..)| *id == mark.id);
+            (!is_edited).then_some((mark.id, mark.colour?, mark.areas.clone()))
+        });
+        let mut all: Vec<_> = others.collect();
+        if let Some(edited) = edited {
+            // In its place among the others, also on a page that it isn't on
+            // without the selection.
+            let ids = self.session.annotations().ids();
+            let place = |id| ids.iter().position(|&i| i == id);
+            let at = all.partition_point(|(id, ..)| place(*id) < place(edited.0));
+            all.insert(at, edited);
         }
-        let char = text.caret_at(p.x, p.y)?;
-        self.locations.location(p.page, char)
+        let drawn = all.into_iter().map(|(_, colour, areas)| (colour, areas));
+        drawn.collect()
     }
 
     /// The note being written that has no icon of its own yet: a new
@@ -3921,10 +3909,8 @@ impl NoidoApp {
         let on_page = || {
             let item = self.noted(id)?;
             let page = item.caret(&self.locations)?.page;
-            let PageTextState::Known(text) = self.session.texts().get(page) else {
-                return None;
-            };
-            let at = notes::icon_anchor(item, page, text, &self.locations)?;
+            let marks = self.session.marks_on(page).ok()?;
+            let at = (marks.iter().find(|mark| Some(mark.id) == id.note()))?.icon?;
             let (x, y) = self.view.layout().content_point(noido_core::DocPoint {
                 page,
                 x: at.x,
@@ -6162,8 +6148,7 @@ impl NoidoApp {
                 scrolling: self
                     .pages_scrolled_at
                     .is_some_and(|at| ctx.input(|i| i.time) - at < 0.25),
-                highlights: self.session.annotations().items(),
-                texts: self.session.texts(),
+                session: &self.session,
                 numbers: &self.links.numbers,
                 outline: self.links.outline.as_mut(),
                 current_entry,

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use eframe::egui::{self, Color32, ColorImage, Rect, TextureHandle, TextureOptions, pos2};
+use eframe::egui::{self, Color32, ColorImage, Rect, TextureHandle, TextureOptions, pos2, vec2};
 use noido_core::Paper;
 use noido_engine::Rgba8Image;
 
@@ -96,6 +96,22 @@ pub(crate) fn paint_page(
         }
     }
     false
+}
+
+/// Fills `areas` of a page, which are in its points. Its top left corner is at
+/// `corner`, and it is shown at `scale`.
+pub(crate) fn paint_areas(
+    painter: &egui::Painter,
+    corner: egui::Pos2,
+    scale: f32,
+    areas: &[noido_text::Rect],
+    fill: Color32,
+) {
+    for area in areas {
+        let min = corner + vec2(area.x, area.y) * scale;
+        let size = vec2(area.width, area.height) * scale;
+        painter.rect_filled(Rect::from_min_size(min, size), 0.0, fill);
+    }
 }
 
 /// Marks a page whose render failed, painted over what [`paint_page`] drew.
