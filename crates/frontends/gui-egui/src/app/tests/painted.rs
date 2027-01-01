@@ -41,7 +41,37 @@ pub(super) fn text_shape_color(t: &TextShape) -> Color32 {
         .unwrap_or(t.fallback_color)
 }
 
+/// How much of what is under it `clipped` hides at `at`, from 0 to 1. An image
+/// counts as a full one.
+fn hides(clipped: &ClippedShape, at: egui::Pos2) -> f32 {
+    if !clipped.clip_rect.contains(at) {
+        return 0.0;
+    }
+    let over = |fill: Color32| f32::from(fill.a()) / 255.0;
+    match &clipped.shape {
+        Shape::Rect(r) if r.blur_width == 0.0 && r.rect.contains(at) => over(r.fill),
+        Shape::Circle(c) if c.center.distance(at) <= c.radius => over(c.fill),
+        Shape::Mesh(mesh) if mesh.calc_bounds().contains(at) => {
+            let colours = mesh.vertices.iter().map(|vertex| over(vertex.color));
+            colours.reduce(f32::min).unwrap_or(0.0)
+        }
+        _ => 0.0,
+    }
+}
+
 impl Screen {
+    /// How much of the shape `nth` comes through what was painted over it at
+    /// `at`, from 0 to 1: nothing where it is cut off.
+    pub(super) fn comes_through(&self, nth: usize, at: egui::Pos2) -> f32 {
+        let Some((shape, above)) = self.shapes[nth..].split_first() else {
+            return 0.0;
+        };
+        if !shape.clip_rect.contains(at) {
+            return 0.0;
+        }
+        above.iter().map(|above| 1.0 - hides(above, at)).product()
+    }
+
     /// Every shape painted, the lowest first, with none inside another.
     pub(super) fn painted_shapes(&self) -> impl DoubleEndedIterator<Item = &Shape> {
         self.shapes.iter().map(|clipped| &clipped.shape)
@@ -217,6 +247,42 @@ pub(super) fn fill_at(h: &Screen, at: egui::Pos2) -> Color32 {
 pub(super) fn line_from(h: &Screen, at: egui::Pos2) -> bool {
     h.painted_lines()
         .any(|(ends, _)| ends.iter().any(|p| p.distance(at) < 1.0))
+}
+
+/// Otherwise a test would find what the reader can't see.
+#[test]
+fn what_is_painted_over_or_cut_off_does_not_come_through() {
+    let whole = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 20.0));
+    let at = whole.center();
+    let over = |shape: Shape| {
+        let mut screen = Screen::new("adwaita", vec2(200.0, 200.0), 1024);
+        let clip_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(80.0, 200.0));
+        let under = Shape::rect_filled(whole, 0.0, Color32::YELLOW);
+        let transform_after_tessellation = egui::emath::TSTransform::IDENTITY;
+        let clipped = [under, shape].map(|shape| ClippedShape {
+            clip_rect,
+            shape,
+            transform_after_tessellation,
+        });
+        screen.shapes = clipped.to_vec();
+        screen
+    };
+    let image = |tint| {
+        let mut mesh = egui::Mesh::with_texture(egui::TextureId::User(1));
+        mesh.add_rect_with_uv(whole, whole, tint);
+        Shape::mesh(mesh)
+    };
+    let through = |shape| over(shape).comes_through(0, at);
+    assert_eq!(through(Shape::Noop), 1.0);
+    assert_eq!(over(Shape::Noop).comes_through(0, pos2(90.0, 10.0)), 0.0);
+    assert_eq!(through(image(Color32::WHITE)), 0.0);
+    assert_eq!(through(image(Color32::TRANSPARENT)), 1.0);
+    let filled = |fill| Shape::rect_filled(whole, 0.0, fill);
+    assert_eq!(through(filled(Color32::BLACK)), 0.0);
+    assert!((through(filled(Color32::from_black_alpha(51))) - 0.8).abs() < 0.001);
+    assert_eq!(through(Shape::circle_filled(at, 3.0, Color32::BLACK)), 0.0);
+    let beside = Shape::circle_filled(at + vec2(9.0, 0.0), 3.0, Color32::BLACK);
+    assert_eq!(through(beside), 1.0);
 }
 
 /// Otherwise a test that something is not painted would miss a shape that is

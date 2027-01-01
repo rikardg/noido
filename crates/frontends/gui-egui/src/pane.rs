@@ -146,6 +146,15 @@ impl Pane {
         }
     }
 
+    /// [`app`](Self::app), for a test that only looks.
+    #[cfg(test)]
+    pub fn document_open(&self) -> Option<&NoidoApp> {
+        match &self.stage {
+            Stage::Document(app) => Some(app),
+            Stage::Opening { .. } | Stage::Failed(_) => None,
+        }
+    }
+
     /// The document, once it is open.
     pub fn app(&mut self) -> Option<&mut NoidoApp> {
         match &mut self.stage {

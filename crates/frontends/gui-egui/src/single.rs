@@ -93,6 +93,14 @@ impl Single {
         self.failed.clone()
     }
 
+    /// The window's document, once it is open; why it can't be, if it can't.
+    #[cfg(test)]
+    pub(crate) fn document(&self) -> Result<Option<&NoidoApp>, &str> {
+        self.pane
+            .failure()
+            .map_or(Ok(self.pane.document_open()), Err)
+    }
+
     /// Loads the document on a worker, which wakes the window when done.
     fn load(&mut self, ctx: &egui::Context, target: Option<Target>) {
         let open_doc = self.open_doc.clone();
