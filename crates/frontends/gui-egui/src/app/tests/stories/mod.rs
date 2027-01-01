@@ -31,7 +31,16 @@ macro_rules! stories {
 }
 
 stories! {
+    closing_when_saving_fails,
+    file_edited_just_before_quitting,
+    file_edited_while_closed,
+    file_edited_while_open,
+    file_written_in_place_while_open,
     highlight_just_before_quitting,
+    new_note_being_written_when_quitting,
+    note_being_written_when_quitting,
+    reading_place_after_quitting,
+    reading_place_while_file_is_edited,
 }
 
 /// Carries out the story `name`, and says at which line it goes wrong.
