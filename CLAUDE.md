@@ -64,6 +64,11 @@ is the daily driver; macOS and Windows build but are unchecked.
   presses and window sizes via `RawInput`). GUI behaviour is tested there.
   `feed.rs` owns `settings.toml` and `presets.toml`: windows change them
   through a feed, whose thread alone reads and writes the file.
+- `stories/`: end-to-end tests, one step on each line, to be shared by the
+  desktop and Android apps; so far only the desktop runs them. `steps.txt`
+  lists the steps. `app/tests/stories/` in `gui-egui` carries them out, and
+  a new story also goes in `stories!` there. A new story counts only once
+  you have broken the code on purpose and seen it fail.
 
 ## Build and check
 
@@ -118,7 +123,7 @@ is the daily driver; macOS and Windows build but are unchecked.
   hasn't seen the code understand them? Reword them before the PR is
   pushed; commits in `main` can't be changed.
 - Rebuild release after anything the user will try, and tell them what to
-  check by hand.
+  check by hand, each with the reason why it can't be a story.
 
 ## Commits
 
