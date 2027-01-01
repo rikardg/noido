@@ -16,7 +16,7 @@ pub use draft::{Draft, DraftTarget};
 pub use engine::AnyEngine;
 pub use highlights::{Finished, Found, Listed, Stepped, Updated};
 pub use noido_render::Transforms;
-pub use on_page::Unread;
+pub use on_page::{Line, Mark, Unread};
 pub use saving::{NotSaved, SAVE_DELAY};
 pub use search::{Arrived, First, NO_TEXT, Progress, Search};
 pub use session::{Change, Received, Session, Source, Wake};
