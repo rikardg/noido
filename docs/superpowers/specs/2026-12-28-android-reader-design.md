@@ -120,8 +120,11 @@ there are also pairs of pages: see `2026-12-29-android-two-pages-design.md`.
   short way into its place, and going back it does the reverse. In a swipe
   the pages follow the finger, but only inside the frame that they take up
   together, with the next page right behind the other.
-- A swipe that brings the system bars back brings the menu too. If the
-  same swipe is also Back, it does what it does without the menu.
+- A swipe from the top or the bottom brings the system bars back, but not the
+  menu, as it is often meant for Android: to go home or to another app. The
+  bars are hidden again after three seconds. A swipe from the side can bring
+  them too, but it is also Back. Before Android 12, the first swipe from the
+  side only brings the bars, and the next one is Back.
 - Pinching zooms, and a double tap zooms in and out. The page is drawn
   sharply again after a zoom. In a page that is zoomed in, a drag moves
   it, and only a tap turns the page.

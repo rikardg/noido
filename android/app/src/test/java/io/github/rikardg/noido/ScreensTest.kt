@@ -1,10 +1,13 @@
 package io.github.rikardg.noido
 
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.WindowInfo
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -114,12 +117,21 @@ class ScreensTest {
 
     private val restored by lazy { StateRestorationTester(compose) }
 
+    /** Whether something else is in front of noido, like the notifications. */
+    private var behind by mutableStateOf(false)
+
     /** What is shown once the app was closed and started again. */
     private var next: Showing? = null
 
     private fun start(entries: List<Entry> = emptyList()) = restored.setContent {
         val showing = remember { next } ?: showing
-        App(showing, Listed(entries, failures = failures), Nothing, reader, news, onBack = { backs++ })
+        val window = LocalWindowInfo.current
+        val info = object : WindowInfo by window {
+            override val isWindowFocused get() = window.isWindowFocused && !behind
+        }
+        CompositionLocalProvider(LocalWindowInfo provides info) {
+            App(showing, Listed(entries, failures = failures), Nothing, reader, news, onBack = { backs++ })
+        }
     }
 
     private lateinit var document: Document
@@ -283,109 +295,85 @@ class ScreensTest {
         assertEquals(WindowInsetsControllerCompat.BEHAVIOR_DEFAULT, bars.systemBarsBehavior)
     }
 
-    @Test
-    fun theMenuComesWithTheSystemBars() {
-        read()
-        assertFalse(isMenuShown())
-        // As Android does for a swipe down from the top.
+    private fun areBarsShown() =
+        ViewCompat.getRootWindowInsets(compose.activity.window.decorView)!!.isVisible(Type.statusBars())
+
+    /** Brings the bars, as Android does for a swipe from the top or the bottom. */
+    private fun swipeBarsIn() {
         compose.runOnUiThread { bars.show(Type.systemBars()) }
         compose.waitForIdle()
+        assertTrue(areBarsShown())
+        assertFalse(isMenuShown())
+    }
+
+    @Test
+    fun theSystemBarsComeWithoutTheMenuAndGoAgain() {
+        read()
+        swipeBarsIn()
+        compose.mainClock.advanceTimeBy(2000)
+        compose.waitForIdle()
+        assertTrue(areBarsShown())
+        compose.mainClock.advanceTimeBy(1500)
+        compose.waitForIdle()
+        assertFalse(areBarsShown())
+        assertFalse(isMenuShown())
+        // And once more, as the first time.
+        swipeBarsIn()
+        compose.mainClock.advanceTimeBy(3500)
+        compose.waitForIdle()
+        assertFalse(areBarsShown())
+    }
+
+    @Test
+    fun theSystemBarsStayWhileSomethingElseIsInFront() {
+        read()
+        swipeBarsIn()
+        behind = true
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeBy(5000)
+        compose.waitForIdle()
+        assertTrue(areBarsShown())
+        behind = false
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeBy(3500)
+        compose.waitForIdle()
+        assertFalse(areBarsShown())
+    }
+
+    @Test
+    fun theSystemBarsStayIfTheMenuIsOpenedWhileTheyAreThere() {
+        read()
+        swipeBarsIn()
+        openMenu()
+        compose.mainClock.advanceTimeBy(5000)
+        compose.waitForIdle()
+        assertTrue(areBarsShown())
         assertTrue(isMenuShown())
         tapPages()
-        assertFalse(isMenuShown())
+        assertFalse(areBarsShown())
     }
 
-    /** Brings the bars, as from the top, or where Back isn't a gesture. */
-    private fun swipeBarsIn(lifted: Boolean = false) {
-        compose.onRoot().performTouchInput {
-            down(Offset(width / 2f, 1f))
-            moveBy(Offset(0f, height / 4f))
-        }
-        if (lifted) compose.onRoot().performTouchInput { up() }
-        compose.runOnUiThread { bars.show(Type.systemBars()) }
-        compose.waitForIdle()
-        if (!lifted) compose.onRoot().performTouchInput { up() }
+    /** From Android 12 on, one swipe from the side is both. */
+    @Test
+    fun backShowsTheMenuFirstAfterASwipeForTheSystemBars() {
+        read()
+        swipeBarsIn()
+        back()
         compose.waitForIdle()
         assertTrue(isMenuShown())
-    }
-
-    /** The bars come while the finger is still down, and Back when it is lifted. */
-    private fun swipeBack() {
-        compose.onRoot().performTouchInput { down(Offset(1f, height / 2f)) }
-        compose.runOnUiThread { bars.show(Type.systemBars()) }
-        compose.waitForIdle()
-        compose.onRoot().performTouchInput { cancel() }
-        back()
-        compose.waitForIdle()
-    }
-
-    @Test
-    fun aSwipeBackThatBringsTheSystemBarsOnlyShowsTheMenu() {
-        read()
-        swipeBack()
-        assertTrue(isMenuShown())
         assertEquals(0, backs)
-        swipeBack()
-        assertEquals(1, backs)
-    }
-
-    @Test
-    fun aSwipeBackThatBringsTheSystemBarsReturnsFromALink() {
-        read(at = 1)
-        follow(3)
-        swipeBack()
-        assertEquals(1, place.page)
-        assertFalse(isMenuShown())
-        assertEquals(0, backs)
-    }
-
-    @Test
-    fun backLeavesAfterTheMenuCameWithTheSystemBars() {
-        read()
-        compose.runOnUiThread { bars.show(Type.systemBars()) }
-        compose.waitForIdle()
-        swipeBack()
-        assertEquals(1, backs)
-    }
-
-    /** The buttons of Android aren't in the window of noido. */
-    @Test
-    fun theBackButtonLeavesAfterASwipeForTheSystemBars() {
-        read()
-        swipeBarsIn()
         back()
         compose.waitForIdle()
         assertEquals(1, backs)
     }
 
     @Test
-    fun theBackButtonLeavesIfTheSystemBarsCameAfterTheFingerWasLifted() {
-        read()
-        swipeBarsIn(lifted = true)
-        back()
-        compose.waitForIdle()
-        assertEquals(1, backs)
-    }
-
-    @Test
-    fun theBackButtonReturnsFromALinkAfterASwipeForTheSystemBars() {
+    fun backReturnsFromALinkAfterASwipeForTheSystemBars() {
         read(at = 1)
         follow(3)
         swipeBarsIn()
         back()
         compose.waitForIdle()
-        assertEquals(1, place.page)
-        assertFalse(isMenuShown())
-        assertEquals(0, backs)
-    }
-
-    /** On an older Android the first swipe only brings the bars. */
-    @Test
-    fun theSecondSwipeReturnsFromALinkWhereTheFirstOnlyBringsTheSystemBars() {
-        read(at = 1)
-        follow(3)
-        swipeBarsIn()
-        swipeBack()
         assertEquals(1, place.page)
         assertFalse(isMenuShown())
         assertEquals(0, backs)
@@ -395,9 +383,6 @@ class ScreensTest {
     fun backLeavesFromAMenuThatTheReaderOpenedAfterALink() {
         read(at = 1)
         follow(3)
-        swipeBarsIn()
-        tapPages()
-        assertFalse(isMenuShown())
         tapPages()
         assertTrue(isMenuShown())
         back()
@@ -408,14 +393,13 @@ class ScreensTest {
     @Test
     fun theSystemBarsComeWithTheMenuAndThePagesStay() {
         read()
-        val bars = { ViewCompat.getRootWindowInsets(compose.activity.window.decorView)!!.isVisible(Type.statusBars()) }
         val size = pagesView()!!.run { width to height }
-        assertFalse(bars())
+        assertFalse(areBarsShown())
         openMenu()
-        assertTrue(bars())
+        assertTrue(areBarsShown())
         assertEquals(size, pagesView()!!.run { width to height })
         tapPages()
-        assertFalse(bars())
+        assertFalse(areBarsShown())
     }
 
     @Test
