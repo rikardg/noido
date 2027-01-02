@@ -25,6 +25,7 @@ mod preview;
 mod quote;
 #[cfg(test)]
 mod reflow_tests;
+pub mod render_plan;
 mod selection;
 mod sidebar;
 mod target;
