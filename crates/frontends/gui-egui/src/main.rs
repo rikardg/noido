@@ -27,6 +27,7 @@ mod note_cards;
 mod notes;
 mod open;
 mod page_number;
+mod pagelet;
 mod pane;
 mod presets;
 mod relayout;
