@@ -23,6 +23,7 @@ mod interrupt;
 mod leave;
 mod links;
 mod load;
+mod note_cards;
 mod notes;
 mod open;
 mod page_number;
