@@ -23,6 +23,7 @@ mod place;
 mod presets;
 mod preview;
 mod quote;
+mod record;
 #[cfg(test)]
 mod reflow_tests;
 pub mod render_plan;
@@ -60,6 +61,7 @@ pub use place::*;
 pub use presets::*;
 pub use preview::*;
 pub use quote::*;
+pub use record::*;
 pub use selection::*;
 pub use sidebar::*;
 pub use target::*;

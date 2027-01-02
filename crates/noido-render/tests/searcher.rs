@@ -879,6 +879,7 @@ fn highlight(
         }),
         orphaned: false,
         old_place: false,
+        record: noido_core::Record::default(),
     }
 }
 

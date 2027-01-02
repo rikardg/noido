@@ -2340,6 +2340,7 @@ impl StoredHighlight {
             }),
             orphaned: self.orphaned,
             old_place: self.quote.is_none() && !here,
+            record: noido_core::Record::default(),
         })
     }
 }
@@ -2981,6 +2982,7 @@ mod writer_tests {
             quote: None,
             orphaned: false,
             old_place: false,
+            record: noido_core::Record::default(),
         }
     }
 
@@ -3144,6 +3146,7 @@ mod writer_tests {
             quote,
             orphaned: false,
             old_place: false,
+            record: noido_core::Record::default(),
         };
         let having = |annotations| changed(|s| s.annotations = annotations);
         let old = highlight(6, None);
