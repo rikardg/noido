@@ -372,6 +372,22 @@ fn entering_fullscreen_behind_a_page_leaves_the_sidebar_to_the_search() {
     }
 }
 
+/// The macOS menu still opens Settings while another page is open.
+#[test]
+fn settings_open_in_the_place_of_the_document_info() {
+    let mut h = with_info_source(b"Info Title");
+    h.app.queue(Action::ShowDocumentInfo);
+    h.frames(2, vec![]);
+    assert!(h.app.info_page.is_some(), "no document info");
+    h.app.queue(Action::OpenSettings);
+    h.frames(2, vec![]);
+    assert!(h.app.settings_page.is_some(), "no settings");
+    assert!(h.app.info_page.is_none(), "the document info is still open");
+    h.press(egui::Key::Escape, Modifiers::NONE);
+    h.frames(2, vec![]);
+    assert!(!h.app.page_open(), "one Esc didn't close what was open");
+}
+
 #[test]
 fn closing_settings_makes_a_sidebar_search_opened_the_readers() {
     let mut h = Harness::new();
