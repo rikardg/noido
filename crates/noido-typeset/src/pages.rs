@@ -77,7 +77,7 @@ impl Flow {
             keep,
             new_page,
             head: None,
-            min_start: 2,
+            min_start: OPENING,
             grid_after: false,
             turned: false,
             tall: false,
@@ -109,6 +109,12 @@ pub(crate) struct Placed {
 }
 
 const EPS: f32 = 1e-3;
+
+/// How many lines of a paragraph must open it on a page.
+pub(crate) const OPENING: usize = 2;
+
+/// How many of its last lines a flow that is split gives up to what it keeps.
+pub(crate) const GIVEN: usize = 2;
 
 /// How far past the page's end its lines may come to be from adding up their
 /// heights: more on a page of more lines.
@@ -184,6 +190,44 @@ fn y_after(f: &Flow, y: f32, frame_top: f32, leading: f32) -> f32 {
     }
 }
 
+/// The most space that [`y_after`] leaves between a `grid_after` flow and the
+/// next: half a leading, and up to a whole one to the next line of the grid.
+pub(crate) fn most_after(leading: f32) -> f32 {
+    1.5 * leading
+}
+
+/// The room that `heads` take over what they keep, where the first of them
+/// counted opens a page: the nearest first, and each keeps the one before it.
+/// `under` is the space before what is under the nearest. Those that would
+/// make it more than `most` stay on a page before, with all over them, as do
+/// those over a heading that starts a page or is taller than one.
+///
+/// What is kept is made to fit this room before [`paginate`] sees it, so the
+/// two have to agree.
+pub(crate) fn room_over(heads: impl Iterator<Item = Flow>, under: f32, most: f32) -> f32 {
+    let mut room = 0.0;
+    let mut under = under;
+    for f in heads {
+        // A tall one gives up its last lines, but never leaves one alone
+        // before them: that one counts too.
+        let there = if f.tall {
+            f.lines.len().saturating_sub(GIVEN + 1)
+        } else {
+            0
+        };
+        let from_here = f.lines[there..].iter().sum::<f32>() + f.after + under;
+        if from_here > most {
+            break;
+        }
+        room = from_here;
+        if f.tall || f.new_page {
+            break;
+        }
+        under = f.before + from_here;
+    }
+    room
+}
+
 /// Whether what `f` keeps with it fits after it, `f` ending at `end`:
 /// `rest`, the flows after it, through those that are not split and keep,
 /// all of one that is not split, or the lines that must open one that is.
@@ -214,7 +258,7 @@ fn kept_fits(
         }
         // One that is split leaves lines behind when what it keeps has no
         // room; too short for that, it moves on whole.
-        let gives = if opens { n > least } else { n >= least + 2 };
+        let gives = if opens { n > least } else { n >= least + GIVEN };
         if !next.keep || got < n || (next.split && gives) {
             return true;
         }
@@ -308,13 +352,19 @@ pub(crate) fn paginate(
                     // Whether two of them have room on the page they go to.
                     let two_fit = || {
                         let head = f.head.unwrap_or(0.0);
-                        let two = height_of(&rest[rest.len() - 2..]);
+                        let two = height_of(&rest[rest.len() - GIVEN..]);
                         fits(frame_top + head + two, true)
                     };
                     k = match rest.len() {
-                        n if f.tall => n - if n >= 4 && two_fit() { 2 } else { 0 },
-                        n if n >= least + 2 && f.is_table() && !two_fit() => n - 1,
-                        n if n >= least + 2 => n - 2,
+                        n if f.tall => {
+                            n - if n >= 2 + GIVEN && two_fit() {
+                                GIVEN
+                            } else {
+                                0
+                            }
+                        }
+                        n if n >= least + GIVEN && f.is_table() && !two_fit() => n - 1,
+                        n if n >= least + GIVEN => n - GIVEN,
                         n if opens && n > least => n - 1,
                         n if opens => n,
                         _ => 0,
@@ -1121,6 +1171,87 @@ mod tests {
             0.0
         };
         own + rest
+    }
+
+    #[test]
+    fn the_space_after_a_table_is_at_most_what_was_calculated() {
+        let after = Flow {
+            grid_after: true,
+            ..para(1)
+        };
+        let spaces = (0..1400).map(|n| {
+            let y = 20.0 + n as f32 / 10.0;
+            y_after(&after, y, 20.0, L) - y
+        });
+        let most = spaces.fold(0.0, f32::max);
+        let calculated = most_after(L);
+        assert!(most <= calculated + 0.01, "{most}");
+        assert!(most > calculated - 0.2, "{most}");
+    }
+
+    /// What is under headings that open the document starts where
+    /// [`room_over`] says, on the page of those it counts.
+    #[test]
+    fn headings_take_the_room_that_was_calculated() {
+        let (top, height) = (20.0, 10.0 * L);
+        let (mut counted, mut left, mut talls) = (0, 0, 0);
+        for seed in seeds(0..3000) {
+            let rng = &mut Lcg::of_seed(seed);
+            let mut flows: Vec<Flow> = (0..1 + rng.below(4))
+                .map(|n| Flow {
+                    lines: vec![rng.pick(&[L, 20.0, 31.0]); rng.pick(&[1, 1, 2, 3])],
+                    before: rng.pick(&[0.0, 7.0, 14.0]),
+                    after: 7.0,
+                    new_page: n > 0 && rng.one_in(8),
+                    ..heading(false)
+                })
+                .collect();
+            if rng.one_in(3) {
+                let tall = flows.last_mut().unwrap();
+                tall.lines = vec![L; 11 + rng.below(12)];
+                (tall.tall, tall.split) = (true, true);
+            }
+            let heads = flows.len();
+            // As a figure is: made less tall for the headings, to a point.
+            let (least, wanted) = (
+                rng.pick(&[2.0, 3.0, 5.0]) * L,
+                rng.pick(&[1.0, 6.0, 10.0]) * L,
+            );
+            let most = height - wanted.min(least);
+            let copies = flows.iter().rev().map(|f| Flow {
+                lines: f.lines.clone(),
+                ..*f
+            });
+            let room = room_over(copies, 7.0, most);
+            let full = wanted >= height - room;
+            flows.push(Flow {
+                before: 7.0,
+                ..figure(wanted.min(height - room) / L, false)
+            });
+            let (placed, _) = paginate(&flows, top, height, height);
+            let at = placed.iter().find(|p| p.flow == heads).unwrap();
+            let case = || {
+                let lines = flows.iter().map(|f| (&f.lines, f.before, f.new_page));
+                format!("seed {seed}: {:?}", lines.collect::<Vec<_>>())
+            };
+            let over: Vec<&Placed> = (placed.iter())
+                .filter(|p| p.page == at.page && p.flow < heads)
+                .collect();
+            let real = at.y - top;
+            let foot = at.y + flows[heads].lines[0];
+            assert!(foot <= top + height + 0.01, "too low, {}", case());
+            if over.iter().any(|p| flows[p.flow].tall) {
+                // More of its lines may be there if there is room to spare.
+                talls += usize::from(full);
+                assert!(!full || real <= room + 0.01, "{real} of {room}, {}", case());
+            } else {
+                assert!((real - room).abs() < 0.01, "{real} not {room}, {}", case());
+            }
+            counted += usize::from(room > 0.0);
+            left += usize::from(room > 0.0 && placed[0].page < at.page);
+        }
+        let all = std::env::var("NOIDO_SEEDS").is_err();
+        assert!(!all || counted > 0 && left > 0 && talls > 0);
     }
 
     /// As [`any_flows`] has them, on pages of ten lines, sideways of eight.
