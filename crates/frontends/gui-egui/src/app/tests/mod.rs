@@ -28,6 +28,8 @@ mod theming;
 mod typeset_presets;
 mod window;
 
+use noido_core::render_plan::{KEEP, PREFETCH_BUDGET};
+use noido_core::{Keep, render_bytes, window_order};
 use std::{
     fs,
     path::{Path, PathBuf},

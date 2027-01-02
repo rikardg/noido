@@ -8,12 +8,12 @@ use eframe::egui::scroll_area::{DragScroll, ScrollSource};
 use eframe::egui::{self, Color32, Rect, ScrollArea, Sense, Stroke, Vec2, WidgetInfo, pos2, vec2};
 use noido_core::note_layout::Margins;
 use noido_core::note_place::{self, Hung, Stand};
+use noido_core::render_plan::{self, RenderPlan, Situation};
 use noido_core::{
-    Action, Annotation, AnnotationId, Defaults, Direction, DragKind, HighlightColour, History,
-    Keep, Key, KeyPress, Keymap, LocationMap, OFFSET_EPSILON, PageRect, Pins, PresetId,
-    RenderTracker, SidebarState, Spot, Stop, THUMBNAIL_BUDGET, Target, View, ViewMode, ViewState,
-    drag_kind, fit_page, page_point, render_bytes, render_scale, render_side_limit, window_keep,
-    window_order,
+    Action, Annotation, AnnotationId, Defaults, Direction, DragKind, HighlightColour, History, Key,
+    KeyPress, Keymap, LocationMap, OFFSET_EPSILON, PageRect, Pins, PresetId, RenderTracker,
+    SidebarState, Spot, Stop, THUMBNAIL_BUDGET, Target, View, ViewMode, ViewState, drag_kind,
+    fit_page, page_point, render_side_limit, window_keep,
 };
 use noido_render::{DocumentInfo, RenderRequest, Renderer, Thumbnailer};
 use noido_session::{
@@ -46,18 +46,6 @@ use crate::titlebar::{self, TypesetAs};
 use crate::typesetting;
 use crate::watch::{Reload, Version, Watcher};
 
-/// Spreads (pages in single mode) rendered at full resolution around the
-/// current one, after the visible ones: the current spread, then six ahead
-/// and three behind in the direction of travel (see [`window_order`]).
-const PREFETCH_BUDGET: usize = 10;
-/// Spreads on each side of the current one whose full renders are kept, as
-/// far as [`PAGE_TEXTURE_BUDGET`] allows.
-const KEEP: usize = 8;
-/// The fewest spreads kept whatever the budget: the one on screen and the two
-/// beside it, since a turn can go either way. A floor, not a promise: at a
-/// zoom where a page is 124 MB the three of them are over the budget, and the
-/// budget caps only what is kept beyond them.
-const KEEP_MIN_SPREADS: usize = 1;
 /// The shortest frame to credit, in seconds: egui 0.37 integrations leave
 /// `predicted_dt` at 1/60, and a 120 Hz display is not a reason to keep a
 /// hundred megabytes more.
@@ -2994,189 +2982,41 @@ impl NoidoApp {
             return;
         }
 
-        let max_side = render_side_limit(ui.ctx().input(|i| i.max_texture_side));
-        let visible = layout.visible_pages(viewport.min.y, viewport.max.y);
-        let spread_count = layout.spread_count();
-        // Pages of the spreads `first..=last`, so a spread is never half rendered.
-        let spread_pages = |first: usize, last: usize| {
-            layout.spread_pages(first).start..layout.spread_pages(last).end
-        };
-        let visible = if visible.is_empty() {
-            visible
-        } else {
-            spread_pages(
-                layout.spread_of(visible.start),
-                layout.spread_of(visible.end - 1),
-            )
-        };
-
-        let focus = layout.spread_of(self.focus.unwrap_or(visible.start));
-        let display_scale = self.view.scale() * ui.ctx().pixels_per_point();
-        // A page off screen is rendered, and counted, at the scale it will be
-        // shown at: in paged mode a fit gives each spread its own.
-        let mut spread_scales = self.view.spread_scales((outer.x, outer.y), bar);
-        let mut scale_of = |page: usize| {
-            if visible.contains(&page) {
-                display_scale
-            } else {
-                spread_scales.of(layout.spread_of(page)) * ui.ctx().pixels_per_point()
-            }
-        };
-        let mut bytes_of = |page: usize| {
-            let size = layout.page_size(page).expect("page in range");
-            render_bytes(size, scale_of(page), max_side)
-        };
-        // What is kept is bounded by bytes as much as by spreads: a page costs
-        // its size at its display scale. A document whose pages are ready
-        // within a frame makes them again for less than a turn would wait, so
-        // it keeps only what is on screen. The renderer reports its cost per
-        // megapixel, which is what makes the answer hold when a zoom changes
-        // how many pixels a page is.
-        let frame_ms = ui
-            .ctx()
-            .input(|i| i.predicted_dt.max(DEFAULT_FRAME_SECONDS))
-            * 1000.0;
-        // In paged mode the spreads can differ in what they take, each at its
-        // own scale: a small one on screen says nothing of those around it.
-        let judged = if self.view.continuous() {
-            focus..focus + 1
-        } else {
-            window_keep(spread_count, focus, KEEP)
-        };
-        let spread_megapixels = judged
-            .map(|spread| layout.spread_pages(spread).map(&mut bytes_of).sum::<u64>())
-            .max()
-            .unwrap_or(0) as f32
-            / 4.0
-            / 1e6;
-        let cheap = self
-            .render_cost_per_megapixel()
-            .is_none_or(|per_megapixel| per_megapixel * spread_megapixels < frame_ms);
-        let kept = if cheap {
-            KEEP_MIN_SPREADS
-        } else {
-            kept_spreads(self.texture_budget, spread_count, focus, layout, bytes_of)
-        };
-        let window = window_keep(spread_count, focus, kept);
-        let window = if window.is_empty() {
-            visible.clone()
-        } else {
-            let window = spread_pages(window.start, window.end - 1);
-            window.start.min(visible.start)..window.end.max(visible.end)
-        };
-        // The neighbouring hits' spreads: rendered wherever they are (the
-        // window renders only a few spreads ahead and behind), and kept where
-        // outside the window.
-        let mut ahead: Vec<usize> = Vec::new();
-        for page in hit_pages {
-            for page in layout.spread_pages(layout.spread_of(page)) {
-                if !visible.contains(&page) && !ahead.contains(&page) {
-                    ahead.push(page);
-                }
-            }
-        }
-        // The places Back and Forward would go to: kept sharp so a jump there
-        // is never a thumbnail. The stacks change only on a jump, so
-        // recomputing them each frame refreshes the targets then and leaves
-        // them be while reading on.
-        for point in self.nearest_history_targets() {
-            // A saved history entry may be past the end of a shorter version.
-            // Layout clamping already keeps out-of-range pages out; this also
-            // skips a stale entry whose spread would otherwise keep an
-            // in-range neighbour in dual mode.
-            if point.page >= layout.page_count() {
-                continue;
-            }
-            for page in layout.spread_pages(layout.spread_of(point.page)) {
-                if !visible.contains(&page) && !ahead.contains(&page) {
-                    ahead.push(page);
-                }
-            }
-        }
-        // The pagelet's page is kept sharp even when it is far from the
-        // reader, at the scale the panel draws it.
-        let preview = self.pin_preview.as_ref().and_then(|preview| {
-            let size = layout.page_size(preview.page)?;
-            Some((
-                preview.page,
-                preview.page_rect.width() / size.width * ui.ctx().pixels_per_point(),
-            ))
-        });
-        // A pagelet whose page is gone (a shorter version arrived) is
-        // closed by `pagelet`, later in the same frame.
-        if let Some((page, _)) = preview
-            && !visible.contains(&page)
-            && !ahead.contains(&page)
-        {
-            ahead.push(page);
-        }
-        let mut extra: Vec<usize> = ahead
-            .iter()
-            .copied()
-            .filter(|page| !window.contains(page))
-            .collect();
-        // The pages on screen at the nearest Back and Forward targets: kept so
-        // a return is sharp, but not requested, so a jump renders nothing it
-        // does not show.
-        for point in self.nearest_history_targets() {
-            for page in self.view.band_around(&point) {
-                if !window.contains(&page) && !extra.contains(&page) {
-                    extra.push(page);
-                }
-            }
-        }
-
-        // Visible pages first, then the pagelet's page, then the
-        // neighbouring hits' (stepping to one is likely while searching),
-        // then the window around the current spread, nearest first and
-        // mostly ahead.
-        let mut order: Vec<usize> = visible.clone().collect();
-        if let Some((page, _)) = preview
-            && !visible.contains(&page)
-        {
-            order.push(page);
-        }
-        for page in &ahead {
-            if !order.contains(page) {
-                order.push(*page);
-            }
-        }
-        let keep = Keep { window, extra };
-        // Only what would be kept is worth asking for: a page the budget would
-        // drop on arrival is a page rendered for nothing.
-        for spread in window_order(spread_count, focus, self.direction, PREFETCH_BUDGET) {
-            order.extend(
-                layout
-                    .spread_pages(spread)
-                    .filter(|page| !visible.contains(page) && keep.contains(*page)),
-            );
-        }
-
+        let RenderPlan {
+            visible,
+            keep,
+            renders,
+        } = render_plan::plan(
+            &self.view,
+            &Situation {
+                shown: (viewport.min.y, viewport.max.y),
+                outer: (outer.x, outer.y),
+                bar,
+                pixels_per_point: ui.ctx().pixels_per_point(),
+                max_side: render_side_limit(ui.ctx().input(|i| i.max_texture_side)),
+                focus: self.focus,
+                direction: self.direction,
+                hits: hit_pages,
+                history: self.nearest_history_targets(),
+                pagelet: (self.pin_preview.as_ref())
+                    .map(|preview| (preview.page, preview.page_rect.width())),
+                budget: self.texture_budget,
+                cost_per_megapixel: self.render_cost_per_megapixel(),
+                frame_ms: ui
+                    .ctx()
+                    .input(|i| i.predicted_dt.max(DEFAULT_FRAME_SECONDS))
+                    * 1000.0,
+            },
+        );
         // Set before requesting: the render thread skips pages outside this
         // set, and the tracker forgets them below, so none stays pending.
         self.renderer.set_keep(keep.clone());
         // Pages requested earlier, while scrolling past, wait behind these.
-        self.renderer.set_priority(order.clone());
-
-        if display_scale > 0.0 {
-            for page in order {
-                // A page both on screen and in the pagelet is rendered once,
-                // at whichever scale needs more pixels.
-                let scale = match preview {
-                    Some((previewed, panel_scale)) if previewed == page => {
-                        panel_scale.max(if visible.contains(&page) {
-                            display_scale
-                        } else {
-                            0.0
-                        })
-                    }
-                    _ => scale_of(page),
-                };
-                let wanted = self.tracker.wanted(page..page + 1, |page| {
-                    let size = layout.page_size(page).expect("page in range");
-                    render_scale(size, scale, max_side)
-                });
-                for (page, scale) in wanted {
+        let order = renders.iter().map(|&(page, _)| page).collect();
+        self.renderer.set_priority(order);
+        if self.view.scale() > 0.0 {
+            for (page, scale) in renders {
+                for (page, scale) in self.tracker.wanted(page..page + 1, |_| scale) {
                     #[cfg(test)]
                     self.renders_asked.push((page, scale));
                     self.renderer.request(RenderRequest { page, scale });
@@ -3187,7 +3027,7 @@ impl NoidoApp {
         if let Some(thumbnails) = &mut self.thumbnails {
             let loading: Vec<usize> = visible
                 .clone()
-                .chain(preview.map(|(page, _)| page))
+                .chain(self.pin_preview.as_ref().map(|preview| preview.page))
                 .filter(|&page| self.tracker.loading(page))
                 .collect();
             if thumbnails.loading != loading {
@@ -5733,30 +5573,6 @@ impl NoidoApp {
     fn pagelet_page_rect(&self) -> Option<Rect> {
         self.pin_preview.as_ref().map(|preview| preview.page_rect)
     }
-}
-
-/// The spreads on each side of `focus` whose renders fit `budget`, a page's
-/// taking `bytes_of` it: as many as [`KEEP`] allows, and never fewer than
-/// [`KEEP_MIN_SPREADS`].
-fn kept_spreads(
-    budget: u64,
-    spread_count: usize,
-    focus: usize,
-    layout: &noido_core::Layout,
-    mut bytes_of: impl FnMut(usize) -> u64,
-) -> usize {
-    let mut spreads = KEEP;
-    while spreads > KEEP_MIN_SPREADS {
-        let bytes: u64 = window_keep(spread_count, focus, spreads)
-            .flat_map(|spread| layout.spread_pages(spread))
-            .map(&mut bytes_of)
-            .sum();
-        if bytes <= budget {
-            break;
-        }
-        spreads -= 1;
-    }
-    spreads
 }
 
 /// The pagelet's eight resize handles: each side and corner, with its

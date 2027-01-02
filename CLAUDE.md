@@ -40,8 +40,9 @@ is the daily driver; macOS and Windows build but are unchecked.
   de-hyphenation).
 - `noido-core`: pure, no GUI: layout (`spread_of` / `spread_pages` /
   `spread_count`; every spread question goes through these), view state
-  and actions, keymap, menu; typeset presets, their limits and which one
-  a document gets. Most behaviour is tested here.
+  and actions, keymap, menu; which page images to make and keep
+  (`render_plan`); typeset presets, their limits and which one a document
+  gets. Most behaviour is tested here.
 - `noido-render`: render, thumbnail and search threads.
 - `noido-session`: what every app does with an open document, without its
   pages on the screen. `Session` is one document: its text thread, the
