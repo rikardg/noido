@@ -43,6 +43,7 @@ use egui::{Event, Modifiers, RawInput, pos2};
 use noido_engine::{Document, EngineError, PdfBytes, PdfEngine, PixelRect, Rgba8Image, Size};
 
 use crate::notes::CardId;
+use crate::pagelet::{PAGELET_CLOSE, PAGELET_GRIP, PAGELET_PADDING, resize_handles};
 use noido_core::{
     Annotation, AnnotationId, Caret, HighlightColour, PageTextState, SidebarState, ViewState,
 };
