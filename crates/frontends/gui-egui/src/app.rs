@@ -1035,6 +1035,8 @@ impl NoidoApp {
         if let Some(left) = self.search_edited(now) {
             if left <= 0.0 {
                 self.search_typed(First::Jump);
+                // The title bar is drawn already, with the count from before.
+                ctx.request_repaint();
             } else {
                 ctx.request_repaint_after(Duration::from_secs_f64(left));
             }

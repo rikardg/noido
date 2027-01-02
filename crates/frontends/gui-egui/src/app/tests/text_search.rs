@@ -409,6 +409,26 @@ fn search_goes_to_results_and_clearing_returns() {
     assert!(h.app.sidebar_view.result_rows().is_empty());
 }
 
+/// No wake comes that would draw the title bar once more.
+#[test]
+fn the_counter_says_at_once_that_the_document_cannot_be_read() {
+    let mut h = Harness::build_with(Arc::new(BlankEngine), |app| {
+        let transforms = app.transforms.clone();
+        app.with_text(Arc::new(UnopenableEngine), PdfBytes::default(), transforms)
+    });
+    h.until(|h| h.app.session.is_gone());
+    focus_search(&mut h);
+    h.typed("cat");
+    while h.app.session.search().searched().is_none() {
+        h.frames(1, vec![]);
+    }
+    settle(&mut h);
+    let texts = h.texts();
+    assert!(texts.iter().any(|t| t == "Incomplete"), "{texts:?}");
+    let line = "The document couldn't be read";
+    assert!(texts.iter().any(|t| t == line), "{texts:?}");
+}
+
 #[test]
 fn the_first_letter_shows_the_results_list_at_once() {
     let engine = more_cats().gated();
