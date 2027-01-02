@@ -788,6 +788,7 @@ fn colour_swatch_in_bar_creates_highlight_and_selects_it() {
         .iter()
         .map(|i| Annotation {
             quote: None,
+            record: noido_core::Record::default(),
             ..i.clone()
         })
         .collect();

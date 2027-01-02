@@ -1,9 +1,13 @@
 //! The highlights and notes of the open document, Undo, and looking for them
 //! again when the text has changed.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use noido_core::{
     Anchored, Annotation, AnnotationId, Annotations, Caret, HighlightColour, Location, Note,
+    Record, Seconds,
 };
+use uuid::Uuid;
 
 use crate::draft::{Draft, DraftTarget};
 use crate::session::{Change, Reader, Received, Session};
@@ -87,6 +91,24 @@ pub struct Updated {
     pub save_in: Option<f64>,
 }
 
+/// Tells the time of a change.
+struct Clock(Box<dyn Fn() -> Seconds + Send>);
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self(Box::new(|| {
+            let since = SystemTime::now().duration_since(UNIX_EPOCH);
+            since.map_or(0, |since| since.as_secs())
+        }))
+    }
+}
+
+impl Clock {
+    fn now(&self) -> Seconds {
+        (self.0)()
+    }
+}
+
 /// The highlights of a session.
 #[derive(Default)]
 pub(crate) struct Highlights {
@@ -96,6 +118,7 @@ pub(crate) struct Highlights {
     request: Option<Request>,
     /// For [`Session::take_searched`].
     searched: Option<Searched>,
+    clock: Clock,
 }
 
 /// A question to the text thread about the highlights.
@@ -167,25 +190,51 @@ impl Highlights {
         draft.text != now
     }
 
+    /// Has the reader's `change` made to the list. What it changed has its id
+    /// and its dates at once: a question to the text thread has them too, and
+    /// an answer about others would be out of date.
+    fn change<T>(&mut self, change: impl FnOnce(&mut Annotations) -> T) -> T {
+        let done = change(&mut self.list);
+        self.list.stamp(self.clock.now(), new_id);
+        done
+    }
+
     fn finish(&mut self) -> Finished {
         let draft = self.draft.take();
         draft.map_or_else(Finished::default, |draft| finish(draft, &mut self.list))
     }
 }
 
-/// Puts `draft` into `list` as one change.
+/// An id for a highlight or note that has none.
+fn new_id() -> String {
+    Uuid::new_v4().to_string()
+}
+
+/// Puts `draft` into `list` as one change. Its dates are those of the writing:
+/// by the time of each save, a note left open would never be as it was saved.
 fn finish(draft: Draft, list: &mut Annotations) -> Finished {
-    match draft.target {
-        DraftTarget::Note(id) => Finished {
-            changed: list.set_note_text(id, &draft.text),
-            added: None,
-        },
+    let mut written = draft.written;
+    let finished = match draft.target {
+        DraftTarget::Note(id) => {
+            // It may have got another colour since.
+            let changed = list.get(id).and_then(|a| a.record.changed);
+            written = written.max(changed.unwrap_or(0));
+            Finished {
+                changed: list.set_note_text(id, &draft.text),
+                added: None,
+            }
+        }
         DraftTarget::NewSpot(_) => {
             let spot = draft.spot().filter(|_| !draft.text.is_empty());
             let added = spot.and_then(|spot| {
                 list.add(Annotation {
                     colour: draft.colour,
                     note: Some(Note::new(draft.text)),
+                    record: Record {
+                        id: Some(draft.id),
+                        created: Some(draft.begun),
+                        changed: Some(written),
+                    },
                     ..spot
                 })
             });
@@ -194,7 +243,9 @@ fn finish(draft: Draft, list: &mut Annotations) -> Finished {
                 added,
             }
         }
-    }
+    };
+    list.stamp(written, new_id);
+    finished
 }
 
 impl Session {
@@ -276,6 +327,10 @@ impl Session {
         looking.is_some_and(|request| request.relocate) && !self.is_gone()
     }
 
+    fn new_draft(&self, target: DraftTarget, text: String) -> Draft {
+        Draft::new(target, text, new_id(), self.highlights.clock.now())
+    }
+
     fn step(&mut self, back: bool) -> Stepped {
         self.finish_note();
         if self.may_hide() {
@@ -286,15 +341,10 @@ impl Session {
     }
 
     fn step_now(&mut self, back: bool) -> Stepped {
-        let list = &mut self.highlights.list;
-        let Some(id) = list.next_step(back) else {
+        let Some(id) = self.highlights.list.next_step(back) else {
             return Stepped::Nothing;
         };
-        if back {
-            list.undo();
-        } else {
-            list.redo();
-        }
+        (self.highlights).change(|list| if back { list.undo() } else { list.redo() });
         // It may bring back one made before that was given a quote.
         self.look(false, Vec::new());
         Stepped::Changed(id)
@@ -324,6 +374,8 @@ impl Session {
         } = saved;
         self.highlights.searched = None;
         self.highlights.list.replace(annotations);
+        // Saved by the next timed save: they aren't as they were saved.
+        self.highlights.list.give_ids(new_id);
         if old_places {
             self.highlights.contents_changed();
         }
@@ -369,7 +421,7 @@ impl Session {
     ) -> Option<AnnotationId> {
         let text = |page| self.texts.get(page);
         let highlight = Annotation::from_carets(a, b, colour, &self.locations, text)?;
-        let id = self.highlights.list.add(highlight)?;
+        let id = self.highlights.change(|list| list.add(highlight))?;
         self.look(false, Vec::new());
         Some(id)
     }
@@ -378,7 +430,8 @@ impl Session {
     /// change, if it is there already or there is no text.
     pub fn resize(&mut self, id: AnnotationId, a: Caret, b: Caret) -> bool {
         let text = |page| self.texts.get(page);
-        let resized = (self.highlights.list).set_range(id, a, b, &self.locations, text);
+        let locations = &self.locations;
+        let resized = (self.highlights).change(|list| list.set_range(id, a, b, locations, text));
         if resized {
             self.look(false, Vec::new());
         }
@@ -387,7 +440,7 @@ impl Session {
 
     /// `false` if `id` has that colour already.
     pub fn set_colour(&mut self, id: AnnotationId, colour: HighlightColour) -> bool {
-        self.highlights.list.set_colour(id, colour)
+        self.highlights.change(|list| list.set_colour(id, colour))
     }
 
     /// Removes a highlight with its note, or a note at a spot; also the text
@@ -396,7 +449,7 @@ impl Session {
         if self.highlights.draft_on() == Some(id) {
             self.highlights.draft = None;
         }
-        self.highlights.list.remove(id).is_some()
+        self.highlights.change(|list| list.remove(id)).is_some()
     }
 
     /// Removes the note of `id`, and the text being written for it. A
@@ -406,7 +459,7 @@ impl Session {
         if self.highlights.draft_on() == Some(id) {
             self.highlights.draft = None;
         }
-        self.highlights.list.set_note(id, None)
+        self.highlights.change(|list| list.set_note(id, None))
     }
 
     /// See [`Annotations::set_card`].
@@ -436,7 +489,7 @@ impl Session {
             return false;
         };
         let text = (annotation.note.as_ref()).map_or_else(String::new, |note| note.text.clone());
-        self.highlights.draft = Some(Draft::new(DraftTarget::Note(id), text));
+        self.highlights.draft = Some(self.new_draft(DraftTarget::Note(id), text));
         true
     }
 
@@ -444,7 +497,7 @@ impl Session {
     /// finished first.
     pub fn begin_note_at(&mut self, at: Location) {
         self.highlights.finish();
-        self.highlights.draft = Some(Draft::new(DraftTarget::NewSpot(at), String::new()));
+        self.highlights.draft = Some(self.new_draft(DraftTarget::NewSpot(at), String::new()));
         // Its quote is asked for now: the text can change while it is written.
         self.look(false, Vec::new());
     }
@@ -456,14 +509,20 @@ impl Session {
         let Some(draft) = &mut self.highlights.draft else {
             return false;
         };
-        text.clone_into(&mut draft.text);
+        if draft.text != text {
+            text.clone_into(&mut draft.text);
+            draft.written = self.highlights.clock.now();
+        }
         true
     }
 
     /// The colour that a new note being written gets.
     pub fn set_draft_colour(&mut self, colour: HighlightColour) {
-        if let Some(draft) = &mut self.highlights.draft {
+        if let Some(draft) = &mut self.highlights.draft
+            && draft.colour != Some(colour)
+        {
             draft.colour = Some(colour);
+            draft.written = self.highlights.clock.now();
         }
     }
 
@@ -673,6 +732,11 @@ impl Session {
         &mut self.highlights.list
     }
 
+    /// Has the dates of changes come from `clock` from now on.
+    pub fn set_clock(&mut self, clock: impl Fn() -> Seconds + Send + 'static) {
+        self.highlights.clock = Clock(Box::new(clock));
+    }
+
     /// Asks the text thread about the highlights, and has those that moved
     /// searched for with `relocate`.
     pub fn look_again(&mut self, relocate: bool) {
@@ -687,10 +751,10 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::path::Path;
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use noido_core::{DocPoint, PageTextState};
     use noido_engine::Rect;
@@ -1681,6 +1745,10 @@ mod tests {
         made: usize,
         /// Where each was put, one after another: always in the same line.
         put: HashMap<AnnotationId, Vec<InLine>>,
+        /// The id and the date of making that each came with.
+        records: HashMap<AnnotationId, Record>,
+        /// Later each time it is asked for.
+        clock: Arc<AtomicU64>,
         /// Where the new note being written was begun.
         begun: Option<InLine>,
         /// The place set last, the line that was first in view, and how many
@@ -1724,6 +1792,8 @@ mod tests {
                 lines: (0..6).collect(),
                 made: 6,
                 put: HashMap::new(),
+                records: HashMap::new(),
+                clock: Arc::default(),
                 begun: None,
                 place: None,
                 seed,
@@ -1796,6 +1866,9 @@ mod tests {
             let store = Store::at(self.kept.dir.path());
             let (slot, saved) = store.load(self.key());
             self.s = reading(&self.engine());
+            let clock = self.clock.clone();
+            self.s
+                .set_clock(move || clock.fetch_add(1, Ordering::SeqCst));
             self.s.keep_in(store, slot, saved);
             self.disk_fails = false;
             self.put_pages();
@@ -1829,6 +1902,8 @@ mod tests {
             let mut before: Vec<_> = self.s.annotations().iter().collect();
             before.sort_by_key(|(_, a)| !a.is_highlight());
             let put = |(old, _)| self.put[&old].clone();
+            let record = |(_, a): &(_, &Annotation)| a.record.clone();
+            let records: Vec<_> = before.iter().map(record).collect();
             let put: Vec<_> = before.into_iter().map(put).collect();
             if self.dice.below(3) == 0 {
                 // While it is closed.
@@ -1839,6 +1914,7 @@ mod tests {
             self.reopened = true;
             let ids = self.s.annotations().ids().to_vec();
             assert_eq!(ids.len(), put.len());
+            self.records = ids.iter().copied().zip(records).collect();
             self.put = ids.into_iter().zip(put).collect();
             self.check_place();
         }
@@ -2093,8 +2169,22 @@ mod tests {
             }
         }
 
+        /// That each has an id of its own and a date, and keeps them.
+        fn check_records(&mut self) {
+            let mut ids = HashSet::new();
+            for (id, annotation) in self.s.annotations().iter() {
+                let now = &annotation.record;
+                assert!(now.id.is_some() && ids.insert(&now.id), "{id:?}: {now:?}");
+                assert!(now.created.is_some() && now.created <= now.changed);
+                let first = self.records.entry(id).or_insert_with(|| now.clone());
+                assert_eq!((&now.id, now.created), (&first.id, first.created), "{id:?}");
+                assert!(now.changed >= first.changed, "{id:?}");
+            }
+        }
+
         /// That each is on the words it was put on, if those are there.
         fn check(&mut self) {
+            self.check_records();
             for (id, annotation) in self.s.annotations().iter() {
                 if annotation.old_place {
                     // Nothing says where its text is now.

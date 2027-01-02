@@ -425,16 +425,16 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
     use std::thread;
 
-    use noido_core::{AnnotationId, Caret, HighlightColour, Location, Pins};
+    use noido_core::{AnnotationId, Caret, HighlightColour, Location, Pins, Record};
     use noido_state::Pagelet;
 
     use super::*;
     use crate::Stepped;
-    use crate::testing::{HANG, Kept, Lines, Open, reading, until};
+    use crate::testing::{HANG, Kept, Lines, Open, an_edit, reading, until};
 
     fn mark(s: &mut Open, word: &str) -> AnnotationId {
         let pages = s.lines.pages.iter().map(|lines| lines.join("\n"));
@@ -1114,5 +1114,233 @@ mod tests {
         assert!(!s.loses_work() && !s.was_saved());
         assert!(s.store().is_none() && s.key().is_none());
         assert!(!s.receive().save_failed);
+    }
+
+    // Ids and dates.
+
+    /// Has the clock of `s` say what is in the cell returned.
+    fn clock(s: &mut Open, now: u64) -> Arc<AtomicU64> {
+        let clock = Arc::new(AtomicU64::new(now));
+        let time = clock.clone();
+        s.set_clock(move || time.load(Ordering::SeqCst));
+        clock
+    }
+
+    fn record(s: &Session, id: AnnotationId) -> Record {
+        s.annotations().get(id).unwrap().record.clone()
+    }
+
+    fn dates(record: &Record) -> (Option<u64>, Option<u64>) {
+        (record.created, record.changed)
+    }
+
+    #[test]
+    fn what_is_made_gets_an_id_and_dates() {
+        let mut s = reading(&Lines::new(&[PAGE]));
+        let clock = clock(&mut s, 10);
+        let highlight = mark(&mut s, "cat");
+        s.begin_note_at(at(2));
+        clock.store(12, Ordering::SeqCst);
+        s.write_text("one");
+        clock.store(15, Ordering::SeqCst);
+        let note = s.finish_note().added.unwrap();
+        let (highlight, note) = (record(&s, highlight), record(&s, note));
+        assert_eq!(dates(&highlight), (Some(10), Some(10)));
+        assert_eq!(
+            dates(&note),
+            (Some(10), Some(12)),
+            "not when it was finished"
+        );
+        let ids = [highlight.id.unwrap(), note.id.unwrap()];
+        assert_ne!(ids[0], ids[1]);
+        for id in ids {
+            let id = uuid::Uuid::parse_str(&id).unwrap();
+            assert_eq!(id.get_version_num(), 4);
+        }
+    }
+
+    #[test]
+    fn each_change_sets_its_date() {
+        let mut s = reading(&Lines::new(&[PAGE]));
+        let clock = clock(&mut s, 10);
+        let id = mark(&mut s, "cat");
+        let first = record(&s, id);
+        type Step = fn(&mut Open, AnnotationId);
+        let steps: [Step; 8] = [
+            |s, id| assert!(s.set_colour(id, HighlightColour::Green)),
+            |s, id| {
+                let caret = |char| Caret { page: 0, char };
+                assert!(s.resize(id, caret(2), caret(9)));
+            },
+            |s, id| {
+                s.begin_note(id);
+                s.write_text("one");
+                assert!(s.finish_note().changed);
+            },
+            |s, id| assert!(s.remove_note(id)),
+            |s, id| assert_eq!(s.undo(), Stepped::Changed(id)),
+            |s, id| assert_eq!(s.redo(), Stepped::Changed(id)),
+            |s, id| {
+                assert!(s.remove(id));
+                assert_eq!(s.undo(), Stepped::Changed(id));
+            },
+            |s, id| {
+                s.begin_note(id);
+                s.write_text("two");
+                assert_eq!(s.undo(), Stepped::Changed(id), "the note is finished first");
+            },
+        ];
+        for (now, step) in (20..).zip(steps) {
+            clock.store(now, Ordering::SeqCst);
+            settle(&mut s);
+            step(&mut s, id);
+            let expected = Record {
+                changed: Some(now),
+                ..first.clone()
+            };
+            assert_eq!(record(&s, id), expected, "at {now}");
+        }
+        // None was asked about before it had its dates: one answer will do.
+        until(&mut s, |s| s.has_found() || !s.is_looking());
+        s.apply_found();
+        assert!(!s.is_looking());
+    }
+
+    #[test]
+    fn a_note_opened_and_left_alone_keeps_its_date() {
+        let mut s = reading(&Lines::new(&[PAGE]));
+        let clock = clock(&mut s, 10);
+        s.begin_note_at(at(2));
+        s.write_text("one");
+        let id = s.finish_note().added.unwrap();
+        clock.store(20, Ordering::SeqCst);
+        s.begin_note(id);
+        s.write_text("one");
+        s.finish_note();
+        assert_eq!(dates(&record(&s, id)), (Some(10), Some(10)));
+    }
+
+    #[test]
+    fn a_change_of_colour_while_a_note_is_written_counts() {
+        let mut s = reading(&Lines::new(&[PAGE]));
+        let clock = clock(&mut s, 10);
+        let id = mark(&mut s, "cat");
+        s.begin_note(id);
+        s.write_text("one");
+        clock.store(20, Ordering::SeqCst);
+        s.set_colour(id, HighlightColour::Green);
+        clock.store(30, Ordering::SeqCst);
+        s.finish_note();
+        assert_eq!(dates(&record(&s, id)), (Some(10), Some(20)));
+    }
+
+    #[test]
+    fn the_colour_of_a_new_note_counts_when_it_changes() {
+        let mut s = reading(&Lines::new(&[PAGE]));
+        let clock = clock(&mut s, 10);
+        s.begin_note_at(at(2));
+        s.write_text("one");
+        for now in [20, 30] {
+            clock.store(now, Ordering::SeqCst);
+            s.set_draft_colour(HighlightColour::Green);
+        }
+        let id = s.finish_note().added.unwrap();
+        assert_eq!(dates(&record(&s, id)), (Some(10), Some(20)));
+    }
+
+    #[test]
+    fn typing_while_the_quote_is_looked_for_asks_nothing_anew() {
+        let mut s = reading(&Lines::new(&[PAGE]));
+        let clock = clock(&mut s, 10);
+        s.begin_note_at(at(2));
+        clock.store(20, Ordering::SeqCst);
+        s.write_text("one");
+        until(&mut s, Session::has_found);
+        s.apply_found();
+        assert!(!s.is_looking());
+    }
+
+    /// A new note, and one that is written on.
+    #[test]
+    fn a_note_left_open_is_saved_once_and_keeps_its_id() {
+        for on_highlight in [false, true] {
+            let kept = Kept::new();
+            let engine = Lines::new(&[PAGE]);
+            let mut s = kept.open(&engine);
+            let clock = clock(&mut s, 10);
+            if on_highlight {
+                let id = mark(&mut s, "cat");
+                s.begin_note(id);
+            } else {
+                s.begin_note_at(at(2));
+            }
+            settle(&mut s);
+            clock.store(11, Ordering::SeqCst);
+            s.write_text("one");
+            assert!(!s.is_looking(), "typing asks nothing");
+            assert_eq!(s.save_settled(1.0), Some(SAVE_DELAY));
+            clock.store(13, Ordering::SeqCst);
+            s.save_settled(1.0 + SAVE_DELAY);
+            assert_eq!(s.wait_saved(HANG), Ok(()));
+            clock.store(14, Ordering::SeqCst);
+            // An app may say what the text is without a change.
+            s.write_text("one");
+            assert_eq!(s.save_settled(4.0), None, "it is saved");
+            let on_disk = kept.next_start(&engine);
+            let on_disk = on_disk.annotations().items()[0].record.clone();
+            assert_eq!(dates(&on_disk), (Some(10), Some(11)));
+            clock.store(20, Ordering::SeqCst);
+            s.finish_note();
+            assert_eq!(s.annotations().items()[0].record, on_disk);
+            settle(&mut s);
+            assert_eq!(s.save_settled(5.0), None);
+        }
+    }
+
+    #[test]
+    fn one_saved_without_an_id_gets_one_for_good() {
+        let kept = Kept::new();
+        let engine = Lines::new(&[PAGE]);
+        let mut old = kept.open(&engine);
+        mark(&mut old, "cat");
+        mark(&mut old, "sat");
+        settle(&mut old);
+        let mut state = old.whole_state().unwrap();
+        for annotation in &mut state.annotations {
+            annotation.record = Record::default();
+        }
+        kept.store.save(old.slot().unwrap(), &state).unwrap();
+        kept.store.flush();
+        drop(old);
+
+        let ids = |s: &Session| -> Vec<Record> {
+            let items = s.annotations().items().iter();
+            items.map(|a| a.record.clone()).collect()
+        };
+        let mut s = kept.next_start(&engine);
+        let given = ids(&s);
+        assert!(given[0].id.is_some() && given[1].id.is_some());
+        assert_ne!(given[0].id, given[1].id);
+        assert!(given.iter().all(|record| dates(record) == (None, None)));
+        // Without a change by the reader.
+        settle(&mut s);
+        let_it_settle(&mut s, 0.0);
+        assert_eq!(s.wait_saved(HANG), Ok(()));
+        assert_eq!(ids(&kept.next_start(&engine)), given);
+    }
+
+    #[test]
+    fn a_new_version_of_the_file_changes_no_record() {
+        let mut s = reading(&Lines::new(&[PAGE]));
+        let clock = clock(&mut s, 10);
+        let id = mark(&mut s, "cat");
+        let gone = mark(&mut s, "sat");
+        settle(&mut s);
+        let records = [record(&s, id), record(&s, gone)];
+        clock.store(20, Ordering::SeqCst);
+        s.change_to(&Lines::new(&["there is a cat"]), an_edit());
+        settle(&mut s);
+        assert!(s.annotations().get(gone).unwrap().orphaned);
+        assert_eq!([record(&s, id), record(&s, gone)], records);
     }
 }

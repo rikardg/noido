@@ -91,6 +91,8 @@ notify = "8"
 percent-encoding = "2.3"
 rfd = "0.18"
 url = "2.5"
+# For the ids of highlights and notes.
+uuid = { version = "1", default-features = false, features = ["std", "v4"] }
 interprocess = "2"
 unicode-normalization = "0.1"
 unicode-general-category = "1.1"
