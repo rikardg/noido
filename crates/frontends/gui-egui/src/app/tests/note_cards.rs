@@ -625,6 +625,18 @@ fn near_the_first(text: f32, second: usize, other: Other) -> Harness {
     h
 }
 
+/// The highlights and notes but for their ids and dates, which one that a test
+/// puts in the list itself gets at the next change.
+fn without_records(h: &Harness) -> Vec<Annotation> {
+    let items = h.app.session.annotations().items().iter().cloned();
+    items
+        .map(|annotation| Annotation {
+            record: noido_core::Record::default(),
+            ..annotation
+        })
+        .collect()
+}
+
 /// A reader who saw the icon may click it before noticing the card over it:
 /// as the card comes up, or later, with the pointer's events in one frame or
 /// in several.
@@ -660,7 +672,7 @@ fn a_click_on_an_icon_under_the_buttons_of_a_peek_is_one_on_the_icon() {
             {
                 let name = format!("{text}, button {nth}, {other:?}, {hovered} frames, {way:?}");
                 let mut h = near_the_first(text, second, other);
-                let before = h.app.session.annotations().items().to_vec();
+                let before = without_records(&h);
                 let icon = icon_of(&h, 0).center();
                 hover(&mut h, icon);
                 h.frames(hovered - 1, vec![]);
@@ -670,7 +682,7 @@ fn a_click_on_an_icon_under_the_buttons_of_a_peek_is_one_on_the_icon() {
                     h.frames(1, events.clone());
                 }
                 h.frames(3, vec![]);
-                let now = h.app.session.annotations().items();
+                let now = without_records(&h);
                 assert!(now.starts_with(&before), "{name}: {now:?}");
                 let made: Vec<_> = (now.iter().skip(before.len()))
                     .map(|a| a.note.as_ref().unwrap().text.as_str())
@@ -1051,8 +1063,7 @@ fn deleting_an_earlier_spot_keeps_the_highlight_being_edited() {
             HighlightColour::Yellow,
         ));
     }
-    let the = h.app.session.annotations().items()[1].clone();
-    let sat = h.app.session.annotations().items()[2].clone();
+    let [_, the, sat] = without_records(&h).try_into().unwrap();
     open_card(&mut h, spot);
     past_double_click(&mut h);
     let at = screen_pos(&h, 0, 81.0, 95.0);
@@ -1063,11 +1074,11 @@ fn deleting_an_earlier_spot_keeps_the_highlight_being_edited() {
     let at = controls_of(&h, spot).delete.center();
     h.click(at);
     h.frames(1, vec![]);
-    assert_eq!(h.app.session.annotations().items(), [the, sat.clone()]);
+    assert_eq!(without_records(&h), [the, sat.clone()]);
     assert_eq!(selected_on(&h, 0), Some(0..3));
     h.press(egui::Key::Backspace, Modifiers::NONE);
     h.frames(1, vec![]);
-    assert_eq!(h.app.session.annotations().items(), [sat]);
+    assert_eq!(without_records(&h), [sat]);
 }
 
 #[test]
