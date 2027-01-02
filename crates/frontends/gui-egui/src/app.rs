@@ -201,6 +201,24 @@ fn pages_place(view: &View) -> PagesPlace {
     (view.offset(), view.scale(), view.current_spread())
 }
 
+/// The pages as laid out for this frame (see [`NoidoApp::place`]).
+struct Placed {
+    /// Where they are, to check that nothing moves them afterwards.
+    at: PagesPlace,
+    /// The desk around them.
+    frame: egui::Frame,
+    /// The area inside the frame, with the scroll bars.
+    area: Rect,
+    /// The room a solid scroll bar takes, where the bars are solid.
+    bar: Option<f32>,
+    /// The solid bars that are shown, and the room they leave.
+    solid: Option<(noido_core::Bars, (f32, f32))>,
+    /// The scroll offset.
+    wanted: Vec2,
+    /// Whether noido moved the pages, so that egui must take `wanted`.
+    move_scroll: bool,
+}
+
 /// Where a window keeps whether its coast is stopped (see [`stop_coast`]).
 /// macOS windows share a context: each has its own.
 fn coast_key(ctx: &egui::Context) -> egui::Id {
@@ -5827,14 +5845,34 @@ impl NoidoApp {
         }
     }
 
-    /// One frame of the viewer.
+    /// One frame of the viewer. The steps come in this order because the
+    /// pages may move until [`Self::place`] has laid them out, and not after:
+    /// this frame would draw them where they no longer are.
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, parent: Option<&eframe::Frame>) {
         let ctx = ui.ctx().clone();
-        self.fullscreen_changed(&ctx);
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        self.window(&ctx);
+        self.take_in(&ctx);
+        self.act(&ctx, parent);
+        self.around_pages(ui, parent, fullscreen);
+        let placed = self.place(ui, fullscreen);
+        let at = placed.at;
+        self.draw(ui, placed, fullscreen);
+        self.on_top(&ctx, parent);
+        debug_assert!(
+            at == pages_place(&self.view),
+            "the pages moved after they were laid out"
+        );
+    }
+
+    /// Takes in what became of the window: its size, fullscreen, the theme,
+    /// and whether a press closes a menu.
+    fn window(&mut self, ctx: &egui::Context) {
+        self.fullscreen_changed(ctx);
         // Before any popup is shown, while last frame's menus still count
         // as open: one that sees a tap closes in the same frame.
         if ctx.input(|i| i.pointer.primary_pressed()) {
-            self.press_in_menu = egui::Popup::is_any_open(&ctx);
+            self.press_in_menu = egui::Popup::is_any_open(ctx);
         }
         let restoring = std::mem::take(&mut self.maximized_pending);
         if restoring {
@@ -5846,13 +5884,19 @@ impl NoidoApp {
             }
         }
         if let Some(live) = &mut self.theme_live
-            && live.poll(&ctx)
+            && live.poll(ctx)
         {
             ctx.request_repaint();
         }
-        self.receive_renders(&ctx);
+    }
+
+    /// Takes in what came since the last frame: page images, egui's
+    /// scrolling, another version of the file, answers from threads, and the
+    /// view mode and page rotations chosen during that frame.
+    fn take_in(&mut self, ctx: &egui::Context) {
+        self.receive_renders(ctx);
         let lowres = self.thumbnails.as_ref().map(|t| &t.textures);
-        self.sidebar_view.receive(&ctx, lowres, &self.transforms);
+        self.sidebar_view.receive(ctx, lowres, &self.transforms);
         self.sync_from_egui();
         self.stood = Some(pages_place(&self.view));
         if let Some(mode) = self.pending_view_mode.take() {
@@ -5861,8 +5905,8 @@ impl NoidoApp {
         for (page, rotation) in std::mem::take(&mut self.pending_rotations) {
             self.turn_page(page, rotation);
         }
-        self.receive_reload(&ctx);
-        self.follow_presets(&ctx);
+        self.receive_reload(ctx);
+        self.follow_presets(ctx);
         // After a reload, so an answer about the old version is dropped; and
         // after egui's scrolling is taken in, which would undo a jump.
         if let Some(named) = self.links.receive(ctx.input(|i| i.time), &self.transforms) {
@@ -5874,22 +5918,37 @@ impl NoidoApp {
             self.sidebar_view.outline_changed();
         }
         self.arrive();
-        self.handle_input(&ctx, parent);
+    }
+
+    /// Does what the reader asked for by keys, menu actions and links.
+    fn act(&mut self, ctx: &egui::Context, parent: Option<&eframe::Frame>) {
+        self.handle_input(ctx, parent);
         for action in std::mem::take(&mut self.queued) {
-            self.apply(&ctx, parent, action);
+            self.apply(ctx, parent, action);
         }
-        self.start_screen_edge(&ctx);
+        self.start_screen_edge(ctx);
         if let Some(link) = self.clicked_link.take() {
-            self.follow(&ctx, link);
+            self.follow(ctx, link);
         }
         // A link from the pagelet waits a frame too, so the jump meets
         // egui's scroll offset rather than being undone by it.
         if let Some(target) = self.clicked_target.take() {
-            self.follow_target(&ctx, target);
+            self.follow_target(ctx, target);
         }
         self.update_focus();
-        self.update_thumbnails(&ctx);
+        self.update_thumbnails(ctx);
+    }
 
+    /// Shows the title bar and the sidebar, and brings the search up to date
+    /// between them. Also starts drags on the pages. Jumps from the sidebar,
+    /// and a selection dragged to the edge, move the pages at once.
+    fn around_pages(
+        &mut self,
+        ui: &mut egui::Ui,
+        parent: Option<&eframe::Frame>,
+        fullscreen: bool,
+    ) {
+        let ctx = ui.ctx().clone();
         if !cfg!(target_os = "macos") {
             // Being first keeps nothing from a press: egui hands presses to
             // widgets by last frame's rects, whatever runs first. Widgets
@@ -5904,7 +5963,6 @@ impl NoidoApp {
         // Fullscreen is the pages and nothing else: the bar goes, and the
         // sidebar has the search field. No rect of it may answer in its
         // place.
-        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if fullscreen {
             self.bar = titlebar::Rects::default();
             self.search_focused = None;
@@ -6062,7 +6120,12 @@ impl NoidoApp {
         {
             self.open_pagelet(&ctx, page);
         }
+    }
 
+    /// Lays the pages out for the room that is left. Nothing may move them
+    /// after this until the next frame.
+    fn place(&mut self, ui: &mut egui::Ui, fullscreen: bool) -> Placed {
+        let ctx = ui.ctx().clone();
         // The page area changes size this frame when the sidebar opens or
         // closes; lay the pages out for it now, not a frame late.
         let mut frame = crate::theme::Theme::current(&ctx).frame(
@@ -6105,6 +6168,28 @@ impl NoidoApp {
             .last_scroll
             .is_some_and(|last| (last.offset - wanted).abs().max_elem() > OFFSET_EPSILON);
 
+        Placed {
+            at: pages_place(&self.view),
+            frame,
+            area,
+            bar,
+            solid,
+            wanted,
+            move_scroll,
+        }
+    }
+
+    /// Draws the pages and their scroll bars.
+    fn draw(&mut self, ui: &mut egui::Ui, placed: Placed, fullscreen: bool) {
+        let Placed {
+            at: _,
+            frame,
+            area,
+            bar,
+            solid,
+            wanted,
+            move_scroll,
+        } = placed;
         frame.show(ui, |ui| {
             // egui fades the edges of scroll areas; on pages it reads as a shadow.
             ui.spacing_mut().scroll.fade.strength = 0.0;
@@ -6258,15 +6343,19 @@ impl NoidoApp {
                 |page| numbers.title_bar(page, count),
             );
         });
-        self.pagelet(&ctx);
-        self.selection_bar(&ctx, parent);
-        self.note_cards(&ctx);
+    }
+
+    /// Shows what is over the pages, and saves what has changed.
+    fn on_top(&mut self, ctx: &egui::Context, parent: Option<&eframe::Frame>) {
+        self.pagelet(ctx);
+        self.selection_bar(ctx, parent);
+        self.note_cards(ctx);
         if !cfg!(target_os = "macos") {
-            frame::border(&ctx);
+            frame::border(ctx);
         }
-        self.settings_page(&ctx);
-        self.info_page(&ctx);
-        self.typesetting_page(&ctx);
+        self.settings_page(ctx);
+        self.info_page(ctx);
+        self.typesetting_page(ctx);
         if let Some(why) = self.choices.failed_since() {
             self.notice = Some(Notice::new(why));
         }
@@ -6283,13 +6372,13 @@ impl NoidoApp {
         if let Some(why) = why {
             self.notice = Some(Notice::new(why));
         }
-        if self.notice.as_mut().is_some_and(|n| n.show(&ctx)) {
+        if self.notice.as_mut().is_some_and(|n| n.show(ctx)) {
             self.notice = None;
         }
-        if self.question.as_mut().is_some_and(|q| q.show(&ctx)) {
+        if self.question.as_mut().is_some_and(|q| q.show(ctx)) {
             self.question = None;
         }
-        self.persist(&ctx);
+        self.persist(ctx);
         self.select.widget_focused = ctx.memory(|m| m.focused().is_some());
     }
 
