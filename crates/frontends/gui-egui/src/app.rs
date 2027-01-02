@@ -2734,6 +2734,7 @@ impl NoidoApp {
                     return;
                 }
                 self.close_typesetting_page();
+                self.info_page = None;
                 // The page is up at once. What another noido has saved since
                 // comes a moment later, and so does the word that the file
                 // is a newer noido's.
