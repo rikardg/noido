@@ -21,7 +21,7 @@ use crate::images::{ImageId, Images, fit, natural};
 use crate::lines::{IMAGE_TEXT, SetGlyph, SetLine, Shaper, image_line, shift};
 use crate::links::{Marks, epub_marks, marks};
 use crate::local::local_path;
-use crate::pages::{Flow, Placed, paginate};
+use crate::pages::{Flow, GIVEN, OPENING, Placed, most_after, paginate, room_over};
 use crate::paragraphs::{Notes, Para, Role, front_matter, paragraphs, place_only};
 use crate::runs::runs;
 use crate::tables::{
@@ -1122,19 +1122,19 @@ fn captions_room(
     let turned = table.turned;
     let own = |c: &usize| ties[*c].owner == Some(i);
     let height = |c: usize| set[c].len() as f32 * style.leading;
-    let ends = |c: usize| set[c].len().min(2) as f32 * style.leading;
+    let some = |c: usize, n: usize| set[c].len().min(n) as f32 * style.leading;
     // Upright text is never on the page of a sideways table.
     let long = |c: usize| !turned && is_caption(&paras[c].role) && ties[c].owner.is_none();
     let mut over: f32 = (0..i).rev().take_while(own).map(height).sum();
     let long_over = i > 0 && long(i - 1) && ties[i - 1].keep;
     if over == 0.0 && long_over {
-        over = ends(i - 1);
+        over = some(i - 1, GIVEN);
     }
     let mut under: f32 = (i + 1..paras.len()).take_while(own).map(height).sum();
     if under == 0.0 && ties[i].keep && i + 1 < paras.len() && long(i + 1) {
-        under = ends(i + 1);
+        under = some(i + 1, OPENING);
     }
-    let (before, after) = (style.leading / 2.0, 1.5 * style.leading);
+    let (before, after) = (style.leading / 2.0, most_after(style.leading));
     let gap = |h: f32, space: f32| if h > 0.0 { h + space } else { 0.0 };
     if !turned && !long_over {
         let opening = table.table.opening(style, gap(under, after));
@@ -1144,13 +1144,17 @@ fn captions_room(
     (gap(over, before), gap(under, after))
 }
 
-/// The height of the headings that keep figure or table `i` and its
-/// caption with them: their lines and the space after each, and before
-/// each but the first (dropped at the page's top); with the space over
-/// the captions under them. Of a heading taller than a page, that is its
-/// last three lines: it gives up two to what it keeps, but not two of
-/// three. Those furthest from `i` that would make it more than `most` stay
-/// on a page before it, as do those before a heading that starts a page.
+#[cfg(test)]
+thread_local! {
+    /// What [`headings_before`] gave: the figure or table, the first of its
+    /// captions or itself, and the room.
+    static HEADINGS: std::cell::RefCell<Vec<(usize, usize, f32)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The room that the headings which keep figure or table `i` and its caption
+/// with them take, with the space over the captions under them; see
+/// [`room_over`].
 fn headings_before(
     style: &Style,
     paras: &[Para],
@@ -1159,36 +1163,21 @@ fn headings_before(
     i: usize,
     most: f32,
 ) -> f32 {
-    let mut j = i;
-    while j > 0 && is_caption(&paras[j - 1].role) && ties[j - 1].keep {
-        j -= 1;
+    let of = |j: usize| flow(style, &paras[j], &set[j], ties[j], None);
+    let captions = (0..i).rev();
+    let captions = captions.take_while(|&j| is_caption(&paras[j].role) && ties[j].keep);
+    let first = captions.last().unwrap_or(i);
+    if paras[first].new_page {
+        return 0.0;
     }
     // Under headings, the space over the captions is not dropped.
-    let mut below = if j < i {
-        flow(style, &paras[j], &set[j], ties[j], None).before
-    } else {
-        0.0
-    };
-    let mut height = 0.0;
-    while j > 0 && is_heading(&paras[j - 1].role) && !paras[j].new_page {
-        j -= 1;
-        let f = flow(style, &paras[j], &set[j], ties[j], None);
-        let there = if f.tall {
-            f.lines.len().saturating_sub(3)
-        } else {
-            0
-        };
-        let from_here = f.lines[there..].iter().sum::<f32>() + f.after + below;
-        if from_here > most {
-            break;
-        }
-        height = from_here;
-        if f.tall {
-            break; // what is over it is on a page before
-        }
-        below = f.before + from_here;
-    }
-    height
+    let under = if first < i { of(first).before } else { 0.0 };
+    let headings = (0..first).rev();
+    let headings = headings.take_while(|&j| is_heading(&paras[j].role));
+    let room = room_over(headings.map(of), under, most);
+    #[cfg(test)]
+    HEADINGS.with_borrow_mut(|all| all.push((i, first, room)));
+    room
 }
 
 /// Puts half a leading before and after each quote. Where what is on either
@@ -3623,6 +3612,7 @@ mod tests {
             ("A4", Style::from(&Typography::a4())),
         ];
         let mut seen = [0; 5];
+        let mut led = 0;
         let seeds = seeds(0..90);
         for seed in seeds.clone() {
             let mut rng = Lcg::of_seed(seed);
@@ -3637,7 +3627,9 @@ mod tests {
             let x = noido_blocks::xhtml::parse(html.as_bytes()).unwrap();
             let mut images = Images::of_heights(&[20, 60, 200, 250, 600]);
             let parts = [Content::Blocks(&x.tree, None)];
+            HEADINGS.take();
             let set = super::set_parts(style, &parts, Lang::English, &mut images);
+            led += check_headings(style, &set, &HEADINGS.take(), &case);
             for (seen, now) in seen.iter_mut().zip(check_pages(style, &set, &case)) {
                 *seen += now;
             }
@@ -3646,6 +3638,120 @@ mod tests {
         for (kind, n) in kinds.iter().zip(seen) {
             assert!(n > 0 || seeds.end - seeds.start < 90, "no {kind} at all");
         }
+        assert!(
+            led > 0 || seeds.end - seeds.start < 90,
+            "none under headings"
+        );
+    }
+
+    #[test]
+    fn headings_take_the_room_that_was_calculated_in_documents() {
+        let papers = [Style::pocketbook(), Style::from(&Typography::a4())];
+        let seeds = seeds(0..30);
+        let mut seen = 0;
+        for seed in seeds.clone() {
+            let rng = &mut Lcg::of_seed(seed);
+            let style = &papers[(seed % 2) as usize];
+            let mut body = String::new();
+            for n in 0..6 {
+                for _ in 0..1 + rng.below(3) {
+                    let level = 1 + rng.below(4);
+                    let words = rng.pick(&[1, 4, 12, 30]);
+                    body.push_str(&format!(
+                        "<h{level}>{}</h{level}>",
+                        any_words(rng, "Title", words)
+                    ));
+                }
+                body.push_str(&if rng.one_in(2) {
+                    any_table(rng, &format!("Q{n}q"))
+                } else {
+                    let image = rng.pick(&["60", "250", "600"]);
+                    format!(
+                        "<figure><img src=\"{image}.png\"/><figcaption>Under</figcaption></figure>"
+                    )
+                });
+            }
+            let html = format!(
+                "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>t</title></head>\
+                 <body>{body}</body></html>"
+            );
+            let x = noido_blocks::xhtml::parse(html.as_bytes()).unwrap();
+            let mut images = Images::of_heights(&[60, 250, 600]);
+            let parts = [Content::Blocks(&x.tree, None)];
+            HEADINGS.take();
+            let set = super::set_parts(style, &parts, Lang::English, &mut images);
+            let case = format!("seed {seed}: {body}");
+            seen += check_headings(style, &set, &HEADINGS.take(), &case);
+        }
+        assert!(seen > 50 || seeds.end - seeds.start < 30, "only {seen}");
+    }
+
+    /// Checks that the headings over each figure and table take the room that
+    /// was calculated for them, where nothing else is over them on the page;
+    /// how many that was.
+    fn check_headings(
+        style: &Style,
+        set: &SetBook,
+        rooms: &[(usize, usize, f32)],
+        case: &str,
+    ) -> usize {
+        let part = &set.parts[0];
+        let mut seen = 0;
+        for &(i, first, room) in rooms {
+            let opens = |flow| part.placed.iter().find(|at| at.flow == flow);
+            let (Some(at), Some(own)) = (opens(first), opens(i)) else {
+                continue;
+            };
+            // A caption that has no room beside it is on a page before.
+            if at.page != own.page {
+                continue;
+            }
+            let over: Vec<&Placed> = (part.placed.iter())
+                .filter(|p| p.page == at.page && p.flow < first)
+                .collect();
+            if over.iter().any(|p| !is_heading(&part.paras[p.flow].role)) {
+                continue;
+            }
+            if over.is_empty() {
+                assert!(room == 0.0, "{i} is without its headings, {case}");
+                continue;
+            }
+            let last = over[over.len() - 1];
+            let height = match part.paras[last.flow].role {
+                Role::Figure { height, .. } => height,
+                _ => part.set[last.flow][last.line].height,
+            };
+            // A tall one may have more lines there, if there is room to spare.
+            if opens(over[0].flow).unwrap().page < at.page {
+                continue;
+            }
+            seen += 1;
+            // The space after the last, and that over a caption.
+            let mut real = last.y + height - style.top + style.leading / 2.0;
+            if first < i {
+                real = at.y - style.top;
+            }
+            // At the edge of a quote, the space before is less than calculated,
+            // so a heading may also fit that wasn't counted.
+            // That over the figure or table itself is not in `real`.
+            let under = if first < i { first + 1 } else { i };
+            let edges = part.paras[over[0].flow + 1..under].iter();
+            let edges = edges.filter(|p| p.quote_edge).count();
+            let least = room - edges as f32 * style.leading / 2.0;
+            let as_calculated = |real: f32| (least - 0.05..room + 0.05).contains(&real);
+            // On a page of few lines, one may stay and a caption go on.
+            let quoted = part.paras[over[0].flow + 1..=i]
+                .iter()
+                .any(|p| p.quote_edge);
+            let end = style.top + real;
+            let uncounted = room == 0.0
+                || (over.iter().filter(|p| p.line == 0)).any(|p| as_calculated(end - p.y));
+            if real > room + 0.05 && uncounted && (quoted || style.lines <= 10) {
+                continue;
+            }
+            assert!(as_calculated(real), "{real} over {i}, not {room}, {case}");
+        }
+        seen
     }
 
     /// Checks the pages of the only part of `set`; how many paragraphs broken
