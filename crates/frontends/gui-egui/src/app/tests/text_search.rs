@@ -2143,7 +2143,7 @@ fn a_history_targets_band_is_kept_but_not_rendered_ahead() {
 #[test]
 fn stale_history_entry_survives_a_shorter_reload() {
     // An end-to-end guard on the reload-and-history path: the layout clamps
-    // the stale page's spread, so the guard in `pages()` is not what makes
+    // the stale page's spread, so the guard in `render_plan` is not what makes
     // this pass. Its only extra effect is the dual/odd-left-false neighbour.
     let mut h = linking(&link_engine());
     click_link(&mut h, 0, 100.0, 96.0);
