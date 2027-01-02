@@ -1016,6 +1016,48 @@ class PagesViewTest {
         assertEquals(0.0, difference(wide, screen()), 0.0)
     }
 
+    /** As the screen does, which shows the menu or hides it. */
+    private fun openMenu() {
+        view.menuShown = true
+        view.onMenu = {
+            menus++
+            view.menuShown = !view.menuShown
+        }
+    }
+
+    @Test
+    fun aDoubleTapWithTheMenuOpenClosesItAndZooms() {
+        for (turning in listOf(true, false)) {
+            menus = 0
+            show("text.pdf", turning = turning)
+            val before = screen()
+            openMenu()
+            tap(200f, 300f)
+            assertEquals("at once", 1, menus)
+            settle(50)
+            tap(200f, 300f)
+            settle()
+            assertEquals("it stays closed", 1, menus)
+            assertTrue("zoomed in", difference(before, screen()) > 0)
+            openMenu()
+            doubleTap(200f, 300f)
+            assertEquals(2, menus)
+            assertEquals("and out again", 0.0, difference(before, screen()), 0.0)
+        }
+    }
+
+    @Test
+    fun aSecondTapAtTheSideTurnsThePageAfterTheMenuClosed() {
+        turned()
+        openMenu()
+        tap(390f, 300f)
+        settle(50)
+        tap(390f, 300f)
+        settle()
+        assertEquals(1, menus)
+        assertEquals(1, place.page)
+    }
+
     @Test
     fun aTapWithTheMenuOpenClosesItWhileThePagesMove() {
         show("mixed-sizes.pdf")

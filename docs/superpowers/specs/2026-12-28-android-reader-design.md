@@ -84,7 +84,8 @@ there are also pairs of pages: see `2026-12-29-android-two-pages-design.md`.
 
 - The strip is a tenth of the height, but at least 48 dp below the camera
   cutout, so that it can be hit.
-- With the menu open, a tap on the page closes it and does nothing else.
+- With the menu open, a tap on the page closes it and does nothing else. A
+  double tap zooms too, in the places where it does without the menu.
 - A tap on a link follows it, wherever it is. Back returns to where the
   reader was before they followed a link or chose a heading in the
   outline, one jump at a time. If they have read on to another page since,
