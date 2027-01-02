@@ -557,6 +557,9 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
 
     /** Whether the last tap was on a link. */
     private var followed = false
+
+    /** Whether the last tap closed the menu. A second one may still zoom. */
+    private var closedMenu = false
     private var lastX = 0f
     private var lastY = 0f
 
@@ -571,6 +574,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
 
         override fun onSingleTapUp(event: MotionEvent): Boolean {
             followed = false
+            closedMenu = menuShown
             // Such a tap only stops the pages, unless it closes the menu.
             tapped = (stopping && !menuShown) || tapAtOnce(event)
             return true
@@ -620,7 +624,7 @@ class PagesView(context: Context, private val drawing: Executor = twoThreads) : 
                     // The first one was on a link, and this is another place.
                     swiping || followed || tapAtOnce(event) -> {}
                     // The first one was a tap of its own, and so is this.
-                    tapped -> onMenu()
+                    tapped && !closedMenu -> onMenu()
                     else -> zoomTo(if (abs(column.zoom - 1) > 0.01f) 1f else DOUBLE_TAP_ZOOM, event.x, event.y)
                 }
             }
