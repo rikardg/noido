@@ -33,6 +33,7 @@ fn note(page: usize, text: &str) -> Annotation {
         quote: None,
         orphaned: false,
         old_place: false,
+        record: noido_core::Record::default(),
     }
 }
 

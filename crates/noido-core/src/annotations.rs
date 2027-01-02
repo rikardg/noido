@@ -8,7 +8,7 @@ use std::ops::{Range, RangeInclusive};
 use noido_text::PageText;
 
 use crate::selection::range_on_page;
-use crate::{Caret, DocPoint, PageTextState};
+use crate::{Caret, DocPoint, PageTextState, Record, Seconds};
 
 pub use noido_engine::{Location, LocationMap};
 
@@ -54,6 +54,8 @@ pub struct Annotation {
     /// no longer has: it takes no quote from the text that is there now.
     /// Never set with a quote, which finds it in any contents.
     pub old_place: bool,
+    /// Which one it is, for good, and its dates.
+    pub record: Record,
 }
 
 /// What an annotation is on.
@@ -113,6 +115,7 @@ impl Annotation {
             quote: None,
             orphaned: false,
             old_place: false,
+            record: Record::default(),
         }
     }
 
@@ -154,6 +157,7 @@ impl Annotation {
             quote: None,
             orphaned: false,
             old_place: false,
+            record: Record::default(),
         }
     }
 
@@ -370,6 +374,9 @@ pub struct Annotations {
     /// The presses of Undo, and of Redo as `false`, that wait until it is
     /// known which changes the reader can see.
     waiting: VecDeque<bool>,
+    /// Those changed since the last [`stamp`](Self::stamp), and whether that
+    /// was being made.
+    touched: Vec<(AnnotationId, bool)>,
 }
 
 /// One change of one highlight. Those of others don't matter to it, so it
@@ -422,6 +429,46 @@ impl Annotations {
     /// The ids of [`items`](Self::items), in the same order: the newest last.
     pub fn ids(&self) -> &[AnnotationId] {
         &self.ids
+    }
+
+    /// Gives those that the reader has changed since the last call their
+    /// record: `now` as the date of the change, and a new one an id by
+    /// `new_id` and the date it was made too. What a new one came with stays.
+    pub fn stamp(&mut self, now: Seconds, mut new_id: impl FnMut() -> String) {
+        for (id, is_new) in std::mem::take(&mut self.touched) {
+            let Ok(index) = self.index_of(id) else {
+                continue;
+            };
+            let record = &mut self.items[index].record;
+            record.id.get_or_insert_with(&mut new_id);
+            if is_new {
+                record.created.get_or_insert(now);
+                record.changed.get_or_insert(now);
+            } else {
+                record.changed = Some(now);
+            }
+        }
+    }
+
+    /// Gives an id by `new_id` to those without one, and to the later of two
+    /// with the same. No change by the reader, so their dates stay.
+    pub fn give_ids(&mut self, mut new_id: impl FnMut() -> String) {
+        let mut taken: HashSet<String> = HashSet::new();
+        let mut without = Vec::new();
+        for (index, item) in self.items.iter().enumerate() {
+            match &item.record.id {
+                Some(id) if !taken.contains(id) => {
+                    taken.insert(id.clone());
+                }
+                _ => without.push(index),
+            }
+        }
+        for index in without {
+            let id = std::iter::repeat_with(&mut new_id)
+                .find(|id| taken.insert(id.clone()))
+                .expect("it repeats without end");
+            self.items[index].record.id = Some(id);
+        }
     }
 
     /// The highlights with their ids, the newest last.
@@ -502,6 +549,7 @@ impl Annotations {
         let id = AnnotationId(self.next_id);
         self.next_id += 1;
         self.record(id, None);
+        self.touched.push((id, true));
         self.ids.push(id);
         self.items.push(highlight);
         Some(id)
@@ -719,6 +767,7 @@ impl Annotations {
             let index = self.ids.partition_point(|there| *there < id);
             self.ids.insert(index, id);
             self.items.insert(index, other);
+            self.touched.push((id, false));
         }
         others.push(Step { id, other: now });
         true
@@ -781,6 +830,7 @@ impl Annotations {
 
     /// Keeps highlight `index` as it is, for undo of the change to come.
     fn record_change(&mut self, index: usize) {
+        self.touched.push((self.ids[index], false));
         self.record(self.ids[index], Some(self.items[index].clone()));
     }
 

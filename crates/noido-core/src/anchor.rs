@@ -1122,6 +1122,7 @@ mod tests {
             quote: None,
             orphaned: false,
             old_place: false,
+            record: crate::Record::default(),
         }
     }
 
