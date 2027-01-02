@@ -840,6 +840,19 @@ fn undo_and_redo_follow_the_words_wherever_they_go() {
     }
 }
 
+/// Else a test that compares highlights fails when a second passes in it.
+#[test]
+fn the_clock_stands_still_in_a_harness() {
+    let bytes = markdown_bytes(PARAGRAPHS);
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut h = quoted_in(&bytes, &["lazy dog"], dir.path());
+    let id = h.app.session.annotations().ids()[0];
+    h.app.session.set_colour(id, HighlightColour::Pink);
+    let record = &h.app.session.annotations().items()[0].record;
+    assert_eq!(record.created, Some(HARNESS_TIME));
+    assert_eq!(record.changed, Some(HARNESS_TIME));
+}
+
 #[test]
 fn undo_and_redo_pass_over_what_is_hidden() {
     let bytes = markdown_bytes(PARAGRAPHS);

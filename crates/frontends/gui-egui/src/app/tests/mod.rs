@@ -481,6 +481,9 @@ impl Hands for Harness {
     }
 }
 
+/// The time in every harness, in seconds since 1970.
+const HARNESS_TIME: u64 = 1_800_000_000;
+
 impl Harness {
     fn new() -> Self {
         Self::build(|app| app)
@@ -615,6 +618,7 @@ impl Harness {
         // Cards one at a time, as step 1 of notes left them; a test of
         // Show notes turns it on.
         app.settings.show_notes = false;
+        app.session.set_clock(|| HARNESS_TIME);
         Self {
             app: setup(app).with_watcher(watcher),
             screen: Screen::new(preset, vec2(900.0, 1000.0), max_texture_side),
