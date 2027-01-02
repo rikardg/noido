@@ -14,9 +14,10 @@ use lookup::{Looked, Origin, Read, is_contents, look};
 use names::{Found, ID_LEN, StateId};
 use noido_core::{
     Annotation, AnnotationTarget, Annotations, DocPoint, HighlightColour, History, Location, Note,
-    PageTransform, PageTransforms, Pins, Place, PresetId, Quote, Rotation, SIDEBAR_DEFAULT_WIDTH,
-    SidebarState, SidebarTab, ViewAnchor, ViewState, ZoomMode,
+    PageTransform, PageTransforms, Pins, Place, PresetId, Quote, Record, Rotation,
+    SIDEBAR_DEFAULT_WIDTH, SidebarState, SidebarTab, ViewAnchor, ViewState, ZoomMode,
 };
+use record::StoredRecord;
 use serde::{Deserialize, Serialize};
 use unknown::{Unknown, Unread};
 use writer::{DocId, Follower, ForDocument, Given, Job, Leave, Waits, Writer};
@@ -27,6 +28,7 @@ mod lookup;
 mod names;
 #[cfg(test)]
 mod random_tests;
+mod record;
 mod unknown;
 mod writer;
 
@@ -439,6 +441,7 @@ impl Work {
                     // Found out by noido, not made by the reader.
                     orphaned: false,
                     old_place: false,
+                    record: Record::default(),
                     ..annotation
                 })
                 .collect(),
@@ -854,7 +857,7 @@ impl Store {
         let text = if slot.unknown.is_empty() && unread.is_empty() {
             toml::to_string(&entry)
         } else {
-            let mut table = toml::Table::try_from(&entry).map_err(io::Error::other)?;
+            let mut table = entry.to_table()?;
             slot.unknown.merge_into(&mut table);
             unread.merge_into(&mut table);
             toml::to_string(&table)
@@ -1199,7 +1202,8 @@ fn with_line(text: &str, line: &str, says: impl Fn(&Entry) -> bool) -> Option<St
 
 /// `row`, a highlight or note, without what says where it is if it has a
 /// quote: that differs from one version of the text to the next.
-fn without_place(mut row: toml::Value) -> toml::Value {
+fn without_place(row: toml::Value) -> toml::Value {
+    let mut row = without_record(row);
     // The first two in names from before.
     const PLACE: [&str; 12] = [
         "start_page",
@@ -1217,6 +1221,14 @@ fn without_place(mut row: toml::Value) -> toml::Value {
     ];
     if let Some(row) = row.as_table_mut().filter(|row| row.contains_key("quote")) {
         row.retain(|key, _| !PLACE.contains(&key));
+    }
+    row
+}
+
+/// `row` without its id and dates: those aren't what the reader would miss.
+fn without_record(mut row: toml::Value) -> toml::Value {
+    if let Some(row) = row.as_table_mut() {
+        row.retain(|key, _| !record::FIELDS.contains(&key));
     }
     row
 }
@@ -1321,7 +1333,8 @@ fn parse_entry(text: &str) -> Option<Entry> {
     if !annotations && !others && unread.is_empty() {
         return None;
     }
-    let mut entry: Entry = raw.clone().try_into().ok()?;
+    // By way of the text: read from a table, a row's dates come as text.
+    let mut entry: Entry = toml::from_str(&toml::to_string(&raw).ok()?).ok()?;
     entry.raw = Some(raw);
     entry.dropped = annotations;
     entry.unread = unread;
@@ -1989,6 +2002,13 @@ impl Entry {
         !self.loses_annotations() && !self.has_annotations() && self.unread.is_empty()
     }
 
+    /// The entry as a table. By way of the text: made of the entry itself, the
+    /// dates of its rows would be tables too.
+    fn to_table(&self) -> io::Result<toml::Table> {
+        let text = toml::to_string(self).map_err(io::Error::other)?;
+        toml::from_str(&text).map_err(io::Error::other)
+    }
+
     /// Whether there is anything in it that the reader made, or that a newer
     /// build may have for them.
     fn has_work(&self) -> bool {
@@ -1996,11 +2016,11 @@ impl Entry {
     }
 
     /// Whether the entry has all the highlights, notes and pins of `other`,
-    /// row for row, and each key at the top that this build doesn't know, or
-    /// can't read, with its value: that may be a newer noido's annotations.
-    /// Not if `other` can't be read in full.
+    /// row for row but for their ids and dates, and each key at the top that
+    /// this build doesn't know, or can't read, with its value: that may be a
+    /// newer noido's annotations. Not if `other` can't be read in full.
     fn has_all_of(&self, other: &Self) -> bool {
-        self.has_all_as(other, |row| row)
+        self.has_all_as(other, without_record)
     }
 
     /// [`has_all_of`](Self::has_all_of), with what can be looked for by its
@@ -2055,7 +2075,7 @@ impl Entry {
         if self.unread.is_empty() {
             return Unread::default();
         }
-        toml::Table::try_from(self)
+        self.to_table()
             .map(|read_as| Unread::new(self.unread.clone(), read_as))
             .unwrap_or_default()
     }
@@ -2065,7 +2085,7 @@ impl Entry {
         self.raw
             .as_ref()
             .and_then(|raw| {
-                let known = toml::Table::try_from(self).ok()?;
+                let known = self.to_table().ok()?;
                 Some(Unknown::between(raw, &known))
             })
             .unwrap_or_default()
@@ -2167,6 +2187,8 @@ struct StoredHighlight {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     orphaned: bool,
     #[serde(flatten)]
+    record: StoredRecord,
+    #[serde(flatten)]
     note: StoredNoteText,
 }
 
@@ -2234,6 +2256,8 @@ struct StoredNote {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     orphaned: bool,
     #[serde(flatten)]
+    record: StoredRecord,
+    #[serde(flatten)]
     note: StoredNoteText,
 }
 
@@ -2255,6 +2279,7 @@ impl StoredNote {
             prefix: quote.map(|q| q.prefix.clone()).filter(|p| !p.is_empty()),
             suffix: quote.map(|q| q.suffix.clone()).filter(|p| !p.is_empty()),
             orphaned: annotation.orphaned,
+            record: StoredRecord::new(&annotation.record),
             note: StoredNoteText::new(annotation.note.as_ref()),
         })
     }
@@ -2285,6 +2310,7 @@ impl StoredNote {
             }),
             orphaned: self.orphaned,
             old_place: self.quote.is_none() && !here,
+            record: self.record.record(),
             ..Annotation::spot(at, self.note.note()?)
         })
     }
@@ -2305,6 +2331,7 @@ impl StoredHighlight {
             prefix: quote.map(|q| q.prefix.clone()).filter(|p| !p.is_empty()),
             suffix: quote.map(|q| q.suffix.clone()).filter(|p| !p.is_empty()),
             orphaned: highlight.orphaned,
+            record: StoredRecord::new(&highlight.record),
             note: StoredNoteText::new(highlight.note.as_ref()),
         }
     }
@@ -2340,7 +2367,7 @@ impl StoredHighlight {
             }),
             orphaned: self.orphaned,
             old_place: self.quote.is_none() && !here,
-            record: noido_core::Record::default(),
+            record: self.record.record(),
         })
     }
 }
@@ -3120,6 +3147,26 @@ mod writer_tests {
         store.flush();
         assert!(store.loses_work(&slot, &more));
         assert!(!store.loses_work(&slot, &noted));
+    }
+
+    #[test]
+    fn an_id_or_a_date_is_no_work() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::at(dir.path());
+        let (slot, _) = store.load(key("a"));
+        let having = |annotations| changed(|s| s.annotations = annotations);
+        store.save(&slot, &having(vec![a_note("one")])).unwrap();
+        store.flush();
+        let given = |text| noido_core::Annotation {
+            record: noido_core::Record {
+                id: Some("x".into()),
+                created: Some(1),
+                changed: Some(2),
+            },
+            ..a_note(text)
+        };
+        assert!(!store.loses_work(&slot, &having(vec![given("one")])));
+        assert!(store.loses_work(&slot, &having(vec![given("two")])));
     }
 
     /// noido fills the quote in when the document opens; the reader did
