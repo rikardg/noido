@@ -224,6 +224,10 @@ impl Session {
                 }
             }
         }
+        if thread.is_gone() && self.search.is_unfinished() {
+            received.search = true;
+            received.arrived = self.search.ended().or(received.arrived);
+        }
         received
     }
 
@@ -618,6 +622,64 @@ mod tests {
         s.want_text(0);
         assert!(!s.is_gone());
         until(&mut s, Session::is_gone);
+    }
+
+    const UNREADABLE: &str = "The document couldn't be read";
+
+    /// A search of a document that can't be opened again once it was closed
+    /// to save memory.
+    fn search_unreadable() -> Open {
+        let mut s = shown(&["a cat", "a dog"]);
+        s.release_memory(|_| false);
+        until_closed(&s);
+        s.lines.broken.store(true, Ordering::SeqCst);
+        s.edit_query("cat", 0.0);
+        s.start_search(1, First::Jump);
+        let seen = until(&mut s, |s| s.search().progress().unwrap().finished);
+        assert!(seen.search, "the app is told");
+        assert!(s.is_gone());
+        s
+    }
+
+    #[test]
+    fn a_search_ends_when_the_document_cannot_be_opened_again() {
+        let mut s = search_unreadable();
+        let expected = crate::Progress {
+            finished: true,
+            unreadable: true,
+            ..Default::default()
+        };
+        assert_eq!(s.search().progress(), Some(expected));
+        assert_eq!(s.search().status(2), UNREADABLE);
+        assert_eq!(s.search().counter(), "Incomplete");
+        assert_eq!(s.search().counter_means().as_deref(), Some(UNREADABLE));
+        // Once is enough.
+        assert_eq!(s.receive(), Received::default());
+    }
+
+    /// No wake comes any more that would end it.
+    #[test]
+    fn a_search_after_that_ends_at_once() {
+        let mut s = search_unreadable();
+        s.edit_query("dog", 1.0);
+        s.start_search(0, First::Jump);
+        assert_eq!(s.search().status(2), UNREADABLE);
+        s.edit_query("", 2.0);
+        s.start_search(0, First::Jump);
+        assert_eq!(s.search().progress(), None);
+        assert_eq!(s.search().status(2), "");
+        assert_eq!(s.search().counter_means(), None);
+    }
+
+    #[test]
+    fn a_search_works_again_in_a_document_that_can_be_read() {
+        let mut s = search_unreadable();
+        s.change_to(&Lines::new(&["a cat", "a cat"]), an_edit());
+        s.rerun_search(0);
+        until(&mut s, |s| s.search().progress().unwrap().finished);
+        assert!(!s.search().progress().unwrap().unreadable);
+        assert_eq!(s.search().hits().len(), 2);
+        assert_eq!(s.search().status(2), "");
     }
 
     #[test]

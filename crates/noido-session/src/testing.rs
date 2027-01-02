@@ -2,7 +2,7 @@
 
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -36,6 +36,8 @@ pub(crate) struct Lines {
     pub(crate) held: Arc<(Mutex<bool>, Condvar)>,
     /// Shared by this, the source and each document that is open.
     pub(crate) alive: Arc<()>,
+    /// Whether it can no longer be opened.
+    pub(crate) broken: Arc<AtomicBool>,
     /// How many times it was opened.
     pub(crate) opened: Arc<AtomicUsize>,
     /// How many times a page's text was asked for.
@@ -108,6 +110,9 @@ impl Lines {
 
 impl PdfEngine for Lines {
     fn open(&self, _: PdfBytes) -> Result<Box<dyn Document>, EngineError> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(EngineError::Open("broken".into()));
+        }
         self.opened.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(self.clone()))
     }

@@ -13,6 +13,9 @@ const NO_TEXT_SHORT: &str = "No text";
 /// it beside the search field when it found nothing.
 const UNREAD: &str = "Some pages couldn't be read";
 const UNREAD_SHORT: &str = "Incomplete";
+/// What one says that ended as the document couldn't be opened; its short form
+/// is the same.
+const UNREADABLE: &str = "The document couldn't be read";
 
 /// Seconds after the last change to the field before it is searched.
 const DELAY: f64 = 0.2;
@@ -52,7 +55,7 @@ pub enum Arrived {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Progress {
     pub pages_searched: usize,
-    /// Every page was searched, or it was cut short.
+    /// Every page was searched, or the search ended before that.
     pub finished: bool,
     /// It stopped at the most hits a search finds; there may be more.
     pub cut_short: bool,
@@ -60,6 +63,8 @@ pub struct Progress {
     pub unread: bool,
     /// The document has no text to search.
     pub no_text: bool,
+    /// The document couldn't be opened to read it, so the search ended.
+    pub unreadable: bool,
 }
 
 /// The query, its hits and which one is current. The session changes it.
@@ -81,6 +86,8 @@ pub struct Search {
     no_text: bool,
     /// The search that finished could not read every page.
     unread: bool,
+    /// The search ended as the document couldn't be opened.
+    unreadable: bool,
     first: First,
     /// The view is where the current hit put it: next and previous go from
     /// that hit rather than from the view.
@@ -100,6 +107,7 @@ impl Search {
             done: None,
             no_text: false,
             unread: false,
+            unreadable: false,
             first: First::Done,
             at_hit: false,
         }
@@ -130,6 +138,7 @@ impl Search {
             cut_short: self.done == Some(true),
             unread: self.unread,
             no_text: self.no_text,
+            unreadable: self.unreadable,
         })
     }
 
@@ -165,6 +174,7 @@ impl Search {
         self.from_page = from_page;
         self.done = None;
         self.unread = false;
+        self.unreadable = false;
         self.at_hit = false;
         // Blank text finds nothing; it is no search, not one that never ends.
         if self.text.trim().is_empty() {
@@ -179,6 +189,10 @@ impl Search {
         self.first = first;
         if let Some(thread) = thread {
             self.generation = thread.search(&self.text, from_page);
+            // No wake comes any more that would lead to its end.
+            if thread.is_gone() {
+                self.ended();
+            }
         }
     }
 
@@ -272,9 +286,13 @@ impl Search {
     /// The search has ended. Returns what to do about the first hit, if it was
     /// to be the last one found.
     pub(crate) fn done(&mut self, cut_short: bool, no_text: bool, unread: bool) -> Option<Arrived> {
-        self.done = Some(cut_short);
         self.no_text = no_text;
         self.unread = unread;
+        self.finish(cut_short)
+    }
+
+    fn finish(&mut self, cut_short: bool) -> Option<Arrived> {
+        self.done = Some(cut_short);
         if self.first != First::Back {
             return None;
         }
@@ -283,6 +301,31 @@ impl Search {
         let index = self.hits.last_where(|hit| hit.page < from)?;
         self.hits.set_current(Some(index));
         Some(Arrived::Jump)
+    }
+
+    /// Nothing more comes, as the document couldn't be opened: a search under
+    /// way ends with what it has found. Returns what [`done`](Self::done)
+    /// does.
+    pub(crate) fn ended(&mut self) -> Option<Arrived> {
+        if !self.is_unfinished() {
+            return None;
+        }
+        self.unreadable = true;
+        self.finish(false)
+    }
+
+    /// Whether there is a search that hasn't ended.
+    pub(crate) fn is_unfinished(&self) -> bool {
+        self.searched.is_some() && self.done.is_none()
+    }
+
+    /// Why there may be more than was found, other than that there is too much.
+    fn misses(&self) -> Option<&'static str> {
+        if self.unreadable {
+            Some(UNREADABLE)
+        } else {
+            self.unread.then_some(UNREAD)
+        }
     }
 
     /// The reader moved the page view: a jump still to come is dropped, and
@@ -316,13 +359,14 @@ impl Search {
     pub fn counter_means(&self) -> Option<String> {
         if self.no_text() {
             Some(NO_TEXT.into())
-        } else if !self.unread {
-            None
-        } else if self.hits.is_empty() {
-            Some(UNREAD.into())
         } else {
-            let sentence = UNREAD.to_lowercase();
-            Some(format!("{} ({sentence})", self.counter()))
+            let misses = self.misses()?;
+            if self.hits.is_empty() {
+                Some(misses.into())
+            } else {
+                let sentence = misses.to_lowercase();
+                Some(format!("{} ({sentence})", self.counter()))
+            }
         }
     }
 
@@ -331,14 +375,15 @@ impl Search {
         if self.no_text() {
             return NO_TEXT_SHORT.into();
         }
-        if self.unread && self.hits.is_empty() {
+        if self.misses().is_some() && self.hits.is_empty() {
             return UNREAD_SHORT.into();
         }
         counter_text(
             self.searched.is_none(),
             self.hits.current(),
             self.hits.len(),
-            self.done.map(|cut_short| cut_short || self.unread),
+            self.done
+                .map(|cut_short| cut_short || self.misses().is_some()),
         )
     }
 
@@ -347,8 +392,8 @@ impl Search {
         if self.no_text() {
             return NO_TEXT.into();
         }
-        if self.unread {
-            return UNREAD.into();
+        if let Some(misses) = self.misses() {
+            return misses.into();
         }
         status_text(
             self.wanted().then_some(self.pages_searched),
@@ -418,6 +463,50 @@ fn status_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hit() -> TextHit {
+        let context = noido_text::Context {
+            text: "cat".into(),
+            bold: 0..3,
+        };
+        TextHit {
+            range: 0..3,
+            rects: Vec::new(),
+            context,
+        }
+    }
+
+    #[test]
+    fn a_search_that_cannot_go_on_keeps_its_hits() {
+        for (first, arrived) in [(First::Back, Some(Arrived::Jump)), (First::Jump, None)] {
+            let mut search = Search::new();
+            search.edited("cat", 0.0);
+            search.start(1, first, None);
+            search.page_searched(1, vec![]);
+            search.page_searched(0, vec![hit(), hit()]);
+            assert_eq!(search.ended(), arrived);
+            assert_eq!(search.hits().len(), 2);
+            let current = if first == First::Back { 2 } else { 1 };
+            let counter = format!("{current} of 2+");
+            assert_eq!(search.counter(), counter);
+            let means = format!("{counter} (the document couldn't be read)");
+            assert_eq!(search.counter_means(), Some(means));
+            assert_eq!(search.ended(), None, "it has already");
+        }
+    }
+
+    #[test]
+    fn a_search_that_was_done_is_not_cut_off() {
+        let mut search = Search::new();
+        assert_eq!(search.ended(), None);
+        assert_eq!(search.progress(), None);
+        search.edited("cat", 0.0);
+        search.start(0, First::Jump, None);
+        search.done(false, false, false);
+        search.ended();
+        assert!(!search.progress().unwrap().unreadable);
+        assert_eq!(search.status(2), "No matches");
+    }
 
     #[test]
     fn counter_text_cases() {
